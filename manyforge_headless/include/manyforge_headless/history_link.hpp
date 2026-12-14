@@ -127,6 +127,8 @@ public:
   [[nodiscard]] HistorianPage Query(const HistorianQuery &query) override;
   [[nodiscard]] std::optional<HistorianStoredEvent>
   Read(std::uint64_t sequence) override;
+  [[nodiscard]] std::optional<HistorianStoredEvent>
+  ReadEvent(const std::string &event_id) override;
   [[nodiscard]] content_identity::CanonicalValue
   Captures(std::optional<std::uint64_t> before_capture_id,
            std::size_t limit) override;

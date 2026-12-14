@@ -53,20 +53,18 @@ it('classifies a refusal only by the backend before-effect marker', () => {
 });
 
 it('reads the typed cause of a refused preparation, never its text', () => {
-  const refused = (code: string, details: Record<string, unknown>) => new ApiError(
-    'refused', 409, { detail: { code, message: 'refused', effect: 'none', details } },
+  const refused = (code: string, details: Record<string, unknown>, cause?: unknown) => new ApiError(
+    'refused', 409, { detail: { code, message: 'refused', effect: 'none', details, cause } },
   );
+  const typedCause = { code: 'pneumatic_io_presets_coincident', details: {}, producer: 'deployment' };
   expect(preparationCauseCode(refused('activation_preparation_failed', {
     preparer_detail: 'manyforge_prepare_activation: pneumatic_io_presets_coincident: robot',
-    cause_code: 'pneumatic_io_presets_coincident',
-  }))).toBe('pneumatic_io_presets_coincident');
+  }, typedCause))).toBe('pneumatic_io_presets_coincident');
   // The reason only in the text is not a cause.
   expect(preparationCauseCode(refused('activation_preparation_failed', {
     preparer_detail: 'manyforge_prepare_activation: pneumatic_io_unsupported_on_isaac: Isaac',
   }))).toBeNull();
-  expect(preparationCauseCode(refused('stale_generation', {
-    cause_code: 'pneumatic_io_presets_coincident',
-  }))).toBeNull();
+  expect(preparationCauseCode(refused('stale_generation', {}, typedCause))).toBeNull();
   expect(preparationCauseCode(new Error('pneumatic_io_presets_coincident'))).toBeNull();
 });
 
@@ -75,7 +73,8 @@ it('uses the error catalog detail for a typed preparation cause', () => {
     code: 'activation_preparation_failed',
     message: 'candidate refused',
     effect: 'none',
-    details: { cause_code: 'pneumatic_io_presets_coincident' },
+    details: {},
+    cause: { code: 'pneumatic_io_presets_coincident', producer: 'deployment' },
   } });
   expect(authoringRefusalMessage(refusal)).toBe(
     'Not applied: the candidate could not be prepared. The gripper\'s Open and Close presets resolve to the same position, '
@@ -89,7 +88,8 @@ it('keeps an unlisted typed preparation cause visible when no catalog row exists
     code: 'activation_preparation_failed',
     message: 'candidate refused',
     effect: 'none',
-    details: { cause_code: causeCode },
+    details: {},
+    cause: { code: causeCode, producer: 'deployment' },
   } });
   expect(authoringRefusalMessage(refusal)).toBe(
     `Not applied: the candidate could not be prepared (${causeCode}). Correct it and try again.`,
@@ -901,7 +901,7 @@ describe('structural API client', () => {
       schema_version: 'manyforge.apply_command_reply.v1',
       command: {
         kind: 'program_apply', request_key: draftFence().requestKey, step: 'previewing',
-        step_source: null, accepted_at_ns: '1', end: null,
+        step_source: null, components: null, accepted_at_ns: '1', end: null,
       },
     }));
     vi.stubGlobal('fetch', fetchMock);
@@ -928,7 +928,7 @@ describe('structural API client', () => {
         schema_version: 'manyforge.apply_command_reply.v1',
         command: {
           kind: 'program_revert', request_key: draftFence(7).requestKey, step: 'previewing',
-          step_source: null, accepted_at_ns: '1', end: null,
+          step_source: null, components: null, accepted_at_ns: '1', end: null,
         },
       }));
     vi.stubGlobal('fetch', fetchMock);
@@ -1117,14 +1117,11 @@ describe('headless intent client', () => {
       ...payload,
       failure_acknowledgement: 'acknowledged',
       failure: {
-        cause_code: 'stale_generation',
-        cause_details: { reason: 'expected_generation_stale' },
-        code: 'apply_admission_failed',
+        error: { code: 'apply_admission_failed', reason: null, details: {}, producer: 'kernel',
+          cause: { code: 'stale_generation', reason: null, producer: 'kernel' } },
         effect_boundary: 'before_effect',
         effect_disposition: 'known',
-        message: 'Apply was refused before effects began.',
         phase: 'fence_accepted',
-        producer: 'kernel',
       },
       state: 'failed',
     };
@@ -1359,7 +1356,7 @@ describe('server-side Apply, Load and New', () => {
     command: {
       kind: 'deployment_apply',
       request_key: (body as { request_key: string }).request_key,
-      step: 'resetting_cycle', step_source: null, accepted_at_ns: 7, end: null,
+      step: 'resetting_cycle', step_source: null, components: null, accepted_at_ns: 7, end: null,
     },
   });
   const replyEchoingKey = () => vi.fn(async (_url: string, init: RequestInit) => (

@@ -31,9 +31,8 @@ struct PreparedCommandSessionLifecycle {
       BeforeCommit&& before_commit) {
     using Reply = Result<std::optional<CapabilityCommandDispatchReceiptDTO>>;
     if (preparation_id != supplied_preparation_id)
-      return Reply::Err({kErrorMissingReference,
-                         "Prepared capability-command identity is stale",
-                         {{"reason", "prepared_command_identity_mismatch"}}});
+      return Reply::Err(
+          MakeError(ErrorCode::kMissingReference, ErrorReason::prepared_command_identity_mismatch));
     const bool exact = authoritative_digest && *authoritative_digest == supplied_digest &&
                        controller_goal_id == goal;
     if ((state == ResolvedPreparedCapabilityCommandStateDTO::kDispatched ||
@@ -42,9 +41,8 @@ struct PreparedCommandSessionLifecycle {
       return Reply::Ok(dispatch_result);
     if (state != ResolvedPreparedCapabilityCommandStateDTO::kPrepared || !authoritative_digest ||
         *authoritative_digest != supplied_digest || !goal.nonzero())
-      return Reply::Err({kErrorInvalidRequest,
-                         "Prepared capability-command dispatch identity is invalid",
-                         {{"reason", "prepared_command_dispatch_mismatch"}}});
+      return Reply::Err(
+          MakeError(ErrorCode::kInvalidRequest, ErrorReason::prepared_command_dispatch_mismatch));
     controller_goal_id = goal;
     // Preserve the existing order: transport-specific precommit capture runs
     // before publishing the irreversible DispatchRequested transition.
@@ -63,16 +61,12 @@ struct PreparedCommandSessionLifecycle {
 
   Result<void> CancelBeforeDispatch(std::uint64_t supplied_preparation_id) {
     if (preparation_id != supplied_preparation_id)
-      return Result<void>::Err({kErrorMissingReference,
-                                "Prepared capability-command identity is stale",
-                                {{"reason", "prepared_command_identity_mismatch"}}});
+      return Result<void>::Err(MakeError(kErrorMissingReference, ErrorReason::prepared_command_identity_mismatch));
     if (state == ResolvedPreparedCapabilityCommandStateDTO::kCancelledPreDispatch)
       return Result<void>::Ok();
     if (state != ResolvedPreparedCapabilityCommandStateDTO::kPrepared &&
         state != ResolvedPreparedCapabilityCommandStateDTO::kPreparationFailed)
-      return Result<void>::Err({std::string(to_string(ErrorCode::kInvalidStateTransition)),
-                                "A released capability command requires the Stop-stage path",
-                                {{"reason", "prepared_command_already_dispatched"}}});
+      return Result<void>::Err(MakeError(ErrorCode::kInvalidStateTransition, ErrorReason::prepared_command_already_dispatched));
     state = ResolvedPreparedCapabilityCommandStateDTO::kCancelledPreDispatch;
     return Result<void>::Ok();
   }
@@ -110,20 +104,14 @@ Result<std::uint64_t> AdmitPreparedCommandSession(std::shared_ptr<Session> candi
         capture_effect(*active) != effect) continue;
     const bool effect_active = state == ResolvedPreparedCapabilityCommandStateDTO::kDispatchRequested || continuing;
     if (active->state == ResolvedPreparedCapabilityCommandStateDTO::kPrepared || effect_active)
-      return Result<std::uint64_t>::Err({kErrorInvalidRequest,
-                                         "Another prepared capability command is still resident",
-                                         {{"reason", "prepared_command_session_busy"}}});
+      return Result<std::uint64_t>::Err(MakeError(kErrorInvalidRequest, ErrorReason::prepared_command_session_busy));
     settled = true;
     break;
   }
   if (!settled)
-    return Result<std::uint64_t>::Err({kErrorInvalidRequest,
-                                       "Another prepared capability command is still resident",
-                                       {{"reason", "prepared_command_session_busy"}}});
+    return Result<std::uint64_t>::Err(MakeError(kErrorInvalidRequest, ErrorReason::prepared_command_session_busy));
   if (next_execution_id == std::numeric_limits<std::uint64_t>::max())
-    return Result<std::uint64_t>::Err({kErrorInternalError,
-                                       "Prepared command identity space is exhausted",
-                                       {{"reason", "prepared_command_identity_exhausted"}}});
+    return Result<std::uint64_t>::Err(MakeError(kErrorInternalError, ErrorReason::prepared_command_identity_exhausted));
   const auto preparation_id = next_execution_id++;
   candidate->preparation_id = preparation_id;
   resident = std::move(candidate);

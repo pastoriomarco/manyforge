@@ -4,7 +4,7 @@
 #include <atomic>
 #include <filesystem>
 #include <manyforge_deployment/content_identity.hpp>
-#include <manyforge_deployment/program_binding_compiler.hpp>
+#include <manyforge_core/types/typed_error.hpp>
 #include <manyforge_deployment/program_io_condition_compiler.hpp>
 #include <manyforge_deployment/program_io_stop_response_validation.hpp>
 #include <manyforge_deployment/prepared_activation_repository.hpp>
@@ -56,7 +56,7 @@ protected:
     arm_binding = &*arm;
     const auto reference = d::required_io_stop_artifact_for_binding(
         *bundle, arm->control_binding_id, arm->control_binding_revision);
-    ASSERT_TRUE(reference.ok()) << reference.error().message;
+    ASSERT_TRUE(reference.ok()) << c::ErrorJson(reference.error());
     d::FilesystemVerifiedRawArtifactSource source(package_root);
     const auto &ref = reference.value();
     const auto bytes = source.get_verified(ref.content_addressed_store_key,
@@ -187,7 +187,7 @@ TEST_F(ProgramIoStopResponseTest,
   const auto metadata = d::read_qualified_io_stop_response_metadata(
       *bundle, *map, bound.control_binding_id, bound.control_binding_revision,
       route->control_route_id, source);
-  ASSERT_TRUE(metadata.ok()) << metadata.error().message;
+  ASSERT_TRUE(metadata.ok()) << c::ErrorJson(metadata.error());
   const auto &value = metadata.value();
   EXPECT_EQ(value.find_object_member("control_binding_id")->as_string(),
             bound.control_binding_id.value());
@@ -244,7 +244,7 @@ TEST_F(ProgramIoStopResponseTest,
   const auto shared_rows = d::read_qualified_io_stop_stage_rows(
       *bundle, *map, bound.control_binding_id, bound.control_binding_revision,
       route->control_route_id, artifacts);
-  ASSERT_TRUE(shared_rows.ok()) << shared_rows.error().message;
+  ASSERT_TRUE(shared_rows.ok()) << c::ErrorJson(shared_rows.error());
   ASSERT_EQ(shared_rows.value().size(), projected.size());
   for (std::size_t i = 0; i < projected.size(); ++i)
     EXPECT_EQ(shared_rows.value()[i].stop_escalation_stage_id.value(),
@@ -285,10 +285,10 @@ TEST_F(ProgramIoStopResponseTest,
   ASSERT_EQ(refs.value().size(), 1U);
   const auto valid = d::validate_program_io_stop_responses(
       *program, *binding, *bundle, *map, artifacts);
-  ASSERT_TRUE(valid.ok()) << valid.error().details.at("reason");
+  ASSERT_TRUE(valid.ok()) << c::ErrorJson(valid.error());
   const auto rules =
       d::compile_program_io_conditions(*program, *binding, *bundle);
-  ASSERT_TRUE(rules.ok()) << rules.error().message;
+  ASSERT_TRUE(rules.ok()) << c::ErrorJson(rules.error());
   ASSERT_EQ(rules.value().program_node_conditions.size(), 1U);
   const auto &node = rules.value().program_node_conditions.front();
   ASSERT_TRUE(node.node_rule);
@@ -316,15 +316,16 @@ TEST_F(ProgramIoStopResponseTest,
     const auto selected_binding = Binding(*selected);
     const auto accepted = d::validate_program_io_stop_responses(
         *selected, *selected_binding, *bundle, *map, artifacts);
-    ASSERT_TRUE(accepted.ok()) << accepted.error().details.at("reason");
+    ASSERT_TRUE(accepted.ok()) << c::ErrorJson(accepted.error());
   }
   const auto unknown = Program(nominal, "foreign");
   const auto unknown_binding = Binding(*unknown);
   const auto wrong_entry = d::validate_program_io_stop_responses(
       *unknown, *unknown_binding, *bundle, *map, artifacts);
   ASSERT_FALSE(wrong_entry.ok());
-  EXPECT_EQ(wrong_entry.error().details.at("reason"),
-            "io_rule_stop_entry_not_qualified");
+  EXPECT_EQ(wrong_entry.error().code, "invalid_request");
+  EXPECT_TRUE(c::HasReason(
+      wrong_entry.error(), c::ErrorReason::io_rule_stop_entry_not_qualified));
 }
 
 TEST_F(ProgramIoStopResponseTest,
@@ -345,16 +346,19 @@ TEST_F(ProgramIoStopResponseTest,
   const auto invalid_order = d::validate_program_io_stop_responses(
       *before, *before_binding, *bundle, *map, artifacts);
   ASSERT_FALSE(invalid_order.ok());
-  EXPECT_EQ(invalid_order.error().details.at("reason"),
-            "io_rule_success_through_outside_suffix");
+  EXPECT_EQ(invalid_order.error().code, "invalid_request");
+  EXPECT_TRUE(c::HasReason(
+      invalid_order.error(),
+      c::ErrorReason::io_rule_success_through_outside_suffix));
 
   const auto foreign = Program(nominal, first, "foreign");
   const auto foreign_binding = Binding(*foreign);
   const auto unknown = d::validate_program_io_stop_responses(
       *foreign, *foreign_binding, *bundle, *map, artifacts);
   ASSERT_FALSE(unknown.ok());
-  EXPECT_EQ(unknown.error().details.at("reason"),
-            "io_rule_stop_entry_not_qualified");
+  EXPECT_EQ(unknown.error().code, "invalid_request");
+  EXPECT_TRUE(c::HasReason(unknown.error(),
+                              c::ErrorReason::io_rule_stop_entry_not_qualified));
 }
 
 TEST_F(ProgramIoStopResponseTest,
@@ -396,19 +400,30 @@ TEST_F(ProgramIoStopResponseTest,
 
 TEST_F(ProgramIoStopResponseTest,
        SharedConditionCheckRefusesMissingKeyAndWrongTypeBeforeAssemblyReturns) {
-  for (const auto &condition : {
-           d::parse_strict_json_model_yaml(R"({"compare":{"operand":{"key":"missing"},"op":"==","value":true}})").root(),
-           d::parse_strict_json_model_yaml(R"({"compare":{"operand":{"key":"ready"},"op":"==","value":1}})").root()}) {
-    const auto program = Program(nominal, {}, {}, condition);
-    try {
-      static_cast<void>(Prepare(*program));
-      FAIL() << "invalid bound condition crossed public preparation";
-    } catch (const d::PreparedActivationInputError &failure) {
-      const std::string message = failure.what();
-      EXPECT_TRUE(message.find("interrupt_condition_key_refused") != std::string::npos ||
-                  message.find("io_signal_type_mismatch") != std::string::npos)
-          << message;
-    }
+  const auto missing = d::parse_strict_json_model_yaml(
+      R"({"compare":{"operand":{"key":"missing"},"op":"==","value":true}})").root();
+  try {
+    static_cast<void>(Prepare(*Program(nominal, {}, {}, missing)));
+    FAIL() << "invalid bound condition crossed public preparation";
+  } catch (const c::TypedError &error) {
+    EXPECT_EQ(error.error().code, "interrupt_condition_key_refused");
+    EXPECT_FALSE(error.error().reason.has_value());
+  }
+
+  const auto wrong_type = d::parse_strict_json_model_yaml(
+      R"({"compare":{"operand":{"key":"ready"},"op":"==","value":1}})").root();
+  try {
+    static_cast<void>(Prepare(*Program(nominal, {}, {}, wrong_type)));
+    FAIL() << "invalid bound condition crossed public preparation";
+  } catch (const c::TypedError &error) {
+    EXPECT_EQ(error.error().code, "invalid_request");
+    ASSERT_TRUE(error.error().reason.has_value());
+    EXPECT_EQ(*error.error().reason, c::ErrorReason::io_signal_type_mismatch);
+    ASSERT_NE(error.error().cause, nullptr);
+    EXPECT_EQ(error.error().cause->code, "invalid_request");
+    ASSERT_TRUE(error.error().cause->reason.has_value());
+    EXPECT_EQ(*error.error().cause->reason,
+              c::ErrorReason::io_condition_operand_types_incompatible);
   }
 }
 
@@ -445,9 +460,9 @@ TEST_F(ProgramIoStopResponseTest,
   try {
     static_cast<void>(repository.get_verified(candidate.prepared_activation_id()));
     FAIL() << "reidentified invalid condition crossed repository readback";
-  } catch (const d::PreparedActivationInputError &failure) {
-    EXPECT_NE(std::string(failure.what()).find("interrupt_condition_key_refused"),
-              std::string::npos) << failure.what();
+  } catch (const c::TypedError &failure) {
+    EXPECT_EQ(failure.error().code, "interrupt_condition_key_refused");
+    EXPECT_FALSE(failure.error().reason.has_value());
   }
 }
 

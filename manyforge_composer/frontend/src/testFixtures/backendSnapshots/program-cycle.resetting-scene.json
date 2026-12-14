@@ -226,10 +226,9 @@
       "schema_version": "manyforge.program_run_capture.v3",
       "source_document_digest": "sha256:2222222222222222222222222222222222222222222222222222222222222222"
     },
-    "details": null,
+    "error": null,
     "halt": null,
     "look_ahead": [],
-    "message": "",
     "motion_marks": {},
     "node_running_since_utc_ns": {},
     "node_status_revision": 3,
@@ -265,8 +264,7 @@
       {
         "accepted_at_ns": 1000000000000,
         "end": {
-          "code": null,
-          "details": null,
+          "error": null,
           "finished_at_ns": 1000000000000,
           "outcome": "succeeded"
         },

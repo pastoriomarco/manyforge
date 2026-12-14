@@ -237,7 +237,10 @@ table ModelAssistantQueryModelResult {
   metadata:ModelQueryMetadata (omittable);
   outcome:ModelOutcome = null (omittable);
   reason_code:string (omittable);
-  message:string (omittable);
+  /// The model provider's own text (OD-516 (3.5); EDGE writes it,
+  /// receiver.py:188, :225); `message` is deleted: the reader renders
+  /// `reason_code` from the catalog (node_actions.cpp:6299-6318).
+  external_text:ExternalText (omittable);
 }
 
 /// `assistant.build_scene_selection`'s metadata (service.py:325-328).
@@ -254,7 +257,10 @@ table ModelAssistantBuildSceneSelectionResult {
   metadata:ModelBuildSceneSelectionMetadata (omittable);
   outcome:ModelOutcome = null (omittable);
   reason_code:string (omittable);
-  message:string (omittable);
+  /// The model provider's own text (OD-516 (3.5); EDGE writes it,
+  /// receiver.py:188, :225); `message` is deleted: the reader renders
+  /// `reason_code` from the catalog (node_actions.cpp:6299-6318).
+  external_text:ExternalText (omittable);
 }
 
 /// `{}` (service.py:346).
@@ -266,7 +272,10 @@ table ModelAssistantValidateSceneSelectionResult {
   metadata:ModelEmptyMetadata (omittable);
   outcome:ModelOutcome = null (omittable);
   reason_code:string (omittable);
-  message:string (omittable);
+  /// The model provider's own text (OD-516 (3.5); EDGE writes it,
+  /// receiver.py:188, :225); `message` is deleted: the reader renders
+  /// `reason_code` from the catalog (node_actions.cpp:6299-6318).
+  external_text:ExternalText (omittable);
 }
 
 /// `{}` (receiver.py:215).

@@ -7,6 +7,8 @@
 //   model's source URDFs.
 #include <gtest/gtest.h>
 
+#include <manyforge_core/types/typed_error.hpp>
+
 #include <manyforge_deployment/artifact_codec.hpp>
 #include <manyforge_deployment/component_spec.hpp>
 #include <manyforge_deployment/model_source.hpp>
@@ -83,7 +85,13 @@ TEST(ComponentStaticFrames, DescriptionCarriesOffsetFramesAsFixedLinks) {
   EXPECT_EQ(parsed.urdf.joints.size(), 3U);
 
   EXPECT_EQ(append_fixed_links(urdf, {}), urdf);
-  EXPECT_THROW((void)append_fixed_links("<robot name=\"x\">", joints), ModelSourceError);
+  try {
+    (void)append_fixed_links("<robot name=\"x\">", joints);
+    ADD_FAILURE() << "URDF text without its </robot> end tag was accepted";
+  } catch (const manyforge::core::ProblemError& error) {
+    EXPECT_EQ(error.problem().path, "urdf");
+    EXPECT_EQ(error.problem().problem, manyforge::core::ProblemKind::syntax);
+  }
 }
 
 // A process-less tool's static part: the links fixed to its root, with

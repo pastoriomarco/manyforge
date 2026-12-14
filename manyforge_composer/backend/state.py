@@ -1173,13 +1173,16 @@ class ComposerState:
             row = current
         end = row["end"]
         if end.get("outcome") != "succeeded":
-            code = end.get("code")
-            details = end.get("details")
+            error = end["error"]
             raise HeadlessClientError(
-                code if isinstance(code, str) and code else "activation_preparation_failed",
-                code if isinstance(code, str) and code else "activation_preparation_failed",
+                error["code"],
+                error["code"],
                 409 if end.get("outcome") == "refused" else None,
-                details=details if isinstance(details, dict) else None,
+                reason=error.get("reason"),
+                details=error["details"],
+                producer=error["producer"],
+                cause=error.get("cause"),
+                external_text=error.get("external_text"),
             )
         return self.headless_client.prepared_activation(body["captured_input_digest"])
 

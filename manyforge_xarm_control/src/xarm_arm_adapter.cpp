@@ -19,6 +19,7 @@
 #include <cmath>
 #include <stdexcept>
 #include <string>
+#include <manyforge_core/types/error_catalog.generated.hpp>
 #include <utility>
 
 
@@ -44,20 +45,29 @@ constexpr std::int64_t kXArmTcpOffsetReadyNs = 3'000'000'000LL;
   return made;
 }
 
-[[nodiscard]] ActionResult failed(const ComponentAction action, std::string code,
-                                  std::string message,
-                                  std::optional<std::string> vendor_code = std::nullopt) {
-  return result(action, ActionOutcome::kFailed,
-                core::ActionError{std::move(code), std::move(message), std::move(vendor_code),
-                                  std::nullopt});
+/// The action's error: the typed error's code, reason and outside text
+/// (`ActionError` carries no details), with the vendor's code where one names
+/// it.
+[[nodiscard]] core::ActionError action_error(const core::ErrorDTO &error,
+                                             std::optional<std::string> vendor_code) {
+  return core::ActionError{
+      error.code,
+      error.reason ? std::optional<core::ErrorReason>(*error.reason) : std::nullopt,
+      std::move(vendor_code),
+      error.external_text ? std::optional<core::ExternalText>(*error.external_text) : std::nullopt,
+      std::nullopt};
 }
 
-[[nodiscard]] core::ErrorDTO offset_error(std::string reason, std::string message,
-                                          const bool effect_possible) {
-  return {std::string(core::to_string(core::ErrorCode::kExecutionRejected)),
-          std::move(message),
-          {{"reason", std::move(reason)},
-           {"effect", effect_possible ? "possible" : "not_started"}}};
+[[nodiscard]] ActionResult failed(const ComponentAction action, const core::ErrorDTO &error,
+                                  std::optional<std::string> vendor_code = std::nullopt) {
+  return result(action, ActionOutcome::kFailed, action_error(error, std::move(vendor_code)));
+}
+
+/// The controller's own names for the pair it reported, the vendor code of a
+/// not-ready or not-clear refusal: `C<error> mode=<mode> state=<state>`.
+[[nodiscard]] std::string reported_pair(const XArmObservedState &observed) {
+  return xarm_vendor_code(observed.error_code) + " mode=" + std::to_string(observed.mode) +
+         " state=" + std::to_string(observed.state);
 }
 
 /// One call's allowed time within a tool-context step: min(the call cap,
@@ -120,9 +130,9 @@ XArmArmAdapter::XArmArmAdapter(XArmArmAdapterConfig config, XArmArmAdapterPorts 
                  const XArmToolContextBound &bound) {
             const auto allowed = allowed_call_time(bound.step_deadline);
             if (!allowed)
-              return XArmServiceCallResult{XArmServiceCallOutcome::kNotSent,
-                                           "component_lifecycle_deadline_expired",
-                                           std::nullopt};
+              return XArmServiceCallResult{
+                  XArmServiceCallOutcome::kNotSent,
+                  XArmServiceCallReason::component_lifecycle_deadline_expired, std::nullopt};
             return ports_.driver->SetTcpLoad(mass_kg, center_of_mass_m, *allowed,
                                              bound.cancellation);
           },
@@ -209,6 +219,19 @@ bool XArmArmAdapter::ExternalControl(const XArmObservedState &observed,
   return changed;
 }
 
+std::optional<std::int64_t> XArmArmAdapter::NextStateChangeAt(const std::int64_t now_ns) const {
+  auto next = ports_.lane->NextStateChangeAt(now_ns);
+  const auto earliest = [&next](const std::int64_t at) { next = next ? std::min(*next, at) : at; };
+  const auto observed = ports_.status->observe();
+  if (Fresh(observed, now_ns))
+    earliest(*observed.received_timestamp_ns + kXArmStatusFreshnessNs + 1);
+  std::lock_guard lock(mutex_);
+  if (armed_ && own_operations_ == 0 && !own_settled_ &&
+      now_ns - own_ended_at_ns_ <= kXArmOwnOperationSettleNs)
+    earliest(own_ended_at_ns_ + kXArmOwnOperationSettleNs + 1);
+  return next;
+}
+
 void XArmArmAdapter::ReleaseExternalControl(const std::int64_t now_ns) {
   if (!ExternalControl(ports_.status->observe(), now_ns)) return;
   std::lock_guard lock(mutex_);
@@ -248,20 +271,16 @@ core::ComponentState XArmArmAdapter::State(const std::int64_t now_ns) const {
       // typed if they never return.
       state.fault.reset();
       state.lifecycle = ComponentLifecycle::kPrepared;
-      state.reason = core::ComponentStateReason{
-          "xarm_arming", "Arming: the robot's hardware restarts"};
+      state.reason = core::ComponentStateReason{"xarm_arming"};
     } else if (stopped_by_estop_.load(std::memory_order_acquire) && Fresh(current, now_ns)) {
       if (current.error_code >= 1 && current.error_code <= 3) {
         state.fault.reset();
         state.lifecycle = ComponentLifecycle::kPrepared;
-        state.reason = core::ComponentStateReason{
-            "stopped_by_estop", "Stopped by e-stop"};
+        state.reason = core::ComponentStateReason{"stopped_by_estop"};
       } else if (current.error_code == 0 && inactive) {
         state.fault.reset();
         state.lifecycle = ComponentLifecycle::kPrepared;
-        state.reason = core::ComponentStateReason{
-            "controllers_stopped_after_estop",
-            "Controllers stopped after the e-stop. Enable the arm to resume"};
+        state.reason = core::ComponentStateReason{"controllers_stopped_after_estop"};
       }
     }
   }
@@ -289,8 +308,7 @@ ActionResult XArmArmAdapter::Run(const ComponentAction action, const std::stop_t
   case ComponentAction::kResetPosition:
   case ComponentAction::kSimReset: break;
   }
-  return failed(action, "component_action_unsupported",
-                "the xArm arm doesn't support this action; power actions are its robot controller's");
+  return failed(action, core::MakeError("component_action_unsupported"));
 }
 
 ActionResult XArmArmAdapter::Lane(const ComponentAction lane_action,
@@ -342,11 +360,9 @@ ActionResult XArmArmAdapter::Prepare(const ComponentAction action, const std::st
   // time.
   while (!Fresh(ports_.status->observe(), Now())) {
     if (stop.stop_requested())
-      return failed(action, "component_action_interrupted_by_stop",
-                    "a Stop interrupted the wait for the robot controller's status report");
+      return failed(action, core::MakeError("component_action_interrupted_by_stop"));
     if (Now() >= deadline)
-      return failed(action, "xarm_status_unavailable",
-                    "the robot controller's status report is missing or out of date");
+      return failed(action, core::MakeError("xarm_status_unavailable"));
     ports_.pause();
   }
   std::lock_guard lock(mutex_);
@@ -390,9 +406,8 @@ ActionResult XArmArmAdapter::Arm(const std::stop_token stop) {
     prepared_ = false;
   }
   const auto armed_at = Now();
-  const auto interrupted = [&](const char *what) {
-    return failed(action, "component_action_interrupted_by_stop",
-                  std::string("a Stop interrupted the wait for ") + what + " after the arming");
+  const auto interrupted = [&] {
+    return failed(action, core::MakeError("component_action_interrupted_by_stop"));
   };
   // First a report received after the arming that shows the robot ready.
   const int axes = (1 << config_.axis_count) - 1;
@@ -406,23 +421,16 @@ ActionResult XArmArmAdapter::Arm(const std::stop_token stop) {
       ready_at = *observed.received_timestamp_ns;
       break;
     }
-    if (stop.stop_requested()) return interrupted("the robot to report ready");
+    if (stop.stop_requested()) return interrupted();
     if (Now() >= deadline)
-      return failed(action, "xarm_not_ready",
-                    "the robot did not report ready after its arming within the component's "
-                    "lifecycle timeout",
-                    "C" + std::to_string(observed.error_code) + " mode=" +
-                        std::to_string(observed.mode) + " state=" +
-                        std::to_string(observed.state));
+      return failed(action, core::MakeError("xarm_not_ready"), reported_pair(observed));
     ports_.pause();
   }
   // Then joint states stamped after that report.
   while (!FlowingSince(ready_at)) {
-    if (stop.stop_requested()) return interrupted("joint states");
+    if (stop.stop_requested()) return interrupted();
     if (Now() >= deadline)
-      return failed(action, "xarm_joint_angles_unavailable",
-                    "no joint states arrived after the arming within the component's "
-                    "lifecycle timeout");
+      return failed(action, core::MakeError("xarm_joint_angles_unavailable"));
     ports_.pause();
   }
   return made;
@@ -451,10 +459,9 @@ std::optional<ActionResult> XArmArmAdapter::EstopStillActive() const {
   const auto observed = ports_.status->observe();
   if (!Fresh(observed, Now()) || observed.error_code < 1 || observed.error_code > 3)
     return std::nullopt;
-  return failed(ComponentAction::kEnable, "robot_estop_active",
-                "The e-stop is still active (" + std::string(xarm_error_text(observed.error_code)) +
-                    "): release it, then Enable.",
-                xarm_vendor_code(observed.error_code));
+  auto error = core::MakeError("robot_estop_active");
+  error.external_text = std::make_unique<core::ExternalText>(xarm_vendor_text(observed.error_code));
+  return failed(ComponentAction::kEnable, error, xarm_vendor_code(observed.error_code));
 }
 
 ActionResult XArmArmAdapter::Enable(const std::stop_token stop) {
@@ -475,10 +482,9 @@ ActionResult XArmArmAdapter::Enable(const std::stop_token stop) {
 std::optional<ActionResult>
 XArmArmAdapter::CheckEnableGate(const std::optional<std::int64_t> since_ns,
                                 const std::stop_token stop) {
-  const auto refuse = [](std::string code, std::string message,
-                         std::optional<std::string> vendor = std::nullopt) {
+  const auto refuse = [](core::ErrorDTO error, std::optional<std::string> vendor = std::nullopt) {
     return std::optional<ActionResult>(
-        failed(ComponentAction::kEnable, std::move(code), std::move(message), std::move(vendor)));
+        failed(ComponentAction::kEnable, std::move(error), std::move(vendor)));
   };
   auto observed = ports_.status->observe();
   if (since_ns) {
@@ -491,40 +497,27 @@ XArmArmAdapter::CheckEnableGate(const std::optional<std::int64_t> since_ns,
     }
     if (!(observed.received_timestamp_ns && *observed.received_timestamp_ns > *since_ns))
       return stop.stop_requested()
-                 ? refuse("component_action_interrupted_by_stop",
-                          "a Stop interrupted the wait for the robot controller's status report "
-                          "after its re-arm")
-                 : refuse("xarm_status_unavailable",
-                          "the robot controller sent no status report after its re-arm");
+                 ? refuse(core::MakeError("component_action_interrupted_by_stop"))
+                 : refuse(core::MakeError("xarm_status_unavailable"));
   }
-  if (!Fresh(observed, Now()))
-    return refuse("xarm_status_unavailable",
-                  "the robot controller's status report is missing or out of date");
+  if (!Fresh(observed, Now())) return refuse(core::MakeError("xarm_status_unavailable"));
   if (auto estop = EstopStillActive()) return *estop;
   const int axes = (1 << config_.axis_count) - 1;
   if (observed.error_code != 0 || observed.mode != kXArmJointServoMode ||
       (observed.state != kXArmMovingState && observed.state != kXArmReadyState) ||
       observed.motion_enable_mask < 0 || (observed.motion_enable_mask & axes) != axes)
-    return refuse("xarm_not_ready",
-                  "the robot is not ready for commands (error, mode, state or motors)",
-                  "C" + std::to_string(observed.error_code) + " mode=" +
-                      std::to_string(observed.mode) + " state=" +
-                      std::to_string(observed.state));
+    return refuse(core::MakeError("xarm_not_ready"), reported_pair(observed));
   const auto measured = ports_.measured_joints();
   const auto count = static_cast<std::size_t>(config_.axis_count);
   if (!measured || measured->size() != count || observed.joint_angles_rad.size() < count)
-    return refuse("xarm_joint_angles_unavailable",
-                  "the measured or reported joint angles are missing");
+    return refuse(core::MakeError("xarm_joint_angles_unavailable"));
   for (std::size_t axis = 0U; axis < count; ++axis) {
     const auto reported = observed.joint_angles_rad[axis];
     const auto actual = (*measured)[axis];
     if (!std::isfinite(reported) || !std::isfinite(actual))
-      return refuse("xarm_joint_angles_unavailable",
-                    "a measured or reported joint angle is not finite");
+      return refuse(core::MakeError("xarm_joint_angles_unavailable"));
     if (std::abs(actual - reported) > config_.joint_agreement_tolerance_rad)
-      return refuse("xarm_measured_joints_disagree",
-                    "measured joint " + std::to_string(axis + 1U) +
-                        " differs from the angle the robot controller reports");
+      return refuse(core::MakeError("xarm_measured_joints_disagree"));
   }
   return std::nullopt;
 }
@@ -573,40 +566,65 @@ XArmTcpOffsetSent XArmArmAdapter::SendTcpOffset(const core::Pose3DTO &tcp,
   const auto send = [&](const auto &call) -> XArmServiceCallResult {
     const auto allowed = allowed_call_time(bound.step_deadline);
     if (!allowed)
-      return {XArmServiceCallOutcome::kNotSent, "component_lifecycle_deadline_expired",
-              std::nullopt};
+      return {XArmServiceCallOutcome::kNotSent,
+              XArmServiceCallReason::component_lifecycle_deadline_expired, std::nullopt};
     return call(*allowed);
   };
-  const auto unconfirmed = [](const XArmServiceCallResult &call, std::string reason,
-                              std::string message, const bool effect_possible) {
-    auto error = offset_error(std::move(reason), std::move(message), effect_possible);
+  // A step that did not succeed: the refusal (execution_rejected) with the
+  // step's own reason, or the call's own code when it was sent and unanswered
+  // (robot_controller_unresponsive) or left unsent for want of time
+  // (component_lifecycle_deadline_expired). The call's outcome, vendor return
+  // and the step's effect travel in the arm the code names.
+  const auto step_failure = [](const std::string_view code,
+                               const core::ErrorReason reason,
+                               const std::string_view field,
+                               const link::ErrorDetailsControllerCallEffect effect,
+                               const XArmServiceCallResult *const call = nullptr) {
+    if (code == core::error_codes::kExecutionRejected) {
+      link::ErrorDetailsKernelRefusalT details;
+      details.effect = effect;
+      return XArmTcpOffsetSent{false,
+                               core::MakeError(code, reason, std::move(details))};
+    }
+    link::ErrorDetailsControllerCallT details;
+    if (!field.empty()) details.tool_context_field = std::string(field);
+    details.effect = effect;
+    if (call != nullptr) {
+      if (call->reason) details.call_reason = *call->reason;
+      if (call->vendor_return) details.vendor_return = *call->vendor_return;
+    }
+    return XArmTcpOffsetSent{false,
+                             core::MakeError(code, reason, std::move(details))};
+  };
+  // A step's code: an unanswered sent call is the robot controller
+  // unresponsive, a call left unsent for want of time the expired lifecycle
+  // deadline, anything else the typed refusal.
+  const auto step_code = [](const XArmServiceCallResult &call) -> std::string_view {
     if (call.outcome != XArmServiceCallOutcome::kNotSent && XArmCallUnanswered(call.reason))
-      error.code = std::string(kRobotControllerUnresponsiveCode);
-    if (call.reason == "component_lifecycle_deadline_expired")
-      error.code = "component_lifecycle_deadline_expired";
-    error.details.emplace("vendor_reason", call.reason);
-    if (call.vendor_return)
-      error.details.emplace("vendor_return", std::to_string(*call.vendor_return));
-    return XArmTcpOffsetSent{false, std::move(error)};
+      return kRobotControllerUnresponsiveCode;
+    if (call.reason == XArmServiceCallReason::component_lifecycle_deadline_expired)
+      return "component_lifecycle_deadline_expired";
+    return core::error_codes::kExecutionRejected;
   };
   const auto offset = send([&](const std::chrono::nanoseconds allowed) {
     return ports_.driver->SetTcpOffset(tcp, allowed, bound.cancellation);
   });
   if (offset.outcome != XArmServiceCallOutcome::kSucceeded) {
-    auto sent = unconfirmed(offset, "tool_context_not_applied",
-                            "the robot did not confirm its tcp_offset (" + offset.reason + ")",
-                            offset.outcome != XArmServiceCallOutcome::kNotSent);
-    sent.error->details.emplace("tool_context_field", "tcp_offset");
-    return sent;
+    const auto code = step_code(offset);
+    return step_failure(
+        code, core::ErrorReason::tool_context_not_applied, "tcp_offset",
+        offset.outcome != XArmServiceCallOutcome::kNotSent
+            ? link::ErrorDetailsControllerCallEffect::possible
+            : link::ErrorDetailsControllerCallEffect::not_started,
+        &offset);
   }
   const auto ready = send([&](const std::chrono::nanoseconds allowed) {
     return ports_.driver->SetState(0, allowed, bound.cancellation);
   });
   if (ready.outcome != XArmServiceCallOutcome::kSucceeded) {
-    auto sent = unconfirmed(ready, "xarm_reengage_not_confirmed",
-                            "the robot's set_state after its tcp_offset was not confirmed", true);
-    sent.error->details.emplace("step", "set_state");
-    return sent;
+    const auto code = step_code(ready);
+    return step_failure(code, core::ErrorReason::xarm_reengage_not_confirmed, "set_state",
+                        link::ErrorDetailsControllerCallEffect::possible, &ready);
   }
   const auto since = Now();
   const int axes = (1 << config_.axis_count) - 1;
@@ -624,28 +642,25 @@ XArmTcpOffsetSent XArmArmAdapter::SendTcpOffset(const core::Pose3DTO &tcp,
       }
       return {true, std::nullopt, reported};
     }
-    if (bound.step_deadline && std::chrono::steady_clock::now() >= *bound.step_deadline) {
-      auto error = offset_error("xarm_reengage_not_ready",
-                                "no time was left to see the robot ready after its tcp_offset",
-                                true);
-      error.code = "component_lifecycle_deadline_expired";
-      return {false, std::move(error)};
-    }
+    if (bound.step_deadline && std::chrono::steady_clock::now() >= *bound.step_deadline)
+      return step_failure("component_lifecycle_deadline_expired",
+                          core::ErrorReason::xarm_reengage_not_ready, {},
+                          link::ErrorDetailsControllerCallEffect::possible);
     if (bound.cancellation.stop_requested() || now - since >= kXArmTcpOffsetReadyNs) {
-      auto error = offset_error("xarm_reengage_not_ready",
-                                "the robot did not report joint-servo mode and the ready state "
-                                "in time after its tcp_offset",
-                                true);
-      if (bound.cancellation.stop_requested()) {
-        error.code = "component_action_interrupted_by_stop";
-        error.message = "a Stop interrupted the wait for the robot to report ready after its "
-                        "tcp_offset";
-      } else if (!(observed.received_timestamp_ns &&
-                   *observed.received_timestamp_ns > since)) {
-        error.code = std::string(kRobotControllerUnresponsiveCode);
-        error.message = "the robot controller sent no status report in time";
-      }
-      return {false, std::move(error)};
+      if (bound.cancellation.stop_requested())
+        return step_failure("component_action_interrupted_by_stop",
+                            core::ErrorReason::xarm_reengage_not_ready, {},
+                            link::ErrorDetailsControllerCallEffect::possible);
+      if (!(observed.received_timestamp_ns && *observed.received_timestamp_ns > since))
+        return step_failure(kRobotControllerUnresponsiveCode,
+                            core::ErrorReason::xarm_reengage_not_ready, {},
+                            link::ErrorDetailsControllerCallEffect::possible);
+      // Reports arrived but never showed the ready pair: the typed refusal.
+      link::ErrorDetailsKernelRefusalT refused;
+      refused.effect = link::ErrorDetailsControllerCallEffect::possible;
+      return XArmTcpOffsetSent{false, core::MakeError(core::error_codes::kExecutionRejected,
+                                                     core::ErrorReason::xarm_reengage_not_ready,
+                                                     std::move(refused))};
     }
     ports_.pause();
   }

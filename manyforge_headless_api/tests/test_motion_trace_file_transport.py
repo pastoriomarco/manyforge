@@ -393,7 +393,7 @@ def test_capture_refuses_an_inline_answer_and_keeps_native_refusals_typed():
     assert inline.value.code == "motion_trace_file_invalid"
     client = ExecutionCommandClient(FakeGateway(lambda _command: {
         "api_version": "manyforge.execution_command_response.v7", "ok": False,
-        "error": {"code": "motion_trace_store_full", "message": "store is full",
+        "error": {"code": "motion_trace_store_full",
                   "details": {}}}))
     with pytest.raises(HeadlessApiError) as refused:
         client.capture_motion_trace_file(_MAX_BYTES)

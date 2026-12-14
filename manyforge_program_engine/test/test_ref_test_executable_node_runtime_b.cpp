@@ -155,17 +155,17 @@ class HeldOnClock final : public HeldTimeSource {
   return false;
 }
 
-[[nodiscard]] bool StartsWith(const std::string &text, const std::string &prefix) {
-  return text.rfind(prefix, 0U) == 0U;
-}
-
-void ExpectInputDetails(const NodeFailure &failure, const std::string &problem, const std::string &path,
-                        const std::string &kind, const std::string &reference) {
-  const CanonicalValue::Object details = PresentedDetails(failure);
-  EXPECT_EQ(Member(details, "input_problem"), Text(problem));
-  EXPECT_EQ(Member(details, "path"), Text(path));
-  EXPECT_EQ(Member(details, "source_kind"), Text(kind));
-  EXPECT_EQ(Member(details, "source_reference"), Text(reference));
+void ExpectInputDetails(const NodeFailure &failure, const link::ErrorDetailsProgramNodeInputProblem problem,
+                        const std::string &path, const std::string &kind, const std::string &reference) {
+  const auto *details = failure.error().details_as_program_node();
+  ASSERT_NE(details, nullptr);
+  EXPECT_EQ(details->input_problem(), problem);
+  ASSERT_NE(details->path(), nullptr);
+  EXPECT_EQ(details->path()->value()->string_view(), path);
+  ASSERT_NE(details->source_kind(), nullptr);
+  EXPECT_EQ(details->source_kind()->string_view(), kind);
+  ASSERT_NE(details->source_reference(), nullptr);
+  EXPECT_EQ(details->source_reference()->value()->string_view(), reference);
 }
 
 // The timer's catalog entry (manyforge_behavior/resources/node_catalog.yaml
@@ -418,7 +418,12 @@ TEST(RefTimer, FrozenProgramTimeNeverCountsAndTheAttemptContinues) {
       EXPECT_TRUE(ended.succeeded());
     } else {
       ASSERT_TRUE(ended.failed());
-      EXPECT_EQ(ended.failure()->message(), "wait_timed_out: 'count' did not match within 2 s");
+      EXPECT_EQ(ended.failure()->code(), codes::kProgramNodeFailed);
+      EXPECT_EQ(ended.failure()->reason(), std::optional<ErrorReason>(ErrorReason::wait_timed_out));
+      const auto *timeout = ended.failure()->error().details_as_program_node();
+      ASSERT_NE(timeout, nullptr);
+      ASSERT_NE(timeout->key(), nullptr);
+      EXPECT_EQ(timeout->key()->string_view(), "count");
     }
   }
 }
@@ -479,10 +484,9 @@ TEST(RefTimer, TimerWithAMissingOrInvalidSourcedDurationFailsByName) {
     const LeafStep failed = action->Enter(context);
     ASSERT_TRUE(failed.failed());
     EXPECT_EQ(failed.failure()->code(), codes::kNodeInputUnavailable);
-    const std::string problem = initial.has_value() ? "invalid" : "missing";
+    const auto problem = initial.has_value() ? link::ErrorDetailsProgramNodeInputProblem::invalid
+                                             : link::ErrorDetailsProgramNodeInputProblem::missing;
     ExpectInputDetails(*failed.failure(), problem, "duration_s", "blackboard_key", "delay");
-    EXPECT_TRUE(StartsWith(std::string(failed.failure()->message()), problem + " input duration_s from blackboard_key 'delay': "))
-        << failed.failure()->message();
     EXPECT_TRUE(context.sent.empty());
   }
 }
@@ -500,13 +504,15 @@ TEST(RefTimer, TimerInputFailureCountsAsAFailureForAnEnclosingRetry) {
   ASSERT_EQ(tree.observer.finished.size(), 1U);
   ASSERT_TRUE(tree.observer.finished[0].failure.has_value());
   EXPECT_EQ(tree.observer.finished[0].failure->code(), codes::kNodeInputUnavailable);
-  EXPECT_EQ(Member(PresentedDetails(*tree.observer.finished[0].failure), "input_problem"), Text("missing"));
+  EXPECT_EQ(tree.observer.finished[0].failure->error().details_as_program_node()->input_problem(),
+            link::ErrorDetailsProgramNodeInputProblem::missing);
   // Second attempt: an out-of-schema value is invalid, counted again.
   tree.Write("delay", Num(0.0));
   tree.Advance(kDefaultMinimumBackgroundCycle);
   ASSERT_EQ(tree.observer.finished.size(), 2U);
   ASSERT_TRUE(tree.observer.finished[1].failure.has_value());
-  EXPECT_EQ(Member(PresentedDetails(*tree.observer.finished[1].failure), "input_problem"), Text("invalid"));
+  EXPECT_EQ(tree.observer.finished[1].failure->error().details_as_program_node()->input_problem(),
+            link::ErrorDetailsProgramNodeInputProblem::invalid);
   // Third attempt resolves the fixed value and waits for it.
   tree.Write("delay", Num(1.0));
   tree.Advance(kDefaultMinimumBackgroundCycle);
@@ -535,8 +541,8 @@ TEST(RefTimer, TimerInputFailureExhaustsAnEnclosingRetryByName) {
   EXPECT_EQ(last.attempt.node_instance_id, "delay");
   ASSERT_TRUE(last.failure.has_value());
   EXPECT_EQ(last.failure->code(), codes::kNodeInputUnavailable);
-  EXPECT_TRUE(StartsWith(std::string(last.failure->message()), "missing input duration_s from blackboard_key 'delay'"))
-      << last.failure->message();
+  ExpectInputDetails(*last.failure, link::ErrorDetailsProgramNodeInputProblem::missing, "duration_s",
+                     "blackboard_key", "delay");
   EXPECT_TRUE(tree.observer.composite_failures.empty());
 }
 
@@ -553,23 +559,22 @@ TEST(RefInputs, InputFailuresNameTheProblemPathAndSource) {
     SourceSpec source;
     std::optional<std::string> expression;
     std::string reason;
-    std::string problem;
+    link::ErrorDetailsProgramNodeInputProblem problem;
     std::string kind;
     std::string reference;
-    std::string cause;
   };
   const std::vector<Row> rows{
       {{Key("count", "float64")}, FromKey("count"), std::nullopt, std::string(codes::kNodeInputUnavailable),
-       "missing", "blackboard_key", "count", "blackboard key 'count' has no value"},
+       link::ErrorDetailsProgramNodeInputProblem::missing, "blackboard_key", "count"},
       {{Key("count", "float64")}, Expression("key.count + 1.0"), "key.count + 1.0",
-       std::string(codes::kExpressionEvaluationFailed), "missing", "expression", "key.count + 1.0",
-       "key.count has no value"},
+       std::string(codes::kExpressionEvaluationFailed), link::ErrorDetailsProgramNodeInputProblem::missing,
+       "expression", "key.count + 1.0"},
       {{Key("count", "float64", KeyAccess::kReadWrite, Num(0.0))}, Expression("10.0 / key.count"),
-       "10.0 / key.count", std::string(codes::kExpressionEvaluationFailed), "invalid", "expression",
-       "10.0 / key.count", "division_by_zero"},
+       "10.0 / key.count", std::string(codes::kExpressionEvaluationFailed),
+       link::ErrorDetailsProgramNodeInputProblem::invalid, "expression", "10.0 / key.count"},
       {{Key("divisor", "float64", KeyAccess::kReadWrite, Num(0.0)), Computed("ratio", "float64", "10.0 / key.divisor")},
-       FromKey("ratio"), std::nullopt, std::string(codes::kExpressionEvaluationFailed), "invalid", "blackboard_key",
-       "ratio", "computed key 'ratio' = '10.0 / key.divisor'"},
+       FromKey("ratio"), std::nullopt, std::string(codes::kExpressionEvaluationFailed),
+       link::ErrorDetailsProgramNodeInputProblem::invalid, "blackboard_key", "ratio"},
   };
   for (const Row &row : rows) {
     Rig rig;
@@ -586,10 +591,6 @@ TEST(RefInputs, InputFailuresNameTheProblemPathAndSource) {
     ASSERT_TRUE(failed.failed()) << row.reference;
     EXPECT_EQ(failed.failure()->code(), row.reason);
     ExpectInputDetails(*failed.failure(), row.problem, "value", row.kind, row.reference);
-    const std::string message(failed.failure()->message());
-    EXPECT_TRUE(StartsWith(message, row.problem + " input value from " + row.kind + " '" + row.reference + "': "))
-        << message;
-    EXPECT_NE(message.find(row.cause), std::string::npos) << message;
     // The node's own work never started: nothing was written.
     EXPECT_EQ(std::get<CanonicalValue>(rig.store->Read("out")), Num(0.0));
   }
@@ -604,7 +605,8 @@ TEST(RefInputs, AMissingAuthoredOrReadKeyNamesTheReadingParameter) {
   const LeafStep failed = action->Enter(context);
   ASSERT_TRUE(failed.failed());
   EXPECT_EQ(failed.failure()->code(), codes::kNodeInputUnavailable);
-  ExpectInputDetails(*failed.failure(), "missing", "key", "blackboard_key", "count");
+  ExpectInputDetails(*failed.failure(), link::ErrorDetailsProgramNodeInputProblem::missing, "key", "blackboard_key",
+                     "count");
 }
 
 // =========================================================================
@@ -623,7 +625,8 @@ TEST(RefCompositeInputs, ControlFlowInputFailureNamesItsParameterAndSource) {
   EXPECT_EQ(tree.observer.composite_failures[0].first, "loop");
   const NodeFailure &failure = tree.observer.composite_failures[0].second;
   EXPECT_EQ(failure.code(), codes::kNodeInputUnavailable);
-  ExpectInputDetails(failure, "invalid", "num_cycles", "blackboard_key", "count");
+  ExpectInputDetails(failure, link::ErrorDetailsProgramNodeInputProblem::invalid, "num_cycles", "blackboard_key",
+                     "count");
   EXPECT_TRUE(tree.observer.entered.empty());
 }
 
@@ -669,10 +672,12 @@ TEST(RefCompositeInputs, MissingOrInvalidSourcedCountFailsByNameNeverUnlimited) 
       ASSERT_EQ(tree.observer.composite_failures.size(), 1U);
       const NodeFailure &failure = tree.observer.composite_failures[0].second;
       EXPECT_EQ(failure.code(), codes::kNodeInputUnavailable);
-      EXPECT_TRUE(failure.message().find("count") != std::string_view::npos ||
-                  failure.message().find("num_") != std::string_view::npos)
-          << failure.message();
-      EXPECT_EQ(Member(PresentedDetails(failure), "source_kind"), Text("blackboard_key"));
+      const auto *count = failure.error().details_as_program_node();
+      ASSERT_NE(count, nullptr);
+      ASSERT_NE(count->path(), nullptr);
+      EXPECT_EQ(count->path()->value()->string_view(), repeat ? "num_cycles" : "num_attempts");
+      ASSERT_NE(count->source_kind(), nullptr);
+      EXPECT_EQ(count->source_kind()->string_view(), "blackboard_key");
       // The child never ran: the failed attempt had no count at all.
       EXPECT_TRUE(tree.observer.entered.empty());
       EXPECT_EQ(std::get<CanonicalValue>(tree.rig.store->Read("done")), Int(0));
@@ -1020,10 +1025,12 @@ TEST(RefExpressions, ExpressionFailureFailsTheNodeNamingTheExpressionAndCause) {
     const LeafStep failed = action->Enter(context);
     ASSERT_TRUE(failed.failed());
     EXPECT_EQ(failed.failure()->code(), codes::kExpressionEvaluationFailed);
-    const std::string message(failed.failure()->message());
-    EXPECT_NE(message.find("'key.count + 1'"), std::string::npos) << message;
-    EXPECT_NE(message.find("missing_value"), std::string::npos) << message;
-    EXPECT_NE(message.find("key.count has no value"), std::string::npos) << message;
+    const auto *diagnostic = failed.failure()->error().details_as_program_node();
+    ASSERT_NE(diagnostic, nullptr);
+    ASSERT_NE(diagnostic->diagnostic(), nullptr);
+    EXPECT_EQ(diagnostic->diagnostic()->code()->string_view(), "missing_value");
+    ASSERT_NE(diagnostic->diagnostic()->name(), nullptr);
+    EXPECT_EQ(diagnostic->diagnostic()->name()->string_view(), "key.count");
   }
   {
     // After the input is fixed, a fresh attempt evaluates again.
@@ -1044,9 +1051,10 @@ TEST(RefExpressions, AComputedKeyThatCannotBeEvaluatedFailsItsReader) {
   const LeafStep failed = action->Enter(context);
   ASSERT_TRUE(failed.failed());
   EXPECT_EQ(failed.failure()->code(), codes::kExpressionEvaluationFailed);
-  const std::string message(failed.failure()->message());
-  EXPECT_NE(message.find("computed key 'ratio' = '1 / key.divisor'"), std::string::npos) << message;
-  EXPECT_NE(message.find("division_by_zero"), std::string::npos) << message;
+  const auto *diagnostic = failed.failure()->error().details_as_program_node();
+  ASSERT_NE(diagnostic, nullptr);
+  ASSERT_NE(diagnostic->diagnostic(), nullptr);
+  EXPECT_EQ(diagnostic->diagnostic()->code()->string_view(), "division_by_zero");
 }
 
 // KEEP-AS-REFERENCE test_executable_node_runtime.py::test_a_failing_computed_dependency_matters_only_when_it_is_read
@@ -1063,8 +1071,12 @@ TEST(RefExpressions, AFailingComputedDependencyMattersOnlyWhenItIsRead) {
   for (const std::string key : {"eager", "twice"}) {
     auto read = store->Read(key);
     ASSERT_TRUE(std::holds_alternative<ReadFailure>(read)) << key;
-    EXPECT_NE(std::get<ReadFailure>(read).message.find("division_by_zero"), std::string::npos)
-        << std::get<ReadFailure>(read).message;
+    const ReadFailure &failure = std::get<ReadFailure>(read);
+    EXPECT_EQ(failure.problem, ReadProblem::kExpression) << key;
+    // CHANGED-BY: ReadFailure.message removed; the dependency's diagnostic is typed.
+    ASSERT_TRUE(failure.expression.has_value()) << key;
+    ASSERT_TRUE(failure.expression->diagnostic.has_value()) << key;
+    EXPECT_EQ(failure.expression->diagnostic->code, "division_by_zero") << key;
   }
   ASSERT_TRUE(std::holds_alternative<InputWrite>(store->WriteInput("divisor", Num(4.0), OperatorOrigin())));
   EXPECT_DOUBLE_EQ(std::get<CanonicalValue>(store->Read("guarded")).as_number(), 0.25);
@@ -1094,9 +1106,12 @@ TEST(RefExpressions, ANodeValueFormulaFailsOnAComputedKeyOnlyWhenItReadsIt) {
     ASSERT_TRUE(step.failed()) << formula;
     EXPECT_EQ(step.failure()->code(), codes::kExpressionEvaluationFailed);
     // The reader reports `bad`'s own cause, not merely "has no value".
-    EXPECT_NE(step.failure()->message().find("key.bad could not be computed"), std::string_view::npos)
-        << step.failure()->message();
-    EXPECT_NE(step.failure()->message().find("division_by_zero"), std::string_view::npos) << step.failure()->message();
+    const auto *diagnostic = step.failure()->error().details_as_program_node();
+    ASSERT_NE(diagnostic, nullptr);
+    ASSERT_NE(diagnostic->diagnostic(), nullptr);
+    EXPECT_EQ(diagnostic->diagnostic()->code()->string_view(), "division_by_zero");
+    ASSERT_NE(diagnostic->diagnostic()->name(), nullptr);
+    EXPECT_EQ(diagnostic->diagnostic()->name()->string_view(), "key.bad");
   }
 }
 
@@ -1124,8 +1139,11 @@ TEST(RefExpressions, ComputedKeysAreNeverWritten) {
   auto store = OpenStore(Program({Computed("lift", "float64", "1.5")}));
   auto written = store->WriteInput("lift", Num(2.0), OperatorOrigin());
   ASSERT_TRUE(std::holds_alternative<TypedError>(written));
-  EXPECT_NE(std::get<TypedError>(written).message().find("computed from its expression"), std::string_view::npos)
-      << std::get<TypedError>(written).message();
+  EXPECT_EQ(std::get<TypedError>(written).reason(), std::optional<ErrorReason>(ErrorReason::key_computed));
+  const auto *write = std::get<TypedError>(written).error().details_as_blackboard();
+  ASSERT_NE(write, nullptr);
+  ASSERT_NE(write->key(), nullptr);
+  EXPECT_EQ(write->key()->string_view(), "lift");
 }
 
 // =========================================================================
@@ -1327,7 +1345,7 @@ struct PlanningRig {
 
 [[nodiscard]] CanonicalValue::Object Failed(const std::string &sequence_id, const std::string &code) {
   return Job(sequence_id, "failed",
-             {{"error", Obj({{"code", Text(code)}, {"message", Text(code)}, {"details", Obj({})}})}});
+             {{"error", Obj({{"code", Text(code)}, {"details", Obj({})}})}});
 }
 
 [[nodiscard]] std::size_t Releases(const Rig &rig, const std::string &sequence_id) {
@@ -1505,8 +1523,7 @@ TEST(RefPlanning, TwentyStopsWhileTheResultIsOnItsWayLeaveNoJob) {
     const LeafStep ended =
         JudgeAct(*action, context, CompleteResultOf(context, job, Job(sequence_id, "failed",
                                                   {{"error", Obj({{"code", Text("no_feasible_candidate")},
-                                                                  {"message", Text("no_feasible_candidate")},
-                                                                  {"details", Obj({})}})}})));
+                                                                                                                                    {"details", Obj({})}})}})));
     EXPECT_FALSE(ended.running());
     EXPECT_EQ(planning.rig.after.requests.size(), static_cast<std::size_t>(round + 1));
   }

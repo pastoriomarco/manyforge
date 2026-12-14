@@ -13,7 +13,7 @@ import {
 import type { ErrorInfo, MouseEvent as ReactMouseEvent, ReactNode } from 'react';
 import type { PointerEvent as ReactPointerEvent } from 'react';
 import { createPortal } from 'react-dom';
-import { Canvas, useFrame, useThree } from '@react-three/fiber';
+import { addAfterEffect, Canvas, useFrame, useThree } from '@react-three/fiber';
 import type { ThreeEvent } from '@react-three/fiber';
 import {
   Grid,
@@ -1064,7 +1064,6 @@ function MeasuredRuntimeModel({
   onSelect,
   onSelectSceneResource,
   onAssetError,
-  poseRateHz,
   motionSmoothing,
 }: {
   manifest: SceneUrdfManifest;
@@ -1090,7 +1089,6 @@ function MeasuredRuntimeModel({
   ) => void;
   onAssetError: (error: Error) => void;
   /** How often live robot poses are redrawn. */
-  poseRateHz: number;
   /** Interpolate between pose updates. */
   motionSmoothing: boolean;
 }) {
@@ -1131,7 +1129,6 @@ function MeasuredRuntimeModel({
         livePresentation={livePresentation}
         latestFrameAppliers={latestFrameAppliers}
         interpolationDurationMs={motionSmoothing ? MAX_AUTHORITATIVE_INTERPOLATION_MS : 0}
-        minimumCreditIntervalMs={1_000 / poseRateHz}
       />
       {manifest.links.map((link) => {
         const transform = presentation.linkTransforms[link.name];
@@ -1223,7 +1220,6 @@ export function MeasuredRobotFrameDriver({
   livePresentation,
   latestFrameAppliers,
   interpolationDurationMs,
-  minimumCreditIntervalMs,
 }: {
   manifestModelKey: string;
   linkGroups: ReadonlyMap<string, { current: THREE.Group | null }>;
@@ -1231,31 +1227,17 @@ export function MeasuredRobotFrameDriver({
   livePresentation?: MeasuredRobotPresentationReader;
   latestFrameAppliers: Set<() => void>;
   interpolationDurationMs: number;
-  minimumCreditIntervalMs: number;
 }) {
   const previous = useRef(new Map<string, AuthoritativeTransformFrame>());
   const active = useRef(new Map<string, AuthoritativeTransformTransition>());
   const acceptedLiveFrame = useRef(false);
   const continuationTimer = useRef<number | null>(null);
-  const appliedAfterRenderTimer = useRef<number | null>(null);
-  const lastAppliedCreditAtMs = useRef<number | null>(null);
   const pendingAppliedPresentation = useRef<{
     presentation: NonNullable<RuntimeScenePresentation['measuredRobot']>;
     reader: MeasuredRobotPresentationReader;
   } | null>(null);
   const invalidate = useThree((state) => state.invalidate);
-  const wake = useCallback(() => {
-    if (continuationTimer.current !== null) {
-      window.clearTimeout(continuationTimer.current);
-    }
-    // Observation listeners themselves run on a browser animation callback.
-    // Defer invalidation by one task so React Three Fiber cannot consume it in
-    // an already-closing frame and leave a capacity-one stream without credit.
-    continuationTimer.current = window.setTimeout(() => {
-      continuationTimer.current = null;
-      invalidate();
-    }, 0);
-  }, [invalidate]);
+  const renderedPresentation = useRef<typeof pendingAppliedPresentation.current>(null);
 
   const acceptPresentation = useCallback((
     next: NonNullable<RuntimeScenePresentation['measuredRobot']>,
@@ -1326,9 +1308,9 @@ export function MeasuredRobotFrameDriver({
     // Publish the presentation to the render callback before waking it.  An
     // invalidate may be serviced immediately by an already-running Canvas;
     // waking first can therefore render a pose without returning its credit.
-    if (wakeAfterApply) wake();
+    if (wakeAfterApply) invalidate();
     return accepted;
-  }, [acceptPresentation, livePresentation, wake]);
+  }, [acceptPresentation, livePresentation, invalidate]);
 
   const applyLatestFrame = useCallback(() => {
     acceptLatestLivePresentation(false);
@@ -1339,19 +1321,15 @@ export function MeasuredRobotFrameDriver({
       group.quaternion.copy(transition.toQuaternion);
     }
     active.current.clear();
-    wake();
-  }, [acceptLatestLivePresentation, linkGroups, wake]);
+    invalidate();
+  }, [acceptLatestLivePresentation, linkGroups, invalidate]);
 
   useLayoutEffect(() => {
     previous.current.clear();
     active.current.clear();
     acceptedLiveFrame.current = false;
     pendingAppliedPresentation.current = null;
-    lastAppliedCreditAtMs.current = null;
-    if (appliedAfterRenderTimer.current !== null) {
-      window.clearTimeout(appliedAfterRenderTimer.current);
-      appliedAfterRenderTimer.current = null;
-    }
+    renderedPresentation.current = null;
   }, [linkGroups, manifestModelKey]);
 
   useLayoutEffect(() => {
@@ -1363,9 +1341,9 @@ export function MeasuredRobotFrameDriver({
       // pose can be older than what the robot is doing now (sim and real
       // lanes can move the robot without any control-state change). Keep the
       // current pose until the next usable live frame.
-      if (livePresentation === undefined && acceptPresentation(presentation)) wake();
+      if (livePresentation === undefined && acceptPresentation(presentation)) invalidate();
     }
-  }, [acceptLatestLivePresentation, acceptPresentation, livePresentation, presentation, wake]);
+  }, [acceptLatestLivePresentation, acceptPresentation, livePresentation, presentation, invalidate]);
 
   useLayoutEffect(() => {
     if (livePresentation === undefined) return undefined;
@@ -1386,11 +1364,19 @@ export function MeasuredRobotFrameDriver({
       window.clearTimeout(continuationTimer.current);
       continuationTimer.current = null;
     }
-    if (appliedAfterRenderTimer.current !== null) {
-      window.clearTimeout(appliedAfterRenderTimer.current);
-      appliedAfterRenderTimer.current = null;
-    }
   }, []);
+
+  useLayoutEffect(() => addAfterEffect(() => {
+    // The effect is global. Only this Canvas's useFrame can pin a pose.
+    const rendered = renderedPresentation.current;
+    if (rendered === null) return;
+    renderedPresentation.current = null;
+    if (pendingAppliedPresentation.current === rendered) {
+      pendingAppliedPresentation.current = null;
+    }
+    rendered.reader.markMeasuredRobotPresentationApplied(rendered.presentation);
+    if (pendingAppliedPresentation.current !== null) invalidate();
+  }), [invalidate]);
 
   useFrame(() => {
     if (active.current.size !== 0) {
@@ -1417,35 +1403,10 @@ export function MeasuredRobotFrameDriver({
         }, 1_000 / 60);
       }
     }
-    if (
-      active.current.size === 0
-      && pendingAppliedPresentation.current !== null
-      && appliedAfterRenderTimer.current === null
-    ) {
-      // React Three Fiber invokes useFrame callbacks before gl.render().  A
-      // task therefore runs only after this admitted pose has completed its
-      // Canvas render. Bound the next credit as well as waiting for rendering:
-      // an applied-credit loop that runs at the renderer's absolute maximum
-      // leaves no browser-thread headroom for heartbeat or control messages.
-      const previousCreditAtMs = lastAppliedCreditAtMs.current;
-      // Pin both values from this render. A model/descriptor refresh can
-      // replace the reader before the after-render task returns its credit.
-      const rendered = pendingAppliedPresentation.current;
-      const delayMs = previousCreditAtMs === null
-        ? 0
-        : Math.max(
-          0,
-          minimumCreditIntervalMs - (performance.now() - previousCreditAtMs),
-        );
-      appliedAfterRenderTimer.current = window.setTimeout(() => {
-        appliedAfterRenderTimer.current = null;
-        if (pendingAppliedPresentation.current === rendered) {
-          pendingAppliedPresentation.current = null;
-        }
-        lastAppliedCreditAtMs.current = performance.now();
-        rendered.reader.markMeasuredRobotPresentationApplied(rendered.presentation);
-        if (pendingAppliedPresentation.current !== null) wake();
-      }, delayMs);
+    // Pin the pose and reader before gl.render(). A replacement reader
+    // must wait for its own render before returning credit.
+    if (active.current.size === 0) {
+      renderedPresentation.current = pendingAppliedPresentation.current;
     }
   }, -1_000);
 
@@ -1715,7 +1676,6 @@ function MeasuredRobotStateGhost({
         livePresentation={reader}
         latestFrameAppliers={latestFrameAppliers}
         interpolationDurationMs={interpolationDurationMs}
-        minimumCreditIntervalMs={0}
       />
       {manifest.links.map((link) => {
         const transform = initial.linkTransforms[link.name];
@@ -3111,7 +3071,6 @@ const ViewerCanvas = memo(function ViewerCanvas({
                     onSelect={selectStructure}
                     onSelectSceneResource={selectSceneResource}
                     onAssetError={onIsolatedAssetError}
-                    poseRateHz={graphicsProfile.poseRateHz}
                     motionSmoothing={graphicsProfile.motionSmoothing}
                   />
                 )}
@@ -3521,6 +3480,11 @@ function StructuralViewerContent({
     onInspectorMinimizedChange?.(false);
   }, [onInspectorMinimizedChange, robotPanelLocked]);
   useEffect(() => onOpenSettingsRequest('viewer', openViewerSettings), [openViewerSettings]);
+  // Stable, so the memoized transport controls keep their props.
+  const openRobotControls = useCallback(() => {
+    setInspectorPanel('robot');
+    onInspectorMinimizedChange?.(false);
+  }, [onInspectorMinimizedChange]);
   const robotControlOffered = robotControlSurface !== undefined;
   const openRobotControl = useCallback(() => {
     if (!robotControlOffered) return;
@@ -4002,10 +3966,7 @@ function StructuralViewerContent({
           manifestReady={manifest.status === 'ready'}
           collisionCount={collisionCount}
         />
-        {typeof transportControls === 'function' ? transportControls(() => {
-          setInspectorPanel('robot');
-          onInspectorMinimizedChange?.(false);
-        }, {
+        {typeof transportControls === 'function' ? transportControls(openRobotControls, {
           open: openViewerSettings,
           previewLayerActive: auxiliaryViewerSourcesActive,
         }) : transportControls}

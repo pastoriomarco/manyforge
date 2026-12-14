@@ -5,10 +5,11 @@
 #include <cstdint>
 #include <manyforge_content_identity/content_identity.hpp>
 #include <manyforge_core/io_signal_descriptor.hpp>
+#include <manyforge_core/types/typed_error.hpp>
 #include <map>
+#include <memory>
 #include <optional>
 #include <set>
-#include <stdexcept>
 #include <string>
 #include <utility>
 
@@ -27,38 +28,63 @@ constexpr std::size_t kMaximumConditionNodes = 64U;
 constexpr std::size_t kMaximumConditionInputs = kMaximumConditionNodes - 1U;
 constexpr double kMaximumSafeInteger = 9007199254740991.0;
 
-class ConditionError final : public std::invalid_argument {
-public:
-  ConditionError(std::string reason, std::string message, std::string key = {})
-      : std::invalid_argument(std::move(message)), reason(std::move(reason)),
-        key(std::move(key)) {}
-  std::string reason;
-  std::string key;
-};
+/// A refusal that is a finding about one field: the typed problem rides the
+/// error's `problem` member (OD-518 D1/D2).
+[[nodiscard]] core::TypedError refused(const core::ErrorReason reason,
+                                       std::string path,
+                                       const core::ProblemKind kind) {
+  link::ErrorDetailsInvalidRequestT details;
+  details.problem = std::make_unique<core::ValidationProblem>(
+      core::ProblemError::Problem(std::move(path), kind));
+  return core::TypedError(
+      core::MakeError("invalid_request", reason, std::move(details)));
+}
 
-[[noreturn]] void fail(std::string reason, std::string message,
-                       std::string key = {}) {
-  throw ConditionError(std::move(reason), std::move(message), std::move(key));
+/// A refusal whose own catalog code carries it (OD-514: those tokens are
+/// codes, not reasons of `invalid_request`).
+[[nodiscard]] core::TypedError refused_code(const std::string_view code) {
+  return core::TypedError(core::MakeError(code));
+}
+
+/// OD-530: key-refusal codes carry the offending key on the blackboard arm.
+[[nodiscard]] core::TypedError refused_key_code(const std::string_view code,
+                                                const std::string_view key) {
+  link::ErrorDetailsBlackboardT details;
+  details.key = std::string(key);
+  return core::TypedError(core::MakeError(code, std::move(details)));
+}
+
+/// A failed Core condition type check keeps this compiler's public refusal;
+/// the checker's own error rides the typed cause (C18, C24).
+[[nodiscard]] core::TypedError refused_core_io_condition(
+    const core::ErrorDTO &cause) {
+  auto error = core::MakeError("invalid_request",
+                               core::ErrorReason::io_signal_type_mismatch);
+  core::SetCause(error, cause);
+  return core::TypedError(std::move(error));
 }
 
 const CanonicalValue &member(const CanonicalValue &value,
                              std::string_view name) {
   const auto *found = value.find_object_member(name);
   if (found == nullptr)
-    fail("interrupt_condition_invalid", "Missing field " + std::string(name));
+    throw refused(core::ErrorReason::interrupt_condition_invalid,
+                  std::string(name), core::ProblemKind::missing);
   return *found;
 }
 
 const std::string &text(const CanonicalValue &value) {
   if (!value.is_string())
-    fail("interrupt_condition_invalid", "Expected literal string");
+    throw refused(core::ErrorReason::interrupt_condition_invalid,
+                  "interrupt_condition", core::ProblemKind::wrong_type);
   return value.as_string();
 }
 
 void fields(const CanonicalValue &value,
             std::initializer_list<std::string_view> expected) {
   if (!value.is_object() || value.as_object().size() != expected.size())
-    fail("interrupt_condition_invalid", "Condition record has wrong fields");
+    throw refused(core::ErrorReason::interrupt_condition_invalid,
+                  "interrupt_condition", core::ProblemKind::cardinality);
   for (const auto name : expected)
     (void)member(value, name);
 }
@@ -72,7 +98,7 @@ core::IoConditionValueKind scalar_kind(std::string_view type) {
     return core::IoConditionValueKind::kFloat64;
   if (type == "string")
     return core::IoConditionValueKind::kString;
-  fail("interrupt_condition_key_refused", "Condition requires a scalar key");
+  throw refused_code("interrupt_condition_key_refused");
 }
 
 core::IoConditionComparison comparison(const CanonicalValue &value) {
@@ -89,7 +115,8 @@ core::IoConditionComparison comparison(const CanonicalValue &value) {
     return core::IoConditionComparison::kGreater;
   if (op == ">=")
     return core::IoConditionComparison::kGreaterEqual;
-  fail("interrupt_condition_invalid", "Unknown comparison operator");
+  throw refused(core::ErrorReason::interrupt_condition_invalid,
+                "interrupt_condition.op", core::ProblemKind::invalid_value);
 }
 
 core::IoConditionValueDTO literal(const CanonicalValue &value) {
@@ -103,14 +130,15 @@ core::IoConditionValueDTO literal(const CanonicalValue &value) {
       // The canonical Program number carrier is double. Never reinterpret a
       // rounded out-of-range integer as an exact authored int64 literal.
       if (std::fabs(number) > kMaximumSafeInteger)
-        fail("interrupt_condition_invalid",
-             "Integer literal exceeds safe range");
+        throw refused(core::ErrorReason::interrupt_condition_invalid,
+                      "interrupt_condition.value",
+                      core::ProblemKind::out_of_range);
       return static_cast<std::int64_t>(number);
     }
     return number;
   }
-  fail("interrupt_condition_invalid",
-       "Comparison value must be a scalar literal");
+  throw refused(core::ErrorReason::interrupt_condition_invalid,
+                "interrupt_condition.value", core::ProblemKind::wrong_type);
 }
 
 core::IoConditionLimitsDTO condition_limits() {
@@ -164,7 +192,7 @@ public:
     auto checked =
         core::CheckIoCondition(std::move(definition_), condition_limits());
     if (!checked.ok())
-      fail("io_signal_type_mismatch", checked.error().message);
+      throw refused_core_io_condition(checked.error());
     return {std::make_shared<const core::CheckedIoCondition>(
                 std::move(checked.value())),
             {required_sources_.begin(), required_sources_.end()}};
@@ -179,13 +207,12 @@ private:
     const auto *output = FindChangedOutsideOutput(
         signals_, core::ControllableComponentId(component), name);
     if (output == nullptr)
-      fail("io_signal_unbound",
-           "Deployment condition names no retained output for changed_outside");
+      throw refused(core::ErrorReason::io_signal_unbound,
+                    "signal.changed_outside",
+                    core::ProblemKind::unknown_reference);
     if (!core::HoldsChangedOutside(output->descriptor))
-      fail("io_output_changed_outside_unavailable",
-           output->descriptor.controller_owned
-               ? "A controller-owned output has no changed_outside signal"
-               : "An output without read-back has no changed_outside signal");
+      throw refused(core::ErrorReason::io_output_changed_outside_unavailable,
+                    "signal.changed_outside", core::ProblemKind::unsupported);
     required_sources_.insert(
         core::ChangedOutsideSourceId(output->descriptor.signal_id));
     return ResolvedConditionInput{
@@ -195,15 +222,15 @@ private:
 
   std::optional<ResolvedConditionInput> resolve(const CanonicalValue &operand) {
     if (!operand.is_object() || operand.as_object().size() != 1U)
-      fail("interrupt_condition_invalid", "Expected one operand selector");
+      throw refused(core::ErrorReason::interrupt_condition_invalid,
+                    "operand", core::ProblemKind::cardinality);
     if (const auto *key = operand.find_object_member("key")) {
       const auto &name = text(*key);
       if (collecting_signal_references_)
         return std::nullopt;
       if (deployment_operand_ &&
           (name == "interrupt_state" || name.starts_with("interrupt_state.")))
-        fail("global_rule_state_operand_unsupported",
-             "Global rules cannot read interrupt_state operands", name);
+        throw refused_key_code("global_rule_state_operand_unsupported", name);
       const auto found =
           std::find_if(keys_.begin(), keys_.end(),
                        [&](const auto &row) { return row.name == name; });
@@ -215,14 +242,13 @@ private:
           if (name.empty() ||
               name.size() > condition_limits().maximum_identity_bytes ||
               name.find('\0') != std::string::npos)
-            fail("interrupt_condition_invalid",
-                 "Deferred key identity is invalid");
+            throw refused(core::ErrorReason::interrupt_condition_invalid,
+                          "key", core::ProblemKind::invalid_identifier);
           waiting_keys_.insert(name);
           return ResolvedConditionInput{core::IoConditionBlackboardKeyDTO{name},
                                         std::nullopt};
         }
-        fail("interrupt_condition_key_refused",
-             "Key is not declared by Program", name);
+        throw refused_key_code("interrupt_condition_key_refused", name);
       }
       // Qualified Program declarations supply these system-owned keys only
       // for actual motion instances / retained rule IDs / the Program's motion
@@ -235,8 +261,7 @@ private:
                                   in_system_namespace("interrupt_state.") ||
                                   in_system_namespace("motion_group_state.");
       if (!found->has_declared_initial && !system_initial)
-        fail("interrupt_key_initial_required",
-             "Interrupt condition key requires a declared initial value");
+      throw refused_code("interrupt_key_initial_required");
       // A node condition reads a global rule's state from the Kernel's rule
       // table, never as a published Program key (OD-510 (9), OD-515 (A1)).
       if (in_system_namespace("interrupt_state."))
@@ -260,18 +285,19 @@ private:
                    row.descriptor.signal_id.name == name;
           });
       if (retained == signals_.end())
-        fail("io_signal_unbound",
-             "Deployment condition names no retained signal");
+        throw refused(core::ErrorReason::io_signal_unbound, "signal",
+                      core::ProblemKind::unknown_reference);
       if (retained->descriptor.direction != core::IoSignalDirection::kInput)
-        fail("io_signal_direction_mismatch",
-             "Condition requires a declared input");
+        throw refused(core::ErrorReason::io_signal_direction_mismatch,
+                      "signal.direction", core::ProblemKind::mismatch);
       if (retained->descriptor.value_type != core::IoSignalValueType::kBoolean)
-        fail("io_signal_type_mismatch", "Unsupported signal value type");
+        throw refused(core::ErrorReason::io_signal_type_mismatch,
+                      "signal.value_type", core::ProblemKind::wrong_type);
       if (!retained->descriptor.liveness ||
           retained->descriptor.liveness ==
               core::IoSignalLivenessMode::kChangeOnly)
-        fail("io_signal_liveness_unproven",
-             "Interrupt conditions require qualified source liveness");
+        throw refused(core::ErrorReason::io_signal_liveness_unproven,
+                      "signal.liveness", core::ProblemKind::missing);
       required_sources_.insert(retained->descriptor.source_id);
       return ResolvedConditionInput{retained->descriptor.signal_id,
                                     core::IoConditionValueKind::kBoolean};
@@ -289,10 +315,12 @@ private:
     if (binding == bindings_.end() ||
         std::count_if(bindings_.begin(), bindings_.end(),
             [&](const auto &row) { return row.reference == reference; }) != 1)
-      fail("io_signal_unbound", "Condition signal has no exact unique binding");
+      throw refused(core::ErrorReason::io_signal_unbound, "signal.binding",
+                    core::ProblemKind::unknown_reference);
     const auto matches = FindProgramSignalMatches(signals_, reference);
     if (matches.size() != 1U)
-      fail("io_signal_unbound", "Condition signal has no exact unique retained descriptor");
+      throw refused(core::ErrorReason::io_signal_unbound, "signal",
+                    core::ProblemKind::unknown_reference);
     const auto &match = matches.front();
     const auto &descriptor = match.descriptor;
     const auto digest = core::ComputeIoSignalDescriptorDigest(descriptor);
@@ -303,16 +331,18 @@ private:
         descriptor.value_type != binding->value_type ||
         descriptor.direction != binding->direction ||
         descriptor.transition_capability != binding->transition_capability)
-      fail("io_signal_unbound", "Condition signal binding differs from retained descriptor");
+      throw refused(core::ErrorReason::io_signal_unbound, "signal.binding",
+                    core::ProblemKind::mismatch);
     if (descriptor.direction != core::IoSignalDirection::kInput)
-      fail("io_signal_direction_mismatch",
-           "Condition requires a declared input");
+      throw refused(core::ErrorReason::io_signal_direction_mismatch,
+                    "signal.direction", core::ProblemKind::mismatch);
     if (descriptor.value_type != core::IoSignalValueType::kBoolean)
-      fail("io_signal_type_mismatch", "Unsupported signal value type");
+      throw refused(core::ErrorReason::io_signal_type_mismatch,
+                    "signal.value_type", core::ProblemKind::wrong_type);
     if (!descriptor.liveness ||
         descriptor.liveness == core::IoSignalLivenessMode::kChangeOnly)
-      fail("io_signal_liveness_unproven",
-           "Interrupt conditions require qualified source liveness");
+      throw refused(core::ErrorReason::io_signal_liveness_unproven,
+                    "signal.liveness", core::ProblemKind::missing);
     required_sources_.insert(descriptor.source_id);
     return ResolvedConditionInput{descriptor.signal_id,
                                   core::IoConditionValueKind::kBoolean};
@@ -327,7 +357,8 @@ private:
     if (found != input_indices_.end())
       return found->second;
     if (input_indices_.size() == kMaximumConditionInputs)
-      fail("interrupt_condition_invalid", "Condition exceeds operand bound");
+      throw refused(core::ErrorReason::interrupt_condition_invalid,
+                    "condition.inputs", core::ProblemKind::too_large);
     if (!resolved.value_kind) {
       input_indices_.emplace(std::move(resolved.source), std::nullopt);
       return std::nullopt;
@@ -350,18 +381,18 @@ private:
              op, core::IoConditionInputReferenceDTO{0U}, value}}},
         condition_limits());
     if (!checked.ok())
-      fail("io_signal_type_mismatch", checked.error().message);
+      throw refused_core_io_condition(checked.error());
   }
 
   std::optional<std::size_t> lower(const CanonicalValue &value,
                                    std::size_t depth) {
     if (depth > kMaximumConditionDepth ||
         ++authored_nodes_ > kMaximumConditionNodes)
-      fail("interrupt_condition_invalid",
-           "Condition exceeds authored tree bounds");
+      throw refused(core::ErrorReason::interrupt_condition_invalid,
+                    "condition", core::ProblemKind::too_large);
     if (!value.is_object() || value.as_object().size() != 1U)
-      fail("interrupt_condition_invalid",
-           "Expected exactly one condition operator");
+      throw refused(core::ErrorReason::interrupt_condition_invalid,
+                    "condition", core::ProblemKind::cardinality);
     if (const auto *row = value.find_object_member("compare")) {
       fields(*row, {"operand", "op", "value"});
       const auto op = comparison(member(*row, "op"));
@@ -370,10 +401,12 @@ private:
       if (!selected) {
         if (const auto *number = std::get_if<double>(&compared);
             number && !std::isfinite(*number))
-          fail("io_signal_type_mismatch", "I/O condition is invalid");
+          throw refused(core::ErrorReason::io_signal_type_mismatch,
+                        "condition.value", core::ProblemKind::not_finite);
         if (const auto *text = std::get_if<std::string>(&compared);
             text && text->size() > condition_limits().maximum_string_bytes)
-          fail("io_signal_type_mismatch", "I/O condition is invalid");
+          throw refused(core::ErrorReason::io_signal_type_mismatch,
+                        "condition.value", core::ProblemKind::too_large);
         return std::nullopt;
       }
       definition_.nodes.emplace_back(core::IoConditionCompareDTO{
@@ -385,10 +418,17 @@ private:
       definition_.nodes.emplace_back(core::IoConditionNotDTO{*index});
     } else {
       const bool all = value.find_object_member("all") != nullptr;
-      const auto &children = member(value, all ? "all" : "any");
-      if (!children.is_array() || children.as_array().empty() ||
-          children.as_array().size() > kMaximumConditionNodes - authored_nodes_)
-        fail("interrupt_condition_invalid", "Invalid condition child count");
+      const std::string name = all ? "all" : "any";
+      const auto &children = member(value, name);
+      if (!children.is_array())
+        throw refused(core::ErrorReason::interrupt_condition_invalid,
+                      "condition." + name, core::ProblemKind::wrong_type);
+      if (children.as_array().empty())
+        throw refused(core::ErrorReason::interrupt_condition_invalid,
+                      "condition." + name, core::ProblemKind::empty);
+      if (children.as_array().size() > kMaximumConditionNodes - authored_nodes_)
+        throw refused(core::ErrorReason::interrupt_condition_invalid,
+                      "condition." + name, core::ProblemKind::too_large);
       std::vector<std::size_t> indices;
       bool waiting = false;
       for (const auto &child : children.as_array()) {
@@ -434,11 +474,11 @@ bool is_program_interrupt_node(std::string_view id) {
 const CanonicalValue &literal_node_condition(const CanonicalValue &node) {
   const auto &parameters = member(node, "parameters");
   if (parameters.find_object_member("interrupt_policy_id"))
-    fail("interrupt_node_policy_reference_refused",
-         "Node rules do not reference Deployment policies");
+    throw refused(core::ErrorReason::interrupt_node_policy_reference_refused,
+                  "parameters", core::ProblemKind::not_allowed);
   if (parameters.find_object_member("fallback_outcome"))
-    fail("interrupt_node_fallback_outcome_refused",
-         "Node rules use success_through_stage_id");
+    throw refused(core::ErrorReason::interrupt_node_fallback_outcome_refused,
+                  "parameters", core::ProblemKind::not_allowed);
   if (const auto *sources = node.find_object_member("value_sources")) {
     for (const auto &[path, unused] : sources->as_object()) {
       (void)unused;
@@ -448,20 +488,13 @@ const CanonicalValue &literal_node_condition(const CanonicalValue &node) {
             "success_through_stage_id", "fallback_outcome"})
         if (path == literal || path.starts_with(std::string(literal) + ".") ||
             path.starts_with(std::string(literal) + "["))
-          fail("interrupt_condition_invalid",
-               "Node rule fields must stay literal");
+          throw refused(core::ErrorReason::interrupt_condition_invalid,
+                        "value_sources", core::ProblemKind::not_allowed);
     }
   }
   return member(parameters, "interrupt_condition");
 }
 
-core::ErrorDTO error(const ConditionError &failure) {
-  core::ErrorDTO result{
-      "invalid_request", failure.what(), {{"reason", failure.reason}}};
-  if (!failure.key.empty())
-    result.details.emplace("key", failure.key);
-  return result;
-}
 
 } // namespace
 
@@ -470,17 +503,18 @@ core::Result<void> detail::check_program_signal_comparison(
     const CanonicalValue &value) {
   try {
     if (descriptor.value_type != core::IoSignalValueType::kBoolean)
-      fail("io_signal_type_mismatch", "Unsupported signal value type");
+      throw refused(core::ErrorReason::io_signal_type_mismatch,
+                    "signal.value_type", core::ProblemKind::wrong_type);
     auto checked = core::CheckIoCondition(
         {{{descriptor.signal_id, core::IoConditionValueKind::kBoolean}},
          {core::IoConditionCompareDTO{comparison(op),
               core::IoConditionInputReferenceDTO{0U}, literal(value)}}},
         condition_limits());
     if (!checked.ok())
-      fail("io_signal_type_mismatch", checked.error().message);
+      throw refused_core_io_condition(checked.error());
     return core::Result<void>::Ok();
-  } catch (const ConditionError &failure) {
-    return core::Result<void>::Err(error(failure));
+  } catch (const core::TypedError &failure) {
+    return core::Result<void>::Err(failure.error());
   }
 }
 
@@ -493,8 +527,8 @@ detail::compile_authored_program_io_condition(
   try {
     return core::Result<CompiledProgramIoCondition>::Ok(
         Lowerer(bindings, keys, signals).compile(condition));
-  } catch (const ConditionError &failure) {
-    return core::Result<CompiledProgramIoCondition>::Err(error(failure));
+  } catch (const core::TypedError &failure) {
+    return core::Result<CompiledProgramIoCondition>::Err(failure.error());
   }
 }
 
@@ -508,8 +542,8 @@ detail::compile_authored_deployment_io_condition(
     return core::Result<CompiledProgramIoCondition>::Ok(
         Lowerer({}, keys, signals, true, allow_waiting_program_keys)
             .compile(condition));
-  } catch (const ConditionError &failure) {
-    return core::Result<CompiledProgramIoCondition>::Err(error(failure));
+  } catch (const core::TypedError &failure) {
+    return core::Result<CompiledProgramIoCondition>::Err(failure.error());
   }
 }
 
@@ -521,11 +555,12 @@ detail::collect_program_node_io_signal_references(const CanonicalValue &node) {
       return Reply::Ok({});
     return Reply::Ok(
         Lowerer({}, {}, {}).collect_signal_references(literal_node_condition(node)));
-  } catch (const ConditionError &failure) {
-    return Reply::Err(error(failure));
+  } catch (const core::TypedError &failure) {
+    return Reply::Err(failure.error());
   } catch (const std::exception &failure) {
-    return Reply::Err(
-        error(ConditionError("interrupt_condition_invalid", failure.what())));
+    return Reply::Err(core::CauseOf<link::ErrorDetailsInvalidRequestT>(
+        failure, "invalid_request", "",
+        core::ErrorReason::interrupt_condition_invalid));
   }
 }
 
@@ -540,8 +575,8 @@ compile_program_io_conditions(const ProgramBindingContract &program,
         bound.retained_bundle_id != retained_bundle.retained_bundle_id() ||
         bound.graph_revision !=
             retained_bundle.value().cell_graph.graph_revision)
-      fail("program_capture_product_mismatch",
-           "Condition compiler requires exact sealed inputs");
+      throw refused(core::ErrorReason::program_capture_product_mismatch,
+                    "program_binding", core::ProblemKind::mismatch);
     const auto signals =
         ResolveCompiledIoSignalCatalog(retained_bundle.value().cell_graph);
     if (!signals.ok())
@@ -558,8 +593,7 @@ compile_program_io_conditions(const ProgramBindingContract &program,
             condition, bound.signal_bindings,
             program.blackboard_key_declarations(), signals.value());
         if (!compiled.ok())
-          throw ConditionError(compiled.error().details.at("reason"),
-                               compiled.error().message);
+          throw core::TypedError(compiled.error());
         for (const auto &input : compiled.value().condition->inputs())
           if (const auto *key =
                   std::get_if<core::IoConditionBlackboardKeyDTO>(&input.source))
@@ -583,8 +617,9 @@ compile_program_io_conditions(const ProgramBindingContract &program,
             activation =
                 core::MotionInterruptActivationMode::kTripIfAlreadyActive;
           else if (mode != "require_inactive_at_arm")
-            fail("interrupt_condition_invalid",
-                 "Unsupported node activation mode");
+            throw refused(core::ErrorReason::interrupt_condition_invalid,
+                          "parameters.activation_mode",
+                          core::ProblemKind::invalid_value);
         }
         core::MotionInterruptStopMode stop;
         const auto &mode = text(member(parameters, "stop_mode"));
@@ -597,14 +632,17 @@ compile_program_io_conditions(const ProgramBindingContract &program,
         else if (mode == "hard_deceleration")
           stop = core::MotionInterruptStopMode::kHardDeceleration;
         else
-          fail("interrupt_condition_invalid", "Unsupported node Stop mode");
+          throw refused(core::ErrorReason::interrupt_condition_invalid,
+                        "parameters.stop_mode",
+                        core::ProblemKind::invalid_value);
         int priority = 0;
         if (const auto *value = parameters.find_object_member("priority")) {
           const auto number = value->as_number();
           if (!std::isfinite(number) || number < 0 || number > 100 ||
               std::trunc(number) != number)
-            fail("interrupt_condition_invalid",
-                 "Node priority is outside 0..100");
+            throw refused(core::ErrorReason::interrupt_condition_invalid,
+                          "parameters.priority",
+                          core::ProblemKind::out_of_range);
           priority = static_cast<int>(number);
         }
         std::optional<core::StopEscalationStageId> entry;
@@ -643,9 +681,9 @@ compile_program_io_conditions(const ProgramBindingContract &program,
       projection.referenced_program_blackboard_keys.push_back({name, kind});
     return core::Result<core::ProgramIoConditionProjectionDTO>::Ok(
         std::move(projection));
-  } catch (const ConditionError &failure) {
+  } catch (const core::TypedError &failure) {
     return core::Result<core::ProgramIoConditionProjectionDTO>::Err(
-        error(failure));
+        failure.error());
   }
 }
 

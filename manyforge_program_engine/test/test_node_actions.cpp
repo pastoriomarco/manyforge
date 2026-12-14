@@ -92,9 +92,8 @@ TEST(MotionNode, TheNodeOutcomeIsWrittenOnceAtTheResultAndNoneAgainAtTheNextAtte
   EXPECT_EQ(OutcomeOf(*rig.store), "none");  // RUNNING: nothing written yet.
   const LeafStep failed = JudgeAct(*first,
       context, CompleteResultOf(context, context.LastRef(), {{"outcome", Text("failed")},
-                                            {"terminal_error", Obj({{"code", Text("planning_failed")},
-                                                                    {"message", Text("no plan")},
-                                                                    {"details", Obj({})}})}}));
+                                           {"terminal_error", Obj({{"code", Text("planning_failed")},
+                                                                   {"details", Obj({})}})}}));
   ASSERT_TRUE(failed.failed());
   EXPECT_EQ(failed.failure()->code(), "planning_failed");
   EXPECT_EQ(OutcomeOf(*rig.store), "failed");
@@ -352,7 +351,7 @@ TEST(SetOutputNode, AFailedOrUnknownWriteFailsWithTheHostCodeNeverResent) {
       context,
       CompleteResultOf(context, context.LastRef(),
                {{"result", Obj({{"outcome", Text("unknown")},
-                                {"error", Obj({{"code", Text("io_device_write_unknown")}})}})}}));
+                                {"error", Obj({{"code", Text("io_device_write_unknown")}, {"details", Obj({})}, {"producer", Text("kernel")}})}})}}));
   ASSERT_TRUE(failed.failed());
   EXPECT_EQ(failed.failure()->code(), "io_device_write_unknown");
   EXPECT_EQ(context.sent.size(), 1U);
@@ -1024,15 +1023,19 @@ TEST(ModelNode, TheRequestGoesToTheReceiverWhichOwnsTheTimeoutAndEndedEarlyItIsC
   ASSERT_FALSE(ended.ended());
   EXPECT_EQ(context.Last().command, "cancel");
   const LeafStep interrupted = JudgeAct(*action,
-      context, CompleteResultOf(context, context.sent[0].first, {{"outcome", Text("interrupted")},
-                                                {"reason_code", Text("assistant_task_cancelled")},
-                                                {"message", Text("assistant task was cancelled")}}));
-  EXPECT_FALSE(interrupted.running());
+      context, CompleteResultOf(context, context.sent[0].first,
+                                {{"outcome", Text("interrupted")},
+                                 {"reason_code", Text("assistant_task_cancelled")}}));
+  ASSERT_TRUE(interrupted.interrupted());
+  EXPECT_EQ(interrupted.failure()->code(), "assistant_task_cancelled");
+  EXPECT_EQ(interrupted.failure()->reason(), std::nullopt);
+  EXPECT_EQ(interrupted.failure()->external_text(), nullptr);
 }
 
-// The receiver's typed refusal is the node's failure, details included (the
-// authored failure policy, OD-411 R22).
-TEST(ModelNode, AReceiverRefusalIsTheNodesTypedFailureWithItsPolicy) {
+// The receiver's typed refusal is the node's failure, as it came (OD-411
+// R22): its code, no reason (the code allows none), the code's arm without
+// members, its producer and its outside text.
+TEST(ModelNode, AReceiverRefusalIsTheNodesTypedFailureAsItCame) {
   Rig rig({Key("answer", "string")});
   auto action = rig.Make("assistant.query_model", {{"model_endpoint_alias", Text("m")},
                                                    {"prompt_template_id", Text("t")},
@@ -1041,13 +1044,16 @@ TEST(ModelNode, AReceiverRefusalIsTheNodesTypedFailureWithItsPolicy) {
   ASSERT_TRUE(action->Enter(context).running());
   const LeafStep failed = JudgeAct(
       *action, context,
-      RefusalFrame(LinkId::kModelReceiver, context.sent[0].first.request_id, "model_request_timeout",
-                   {{"authored_failure_policy", Text("pause_for_operator")},
-                    {"authored_failure_policy_parameter", Text("model_runtime_failure_policy")}},
-                   "model request timed out", "model_receiver"));
+      RefusalFrame(LinkId::kModelReceiver, context.sent[0].first.request_id, "model_request_timeout", {},
+                   std::nullopt, "model_receiver", "model request timed out"));
   ASSERT_TRUE(failed.failed());
   EXPECT_EQ(failed.failure()->code(), "model_request_timeout");
-  EXPECT_EQ(Member(PresentedDetails(*failed.failure()), "authored_failure_policy"), Text("pause_for_operator"));
+  EXPECT_EQ(failed.failure()->reason(), std::nullopt);
+  EXPECT_TRUE(PresentedDetails(*failed.failure()).empty());
+  EXPECT_EQ(failed.failure()->producer(), "model_receiver");
+  ASSERT_NE(failed.failure()->external_text(), nullptr);
+  EXPECT_EQ(failed.failure()->external_text()->text()->string_view(), "model request timed out");
+  EXPECT_FALSE(failed.failure()->external_text()->cut());
 }
 
 TEST(SimulationNode, ASimulatorRequestIsAHostRequestOnTheSimulatorElement) {
@@ -1301,7 +1307,7 @@ TEST(EveryRowJudged_OD470au, ATransientDecidableAssessmentDuringAPauseDecidesThe
   CanonicalValue::Object failed{
       {"outcome", Text("failed")},
       {"operation", Obj({{"operation_id", Int(1)}, {"operation_revision", Int(2)}})},
-      {"terminal_error", Obj({{"code", Text("planning_failed")}, {"message", Text("no path")}, {"details", Obj({})}})}};
+      {"terminal_error", Obj({{"code", Text("planning_failed")}, {"details", Obj({})}})}};
   ASSERT_TRUE(Judge(*action, context, CompleteResultOf(context, submit, std::move(failed))));
   ASSERT_TRUE(action->Act(context).running());
   const std::size_t sent = context.sent.size();
@@ -1437,7 +1443,6 @@ TEST(EveryRowJudged_OD470au, RowsJudgedBeforeTheResultAreWhatTheResultReads) {
   EXPECT_TRUE(Judge(*action, context, CompleteResultOf(context, submit, {{"outcome", Text("failed")},
                                  {"operation", Obj({{"operation_id", Int(1)}, {"operation_revision", Int(2)}})},
                                  {"terminal_error", Obj({{"code", Text("planning_failed")},
-                                                         {"message", Text("no path")},
                                                          {"details", Obj({})}})}})));
   // The result read a decidable assessment: its close before the retry.
   const std::size_t sent = context.sent.size();
@@ -1497,7 +1502,7 @@ TEST(MotionOutcomes, HeldBeforeAdmissionIsNotStartedWithTheStopFenceCode) {
                                                              {"node_attempt_id", Int(2)}})}})}})}};
 }
 
-// G3-1: refused by priority names the winner as decimal `winner_*` members;
+// G3-1: refused by priority names the winner as unsigned `winner_*` members;
 // the outcome key records it; never retried.
 TEST(MotionOutcomes, RefusedByPriorityNamesTheWinnerAndIsNeverRetried) {
   Rig rig({OutcomeKey()});
@@ -1509,9 +1514,9 @@ TEST(MotionOutcomes, RefusedByPriorityNamesTheWinnerAndIsNeverRetried) {
   ASSERT_TRUE(failed.failed());
   EXPECT_EQ(failed.failure()->code(), "refused_by_priority");
   const auto details = PresentedDetails(*failed.failure());
-  EXPECT_EQ(Member(details, "winner_operation_id"), Text("9"));
+  EXPECT_EQ(Member(details, "winner_operation_id"), Int(9));
   EXPECT_EQ(Member(details, "winner_node_instance_id"), Text("winner"));
-  EXPECT_EQ(Member(details, "winner_node_attempt_id"), Text("2"));
+  EXPECT_EQ(Member(details, "winner_node_attempt_id"), Int(2));
   EXPECT_EQ(OutcomeOf(*rig.store), "refused_by_priority");
   EXPECT_EQ(context.sent.size(), 1U);
 }

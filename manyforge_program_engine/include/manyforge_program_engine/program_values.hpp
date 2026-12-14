@@ -182,8 +182,6 @@ struct ProgramValuesInput {
 /// An expression that could not be evaluated
 /// (orchestration_values.py `ExpressionEvaluationError`).
 struct ExpressionFailure {
-  /// "<label> = '<text>': <code> at character <n>: <message>".
-  std::string message;
   /// The engine's diagnostic, when the engine refused.
   std::optional<expr::Diagnostic> diagnostic;
   /// The computed key whose own formula failed, when it is one.
@@ -205,6 +203,15 @@ struct FrameRefusal {
   std::string frame_id;
   /// `reference_ambiguous` (more than one), else `frame_missing`.
   bool ambiguous{false};
+};
+
+/// A value the Program refuses (OD-516 (3.1)): the value at `path` is not
+/// acceptable (`problem`). The boundary puts it on its own code's
+/// `problem` member; C++ renders no text.
+struct ValueProblem {
+  std::string path;
+  link::ProblemKind problem{link::ProblemKind::invalid_value};
+  friend bool operator==(const ValueProblem &, const ValueProblem &) = default;
 };
 
 /// The stored values beyond `capacity` (OD-470 (o), (ap)): nullopt when
@@ -258,10 +265,11 @@ class ProgramValues {
   /// references well formed), one of the key's `allowed_frames`, and, with
   /// captured facts, matches exactly one frame of the applied component
   /// model; the same for the poses inside a cartesian path and a record's
-  /// pose fields. Nullopt when valid, else the refusal text naming `label`.
+  /// pose fields. Nullopt when valid, else the refusal naming the value's
+  /// `path` and its `problem`.
   /// A captured-frame refusal also fills `frame` (when given)
   /// (`ProgramFrameReferenceError`).
-  [[nodiscard]] std::optional<std::string> Check(
+  [[nodiscard]] std::optional<ValueProblem> Check(
       const KeyDeclaration &declaration, const CanonicalValue &value,
       std::string_view label, std::optional<FrameRefusal> *frame = nullptr) const;
 
@@ -275,8 +283,7 @@ class ProgramValues {
   /// Evaluates from one snapshot of keys (a key absent from `keys` is
   /// missing) and the run's Program parameters.
   [[nodiscard]] std::variant<CanonicalValue, ExpressionFailure> Evaluate(
-      const expr::CheckedExpression &checked, const KeyValues &keys,
-      std::string_view label) const;
+      const expr::CheckedExpression &checked, const KeyValues &keys) const;
 
  private:
   ProgramValues() = default;

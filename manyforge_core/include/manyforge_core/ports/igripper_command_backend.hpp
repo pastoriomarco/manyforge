@@ -54,7 +54,7 @@ class IGripperCommandBackend {
   /// successful outcome or sending a command. Caller supplies qualified proof.
   virtual Result<void> retire_rebuilt_unknown(const std::string&, std::uint64_t, std::uint64_t,
                                                const std::shared_ptr<const void>&) {
-    return Result<void>::Err(ErrorDTO{"recovery_unavailable", "No rebuilt unknown gripper command", {}});
+    return Result<void>::Err(MakeError("recovery_unavailable"));
   }
 
   virtual GripperCommandResultDTO mark_gripper_grasp_lost(const std::string& gripper_id,

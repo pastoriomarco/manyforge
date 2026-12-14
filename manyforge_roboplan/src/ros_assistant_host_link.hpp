@@ -45,11 +45,11 @@ private:
   struct Rebind;
   std::shared_ptr<State> CreateState(
       rclcpp::Node::SharedPtr node,
+      std::shared_ptr<core::IClock> clock,
       std::shared_ptr<ros2_control_execution::Ros2TransportResources> owner,
       std::shared_ptr<std::atomic<bool>> active);
   mutable std::mutex state_mutex_;
   std::string ros_namespace_;
-  std::shared_ptr<core::IClock> clock_;
   std::shared_ptr<State> state_;
 };
 

@@ -6,10 +6,11 @@
 namespace manyforge::core {
 namespace {
 
-ErrorDTO rule_error(const char* code, const char* reason) {
-  return {
-      code, "Motion interrupt rule could not complete its required response", {{"reason", reason}}};
+ErrorDTO rule_error(const std::string_view code, const ErrorReason reason) {
+  return MakeError(code, reason);
 }
+
+using StoppedBy = decltype(link::ErrorDetailsInterruptT::stopped_by)::value_type;
 
 // Read only actual authoritative nominal-stage evidence of the participant's
 // own Stop attempt. A permitted natural finish is different from a braking
@@ -84,7 +85,7 @@ Result<void> ResourceAddressedExecutionKernel::arm_io_rules_locked(ActiveOperati
     if (!participant.motion_request || participant.motion_request->motion_interrupt_scopes.size() !=
                                            motion->interrupt_scopes.size())
       return Result<void>::Err(
-          rule_error(kErrorMotionInterruptArmFailed, "io_rule_prepared_scope_mismatch"));
+          rule_error(kErrorMotionInterruptArmFailed, ErrorReason::io_rule_prepared_scope_mismatch));
     const auto admitted = validate_motion_interrupt_scope_admission(
         participant.motion_request->motion_interrupt_scopes, participant.io_motion_rule_policies,
         &participant.binding.value());
@@ -103,11 +104,11 @@ Result<void> ResourceAddressedExecutionKernel::arm_io_rules_locked(ActiveOperati
           original->node_category != prepared_scope.node_category ||
           original->metadata != prepared_scope.metadata)
         return Result<void>::Err(
-            rule_error(kErrorMotionInterruptArmFailed, "io_rule_prepared_scope_mismatch"));
+            rule_error(kErrorMotionInterruptArmFailed, ErrorReason::io_rule_prepared_scope_mismatch));
     }
     if (!io_signal_service_)
       return Result<void>::Err(
-          rule_error(kErrorMotionInterruptArmFailed, "io_rule_service_unavailable"));
+          rule_error(kErrorMotionInterruptArmFailed, ErrorReason::io_rule_service_unavailable));
     if (!participant.io_rule_registrations.empty()) {
       if (participant.io_rule_registrations.size() != motion->interrupt_scopes.size() ||
           !std::all_of(participant.io_rule_registrations.begin(),
@@ -115,7 +116,7 @@ Result<void> ResourceAddressedExecutionKernel::arm_io_rules_locked(ActiveOperati
                          return io_rule_scope_current_locked(operation, participant, slot.token);
                        }))
         return Result<void>::Err(
-            rule_error(kErrorMotionInterruptArmFailed, "io_rule_membership_stale"));
+            rule_error(kErrorMotionInterruptArmFailed, ErrorReason::io_rule_membership_stale));
       continue;
     }
     const auto row =
@@ -125,7 +126,7 @@ Result<void> ResourceAddressedExecutionKernel::arm_io_rules_locked(ActiveOperati
                      });
     if (row == operation.state.participants.end())
       return Result<void>::Err(
-          rule_error(kErrorMotionInterruptArmFailed, "io_rule_participant_missing"));
+          rule_error(kErrorMotionInterruptArmFailed, ErrorReason::io_rule_participant_missing));
     // Current snapshot retains this prepared membership only; older executions
     // remain in the existing ordered operation journal, never a growing array.
     row->io_rule_outcomes.clear();
@@ -136,7 +137,7 @@ Result<void> ResourceAddressedExecutionKernel::arm_io_rules_locked(ActiveOperati
       if (policy == participant.io_motion_rule_policies.end() || !policy->semantics ||
           scope.preemption_action != policy->semantics->preemption_action)
         return Result<void>::Err(
-            rule_error(kErrorMotionInterruptArmFailed, "io_rule_policy_not_installed"));
+            rule_error(kErrorMotionInterruptArmFailed, ErrorReason::io_rule_policy_not_installed));
       const auto expected_entry =
           ResolvePreparedIoRuleStopEntry(*scope.stop_plan, policy->stop_entry_stage_id);
       const auto expected_success =
@@ -148,7 +149,7 @@ Result<void> ResourceAddressedExecutionKernel::arm_io_rules_locked(ActiveOperati
           !scope.success_through || *scope.stop_entry != expected_entry.value() ||
           *scope.success_through != expected_success.value())
         return Result<void>::Err(
-            rule_error(kErrorMotionInterruptArmFailed, "io_rule_prepared_stop_response_mismatch"));
+            rule_error(kErrorMotionInterruptArmFailed, ErrorReason::io_rule_prepared_stop_response_mismatch));
       IoOperationRuleScopeDTO exact{operation.state.operation_id,
                                     participant.prepared_participant->operation_revision,
                                     row->participant_id,
@@ -163,7 +164,7 @@ Result<void> ResourceAddressedExecutionKernel::arm_io_rules_locked(ActiveOperati
                 return std::holds_alternative<IoConditionBlackboardKeyDTO>(input.source);
               }) && !program_blackboard_source_matches_operation_locked(operation))
         return Result<void>::Err(
-            rule_error(kErrorMotionInterruptArmFailed, "io_rule_baseline_unavailable"));
+            rule_error(kErrorMotionInterruptArmFailed, ErrorReason::io_rule_baseline_unavailable));
       auto required_sources = policy->required_sources;
       if (std::any_of(policy->condition->inputs().begin(), policy->condition->inputs().end(),
               [](const auto& input) {
@@ -186,7 +187,7 @@ Result<void> ResourceAddressedExecutionKernel::arm_io_rules_locked(ActiveOperati
       if (armed.value().scope != IoRuleScopeDTO(exact) ||
           armed.value().policy_id != scope.interrupt_policy_id)
         return Result<void>::Err(
-            rule_error(kErrorMotionInterruptArmFailed, "io_rule_arm_identity_mismatch"));
+            rule_error(kErrorMotionInterruptArmFailed, ErrorReason::io_rule_arm_identity_mismatch));
       row->io_rule_outcomes.push_back(
           {armed.value(), {IoRuleRegistrationState::kArmed, std::nullopt, {}, std::nullopt}});
     }
@@ -199,7 +200,7 @@ Result<void> ResourceAddressedExecutionKernel::retire_participant_io_rules_locke
   if (participant.io_rule_registrations.empty()) return Result<void>::Ok();
   if (!io_signal_service_)
     return Result<void>::Err(
-        rule_error(kErrorInternalError, "io_rule_service_missing_on_retirement"));
+        rule_error(kErrorInternalError, ErrorReason::io_rule_service_missing_on_retirement));
   auto* operation = find_active_operation_locked(participant.slot_owner.operation_id);
   if (!operation)
     operation = find_pending_motion_operation_locked(participant.slot_owner.operation_id);
@@ -287,7 +288,7 @@ Result<std::optional<TimePoint>> ResourceAddressedExecutionKernel::NextIoRuleExp
     return Result<std::optional<TimePoint>>::Ok(std::nullopt);
   if (!io_signal_service_)
     return Result<std::optional<TimePoint>>::Err(
-        rule_error(kErrorInternalError, "io_rule_service_missing"));
+        rule_error(kErrorInternalError, ErrorReason::io_rule_service_missing));
   return io_signal_service_->NextRuleExpiry();
 }
 
@@ -298,9 +299,8 @@ Result<void> ResourceAddressedExecutionKernel::ProcessIoRuleEvidence() {
   const auto handed = hand_over_rule_states();
   if (!handed.ok()) return handed;
   const ScopeExit rule_states_after([this] { notify_rule_states_owed(); });
-  // Obtained before the Kernel lock (it may allocate on this thread's first
-  // Stop); completed after each step's unlock.
-  StopHandoff& handoff = thread_stop_handoff();
+  auto scratch = acquire_stop_scratch();
+  StopHandoff& handoff = scratch.handoff();
   std::size_t work_bound{};
   {
     std::lock_guard lock(state_mutex_);
@@ -309,7 +309,7 @@ Result<void> ResourceAddressedExecutionKernel::ProcessIoRuleEvidence() {
     if (!has_active_io_rules_locked() &&
         (!global_io_rule_catalog_ || global_io_rules_.empty())) return Result<void>::Ok();
     if (!io_signal_service_)
-      return Result<void>::Err(rule_error(kErrorInternalError, "io_rule_service_missing"));
+      return Result<void>::Err(rule_error(kErrorInternalError, ErrorReason::io_rule_service_missing));
     const auto evaluated = io_signal_service_->EvaluateRules();
     if (!evaluated.ok()) return evaluated;
     for (const auto& [id, operation] : active_operations_) {
@@ -370,7 +370,7 @@ Result<void> ResourceAddressedExecutionKernel::process_io_rule_evidence_locked(
       for (auto& slot : participant.io_rule_registrations) {
         const auto& token = slot.token;
         if (!io_rule_scope_current_locked(*operation, participant, token)) {
-          return Result<void>::Err(rule_error(kErrorInternalError, "io_rule_membership_stale"));
+          return Result<void>::Err(rule_error(kErrorInternalError, ErrorReason::io_rule_membership_stale));
         }
         const auto evidence = io_signal_service_->ReadRuleEvidence(token);
         if (!evidence.ok()) return Result<void>::Err(evidence.error());
@@ -382,12 +382,12 @@ Result<void> ResourceAddressedExecutionKernel::process_io_rule_evidence_locked(
                            return value.participant_id == participant.slot_owner.participant_id;
                          });
         if (row == operation->state.participants.end())
-          return Result<void>::Err(rule_error(kErrorInternalError, "io_rule_participant_missing"));
+          return Result<void>::Err(rule_error(kErrorInternalError, ErrorReason::io_rule_participant_missing));
         const auto outcome =
             std::find_if(row->io_rule_outcomes.begin(), row->io_rule_outcomes.end(),
                          [&](const auto& value) { return value.registration == token; });
         if (outcome == row->io_rule_outcomes.end())
-          return Result<void>::Err(rule_error(kErrorInternalError, "io_rule_outcome_missing"));
+          return Result<void>::Err(rule_error(kErrorInternalError, ErrorReason::io_rule_outcome_missing));
         outcome->evidence = evidence.value();
         if (!evidence.value().trip && evidence.value().source_losses.empty()) continue;
         const auto& exact = std::get<IoOperationRuleScopeDTO>(token.scope);
@@ -399,15 +399,15 @@ Result<void> ResourceAddressedExecutionKernel::process_io_rule_evidence_locked(
             [&](const auto& value) { return value.policy_id == token.policy_id; });
         if (scope == motion->interrupt_scopes.end() ||
             policy == participant.io_motion_rule_policies.end())
-          return Result<void>::Err(rule_error(kErrorInternalError, "io_rule_policy_scope_missing"));
+          return Result<void>::Err(rule_error(kErrorInternalError, ErrorReason::io_rule_policy_scope_missing));
         if (!policy->semantics)
-          return Result<void>::Err(rule_error(kErrorInternalError, "io_rule_policy_unqualified"));
+          return Result<void>::Err(rule_error(kErrorInternalError, ErrorReason::io_rule_policy_unqualified));
         if (!scope->stop_entry || !scope->success_through ||
             !VerifyPreparedIoRuleSuccessThrough(*scope->stop_plan, *scope->stop_entry,
                                                 *scope->success_through)
                  .ok())
           return Result<void>::Err(
-              rule_error(kErrorInternalError, "io_rule_prepared_stop_response_mismatch"));
+              rule_error(kErrorInternalError, ErrorReason::io_rule_prepared_stop_response_mismatch));
         const auto& semantics = *policy->semantics;
         const bool source_failure = !evidence.value().source_losses.empty();
         // The pre-effect arm acknowledgement is the exact dispatch boundary;
@@ -483,7 +483,7 @@ Result<void> ResourceAddressedExecutionKernel::process_io_rule_evidence_locked(
         const auto source = rule_source_order(evidence.value());
         if (!source)
           return Result<void>::Err(
-              rule_error(kErrorInternalError, "io_rule_ordering_evidence_missing"));
+              rule_error(kErrorInternalError, ErrorReason::io_rule_ordering_evidence_missing));
         auto resources = participant.resources;
         std::sort(resources.begin(), resources.end());
         const bool same_priority = selection && policy->effective_priority == selected_priority;
@@ -734,14 +734,17 @@ void ResourceAddressedExecutionKernel::finalize_io_rule_outcomes_locked(
   if (global_fault_winner) {
     const auto& rule_id =
         global_io_rule_catalog_->rules[attribution.rule_index & kStopAttributionRuleIndexMask].policy_id;
-    global_fault_error = global_watch_lost
-        ? ErrorDTO{"interrupt_source_unavailable", "Global interrupt rule can't watch its signals",
-                   {{"reason", "io_global_rule_cant_watch"}, {"stopped_by", "rule"},
-                    {"rule_id", rule_id.value()}}}
-        : ErrorDTO{"interrupt_fault", "Global interrupt rule matched",
-                   {{"reason", global_fail_node ? "io_global_rule_fail_node"
-                                                : "io_global_rule_hold"},
-                    {"stopped_by", "rule"}, {"rule_id", rule_id.value()}}};
+    link::ErrorDetailsInterruptT facts;
+    facts.stopped_by = StoppedBy::rule;
+    facts.rule_id = rule_id.value();
+    global_fault_error =
+        global_watch_lost
+            ? MakeError("interrupt_source_unavailable", ErrorReason::io_global_rule_cant_watch,
+                        std::move(facts))
+            : MakeError("interrupt_fault",
+                        global_fail_node ? ErrorReason::io_global_rule_fail_node
+                                         : ErrorReason::io_global_rule_hold,
+                        std::move(facts));
   }
   const bool fault_winner = winner && winner->evidence.trip &&
                             winner_action == InterruptPreemptionAction::kPreemptTrajectory;
@@ -753,7 +756,7 @@ void ResourceAddressedExecutionKernel::finalize_io_rule_outcomes_locked(
     outcome.stop_result = result;
     if (global_fault_winner && !outcome.evidence.source_losses.empty()) {
       outcome.terminal_cause = MotionExecutionTerminalCause::kFailed;
-      outcome.error = rule_error("interrupt_source_unavailable", "io_rule_required_source_lost");
+      outcome.error = rule_error("interrupt_source_unavailable", ErrorReason::io_rule_required_source_lost);
       if (row->state == OperationStateKind::kStopped) {
         row->state = OperationStateKind::kFailed;
         row->terminal_error = outcome.error;
@@ -776,13 +779,12 @@ void ResourceAddressedExecutionKernel::finalize_io_rule_outcomes_locked(
       // diagnostic, not a cell latch or a desired-trip success.
       const auto source = rule_source_order(winner->evidence);
       outcome.terminal_cause = MotionExecutionTerminalCause::kFailed;
+      link::ErrorDetailsInterruptT facts;
+      facts.policy_id = winner->registration.policy_id.value();
+      if (source) facts.source_id = source->source_id.value();
+      facts.registration_id = winner->registration.registration_id;
       outcome.error =
-          ErrorDTO{"interrupt_fault",
-                   "Configured operation fault rule matched",
-                   {{"reason", "io_rule_fault_terminal"},
-                    {"policy_id", winner->registration.policy_id.value()},
-                    {"source_id", source ? source->source_id.value() : std::string{}},
-                    {"registration_id", std::to_string(winner->registration.registration_id)}}};
+          MakeError("interrupt_fault", ErrorReason::io_rule_fault_terminal, std::move(facts));
       if (terminal(row->state) && row->state != OperationStateKind::kInterventionRequired) {
         row->state = OperationStateKind::kFailed;
         row->terminal_error = outcome.error;
@@ -804,7 +806,7 @@ void ResourceAddressedExecutionKernel::finalize_io_rule_outcomes_locked(
       }
     } else if (!outcome.evidence.source_losses.empty()) {
       outcome.terminal_cause = MotionExecutionTerminalCause::kFailed;
-      outcome.error = rule_error("interrupt_source_unavailable", "io_rule_required_source_lost");
+      outcome.error = rule_error("interrupt_source_unavailable", ErrorReason::io_rule_required_source_lost);
       if (row->state == OperationStateKind::kStopped) {
         row->state = OperationStateKind::kFailed;
         row->terminal_error = outcome.error;
@@ -813,7 +815,7 @@ void ResourceAddressedExecutionKernel::finalize_io_rule_outcomes_locked(
       outcome.terminal_cause = MotionExecutionTerminalCause::kStopped;
     } else if (source_failure) {
       outcome.terminal_cause = MotionExecutionTerminalCause::kFailed;
-      outcome.error = rule_error("interrupt_source_unavailable", "io_rule_required_source_lost");
+      outcome.error = rule_error("interrupt_source_unavailable", ErrorReason::io_rule_required_source_lost);
       if (row->state == OperationStateKind::kStopped) {
         row->state = OperationStateKind::kFailed;
         row->terminal_error = outcome.error;
@@ -851,28 +853,29 @@ void ResourceAddressedExecutionKernel::finalize_io_rule_outcomes_locked(
       if (!response_proved || !within_success_threshold) {
         outcome.terminal_cause = MotionExecutionTerminalCause::kFailed;
         outcome.error = rule_error(kErrorMotionInterruptBackendStopFailed,
-                                   !response_proved ? "io_rule_requested_stop_entry_not_proved"
-                                                    : "io_rule_success_through_exceeded");
+                                   !response_proved
+                                       ? ErrorReason::io_rule_requested_stop_entry_not_proved
+                                       : ErrorReason::io_rule_success_through_exceeded);
       } else if (natural && *natural) {
         if (natural_allowed) {
           outcome.terminal_cause = MotionExecutionTerminalCause::kNoSignalTrip;
         } else {
           outcome.terminal_cause = MotionExecutionTerminalCause::kFailed;
           outcome.error = rule_error(kErrorMotionInterruptStopStateInvalid,
-                                     "io_rule_natural_completion_not_allowed");
+                                     ErrorReason::io_rule_natural_completion_not_allowed);
         }
       } else if (controlled_row && natural_allowed && !natural &&
                  row->terminal_fact->effect != ParticipantEffectKnowledge::kNoEffect) {
         outcome.terminal_cause = MotionExecutionTerminalCause::kFailed;
         outcome.error = rule_error(kErrorMotionInterruptBackendStopFailed,
-                                   "io_rule_natural_completion_proof_missing");
+                                   ErrorReason::io_rule_natural_completion_proof_missing);
       } else {
         outcome.terminal_cause = MotionExecutionTerminalCause::kSignalTrip;
       }
     } else {
       outcome.terminal_cause = MotionExecutionTerminalCause::kFailed;
       outcome.error = row->terminal_error.value_or(rule_error(
-          kErrorMotionInterruptBackendStopFailed, "io_rule_nominal_stop_not_proved"));
+          kErrorMotionInterruptBackendStopFailed, ErrorReason::io_rule_nominal_stop_not_proved));
     }
     if (!retired.ok() && !outcome.error) outcome.error = retired.error();
   }

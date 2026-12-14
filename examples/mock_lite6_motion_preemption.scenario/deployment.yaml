@@ -263,7 +263,7 @@
           "io_provider_devices": [
             {
               "controllable_component_id": "plc_io",
-              "output_source_ack_timeout_s": 0.5
+              "output_service_lost_after_s": 10.0
             }
           ],
           "io_signals": [

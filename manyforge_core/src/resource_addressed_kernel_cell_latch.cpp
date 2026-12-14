@@ -26,68 +26,77 @@ namespace manyforge::core {
 
 void ResourceAddressedExecutionKernel::observe_component_states(
     std::vector<ComponentState> states) {
-  std::vector<std::shared_ptr<IIoSignalService>> resumed;
-  // Obtained before the Kernel lock (it may allocate on this thread's first
-  // Stop); completed after the unlock.
-  StopHandoff& handoff = thread_stop_handoff();
+  // 2 = the two I/O services (`io_signal_service_` and `global_io_rule_service_`).
+  std::array<std::shared_ptr<IIoSignalService>, 2U> resumed{};
+  std::size_t resumed_count = 0U;
   {
-    std::lock_guard state_lock(state_mutex_);
-    const bool was_latched = cell_latched_locked();
-    if (const auto fault = observe_component_states_locked(std::move(states)))
-      request_component_fault_stop_locked(*fault, handoff);
-    // Interrupt evaluation resumes when the latch ends. A rule whose
-    // condition became true meanwhile trips now (the level, not a lost edge),
-    // without waiting for its next sample.
-    if (was_latched && !cell_latched_locked()) {
-      if (io_signal_service_) resumed.push_back(io_signal_service_);
-      if (global_io_rule_service_ && global_io_rule_service_ != io_signal_service_)
-        resumed.push_back(global_io_rule_service_);
+    auto scratch = acquire_stop_scratch();
+    auto& handoff = scratch.handoff();
+    {
+      std::lock_guard state_lock(state_mutex_);
+      const bool was_latched = cell_latched_locked();
+      if (const auto fault = observe_component_states_locked(std::move(states)))
+        request_component_fault_stop_locked(*fault, handoff);
+      // Interrupt evaluation resumes when the latch ends. A rule whose
+      // condition became true meanwhile trips now (the level, not a lost edge),
+      // without waiting for its next sample.
+      if (was_latched && !cell_latched_locked()) {
+        if (io_signal_service_) resumed[resumed_count++] = io_signal_service_;
+        if (global_io_rule_service_ && global_io_rule_service_ != io_signal_service_)
+          resumed[resumed_count++] = global_io_rule_service_;
+      }
     }
+    complete_stop_handoff(handoff);
   }
-  complete_stop_handoff(handoff);
-  for (const auto& service : resumed) (void)notify_io_rule_evidence_processing(service);
+  for (std::size_t index = 0U; index < resumed_count; ++index)
+    (void)notify_io_rule_evidence_processing(resumed[index]);
 }
 
-std::optional<ErrorDTO> ResourceAddressedExecutionKernel::observe_component_states_locked(
+std::optional<ResourceAddressedExecutionKernel::ComponentFaultCause>
+ResourceAddressedExecutionKernel::observe_component_states_locked(
     std::vector<ComponentState> states) {
   bool arm = false;
-  // OD-379: the components that entered `fault` in this update while an
+  // OD-379: the first component that entered `fault` in this update while an
   // operation executes (once per fault episode of each component).
-  std::vector<const ComponentState*> entered_fault;
+  std::optional<std::size_t> first_fault_index;
   if (execution_in_progress_locked()) {
-    for (const auto& state : states) {
+    for (std::size_t index = 0U; index < states.size(); ++index) {
+      const auto& state = states[index];
       if (component_healthy(state) || latch_exempt(state, states)) continue;
       const auto previous =
           std::find_if(component_states_.begin(), component_states_.end(),
                        [&](const auto& row) { return row.component_id == state.component_id; });
       if (previous == component_states_.end() || component_healthy(*previous)) arm = true;
-      if (state.lifecycle == ComponentLifecycle::kFault &&
+      if (!first_fault_index && state.lifecycle == ComponentLifecycle::kFault &&
           (previous == component_states_.end() ||
            previous->lifecycle != ComponentLifecycle::kFault))
-        entered_fault.push_back(&state);
+        first_fault_index = index;
     }
   }
-  std::optional<ErrorDTO> fault_stop;
+  std::optional<ComponentFaultCause> fault_stop;
   // Only while an operation executes: a run between nodes has nothing to
   // stop (the latch refuses its next node).
-  if (!entered_fault.empty() &&
+  if (first_fault_index &&
       std::any_of(active_operations_.begin(), active_operations_.end(),
                   [](const auto& row) { return !terminal(row.second->state.state); })) {
-    // The typed cause each stopped participant keeps (built before the
-    // states move below).
-    const auto& first = *entered_fault.front();
-    std::string components;
-    for (const auto* state : entered_fault)
-      components += (components.empty() ? "" : ", ") + state->component_id;
-    fault_stop = ErrorDTO{std::string(error_codes::kComponentFault),
-                          "Component " + components +
-                              " entered a fault; motion stopped with its fault Stop profile",
-                          {{"reason", std::string(error_codes::kComponentFault)},
-                           {"component_id", first.component_id}}};
-    if (first.fault) {
-      fault_stop->details.emplace("fault_code", std::string(to_string(first.fault->code)));
-      fault_stop->details.emplace("fault_message", first.fault->message);
+    // Zero-allocation cause kept by each started participant (refcount
+    // increment on `fault` and `stop_component_table_`; full `ErrorDTO` built
+    // off the hot path when publishing/settling).
+    const auto& first = states[*first_fault_index];
+    ComponentFaultCause cause;
+    cause.fault = first.fault;
+    if (const auto table_index = stop_component_index_locked(first.component_id)) {
+      cause.component_table = stop_component_table_;
+      cause.component_index = *table_index;
+    } else {
+      // Non-controllable components (e.g. I/O banks such as "io.bank", sensors,
+      // assistants) are outside `stop_component_scope_` / `stop_component_table_`.
+      const auto copy_len =
+          std::min(first.component_id.size(), cause.fallback_component_id.bytes.size());
+      std::copy_n(first.component_id.data(), copy_len, cause.fallback_component_id.bytes.data());
+      cause.fallback_component_id.length = static_cast<std::uint16_t>(copy_len);
     }
+    fault_stop = std::move(cause);
   }
   // A component that becomes `prepared` starts its outputs'
   // core-held `changed_outside` signals false.
@@ -122,7 +131,7 @@ std::optional<ErrorDTO> ResourceAddressedExecutionKernel::observe_component_stat
   if (stop_unconfirmed_.table) {
     for (const auto& state : component_states_) {
       if (state.activity != ComponentActivity::kIdle) continue;
-      const auto index = stop_component_index_locked(ControllableComponentId(state.component_id));
+      const auto index = stop_component_index_locked(state.component_id);
       if (index && stop_unconfirmed_.marked[*index]) stop_unconfirmed_.marked[*index] = 0U;
     }
   }
@@ -131,7 +140,7 @@ std::optional<ErrorDTO> ResourceAddressedExecutionKernel::observe_component_stat
 }
 
 void ResourceAddressedExecutionKernel::request_component_fault_stop_locked(
-    const ErrorDTO& cause, StopHandoff& handoff) {
+    const ComponentFaultCause& cause, StopHandoff& handoff) noexcept {
   // One Stop of the whole cell through the one Stop core: every executing
   // robot's participant starts its fault Stop profile; one already stopping
   // is covered, not restarted (its Stop keeps its own cause). Never refused.
@@ -145,16 +154,46 @@ void ResourceAddressedExecutionKernel::request_component_fault_stop_locked(
   request.mode = StopMode::kFault;
   const auto record = request_stop_locked(request, handoff);
   const StopEventId event_id = stop_events_.records[record].event_id;
-  // The participants this event started keep the typed cause, as the
-  // runtime monitor's (their Stop lanes run only after the unlock).
+  // The participants this event started keep the shared fault cause (refcount
+  // increment, zero allocations); their Stop lanes materialize `terminal_error`
+  // off the hot path when settling.
   for (auto& [id, operation] : active_operations_) {
     static_cast<void>(id);
     for (auto& participant : operation->participants) {
       if (participant.stop.started_by != event_id) continue;
-      participant.runtime_collision_error = cause;
-      participant.last_subordinate_error = cause;
+      participant.component_fault_cause = cause;
     }
   }
+}
+
+ErrorDTO ResourceAddressedExecutionKernel::component_fault_error(
+    const ComponentFaultCause& cause) {
+  std::string component_id;
+  if (cause.component_table && cause.component_index &&
+      *cause.component_index < cause.component_table->size()) {
+    component_id = (*cause.component_table)[*cause.component_index].value();
+  } else {
+    component_id = std::string(cause.fallback_component_id.view());
+  }
+  link::ErrorDetailsComponentFaultT facts;
+  if (cause.fault && cause.fault->details.type == link::ErrorDetails::component_fault) {
+    facts = *cause.fault->details.Ascomponent_fault();
+  }
+  facts.component_id = std::move(component_id);
+  if (cause.fault) {
+    // The generated enum lists FaultCode's wire names in FaultCode's order.
+    using WireFaultCode = decltype(facts.fault_code)::value_type;
+    static_assert(static_cast<int>(WireFaultCode::MAX) ==
+                  static_cast<int>(FaultCode::kIoInboxFull));
+    facts.fault_code = static_cast<WireFaultCode>(cause.fault->code);
+    facts.fault_reason = cause.fault->reason;
+  }
+  ErrorDTO result =
+      MakeError(error_codes::kComponentFault, ErrorReason::component_fault, std::move(facts));
+  // The fault's controller or process text stays the outside text (C19).
+  if (cause.fault && cause.fault->external_text)
+    result.external_text = std::make_unique<ExternalText>(*cause.fault->external_text);
+  return result;
 }
 
 void ResourceAddressedExecutionKernel::set_stop_listener(IStopListener* listener) noexcept {
@@ -184,14 +223,20 @@ void ResourceAddressedExecutionKernel::rebuild_stop_component_table_locked() {
   stop_unconfirmed_.marked = std::move(marked);
   stop_component_count_.store(shared->size(), std::memory_order_release);
   stop_component_table_ = std::move(shared);
+  grow_stop_scratch_component_words_locked(
+      (stop_component_count_.load(std::memory_order_relaxed) + 63U) / 64U);
 }
 
 std::optional<std::size_t> ResourceAddressedExecutionKernel::stop_component_index_locked(
-    const ControllableComponentId& component) const noexcept {
+    const std::string_view component) const noexcept {
   if (!stop_component_table_) return std::nullopt;
   const auto& table = *stop_component_table_;
-  const auto found = std::lower_bound(table.begin(), table.end(), component);
-  if (found == table.end() || *found != component) return std::nullopt;
+  const auto found = std::lower_bound(
+      table.begin(), table.end(), component,
+      [](const ControllableComponentId& row, const std::string_view id) {
+        return row.value() < id;
+      });
+  if (found == table.end() || found->value() != component) return std::nullopt;
   return static_cast<std::size_t>(found - table.begin());
 }
 
@@ -211,10 +256,7 @@ std::vector<ComponentState> ResourceAddressedExecutionKernel::latch_component_st
   for (auto& state : states) {
     if (!stop_unconfirmed_locked(state.component_id)) continue;
     state.activity = ComponentActivity::kUnknown;
-    state.reason = ComponentStateReason{
-        std::string(kStopUnconfirmedReason),
-        "Its last Stop did not confirm the robot at rest; activity is unknown until its "
-        "controller reports idle"};
+    state.reason = ComponentStateReason{std::string(kStopUnconfirmedReason)};
   }
   return states;
 }
@@ -232,10 +274,12 @@ std::vector<ControllableComponentId> ResourceAddressedExecutionKernel::stop_unco
 std::vector<ErrorDTO> ResourceAddressedExecutionKernel::ReadExecutionBlocks() const {
   std::lock_guard state_lock(state_mutex_);
   std::vector<ErrorDTO> blocks;
-  if (internal_fault_)
-    blocks.push_back({"execution_host_internal_fault",
-                      "The execution host had an internal fault; restart ManyForge to run motion again",
-                      {{"reason", internal_fault_->reason_code}}});
+  if (internal_fault_) {
+    // The contained fault's code is the block's cause (C18).
+    auto block = MakeError("execution_host_internal_fault");
+    SetCause(block, MakeError(internal_fault_->reason_code));
+    blocks.push_back(std::move(block));
+  }
   return blocks;
 }
 
@@ -274,9 +318,7 @@ bool ResourceAddressedExecutionKernel::cell_latched_locked() const {
 
 std::optional<ErrorDTO> ResourceAddressedExecutionKernel::cell_latch_refusal_locked() const {
   if (!cell_latched_locked()) return std::nullopt;
-  return error("cell_latched",
-               "A component needs attention; execution waits until it is healthy and idle",
-               "cell_latched");
+  return MakeError("cell_latched", ErrorReason::cell_latched);
 }
 
 bool ResourceAddressedExecutionKernel::execution_in_progress_locked() const {

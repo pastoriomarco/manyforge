@@ -1,14 +1,14 @@
 {
   "fixtures": {
-    "history-event.program-flight-recorder.json": "sha256:882f18c7d51f56d655a872b787488c857fa09d83a60ca5f23ed1115ac57f08f0",
-    "history-event.program-node-counts.json": "sha256:ee7199e2a3cafcdcfea7094e7a327174af6bd1f6e3d19340d29bb8587329392c"
+    "history-event.program-flight-recorder.json": "sha256:1398a80fdc10f0a70f0bcc1a5c81c8be64f13f8a883f0e81704aa82b896041a5",
+    "history-event.program-node-counts.json": "sha256:69f48d5c7916a3366095c53a7044255e9cd61369d2f64425fb1b4e1ca761673d"
   },
   "producer": "generate_program_history_fixtures",
   "schema_version": "manyforge.real_producer_fixture_manifest.v1",
   "sources": {
-    "manyforge_headless/src/event_historian.cpp": "sha256:5c114892382c76aef848d9188528439afa565d99625e4136d4061b4c5c224099",
-    "manyforge_headless/src/history_records.cpp": "sha256:335dbb3d2ac4c36b4668d9b8cd801240f57b7a8688c4894d0750856d98b0a68a",
-    "manyforge_headless/test/generate_program_history_fixtures.cpp": "sha256:b666516ae064814d937926044e2e03f895477c733cbba1cc7299fa4687b8660c",
-    "manyforge_program_engine/src/history_records.cpp": "sha256:f25b1936f17618062a3822ca936bdf8bfed02451cc9648f1c1cdcbbdf6f5fcd3"
+    "manyforge_headless/src/event_historian.cpp": "sha256:3c4345942ee91a11590ce83bd4c810edc8f12e71fee180dc88c7b495a75b3eb0",
+    "manyforge_headless/src/history_records.cpp": "sha256:0663f4c9d85afca94d8330416ced0318b275e5afe7dcba26ed9f7b8a87147f03",
+    "manyforge_headless/test/generate_program_history_fixtures.cpp": "sha256:abcfdfb0406c35736f288ee071d81ece466ed315a56b631c61558912a44f9f5d",
+    "manyforge_program_engine/src/history_records.cpp": "sha256:6b573af4fe26f4834d440ab32f4cc58f24c94604ede93fc2ffc772f1789d5eea"
   }
 }

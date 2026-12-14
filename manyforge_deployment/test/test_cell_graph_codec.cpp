@@ -1,4 +1,5 @@
 #include <gtest/gtest.h>
+#include <manyforge_core/types/typed_error.hpp>
 
 #include <algorithm>
 #include <manyforge_core/types/runtime_profile.hpp>
@@ -510,22 +511,22 @@ TEST(CellGraphCodec, EnforcesBoundedAsciiIdentityGrammar) {
   EXPECT_EQ(decode(empty_graph(maximum_length)).graph().cell_id.value(), maximum_length);
   EXPECT_EQ(decode(empty_graph("a.B_2-c")).graph().cell_id.value(), "a.B_2-c");
 
-  EXPECT_THROW({ (void)decode(empty_graph(std::string(129U, 'a'))); }, CellGraphCodecError);
-  EXPECT_THROW({ (void)decode(empty_graph("_leading_separator")); }, CellGraphCodecError);
-  EXPECT_THROW({ (void)decode(empty_graph("contains/slash")); }, CellGraphCodecError);
-  EXPECT_THROW({ (void)decode(empty_graph("ròbot")); }, CellGraphCodecError);
+  EXPECT_THROW({ (void)decode(empty_graph(std::string(129U, 'a'))); }, core::ProblemError);
+  EXPECT_THROW({ (void)decode(empty_graph("_leading_separator")); }, core::ProblemError);
+  EXPECT_THROW({ (void)decode(empty_graph("contains/slash")); }, core::ProblemError);
+  EXPECT_THROW({ (void)decode(empty_graph("ròbot")); }, core::ProblemError);
   EXPECT_THROW(
       {
         (void)decode(replace_once(full_graph(), "attachment_interface_id: flange",
                                   "attachment_interface_id: \"\""));
       },
-      CellGraphCodecError);
+      core::ProblemError);
   EXPECT_THROW(
       {
         (void)decode(replace_once(full_graph(), "attachment_interface_id: flange",
                                   "attachment_interface_id: contains/slash"));
       },
-      CellGraphCodecError);
+      core::ProblemError);
 }
 
 TEST(CellGraphCodec, ShuffledEquivalentGraphsHaveOneNormalizedCandidate) {
@@ -552,21 +553,21 @@ TEST(CellGraphCodec, RejectsRemovedCatalogByteDigestCompatibilityFields) {
             full_graph(), "    dependency_runtime_unit_ids: []",
             "    runtime_profile_digest: " + digest + "\n    dependency_runtime_unit_ids: []"));
       },
-      CellGraphCodecError);
+      core::ProblemError);
   EXPECT_THROW(
       {
         (void)decode(replace_once(
             full_graph(), "    model_role_bindings:",
             "    component_type_digest: " + digest + "\n    model_role_bindings:"));
       },
-      CellGraphCodecError);
+      core::ProblemError);
   EXPECT_THROW(
       {
         (void)decode(replace_once(
             full_graph(), "    state_authority_id: measured_joint_state",
             "    provider_digest: " + digest + "\n    state_authority_id: measured_joint_state"));
       },
-      CellGraphCodecError);
+      core::ProblemError);
   EXPECT_THROW(
       {
         (void)decode(replace_once(
@@ -574,7 +575,7 @@ TEST(CellGraphCodec, RejectsRemovedCatalogByteDigestCompatibilityFields) {
             "    stop_evidence_policy_digest: " + digest +
                 "\n    containment_granularity: controller_set\ncomponent_attachments:"));
       },
-      CellGraphCodecError);
+      core::ProblemError);
 }
 
 TEST(CellGraphCodec, TwoSameTypeInstancesAreDistinctAndIntrinsicallyValid) {
@@ -648,7 +649,7 @@ TEST(CellGraphCodec, OwnedOccurrenceCarriesSortedCustomTcps) {
        {"[tip, gripper_fingers]", "[tip, tip]", "[]"}) {
     EXPECT_THROW((void)decode(replace_once(
                      contact_graph, "[gripper_fingers, tip]", std::string(refused))),
-                 CellGraphCodecError);
+                 core::ProblemError);
   }
 
   // Unsorted, empty or malformed rows are refused.
@@ -659,16 +660,16 @@ TEST(CellGraphCodec, OwnedOccurrenceCarriesSortedCustomTcps) {
       "      - {frame_role_id: pen, parent_link_name: link_eef, pose_in_parent_link: "
       "{position_m: [0, 0, 0], orientation_xyzw: [0, 0, 0, 1]}}\n";
   EXPECT_THROW((void)decode(replace_once(two_instance_graph(false), anchor, anchor + unsorted)),
-               CellGraphCodecError);
+               core::ProblemError);
   EXPECT_THROW((void)decode(replace_once(two_instance_graph(false), anchor,
                                          anchor + "    custom_tcps: []\n")),
-               CellGraphCodecError);
+               core::ProblemError);
   const std::string not_unit =
       "    custom_tcps:\n"
       "      - {frame_role_id: pen, parent_link_name: link_eef, pose_in_parent_link: "
       "{position_m: [0, 0, 0], orientation_xyzw: [0, 0, 0, 2]}}\n";
   EXPECT_THROW((void)decode(replace_once(two_instance_graph(false), anchor, anchor + not_unit)),
-               CellGraphCodecError);
+               core::ProblemError);
 }
 
 // A component's compiled `default_tcp` pair and a mount's authored
@@ -696,7 +697,7 @@ TEST(CellGraphCodec, CarriesDefaultTcpAndPrimaryOnlyWhenPresent) {
                           "    default_tcp: null\n"}) {
     EXPECT_THROW((void)decode(replace_once(two_instance_graph(false), tcp_anchor,
                                            tcp_anchor + bad)),
-                 CellGraphCodecError)
+                 core::ProblemError)
         << bad;
   }
 
@@ -712,7 +713,7 @@ TEST(CellGraphCodec, CarriesDefaultTcpAndPrimaryOnlyWhenPresent) {
   // `false` is omitted, never written.
   EXPECT_THROW((void)decode(replace_once(full_graph(), edge_anchor,
                                          edge_anchor + "    primary: false\n")),
-               CellGraphCodecError);
+               core::ProblemError);
 }
 
 // MOUNT_COLLISION_EXCLUSIONS_PLAN: a mount's authored arm-tool pairs
@@ -749,14 +750,14 @@ TEST(CellGraphCodec, CarriesSortedCollisionExclusionsOnlyWhenPresent) {
 
   EXPECT_THROW((void)decode(replace_once(full_graph(), edge_anchor,
                                          edge_anchor + "    collision_exclusions: []\n")),
-               CellGraphCodecError);
+               core::ProblemError);
   for (const char* bad : {
            "      - {child_link: left_finger, parent_link: link4, reason: Never}\n",
            "      - {child_link: left_finger}\n",
            "      - {child_link: \"\", parent_link: link4}\n",
            "      - {child_link: left_finger, parent_link: link4}\n"
            "      - {child_link: left_finger, parent_link: link4}\n"}) {
-    EXPECT_THROW((void)decode(with(bad)), CellGraphCodecError) << bad;
+    EXPECT_THROW((void)decode(with(bad)), core::ProblemError) << bad;
   }
 
   // The attachment revision covers the pairs.
@@ -792,7 +793,7 @@ TEST(CellGraphCodec, RejectsOneModelBoundToMultipleRolesInOneComponent) {
                        "      - {model_role_id: base, model_instance_id: robot_1_model}\n"
                        "    runtime_unit_ids: []");
 
-  EXPECT_THROW({ (void)decode(std::move(graph)); }, CellGraphCodecError);
+  EXPECT_THROW({ (void)decode(std::move(graph)); }, core::ProblemError);
 }
 
 TEST(CellGraphCodec, RejectsOneModelRoleBoundToMultipleModels) {
@@ -804,7 +805,7 @@ TEST(CellGraphCodec, RejectsOneModelRoleBoundToMultipleModels) {
                        "      - {model_role_id: base, model_instance_id: robot_2_model}\n"
                        "    runtime_unit_ids: []");
 
-  EXPECT_THROW({ (void)decode(std::move(graph)); }, CellGraphCodecError);
+  EXPECT_THROW({ (void)decode(std::move(graph)); }, core::ProblemError);
 }
 
 TEST(CellGraphCodec, AllowsInjectiveMultiModelBindingPendingCatalogBijection) {
@@ -887,7 +888,7 @@ TEST(CellGraphCodec,
       (void)validate(replace_once(with_scale,
                                   "command_endpoint_role_id: command_a",
                                   "command_endpoint_role_id: missing")),
-      CellGraphCodecError);
+      core::ProblemError);
   EXPECT_THROW(
       (void)decode(replace_once(with_scale, "freshness_budget_ns: 100000000",
                                 "freshness_budget_ns: 9007199254740992")),
@@ -906,7 +907,7 @@ TEST(CellGraphCodec, RejectsUnknownAndDuplicateFields) {
       {
         (void)decode(replace_once(empty_graph(), "cell_id: cell_a", "cell_id: cell_a\nextra: no"));
       },
-      CellGraphCodecError);
+      core::ProblemError);
   EXPECT_THROW(
       {
         (void)decode(
@@ -918,7 +919,7 @@ TEST(CellGraphCodec, RejectsUnknownAndDuplicateFields) {
         (void)decode(
             replace_once(full_graph(), "runtime_unit_id: observer", "runtime_unit_id: driver"));
       },
-      CellGraphCodecError);
+      core::ProblemError);
 }
 
 TEST(CellGraphCodec, RejectsLegacyTwoFieldProviderSelector) {
@@ -929,11 +930,10 @@ TEST(CellGraphCodec, RejectsLegacyTwoFieldProviderSelector) {
   try {
     (void)decode(legacy_graph);
     FAIL() << "legacy instance/revision provider selector must not be accepted";
-  } catch (const CellGraphCodecError& error) {
-    EXPECT_NE(
-        std::string(error.what())
-            .find("missing required field 'provider_manifest_id'"),
-        std::string::npos);
+  } catch (const core::ProblemError& error) {
+    EXPECT_EQ(error.problem().problem, core::ProblemKind::missing);
+    EXPECT_NE(error.problem().path.find("provider_manifest_id"),
+              std::string::npos);
   }
 }
 
@@ -946,8 +946,9 @@ TEST(CellGraphCodec, RejectsRemovedInstanceParametersAsUnknownField) {
   try {
     (void)decode(legacy_graph);
     FAIL() << "legacy instance_parameters must not be accepted or ignored";
-  } catch (const CellGraphCodecError& error) {
-    EXPECT_NE(std::string(error.what()).find("unknown field 'instance_parameters'"),
+  } catch (const core::ProblemError& error) {
+    EXPECT_EQ(error.problem().problem, core::ProblemKind::unknown_member);
+    EXPECT_NE(error.problem().path.find("instance_parameters"),
               std::string::npos);
   }
 }
@@ -964,41 +965,41 @@ TEST(CellGraphCodec, OptionalPlacementUsesAbsenceAndRejectsNullOrLegacyFields) {
         (void)decode(replace_once(two_instance_graph(false), root_pose,
                                   "    root_pose_in_cell: null\n"));
       },
-      CellGraphCodecError);
+      core::ProblemError);
   EXPECT_THROW(
       {
         (void)decode(replace_once(full_graph(), "    model_asset_id: arm_asset\n",
                                   "    model_asset_id: arm_asset\n"
                                   "    root_pose_in_cell: null\n"));
       },
-      CellGraphCodecError);
+      core::ProblemError);
   EXPECT_THROW(
       {
         (void)decode(replace_once(full_graph(), "    model_asset_id: arm_asset\n",
                                   "    model_asset_id: arm_asset\n"
                                   "    mount_parent_frame_role: cell_world\n"));
       },
-      CellGraphCodecError);
+      core::ProblemError);
   EXPECT_THROW(
       {
         (void)decode(replace_once(full_graph(),
                                   "    child_interface_pose_in_parent_interface:",
                                   "    mount_pose:"));
       },
-      CellGraphCodecError);
+      core::ProblemError);
 }
 
 TEST(CellGraphCodec, RejectsMalformedDigestAndQuaternion) {
   EXPECT_THROW(
       { (void)decode(replace_once(empty_graph(), std::string(kZeroDigest), "sha256:ABC")); },
-      CellGraphCodecError);
+      core::ProblemError);
   EXPECT_THROW(
       {
         (void)decode(replace_once(two_instance_graph(false),
                                   "orientation_xyzw: [0.0, 0.0, 0.0, 1.0]",
                                   "orientation_xyzw: [0.0, 0.0, 0.0, 2.0]"));
       },
-      CellGraphCodecError);
+      core::ProblemError);
   EXPECT_THROW(
       {
         (void)decode(replace_once(two_instance_graph(false),
@@ -1030,7 +1031,7 @@ TEST(CellGraphCodec, UsesPracticalQuaternionToleranceWithoutRenormalizing) {
   std::string outside =
       replace_once(two_instance_graph(false), "orientation_xyzw: [0.0, 0.0, 0.0, 1.0]",
                    "orientation_xyzw: [0.0, 0.0, 0.0, 1.000001]");
-  EXPECT_THROW({ (void)decode(std::move(outside)); }, CellGraphCodecError);
+  EXPECT_THROW({ (void)decode(std::move(outside)); }, core::ProblemError);
 }
 
 TEST(CellGraphCodec, PreservesQuaternionSignRepresentation) {
@@ -1072,12 +1073,12 @@ TEST(CellGraphCodec, RejectsDanglingReferencesAndRuntimeCycles) {
         (void)validate(replace_once(two_instance_graph(false), "model_instance_id: robot_1_model}",
                                     "model_instance_id: missing_model}"));
       },
-      CellGraphCodecError);
+      core::ProblemError);
 
   std::string cyclic = full_graph();
   cyclic = replace_once(std::move(cyclic), "dependency_runtime_unit_ids: []",
                         "dependency_runtime_unit_ids: [driver]");
-  EXPECT_THROW({ (void)validate(std::move(cyclic)); }, CellGraphCodecError);
+  EXPECT_THROW({ (void)validate(std::move(cyclic)); }, core::ProblemError);
 }
 
 TEST(CellGraphCodec, RejectsMultipleModelOwnersAndTopologyMismatch) {
@@ -1087,7 +1088,7 @@ TEST(CellGraphCodec, RejectsMultipleModelOwnersAndTopologyMismatch) {
                         "        model_role_id: base",
                         "model_instance_id: robot_1_model\n"
                         "        model_role_id: base");
-  EXPECT_THROW({ (void)validate(std::move(shared)); }, CellGraphCodecError);
+  EXPECT_THROW({ (void)validate(std::move(shared)); }, core::ProblemError);
 
   std::string mismatch = full_graph();
   const std::size_t binding = mismatch.find("control_bindings:");
@@ -1096,7 +1097,7 @@ TEST(CellGraphCodec, RejectsMultipleModelOwnersAndTopologyMismatch) {
   ASSERT_NE(topology, std::string::npos);
   mismatch.replace(topology, std::string("controller_topology_id: standard").size(),
                    "controller_topology_id: different");
-  EXPECT_THROW({ (void)validate(std::move(mismatch)); }, CellGraphCodecError);
+  EXPECT_THROW({ (void)validate(std::move(mismatch)); }, core::ProblemError);
 }
 
 TEST(CellGraphCodec,
@@ -1110,13 +1111,13 @@ TEST(CellGraphCodec,
         (void)validate(two_control_binding_graph(
             "hardware", "other_hardware", kZeroDigest));
       },
-      CellGraphCodecError);
+      core::ProblemError);
   EXPECT_THROW(
       {
         (void)validate(two_control_binding_graph(
             "hardware", "xarm_hardware", kOneDigest));
       },
-      CellGraphCodecError);
+      core::ProblemError);
   EXPECT_NO_THROW({
     (void)validate(two_control_binding_graph(
         "hardware_aux", "other_hardware", kOneDigest));
@@ -1143,7 +1144,7 @@ TEST(CellGraphCodec,
         (void)validate(with_two_domain_runtimes(two_control_binding_graph(
             "hardware", "xarm_hardware", kZeroDigest, "observer")));
       },
-      CellGraphCodecError);
+      core::ProblemError);
 }
 
 TEST(CellGraphCodec, EnforcesOwnedPassiveAndComponentRootPlacement) {
@@ -1154,7 +1155,7 @@ TEST(CellGraphCodec, EnforcesOwnedPassiveAndComponentRootPlacement) {
                    "    root_pose_in_cell:\n"
                    "      position_m: [0.0, 0.0, 0.0]\n"
                    "      orientation_xyzw: [0.0, 0.0, 0.0, 1.0]\n");
-  EXPECT_THROW({ (void)validate(std::move(owned_model_with_root)); }, CellGraphCodecError);
+  EXPECT_THROW({ (void)validate(std::move(owned_model_with_root)); }, core::ProblemError);
 
   std::string passive_missing = empty_graph();
   passive_missing = replace_once(
@@ -1164,7 +1165,7 @@ TEST(CellGraphCodec, EnforcesOwnedPassiveAndComponentRootPlacement) {
       "    model_asset_id: fixture_asset\n"
       "    model_revision: " +
           std::string(kZeroDigest));
-  EXPECT_THROW({ (void)validate(passive_missing); }, CellGraphCodecError);
+  EXPECT_THROW({ (void)validate(passive_missing); }, core::ProblemError);
 
   std::string passive_placed =
       replace_once(std::move(passive_missing), "    model_asset_id: fixture_asset\n",
@@ -1180,7 +1181,7 @@ TEST(CellGraphCodec, EnforcesOwnedPassiveAndComponentRootPlacement) {
       "      orientation_xyzw: [0.0, 0.0, 0.0, 1.0]\n";
   EXPECT_THROW(
       { (void)validate(replace_once(two_instance_graph(false), component_root, "")); },
-      CellGraphCodecError);
+      core::ProblemError);
 
   std::string attached_with_root = full_graph();
   attached_with_root =
@@ -1194,7 +1195,7 @@ TEST(CellGraphCodec, EnforcesOwnedPassiveAndComponentRootPlacement) {
                    "    root_pose_in_cell:\n"
                    "      position_m: [0.0, 0.0, 0.0]\n"
                    "      orientation_xyzw: [0.0, 0.0, 0.0, 1.0]");
-  EXPECT_THROW({ (void)validate(std::move(attached_with_root)); }, CellGraphCodecError);
+  EXPECT_THROW({ (void)validate(std::move(attached_with_root)); }, core::ProblemError);
 
   std::string model_free_with_root = empty_graph();
   model_free_with_root = replace_once(
@@ -1210,7 +1211,7 @@ TEST(CellGraphCodec, EnforcesOwnedPassiveAndComponentRootPlacement) {
           "    root_pose_in_cell:\n"
           "      position_m: [0.0, 0.0, 0.0]\n"
           "      orientation_xyzw: [0.0, 0.0, 0.0, 1.0]");
-  EXPECT_THROW({ (void)validate(std::move(model_free_with_root)); }, CellGraphCodecError);
+  EXPECT_THROW({ (void)validate(std::move(model_free_with_root)); }, core::ProblemError);
 }
 
 TEST(CellGraphCodec, RejectsInvalidBindingRouteAndResourceDuplicates) {
@@ -1219,14 +1220,14 @@ TEST(CellGraphCodec, RejectsInvalidBindingRouteAndResourceDuplicates) {
         (void)decode(replace_once(full_graph(), "legal_control_route_ids: [route_b, route_a]",
                                   "legal_control_route_ids: [route_a]"));
       },
-      CellGraphCodecError);
+      core::ProblemError);
   EXPECT_THROW(
       {
         (void)decode(replace_once(full_graph(),
                                   "{resource_role_id: arm_joints, resource_id: joint_1}",
                                   "{resource_role_id: arm_joints, resource_id: joint_2}"));
       },
-      CellGraphCodecError);
+      core::ProblemError);
 }
 
 TEST(CellGraphCodec, RejectsAttachmentCyclesAndMultipleParents) {
@@ -1246,7 +1247,7 @@ TEST(CellGraphCodec, RejectsAttachmentCyclesAndMultipleParents) {
   reverse_edge = replace_once(std::move(reverse_edge), "controllable_component_id: TEMP",
                               "controllable_component_id: tool");
   cycle.append(reverse_edge);
-  EXPECT_THROW({ (void)validate(std::move(cycle)); }, CellGraphCodecError);
+  EXPECT_THROW({ (void)validate(std::move(cycle)); }, core::ProblemError);
 
   std::string self = original;
   const std::size_t attachments = self.find(edge_marker);
@@ -1256,13 +1257,13 @@ TEST(CellGraphCodec, RejectsAttachmentCyclesAndMultipleParents) {
   ASSERT_NE(child_component, std::string::npos);
   self.replace(child_component, std::string("controllable_component_id: tool").size(),
                "controllable_component_id: arm");
-  EXPECT_THROW({ (void)validate(std::move(self)); }, CellGraphCodecError);
+  EXPECT_THROW({ (void)validate(std::move(self)); }, core::ProblemError);
 
   std::string duplicate = original;
   std::string duplicate_edge = edge;
   duplicate_edge = replace_once(std::move(duplicate_edge), "tool_on_arm", "tool_on_arm_duplicate");
   duplicate.append(duplicate_edge);
-  EXPECT_THROW({ (void)validate(std::move(duplicate)); }, CellGraphCodecError);
+  EXPECT_THROW({ (void)validate(std::move(duplicate)); }, core::ProblemError);
 
   std::string multiple_parent = original;
   std::string second_edge = edge;
@@ -1272,14 +1273,14 @@ TEST(CellGraphCodec, RejectsAttachmentCyclesAndMultipleParents) {
   second_edge = replace_once(std::move(second_edge), "attachment_interface_id: mount",
                              "attachment_interface_id: mount_2");
   multiple_parent.append(second_edge);
-  EXPECT_THROW({ (void)validate(std::move(multiple_parent)); }, CellGraphCodecError);
+  EXPECT_THROW({ (void)validate(std::move(multiple_parent)); }, core::ProblemError);
 }
 
 TEST(CellGraphCodec,
      ComputesAndVerifiesTheIndependentEmptyGraphRevisionGolden) {
   const auto ready = prepare_cell_graph_identity(validate(empty_graph()), {});
   EXPECT_THROW({ (void)verify_graph_revision(ready); },
-               CellGraphCodecError);
+               core::ProblemError);
 
   const auto computed = compute_graph_revision(ready);
   EXPECT_EQ(computed.graph().graph_revision.value(),
@@ -1385,23 +1386,23 @@ TEST(CellGraphCodec,
         (void)prepare_cell_graph_identity(
             intrinsic, std::span<const QualifiedRuntimeProfile>{});
       },
-      CellGraphCodecError);
+      core::ProblemError);
 
   const std::vector<QualifiedRuntimeProfile> stale{stale_profile};
   EXPECT_THROW(
       { (void)prepare_cell_graph_identity(intrinsic, stale); },
-      CellGraphCodecError);
+      core::ProblemError);
 
   const std::vector<QualifiedRuntimeProfile> extra{profile, unused_profile};
   EXPECT_THROW(
       { (void)prepare_cell_graph_identity(intrinsic, extra); },
-      CellGraphCodecError);
+      core::ProblemError);
 
   const auto open_configuration = validate(
       runtime_only_graph({{"driver", &profile, "{unexpected: true}"}}));
   EXPECT_THROW(
       { (void)prepare_cell_graph_identity(open_configuration, exact); },
-      CellGraphCodecError);
+      core::ProblemError);
 }
 
 TEST(CellGraphCodec,
@@ -1418,13 +1419,13 @@ TEST(CellGraphCodec,
   const std::vector<QualifiedRuntimeProfile> duplicate{managed, managed};
   EXPECT_THROW(
       { (void)prepare_cell_graph_identity(reused, duplicate); },
-      CellGraphCodecError);
+      core::ProblemError);
 
   const auto unused = qualify_runtime_profile("unused_profile");
   const std::vector<QualifiedRuntimeProfile> unused_extra{managed, unused};
   EXPECT_THROW(
       { (void)prepare_cell_graph_identity(reused, unused_extra); },
-      CellGraphCodecError);
+      core::ProblemError);
 
   const auto two_revisions = validate(runtime_only_graph(
       {{"driver_a", &managed, "{}"}, {"driver_b", &external, "{}"}}));
@@ -1542,7 +1543,7 @@ TEST(CellGraphCodec,
         const auto graph_before = stale_ready.graph();
         const auto root_before = stale_ready.normalized_root();
         EXPECT_THROW({ (void)verify_graph_revision(stale_ready); },
-                     CellGraphCodecError);
+                     core::ProblemError);
         EXPECT_EQ(stale_ready.graph(), graph_before);
         EXPECT_EQ(stale_ready.normalized_root(), root_before);
       };
@@ -1561,7 +1562,7 @@ TEST(CellGraphCodec,
   const auto stale_outer_graph_before = stale_outer_ready.graph();
   const auto stale_outer_root_before = stale_outer_ready.normalized_root();
   EXPECT_THROW({ (void)verify_graph_revision(stale_outer_ready); },
-               CellGraphCodecError);
+               core::ProblemError);
   EXPECT_EQ(stale_outer_ready.graph(), stale_outer_graph_before);
   EXPECT_EQ(stale_outer_ready.normalized_root(), stale_outer_root_before);
 

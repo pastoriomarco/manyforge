@@ -1,4 +1,4 @@
-import { useLayoutEffect, type KeyboardEvent, type MouseEvent, type Ref } from 'react';
+import { memo, useLayoutEffect, type KeyboardEvent, type MouseEvent, type Ref } from 'react';
 import { Handle, Position, useUpdateNodeInternals } from '@xyflow/react';
 import type {
   LayoutDirection,
@@ -70,18 +70,26 @@ const FOLD_ICON = {
   expand: 'M6 4l4 4-4 4',
 };
 
-/** A collapsed node's list: leaves are rows, composites enclose their children. */
-function CollapsedItems({
-  items,
-  onSelect,
-  onItemContextMenu,
-}: {
-  items: CollapsedProgramItem[];
+interface CollapsedItemHandlers {
   onSelect?: (instanceId: string) => void;
   onItemContextMenu?: (event: MouseEvent, instanceId: string) => void;
-}) {
-  return items.map((item) => {
-    const row = (
+}
+
+/**
+ * One entry of a collapsed node's list: a leaf is a row, a composite encloses
+ * its children. Memoized per item: the status projection keeps an unchanged
+ * item's identity, so a runtime update re-renders only the changed path.
+ */
+const CollapsedItem = memo(function CollapsedItemRow({
+  item,
+  onSelect,
+  onItemContextMenu,
+}: CollapsedItemHandlers & { item: CollapsedProgramItem }) {
+  return (
+    <div
+      className={`bt-node-collapsed-item ${item.children.length > 0 ? 'group' : 'leaf'} status-${item.status}${item.invalid ? ' invalid' : ''}${item.selected ? ' selected' : ''}`}
+      data-category-family={programCategoryFamily(item.category)}
+    >
       <div
         className="bt-node-collapsed-row"
         title={`${item.label} · ${item.status === 'held' ? 'stopped' : item.status}`}
@@ -102,27 +110,21 @@ function CollapsedItems({
             : item.children.length > 0 ? item.descendantCount : ''}
         </span>
       </div>
-    );
-    return (
-      <div
-        key={item.id}
-        className={`bt-node-collapsed-item ${item.children.length > 0 ? 'group' : 'leaf'} status-${item.status}${item.invalid ? ' invalid' : ''}${item.selected ? ' selected' : ''}`}
-        data-category-family={programCategoryFamily(item.category)}
-      >
-        {row}
-        {item.children.length > 0 && (
-          <div className="bt-node-collapsed-body">
-            <CollapsedItems
-              items={item.children}
+      {item.children.length > 0 && (
+        <div className="bt-node-collapsed-body">
+          {item.children.map((child) => (
+            <CollapsedItem
+              key={child.id}
+              item={child}
               onSelect={onSelect}
               onItemContextMenu={onItemContextMenu}
             />
-          </div>
-        )}
-      </div>
-    );
-  });
-}
+          ))}
+        </div>
+      )}
+    </div>
+  );
+});
 
 export function BtNode({
   node,
@@ -231,11 +233,14 @@ export function BtNode({
       </span>
       {collapsed && (
         <div className="bt-node-collapsed-list">
-          <CollapsedItems
-            items={node.collapsedItems ?? []}
-            onSelect={onSelect}
-            onItemContextMenu={onItemContextMenu}
-          />
+          {node.collapsedItems?.map((item) => (
+            <CollapsedItem
+              key={item.id}
+              item={item}
+              onSelect={onSelect}
+              onItemContextMenu={onItemContextMenu}
+            />
+          ))}
         </div>
       )}
       {node.childrenMax !== 0 && (

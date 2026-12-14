@@ -194,9 +194,31 @@ TEST(NativeTranslation, GoalFieldsAndTerminalOutcomeUseApprovedPayload)
   EXPECT_TRUE(request.preempt);
   Result result;
   result.outcome = Outcome::Cancelled;
-  EXPECT_EQ(ToResult(result).outcome, EstimateInstances::Result::CANCELLED);
+  result.reason = FailureReason::kPreempted;
+  const auto message = ToResult(result);
+  EXPECT_EQ(message.outcome, EstimateInstances::Result::CANCELLED);
+  EXPECT_EQ(message.reason, EstimateInstances::Result::REASON_PREEMPTED);
   goal.work_budget.nanosec = 1'000'000'000;
   EXPECT_THROW(FromGoal(goal), std::invalid_argument);
+}
+
+// OD-518 D4: the result reason is a closed uint8 enum, append-only in this
+// exact order.
+TEST(NativeTranslation, ResultReasonEnumIsTheInterfaceOrder)
+{
+  EXPECT_EQ(EstimateInstances::Result::REASON_NONE, 0u);
+  EXPECT_EQ(EstimateInstances::Result::REASON_BUDGET_EXHAUSTED, 1u);
+  EXPECT_EQ(EstimateInstances::Result::REASON_REGION_FRAME_MISMATCH, 2u);
+  EXPECT_EQ(EstimateInstances::Result::REASON_INVALID_NATIVE_DETECTION, 3u);
+  EXPECT_EQ(EstimateInstances::Result::REASON_NATIVE_PUBLICATION_FAILED, 4u);
+  EXPECT_EQ(EstimateInstances::Result::REASON_NO_FRESH_CAPTURE, 5u);
+  EXPECT_EQ(EstimateInstances::Result::REASON_DETECTION_TIMEOUT, 6u);
+  EXPECT_EQ(EstimateInstances::Result::REASON_COMPLETION_GRACE_EXHAUSTED, 7u);
+  EXPECT_EQ(EstimateInstances::Result::REASON_PREEMPTED, 8u);
+  EXPECT_EQ(static_cast<std::uint8_t>(FailureReason::kNone),
+            EstimateInstances::Result::REASON_NONE);
+  EXPECT_EQ(static_cast<std::uint8_t>(FailureReason::kPreempted),
+            EstimateInstances::Result::REASON_PREEMPTED);
 }
 
 }  // namespace

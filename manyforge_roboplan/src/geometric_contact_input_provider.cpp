@@ -21,9 +21,8 @@
 
 namespace manyforge::roboplan_backend {
 namespace {
-core::ErrorDTO unavailable(std::string reason) {
-  return {"io_source_unavailable", "Geometric contact observation is unavailable",
-          {{"reason", std::move(reason)}}};
+core::ErrorDTO unavailable(const core::ErrorReason reason) {
+  return core::MakeError("io_source_unavailable", reason);
 }
 
 bool starts_with(std::string_view value, std::string_view prefix) noexcept {
@@ -234,14 +233,20 @@ struct GeometricContactInputProvider::State final
     return !selected.endpoint_pairs.empty();
   }
 
+  /// Marks every signal unavailable with `reason`; `cause` (the typed error an
+  /// observation read failed on) becomes the cause of each signal's error.
   void PublishUnavailable(const std::shared_ptr<RuntimeBinding> &selected,
                           core::IoSourceIngressAcquisitionReceipt receipt,
-                          std::string reason) {
+                          const core::ErrorReason reason,
+                          const core::ErrorDTO *cause = nullptr) {
     std::vector<core::IoSignalUpdateDTO> updates;
     updates.reserve(selected->value.signals.size());
-    for (const auto &signal : selected->value.signals)
+    for (const auto &signal : selected->value.signals) {
+      auto error = unavailable(reason);
+      if (cause != nullptr) core::SetCause(error, *cause);
       updates.push_back({signal.signal_id, core::IoSampleValidity::kUnavailable,
-                         std::nullopt, unavailable(reason)});
+                         std::nullopt, std::move(error)});
+    }
     sender.Receive(std::move(updates), std::move(receipt));
   }
 
@@ -263,12 +268,12 @@ struct GeometricContactInputProvider::State final
     const auto now = receipt.received_at_ns;
     const auto cadence_anchor = scheduled_deadline.value_or(now);
     if (selected->value.model_coordinate_unavailable) {
-      PublishUnavailable(selected, receipt, "observed_state_missing_or_stale");
+      PublishUnavailable(selected, receipt, core::ErrorReason::observed_state_missing_or_stale);
       ScheduleNext(expected_generation, cadence_anchor, clock.now());
       return;
     }
     if (selected->query_active.test_and_set(std::memory_order_acquire)) {
-      PublishUnavailable(selected, receipt, "collision_query_busy");
+      PublishUnavailable(selected, receipt, core::ErrorReason::collision_query_busy);
       ScheduleNext(expected_generation, cadence_anchor, clock.now());
       return;
     }
@@ -282,13 +287,10 @@ struct GeometricContactInputProvider::State final
                                   std::vector<core::CollisionBodyId>{})
                             : selected->value.read_contact_bodies();
     if (!bodies.ok() || (!selections && bodies.value().empty())) {
-      std::string reason = "active_tcp_contact_bodies_unavailable";
-      if (!bodies.ok()) {
-        const auto found = bodies.error().details.find("reason");
-        if (found != bodies.error().details.end())
-          reason = found->second;
-      }
-      PublishUnavailable(selected, receipt, std::move(reason));
+      // The read's own typed failure is this wrapper's cause.
+      PublishUnavailable(selected, receipt,
+                         core::ErrorReason::active_tcp_contact_bodies_unavailable,
+                         bodies.ok() ? nullptr : &bodies.error());
       ScheduleNext(expected_generation, cadence_anchor, clock.now());
       return;
     }
@@ -313,7 +315,7 @@ struct GeometricContactInputProvider::State final
                                           now,
                                           observed.freshness_budget_ns()))) {
         PublishUnavailable(selected, receipt,
-                           "observed_state_missing_or_stale");
+                            core::ErrorReason::observed_state_missing_or_stale);
         ScheduleNext(expected_generation, cadence_anchor, clock.now());
         return;
       }
@@ -326,7 +328,7 @@ struct GeometricContactInputProvider::State final
     }
     if (position_index != selected->positions.size()) {
       PublishUnavailable(selected, receipt,
-                         "observed_state_missing_or_stale");
+                          core::ErrorReason::observed_state_missing_or_stale);
       ScheduleNext(expected_generation, cadence_anchor, clock.now());
       return;
     }
@@ -335,14 +337,14 @@ struct GeometricContactInputProvider::State final
         selected->value.collision_publisher
             ->published_runtime_collision_query_bundle();
     if (!bundle || !bundle->world) {
-      PublishUnavailable(selected, receipt, "collision_geometry_missing_or_stale");
+      PublishUnavailable(selected, receipt, core::ErrorReason::collision_geometry_missing_or_stale);
       ScheduleNext(expected_generation, cadence_anchor, clock.now());
       return;
     }
     if ((selected->prepared_bundle != bundle ||
          selected->endpoint_bodies != endpoint_bodies) &&
         !Prepare(*selected, bundle, std::move(endpoint_bodies))) {
-      PublishUnavailable(selected, receipt, "collision_geometry_unresolved");
+      PublishUnavailable(selected, receipt, core::ErrorReason::collision_geometry_unresolved);
       ScheduleNext(expected_generation, cadence_anchor, clock.now());
       return;
     }
@@ -356,8 +358,10 @@ struct GeometricContactInputProvider::State final
     for (const auto &body : selected->endpoint_bodies) {
       const auto is_static = selected->value.body_static_wrt_group(*bundle->world, body);
       if (!is_static || *is_static) {
-        PublishUnavailable(selected, receipt,
-                           is_static ? "contact_bodies_static" : "collision_geometry_unresolved");
+        PublishUnavailable(
+            selected, receipt,
+            is_static ? core::ErrorReason::contact_bodies_static
+                      : core::ErrorReason::collision_geometry_unresolved);
         ScheduleNext(expected_generation, cadence_anchor, clock.now());
         return;
       }
@@ -385,11 +389,11 @@ struct GeometricContactInputProvider::State final
       PublishUnavailable(
           selected, receipt,
           result.failure_reason == core::RuntimeCollisionQueryFailureReason::kMeshNotClosed
-              ? "mesh_not_closed"
+              ? core::ErrorReason::mesh_not_closed
           : result.failure_reason ==
                   core::RuntimeCollisionQueryFailureReason::kMeshDepthVertexCapReached
-              ? "mesh_depth_vertex_cap_reached"
-              : "collision_query_inconclusive");
+              ? core::ErrorReason::mesh_depth_vertex_cap_reached
+              : core::ErrorReason::collision_query_inconclusive);
       ScheduleNext(expected_generation, cadence_anchor, clock.now());
       return;
     }
@@ -420,7 +424,7 @@ struct GeometricContactInputProvider::State final
       }
     }
     if (depth_missing) {
-      PublishUnavailable(selected, receipt, "collision_query_inconclusive");
+      PublishUnavailable(selected, receipt, core::ErrorReason::collision_query_inconclusive);
       ScheduleNext(expected_generation, cadence_anchor, clock.now());
       return;
     }
@@ -514,12 +518,12 @@ GeometricContactInputProvider::Create(
           std::numeric_limits<core::Duration>::max() -
               binding.query_timeout_ns ||
       (prepared_driver_generation && *prepared_driver_generation == 0U))
-    return Reply::Err(unavailable("configuration_invalid"));
+    return Reply::Err(unavailable(core::ErrorReason::configuration_invalid));
   auto joint_names = query_joint_names(binding);
   if (!joint_names || binding.collision_engine->prepare_runtime_query(
                           *joint_names) !=
       core::RuntimeCollisionQueryPrepareStatus::kReady)
-    return Reply::Err(unavailable("collision_query_preparation_failed"));
+    return Reply::Err(unavailable(core::ErrorReason::collision_query_preparation_failed));
   std::set<core::IoSignalId> seen;
   for (const auto &signal : binding.signals)
     if (!seen.insert(signal.signal_id).second ||
@@ -534,7 +538,7 @@ GeometricContactInputProvider::Create(
         *signal.freshness.maximum_age_ns <= 0 ||
         signal.liveness != core::IoSignalLivenessMode::kPeriodic ||
         !core::ComputeIoSignalDescriptorDigest(signal).ok())
-      return Reply::Err(unavailable("signal_contract_invalid"));
+      return Reply::Err(unavailable(core::ErrorReason::signal_contract_invalid));
   auto state = std::make_shared<State>(
       std::move(ingress), clock, scheduler, std::move(binding),
       std::move(*joint_names),
@@ -577,7 +581,7 @@ GeometricContactInputProvider::Resume(std::uint64_t generation) {
                      state_->resume_baseline &&
                      state_->resume_baseline_generation == generation
                  ? Reply::Ok(*state_->resume_baseline)
-                 : Reply::Err(unavailable("resume_stale_or_disabled"));
+                 : Reply::Err(unavailable(core::ErrorReason::resume_stale_or_disabled));
     state_->generation = generation;
     state_->enabled = true;
     state_->resume_baseline.reset();
@@ -587,7 +591,7 @@ GeometricContactInputProvider::Resume(std::uint64_t generation) {
   if (!state_->sender.Resume(generation)) {
     std::lock_guard lock(state_->mutex);
     state_->enabled = false;
-    return Reply::Err(unavailable("resume_ingress_rejected"));
+    return Reply::Err(unavailable(core::ErrorReason::resume_ingress_rejected));
   }
   state_->Sample(generation);
   const auto after = state_->sender.status().last_enqueued_source_sequence;
@@ -602,7 +606,7 @@ GeometricContactInputProvider::Resume(std::uint64_t generation) {
     }
   }
   static_cast<void>(AbortResume(generation));
-  return Reply::Err(unavailable("initial_acquisition_not_enqueued"));
+  return Reply::Err(unavailable(core::ErrorReason::initial_acquisition_not_enqueued));
 }
 
 bool GeometricContactInputProvider::AbortResume(std::uint64_t generation) {
@@ -630,12 +634,12 @@ core::Result<void> GeometricContactInputProvider::RebindIngress(
       (!selection_form(binding) && !binding.read_contact_bodies) ||
       !binding.body_static_wrt_group || binding.observed_states.empty() ||
       !binding.collision_publisher || !binding.collision_engine)
-    return core::Result<void>::Err(unavailable("rebind_invalid"));
+    return core::Result<void>::Err(unavailable(core::ErrorReason::rebind_invalid));
   auto joint_names = query_joint_names(binding);
   if (!joint_names || binding.collision_engine->prepare_runtime_query(
                           *joint_names) !=
           core::RuntimeCollisionQueryPrepareStatus::kReady)
-    return core::Result<void>::Err(unavailable("rebind_invalid"));
+    return core::Result<void>::Err(unavailable(core::ErrorReason::rebind_invalid));
   std::optional<core::ScheduleHandle> handle;
   bool enabled = false;
   {
@@ -649,7 +653,7 @@ core::Result<void> GeometricContactInputProvider::RebindIngress(
         binding.contact_b != state_->runtime->value.contact_b ||
         binding.trip_depth_m != state_->runtime->value.trip_depth_m ||
         binding.release_depth_m != state_->runtime->value.release_depth_m)
-      return core::Result<void>::Err(unavailable("rebind_stale_or_changed"));
+      return core::Result<void>::Err(unavailable(core::ErrorReason::rebind_stale_or_changed));
     handle = std::exchange(state_->scheduled, std::nullopt);
     enabled = state_->enabled;
   }
@@ -657,7 +661,7 @@ core::Result<void> GeometricContactInputProvider::RebindIngress(
     state_->scheduler.cancel(*handle);
   if (!state_->sender.RebindIngress(std::move(ingress), binding.incarnation,
                                     generation))
-    return core::Result<void>::Err(unavailable("rebind_ingress_failed"));
+    return core::Result<void>::Err(unavailable(core::ErrorReason::rebind_ingress_failed));
   {
     std::lock_guard lock(state_->mutex);
     state_->runtime = std::make_shared<State::RuntimeBinding>(

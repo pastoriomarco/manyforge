@@ -1,10 +1,9 @@
 #pragma once
 
+#include <manyforge_core/types/typed_error.hpp>
 #include <manyforge_deployment/cell_applicability.hpp>
 
 #include <cstddef>
-#include <string>
-#include <string_view>
 
 namespace manyforge::deployment::detail {
 
@@ -29,8 +28,11 @@ class ApplicabilityOutputBudget final {
     if (command_claims >
             kMaxExpandedControlInterfaceClaimsPerDirection ||
         state_claims > kMaxExpandedControlInterfaceClaimsPerDirection) {
-      throw CellApplicabilityError(
-          "per-binding control-interface expansion exceeds 65536 rows");
+      throw core::ProblemError(command_claims >
+                                       kMaxExpandedControlInterfaceClaimsPerDirection
+                                   ? "command_interfaces"
+                                   : "state_interfaces",
+                               core::ProblemKind::too_large);
     }
     if (command_claims >
             kMaxCellExpandedControlInterfaceClaimsPerDirection -
@@ -38,21 +40,17 @@ class ApplicabilityOutputBudget final {
         state_claims >
             kMaxCellExpandedControlInterfaceClaimsPerDirection -
                 cardinality_.state_claims) {
-      throw CellApplicabilityError(
-          "cell control-interface expansion exceeds 1000000 rows in one "
-          "direction");
+      throw core::ProblemError("control_bindings",
+                               core::ProblemKind::too_large);
     }
     cardinality_.command_claims += command_claims;
     cardinality_.state_claims += state_claims;
   }
 
-  void charge_logical_rows(std::size_t rows,
-                           std::string_view context =
-                               "cell logical applicability rows") {
+  void charge_logical_rows(std::size_t rows) {
     if (rows >
         kMaxCellLogicalApplicabilityRows - cardinality_.logical_rows) {
-      throw CellApplicabilityError(std::string(context) +
-                                   " exceeds the maximum");
+      throw core::ProblemError("$", core::ProblemKind::too_large);
     }
     cardinality_.logical_rows += rows;
   }

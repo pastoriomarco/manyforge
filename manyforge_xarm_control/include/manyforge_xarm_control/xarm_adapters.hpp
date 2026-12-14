@@ -49,7 +49,6 @@ struct XArmRobotControllerInputs final {
   /// The ros2_control lane adapter of the robot controller's connection.
   std::shared_ptr<core::IComponentAdapter> lane;
   std::function<core::Result<void>(std::stop_token)> restart_driver;
-  XArmIoUpdateSink io_sink;
   /// The robot controller's compiled lifecycle command time (its owner's `prepare`).
   std::chrono::nanoseconds lifecycle_command_timeout{};
   /// Whether the robot controller's launch is still starting (owner port of the same

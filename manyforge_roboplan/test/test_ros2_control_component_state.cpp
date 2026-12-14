@@ -24,7 +24,7 @@ TEST(Ros2ControlComponentState, LifecycleIsWhatTheControllerManagerReports) {
   const auto prepared = ros2_control_component_state(observation, 7);
   EXPECT_EQ(prepared.lifecycle, Lifecycle::kPrepared);
   EXPECT_EQ(prepared.observed_at_ns, 7);
-  EXPECT_FALSE(prepared.fault.has_value());
+  EXPECT_FALSE(prepared.fault != nullptr);
   observation.controller_active = true;
   EXPECT_EQ(ros2_control_component_state(observation, 7).lifecycle, Lifecycle::kEnabled);
   observation.hardware_active = false;
@@ -33,31 +33,34 @@ TEST(Ros2ControlComponentState, LifecycleIsWhatTheControllerManagerReports) {
 
 TEST(Ros2ControlComponentState, AnExitedLaunchIsAFaultWithRecover) {
   auto observation = Prepared();
-  observation.process_fault = "controller launch exited with status 1";
+  observation.process_fault = Ros2ControlFault{};
   const auto state = ros2_control_component_state(observation, 3);
   EXPECT_EQ(state.lifecycle, Lifecycle::kFault);
-  ASSERT_TRUE(state.fault.has_value());
+  ASSERT_TRUE(state.fault != nullptr);
   EXPECT_EQ(state.fault->code, core::FaultCode::kProcessExited);
   EXPECT_EQ(state.fault->operator_action, core::FaultOperatorAction::kRecover);
   EXPECT_EQ(state.fault->since_ns, 3);
-  EXPECT_TRUE(state.fault->details.empty());
+  EXPECT_FALSE(state.fault->external_text.has_value());
 
-  // The launch's last output lines are the fault's `output_tail` detail.
-  observation.process_output_tail = "[ros2_control_node-2]: driver failed";
-  EXPECT_EQ(ros2_control_component_state(observation, 3).fault->details,
-            (std::map<std::string, std::string>{
-                {"output_tail", "[ros2_control_node-2]: driver failed"}}));
+  // The launch's last output lines are the fault's outside text (H-5).
+  core::ExternalText tail;
+  tail.text = "[ros2_control_node-2]: driver failed";
+  observation.process_fault = Ros2ControlFault{std::nullopt, tail, std::nullopt};
+  const auto with_tail = ros2_control_component_state(observation, 3);
+  ASSERT_TRUE(with_tail.fault->external_text.has_value());
+  EXPECT_EQ(with_tail.fault->external_text->text, "[ros2_control_node-2]: driver failed");
+  EXPECT_FALSE(with_tail.fault->external_text->cut);
 }
 
 // A failed ROS transport inside ManyForge is its own fault, not an exited
 // process: Recover rebuilds the transport.
 TEST(Ros2ControlComponentState, AFailedRosTransportIsItsOwnFaultWithRecover) {
   auto observation = Prepared();
-  observation.transport_fault = "ROS transport executor thread failed: test (owner /x)";
-  observation.process_fault = "controller launch exited with status 1";
+  observation.transport_fault = Ros2ControlFault{};
+  observation.process_fault = Ros2ControlFault{};
   const auto state = ros2_control_component_state(observation, 3);
   EXPECT_EQ(state.lifecycle, Lifecycle::kFault);
-  ASSERT_TRUE(state.fault.has_value());
+  ASSERT_TRUE(state.fault != nullptr);
   EXPECT_EQ(state.fault->code, core::FaultCode::kRosTransportFailed);
   EXPECT_EQ(state.fault->operator_action, core::FaultOperatorAction::kRecover);
   EXPECT_TRUE(state.fault->clearable);
@@ -67,17 +70,17 @@ TEST(Ros2ControlComponentState, AFailedRosTransportIsItsOwnFaultWithRecover) {
 // observation no longer carries it.
 TEST(Ros2ControlComponentState, AnOwnerStallOffersNoActionAndEndsWithTheStall) {
   auto observation = Prepared();
-  observation.owner_stalled = "ROS transport owner /x stalled in task";
+  observation.owner_stalled = true;
   const auto stalled = ros2_control_component_state(observation, 3);
   EXPECT_EQ(stalled.lifecycle, Lifecycle::kFault);
   EXPECT_EQ(stalled.activity, Activity::kUnknown);
-  ASSERT_TRUE(stalled.fault.has_value());
+  ASSERT_TRUE(stalled.fault != nullptr);
   EXPECT_EQ(stalled.fault->code, core::FaultCode::kOwnerStalled);
   EXPECT_EQ(stalled.fault->operator_action, core::FaultOperatorAction::kNone);
   EXPECT_FALSE(stalled.fault->clearable);
-  observation.owner_stalled.reset();
+  observation.owner_stalled = false;
   const auto ended = ros2_control_component_state(observation, 4);
-  EXPECT_FALSE(ended.fault.has_value());
+  EXPECT_FALSE(ended.fault != nullptr);
   EXPECT_EQ(ended.lifecycle, Lifecycle::kPrepared);
 }
 
@@ -90,7 +93,7 @@ TEST(Ros2ControlComponentState, AStaleOwnStreamIsAFaultExceptInASimulator) {
   EXPECT_EQ(robot.fault->code, core::FaultCode::kStreamStale);
   observation.simulated = true;
   const auto simulated = ros2_control_component_state(observation, 1);
-  EXPECT_FALSE(simulated.fault.has_value());
+  EXPECT_FALSE(simulated.fault != nullptr);
   EXPECT_EQ(simulated.streams.front().freshness, core::StreamFreshness::kStale);
   EXPECT_EQ(simulated.reason->code, "simulation_not_playing");
 }
@@ -144,11 +147,13 @@ TEST(Ros2ControlComponentState, ActivityTrustsTheControllersOwnReport) {
 TEST(Ros2ControlComponentState, UnissuedLateCancelIsFaultAndUnknown) {
   auto observation = Prepared();
   observation.controller_active = true;
-  observation.guard_fault = "A required late goal cancel could not be scheduled";
+  observation.guard_fault =
+      Ros2ControlFault{core::ErrorReason::late_goal_cancel_unscheduled, std::nullopt, std::nullopt};
   observation.goal_outcome_unknown = true;
   const auto state = ros2_control_component_state(observation, 1);
   ASSERT_TRUE(state.fault);
   EXPECT_EQ(state.fault->code, core::FaultCode::kCommunication);
+  EXPECT_EQ(state.fault->reason, core::ErrorReason::late_goal_cancel_unscheduled);
   EXPECT_EQ(state.activity, Activity::kUnknown);
 }
 

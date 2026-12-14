@@ -82,7 +82,6 @@ struct Task {
     task.snapshot.operation = task.operation->as<link::OperationState>();
   }
   task.snapshot.reason_code = "operation_stopped";
-  task.snapshot.message = kInterruptedMessage;
   return task;
 }
 
@@ -112,7 +111,7 @@ TEST(StopOutcomeClassification, OrdinaryOperatorStopHoldsWithBaseRequireArgument
   const StopOutcome outcome = ClassifyStopOutcome(Facts(task.snapshot), Scope());
   EXPECT_EQ(outcome.kind, StopOutcomeKind::kHoldIntervention);
   EXPECT_EQ(outcome.reason_code, std::optional<std::string>("operation_stopped"));
-  EXPECT_EQ(outcome.message, std::optional<std::string>(std::string(kInterruptedMessage)));
+  EXPECT_TRUE(outcome.cause.empty());  // the reason is the state's own
   EXPECT_EQ(outcome.policy_parameter, std::optional<std::string>("operator_stop_policy"));
   EXPECT_EQ(outcome.owner_task_id, std::optional<std::uint64_t>(11U));
   EXPECT_TRUE(outcome.has_assessment);
@@ -193,7 +192,6 @@ TEST(StopOutcomeClassification, CompletedOrRunningTasksRecordNothing) {
                      {"resources", CanonicalValue(Array{Text("arm")})},
                      {"terminal_error",
                       CanonicalValue(Object{{"code", Text("program_motion_stopped")},
-                                            {"message", Text("the Program stopped it")},
                                             {"details", CanonicalValue(Object{})}})}};
   if (!effect.empty())
     participant.emplace_back("terminal_fact",
@@ -239,7 +237,9 @@ TEST(StopOutcomeFacts, AProgramStopTakesTheTerminalErrorAsItsCause) {
   const StopOutcome outcome = ClassifyStopOutcome(Facts(snapshot), Scope());
   EXPECT_EQ(outcome.kind, StopOutcomeKind::kFail);
   EXPECT_EQ(outcome.reason_code, std::optional<std::string>("program_motion_stopped"));
-  EXPECT_EQ(outcome.message, std::optional<std::string>("the Program stopped it"));
+  // The cause is the terminal error itself, typed (C18), not its text.
+  EXPECT_EQ(outcome.cause.code(), "program_motion_stopped");
+  EXPECT_EQ(outcome.cause.error().details_type(), snapshot->cause->details_type());
   EXPECT_TRUE(OperationFailureComplete(*snapshot));
 }
 

@@ -109,8 +109,8 @@ describe('ProgramPropertyEditor without a compiled binding', () => {
     expect(render(node, catalog)).toContain('Qualified Draft target or capability is unavailable.');
     const failed = structuredClone(facts);
     failed.targets[0].stop_routes[0] = { ...failed.targets[0].stop_routes[0], available: false,
-      reason: { code: 'route_unavailable', message: 'This route cannot stop safely.', details: {} }, stages: [] };
-    expect(render(node, catalog, { selectorFacts: failed })).toContain('This route cannot stop safely.');
+      reason: { code: 'route_unavailable', details: {}, producer: 'prepared_selector_facts' }, stages: [] };
+    expect(render(node, catalog, { selectorFacts: failed })).toContain('route_unavailable');
     const ambiguous = structuredClone(facts);
     ambiguous.targets[0].stop_routes.push({ ...ambiguous.targets[0].stop_routes[0], control_route_id: 'other' });
     expect(render(node, catalog, { selectorFacts: ambiguous })).toContain('Multiple Stop routes match this capability.');

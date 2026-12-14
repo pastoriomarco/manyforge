@@ -3,6 +3,7 @@
 #include <manyforge_core/testing/heap_resource_addressed_kernel.hpp>
 #include <manyforge_core/sqlite_operation_journal.hpp>
 #endif
+#include <manyforge_core/types/typed_error.hpp>
 #include <manyforge_core/time/manual_scheduler.hpp>
 #include <manyforge_roboplan/controller_launch_process.hpp>
 #include <manyforge_roboplan/execution_host_support.hpp>
@@ -263,25 +264,25 @@ TEST(ControllerLaunchCommand, MockCommandFailsClosed) {
   TemporaryRoot root;
   auto isaac = isaac_artifacts(root.path());
   EXPECT_THROW(static_cast<void>(ros2_control_launch_command(isaac)),
-               ControllerLaunchProcessError);
+               manyforge::core::ProblemError);
   auto empty = mock_artifacts(root.path());
   empty.launch_arguments.clear();
   EXPECT_THROW(static_cast<void>(ros2_control_launch_command(empty)),
-               ControllerLaunchProcessError);
+               manyforge::core::ProblemError);
   auto repeated = mock_artifacts(root.path());
   repeated.launch_arguments.push_back("frame_prefix:=x/");
   EXPECT_THROW(static_cast<void>(ros2_control_launch_command(repeated)),
-               ControllerLaunchProcessError);
+               manyforge::core::ProblemError);
   // An empty value (e.g. a gripper-less arm's `gripper_controller_name:=`)
   // is never passed: ros2 launch rejects it before the controller starts.
   auto empty_value = mock_artifacts(root.path());
   empty_value.launch_arguments.back() = "frame_prefix:=";
   EXPECT_THROW(static_cast<void>(ros2_control_launch_command(empty_value)),
-               ControllerLaunchProcessError);
+               manyforge::core::ProblemError);
   auto unhashed = mock_artifacts(root.path());
   unhashed.controllers_sha256.clear();
   EXPECT_THROW(static_cast<void>(ros2_control_launch_command(unhashed)),
-               ControllerLaunchProcessError);
+               manyforge::core::ProblemError);
 }
 
 
@@ -330,10 +331,10 @@ TEST(ControllerLaunchCommand, IsaacToolCommandCarriesItsDescriptionAndBridge) {
   }
   EXPECT_NE(direct.identity, command.identity);
   EXPECT_THROW(static_cast<void>(isaac_gripper_launch_command(artifacts, bridge, std::nullopt)),
-               ControllerLaunchProcessError);
+               manyforge::core::ProblemError);
   EXPECT_THROW(static_cast<void>(isaac_gripper_launch_command(
                    mock_artifacts(first.path()), std::nullopt, std::nullopt)),
-               ControllerLaunchProcessError);
+               manyforge::core::ProblemError);
 }
 
 
@@ -784,6 +785,31 @@ private:
   bool reaped_{false};
 };
 
+// An invalid artifacts root is refused before the predecessor is stopped: a
+// replacement that cannot be spawned never ends the running launch.
+TEST(ControllerLaunchSupervisor, AnInvalidArtifactsRootIsRefusedBeforeThePredecessorStops) {
+  FakeLaunch fake;
+  ControllerLaunchSupervisor supervisor(2s);
+  const auto log = fake.root() / "launch.artifacts";
+  const auto first = supervisor.ensure(
+      ros2_control_launch_command(mock_artifacts(fake.root() / "epoch-1")), log);
+  ASSERT_EQ(first.decision, ControllerLaunchDecision::kStart);
+  const auto changed = ros2_control_launch_command(
+      mock_artifacts(fake.root() / "epoch-2", "sha256:changed"));
+  try {
+    static_cast<void>(supervisor.ensure(changed, "relative/artifacts"));
+    FAIL() << "a relative artifacts root was accepted";
+  } catch (const manyforge::core::ProblemError &error) {
+    EXPECT_EQ(error.problem().path, "artifacts_root");
+    EXPECT_EQ(error.problem().problem, manyforge::core::ProblemKind::invalid_value);
+  }
+  EXPECT_FALSE(first.process->exited().has_value());
+  EXPECT_TRUE(alive(first.process->pid()));
+  EXPECT_THROW(static_cast<void>(ControllerLaunchSupervisor::fault_source(nullptr)),
+               manyforge::core::ProblemError);
+  supervisor.stop_all();
+}
+
 TEST(ControllerLaunchSupervisor, StartsKeepsAndRestartsOneLaunchPerComponent) {
   FakeLaunch fake;
   ControllerLaunchSupervisor supervisor(2s);
@@ -918,10 +944,10 @@ TEST(ControllerLaunchSupervisor,
   const auto command =
       ros2_control_launch_command(mock_artifacts(fake.root()));
   EXPECT_THROW(static_cast<void>(supervisor.ensure(command, {})),
-               ControllerLaunchProcessError);
+               manyforge::core::ProblemError);
   EXPECT_THROW(
       static_cast<void>(supervisor.ensure(command, "relative-artifacts")),
-      ControllerLaunchProcessError);
+      manyforge::core::ProblemError);
   EXPECT_FALSE(
       supervisor.observe(command.controllable_component_id).has_value());
   EXPECT_FALSE(std::filesystem::exists(fake.root() / "out"));
@@ -936,9 +962,9 @@ TEST(ControllerLaunchSupervisor,
     file << "a regular file cannot be a writable artifact directory";
   }
   EXPECT_THROW(static_cast<void>(supervisor.ensure(changed, {})),
-               ControllerLaunchProcessError);
+               manyforge::core::ProblemError);
   EXPECT_THROW(static_cast<void>(supervisor.ensure(changed, blocked)),
-               ControllerLaunchProcessError);
+               manyforge::core::ProblemError);
   EXPECT_TRUE(alive(original.process->pid()));
   const auto observed = supervisor.observe(command.controllable_component_id);
   ASSERT_TRUE(observed.has_value());
@@ -1060,13 +1086,17 @@ TEST(ControllerLaunchSupervisor, AnExitedLaunchIsAFaultAndIsNeverRestartedByItse
 }
 
 TEST(ControllerLaunchOutputTail, KeepsTheLastLinesWithinTheByteBoundOnACharacterBoundary) {
-  EXPECT_EQ(LaunchOutputTailDetail(""), "");
-  EXPECT_EQ(LaunchOutputTailDetail("\n \r\n"), "");
-  EXPECT_EQ(LaunchOutputTailDetail("first\nlast line\n\n"), "first\nlast line");
+  EXPECT_EQ(LaunchOutputTailDetail("").text, "");
+  EXPECT_FALSE(LaunchOutputTailDetail("").cut);
+  EXPECT_EQ(LaunchOutputTailDetail("\n \r\n").text, "");
+  EXPECT_EQ(LaunchOutputTailDetail("first\nlast line\n\n").text, "first\nlast line");
+  EXPECT_FALSE(LaunchOutputTailDetail("first\nlast line\n\n").cut);
 
   std::string lines;
   for (int index = 0; index < 50; ++index) lines += "line " + std::to_string(index) + "\n";
-  const auto last_lines = LaunchOutputTailDetail(lines);
+  const auto last_tail = LaunchOutputTailDetail(lines);
+  EXPECT_TRUE(last_tail.cut);
+  const auto &last_lines = last_tail.text;
   EXPECT_EQ(std::count(last_lines.begin(), last_lines.end(), '\n'),
             static_cast<std::ptrdiff_t>(kLaunchOutputTailLines - 1U));
   EXPECT_TRUE(last_lines.starts_with("line 10\n"));
@@ -1075,13 +1105,27 @@ TEST(ControllerLaunchOutputTail, KeepsTheLastLinesWithinTheByteBoundOnACharacter
   // 5000 bytes of two-byte characters: the cut never splits one.
   std::string wide;
   for (int index = 0; index < 2500; ++index) wide += "\xc3\xa9";
-  const auto bounded = LaunchOutputTailDetail(wide);
+  const auto bounded_tail = LaunchOutputTailDetail(wide);
+  EXPECT_TRUE(bounded_tail.cut);
+  const auto &bounded = bounded_tail.text;
   EXPECT_LE(bounded.size(), kLaunchOutputTailBytes);
   EXPECT_GE(bounded.size(), kLaunchOutputTailBytes - 1U);
   EXPECT_EQ(static_cast<unsigned char>(bounded.front()), 0xc3U);
 
-  // Text that is not NFC (a decomposed accent) is left out.
-  EXPECT_EQ(LaunchOutputTailDetail("Cafe\xcc\x81"), "");
+  // OD-552: text that is not NFC is normalized and kept; an invalid byte is
+  // kept as `\xNN`; the front cut never starts inside an escape.
+  EXPECT_EQ(LaunchOutputTailDetail("Cafe\xcc\x81").text, "Caf\xc3\xa9");
+  EXPECT_FALSE(LaunchOutputTailDetail("Cafe\xcc\x81").cut);
+  EXPECT_EQ(LaunchOutputTailDetail("temp \xb0").text, "temp \\xB0");
+  EXPECT_FALSE(LaunchOutputTailDetail("temp \xb0").cut);
+  std::string escapes;
+  for (std::size_t index = 0; index < kLaunchOutputTailBytes; ++index) escapes += "\xff";
+  escapes += "z";  // the byte bound then falls one byte into an escape
+  const auto escaped_tail = LaunchOutputTailDetail(escapes);
+  EXPECT_TRUE(escaped_tail.cut);
+  EXPECT_EQ(escaped_tail.text.size(), kLaunchOutputTailBytes - 3U);
+  EXPECT_TRUE(escaped_tail.text.starts_with("\\xFF"));
+  EXPECT_TRUE(escaped_tail.text.ends_with("\\xFFz"));
 }
 
 TEST(ControllerLaunchSupervisor, StartHeaderBoundsDisplayButRetainsFullLaunchIdentity) {
@@ -1337,8 +1381,10 @@ TEST(ControllerLaunchSupervisor, MemoryOutputCapsRecentLinesAndRawBytes) {
   EXPECT_NE(lines.tail.find("existing.cclc.2099"), std::string::npos);
   EXPECT_EQ(lines.tail.find("existing.cclc.0\""), std::string::npos);
   // A launch fault's detail is the end of the same retained output.
-  const auto detail = started.process->output_tail_detail();
-  EXPECT_EQ(detail, LaunchOutputTailDetail(lines.tail));
+  const auto detail_tail = started.process->output_tail_detail();
+  EXPECT_EQ(detail_tail.text, LaunchOutputTailDetail(lines.tail).text);
+  EXPECT_EQ(detail_tail.cut, LaunchOutputTailDetail(lines.tail).cut);
+  const auto &detail = detail_tail.text;
   EXPECT_LE(detail.size(), kLaunchOutputTailBytes);
   EXPECT_NE(detail.find("existing.cclc.2099"), std::string::npos);
   // A fault's search covers the whole retained output, beyond the detail.
@@ -1821,7 +1867,7 @@ TEST(ControllerLaunchSupervisor, HostShutdownSignalsAllGroups) {
   EXPECT_TRUE(alive(first.process->pid()));
   EXPECT_THROW(static_cast<void>(
                    supervisor.ensure(a, fake.root() / "refused-artifacts")),
-               ControllerLaunchProcessError);
+               manyforge::core::TypedError);
   {
     std::ofstream release(fake.root() / "release");
     release << "release";
@@ -2045,6 +2091,24 @@ TEST(ControllerLaunchFaultProjection, RetainsControlledStopSuppression) {
   EXPECT_FALSE(cache.fault_reason);
 }
 
+// S4 (C19): the exit's pid, core dump and digests reach the fault typed,
+// only while the launch reports a fault.
+TEST(ControllerLaunchFaultProjection, TheExitCarriesItsTypedDetails) {
+  ControllerLaunchExitEvidence evidence;
+  evidence.pid = 4242;
+  evidence.core_dumped = true;
+  evidence.robot_description_sha256 = "description.sha";
+  evidence.controllers_sha256 = "controllers.sha";
+  ControllerLaunchCachedFaultState cache{true, false, evidence, std::nullopt};
+  EXPECT_FALSE(ControllerLaunchProcessExit(cache));  // a controlled stop
+  cache.unexpected_exit_observed = true;
+  EXPECT_EQ(ControllerLaunchProcessExit(cache),
+            std::optional(Ros2ControlProcessExit{4242, true, "description.sha", "controllers.sha"}));
+  cache.exit_evidence.reset();
+  cache.fault_reason = "retained fault";
+  EXPECT_EQ(ControllerLaunchProcessExit(cache), std::optional(Ros2ControlProcessExit{}));
+}
+
 TEST(ControllerLaunchSupervisor,
      ReplacementStopDoesNotBlockCountersAndConcurrentEnsureKeepsOneSuccessor) {
   FakeLaunch fake;
@@ -2205,9 +2269,9 @@ private:
         latest_[component] = ensured.process;
         returned_.insert(ensured.process);
       }
-    } catch (const ControllerLaunchProcessError &error) {
-      if (std::string(error.what()).find("closed for host shutdown") !=
-              std::string::npos &&
+    } catch (const manyforge::core::TypedError &error) {
+      if (error.error().code == "component_not_ready" &&
+          manyforge::core::HasReason(error.error(), manyforge::core::ErrorReason::owner_closing) &&
           shutdown_begun.load())
         ++refused;
       else
@@ -2301,7 +2365,7 @@ TEST(ControllerLaunchSupervisor,
   EXPECT_EQ(mix.accepted_after_shutdown.load(), 0);
   EXPECT_THROW(static_cast<void>(supervisor.ensure(
                    mix.command("mix_a", 1), mix.artifacts("mix_a"))),
-               ControllerLaunchProcessError);
+               manyforge::core::TypedError);
   // One tracked launch per component in the cut.
   std::set<std::string> cut_components;
   for (const auto &process : snapshot)
@@ -2667,7 +2731,7 @@ TEST(ControllerLaunchSupervisor, AMissingLauncherFailsTheActivation) {
   EXPECT_THROW(static_cast<void>(supervisor.ensure(
                    ros2_control_launch_command(mock_artifacts(root.path())),
                    root.path() / "launch.artifacts")),
-               ControllerLaunchProcessError);
+               manyforge::core::ProblemError);
   ::setenv("PATH", previous.c_str(), 1);
   EXPECT_FALSE(supervisor.observe("dual_lite6").has_value());
 }

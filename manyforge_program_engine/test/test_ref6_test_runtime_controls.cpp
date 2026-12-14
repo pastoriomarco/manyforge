@@ -392,8 +392,7 @@ TEST(RuntimeControlsRef6, OwnerBackedRetryRequiresConfirmedNonMovingState) {
     rig.engine.Settle();
     Answer(rig, submit, {{"outcome", Text("failed")},
                         {"terminal_error", Obj({{"code", Text("planning_failed")},
-                                                {"message", Text("no path")},
-                                                {"details", Obj({})}})}});
+                                                {"details", Obj({})}, {"producer", Text("kernel")}})}});
     for (const auto *stop : rig.Sent("stop_program_selection"))
       rig.engine.Answer(stop->request_id);
     rig.engine.Settle();
@@ -404,7 +403,7 @@ TEST(RuntimeControlsRef6, OwnerBackedRetryRequiresConfirmedNonMovingState) {
   }
   {
     OwnerRig ownerless(RecoveryPolicy::kPauseForOperator);
-    ownerless.Refuse(ownerless.Submit("tool_move"), "planning_no_feasible_plan");
+    ownerless.Refuse(ownerless.Submit("tool_move"), "planning_failed");
     for (const auto *stop : ownerless.Sent("stop_program_selection"))
       ownerless.engine.Answer(stop->request_id);
     ownerless.engine.Settle();
@@ -531,7 +530,7 @@ TEST(RuntimeControlsRef6, OperatorQuestionOfferIsStableAndSharesTheOfferRevision
   EXPECT_EQ(Member(retried, "node_attempt_id"), Int(42));
 
   owner.OnLeafEntered(attempt(run, "move_1", 1U));
-  const NodeFailure failure = TypedError::Plain("motion_intervention", "blocked", "kernel");
+  const NodeFailure failure = TypedError::Make("operation_failed");
   owner.OnLeafFinished(attempt(run, "move_1", 1U), LeafEnd::kFailed, false, &failure);
   const auto recovery = owner.Offers();
   ASSERT_EQ(recovery.size(), 1U);
@@ -576,7 +575,7 @@ TEST(RuntimeControlsRef6, EachAuditEventGoesToHistoryStampedAndTheRingIsUnchange
 
   const Nanoseconds before_ns = rig.engine.clock.Now();
   rig.engine.clock.Advance(10 * kMillisecond);
-  rig.Refuse(rig.Submit("tool_move"), "planning_no_feasible_plan");
+  rig.Refuse(rig.Submit("tool_move"), "planning_failed");
   for (const auto *stop : rig.Sent("stop_program_selection"))
     if (rig.answered.insert(stop->request_id).second)
       rig.engine.Answer(stop->request_id);
@@ -591,7 +590,7 @@ TEST(RuntimeControlsRef6, EachAuditEventGoesToHistoryStampedAndTheRingIsUnchange
   rig.AnswerAttention();
 
   rig.engine.clock.Advance(10 * kMillisecond);
-  rig.Refuse(rig.Submit("tool_move"), "planning_no_feasible_plan");
+  rig.Refuse(rig.Submit("tool_move"), "planning_failed");
   for (const auto *stop : rig.Sent("stop_program_selection"))
     if (rig.answered.insert(stop->request_id).second)
       rig.engine.Answer(stop->request_id);
@@ -699,9 +698,9 @@ TEST(RuntimeControlsRef6, RecoveryOfferProjectsOwnerOriginAndIsStable) {
 
   post_assessment(false, "action_required");
   Answer(rig, submit, {{"outcome", Text("failed")},
-                      {"terminal_error", Obj({{"code", Text("planning_failed")},
-                                              {"message", Text("no path")},
-                                              {"details", Obj({{"phase", Text("plan")}})}})}});
+                     {"terminal_error", Obj({{"code", Text("planning_failed")},
+                                             {"details", Obj({{"failure_stage", Text("planning")}})},
+                                             {"producer", Text("kernel")}})}});
   for (const auto *stop : rig.Sent("stop_program_selection"))
     if (rig.answered.insert(stop->request_id).second)
       rig.engine.Answer(stop->request_id);
@@ -710,7 +709,7 @@ TEST(RuntimeControlsRef6, RecoveryOfferProjectsOwnerOriginAndIsStable) {
   const auto first = rig.owner->Offers();
   ASSERT_EQ(first.size(), 1U);
   const Object &wire = first[0].wire;
-  EXPECT_EQ(Member(wire, "schema_version"), Text("manyforge.cycle_recovery_offer.v6"));
+  EXPECT_EQ(Member(wire, "schema_version"), Text("manyforge.cycle_recovery_offer.v7"));
   EXPECT_EQ(Member(wire, "retries_used"), Int(0));
   EXPECT_EQ(Member(wire, "reason_code"), Text("planning_failed"));
   EXPECT_EQ(Member(wire, "origin"),
@@ -767,8 +766,7 @@ TEST(RuntimeControlsRef6, RecoveryOfferNamesOnlyAKernelOperationNumber) {
     rig.engine.Settle();
     Answer(rig, submit, {{"outcome", Text("failed")},
                         {"terminal_error", Obj({{"code", Text("planning_failed")},
-                                                {"message", Text("no path")},
-                                                {"details", Obj({})}})}});
+                                                {"details", Obj({})}, {"producer", Text("kernel")}})}});
     for (const auto *stop : rig.Sent("stop_program_selection"))
       if (rig.answered.insert(stop->request_id).second)
         rig.engine.Answer(stop->request_id);

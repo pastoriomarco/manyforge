@@ -10,6 +10,7 @@
 #include "manyforge_link_schema/schema_json.hpp"
 
 #include <algorithm>
+#include <string_view>
 #include <cmath>
 #include <cstring>
 #include <limits>
@@ -236,10 +237,23 @@ fb::uoffset_t BuildStructVector(fb::FlatBufferBuilder &b, const FieldDesc &f, co
   return offset;
 }
 
+/// Whether a union value's `json` names `json`: equal to it, or one of its
+/// space-separated names (common.fbs: an error details arm lists its codes).
+bool JsonNames(std::string_view names, std::string_view json) {
+  if (names == json) return true;
+  if (json.empty()) return false;
+  for (std::size_t start = 0; start < names.size();) {
+    const auto end = std::min(names.find(' ', start), names.size());
+    if (names.substr(start, end - start) == json) return true;
+    start = end + 1;
+  }
+  return false;
+}
+
 /// Picks a union value by its JSON discriminator.
 int UnionValueByJson(const EnumDesc &u, const std::string &json, const std::string &where) {
   for (std::size_t i = 1; i < u.count; ++i)
-    if (json == u.values[i].json) return static_cast<int>(i);
+    if (JsonNames(u.values[i].json, json)) return static_cast<int>(i);
   // The fallback arm (json ""; common.fbs): taken when no other arm is named.
   for (std::size_t i = 1; i < u.count; ++i)
     if (u.values[i].json[0] == '\0') return static_cast<int>(i);
@@ -591,24 +605,29 @@ Object SpreadIn(const TableDesc &t, const Object &members) {
 
 /// Builds a table from its JSON members. Inline fields take the members the
 /// table's own fields do not claim (tried in turn when several could).
+/// Reading: each `lean_cut` list keeps its first item; its `<json>_total` is
+/// the given one, else the list's size (a whole record's list, OD-547 (2)).
+Object LeanCutIn(const TableDesc &t, Object members) {
+  for (std::size_t i = 0; i < t.count; ++i) {
+    const auto &f = t.fields[i];
+    if ((f.flags & kLeanCut) == 0U) continue;
+    const std::string json = f.json;
+    const std::string total = json + "_total";
+    const auto list = std::find_if(members.begin(), members.end(),
+                                   [&](const auto &member) { return member.first == json; });
+    if (list == members.end() || !list->second.is_array()) continue;
+    const auto size = list->second.as_array().size();
+    if (size > 1U) list->second = CanonicalValue(CanonicalValue::Array{list->second.as_array().front()});
+    // As the encoders: the total is present exactly when the list is.
+    if (Find(members, total) == nullptr) members.emplace_back(total, CanonicalValue(static_cast<double>(size)));
+  }
+  return members;
+}
+
 fb::Offset<void> BuildTable(fb::FlatBufferBuilder &b, int table, const Object &given,
                             const Hints &hints, std::string where) {
   const auto &t = T(table);
-  Object members = SpreadIn(t, given);
-  // json_rest: the members no other field names go into the rest map.
-  for (std::size_t i = 0; i < t.count; ++i) {
-    const auto &f = t.fields[i];
-    if ((f.flags & kRest) == 0U) continue;
-    auto named = [&](const std::string &m) {
-      for (std::size_t j = 0; j < t.count; ++j)
-        if (j != i && (m == t.fields[j].json || m == t.fields[j].discriminator)) return true;
-      return false;
-    };
-    Object kept, rest;
-    for (auto &m : members) (named(m.first) ? kept : rest).push_back(m);
-    if (!rest.empty()) kept.emplace_back(f.json, CanonicalValue(std::move(rest)));
-    members = std::move(kept);
-  }
+  Object members = LeanCutIn(t, SpreadIn(t, given));
   if (std::string_view(t.name) == "Value") {
     if (members.size() != 1U || !members.front().first.empty()) Fail(where + ": Value");
     return BuildAny(b, table, members.front().second);

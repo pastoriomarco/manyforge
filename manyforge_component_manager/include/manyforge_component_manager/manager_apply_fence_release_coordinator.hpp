@@ -1,18 +1,18 @@
 #pragma once
 
 #include <manyforge_component_manager/manager_apply_journal.hpp>
+#include <manyforge_component_manager/manager_problem.hpp>
 #include <manyforge_core/ports/imanager_kernel_apply_fence_port.hpp>
 #include <manyforge_core/ports/imanager_scene_projection.hpp>
 #include <mutex>
 #include <optional>
-#include <stdexcept>
 #include <string>
 
 namespace manyforge::component_manager {
 
-class ManagerApplyFenceReleaseCoordinatorError : public std::runtime_error {
+class ManagerApplyFenceReleaseCoordinatorError : public ManagerProblemError {
  public:
-  using std::runtime_error::runtime_error;
+  using ManagerProblemError::ManagerProblemError;
 };
 
 /// Exact recovery context for a status or Release boundary that cannot be
@@ -21,13 +21,14 @@ class ManagerApplyFenceReleaseEffectUncertainError final
     : public ManagerApplyFenceReleaseCoordinatorError {
  public:
   ManagerApplyFenceReleaseEffectUncertainError(
-      std::string detail, bool release_invoked_in_this_call,
+      std::string path, core::ProblemKind kind, bool release_invoked_in_this_call,
       manyforge::core::ConfigurationFenceStatusQueryDTO status_query,
       std::optional<manyforge::core::ConfigurationFenceReleaseDTO> durable_release_request =
           std::nullopt,
       std::optional<manyforge::core::ConfigurationFenceStatusDTO> observed_status = std::nullopt,
       std::optional<manyforge::core::ConfigurationFenceReleasedDTO> observed_release =
-          std::nullopt);
+          std::nullopt,
+      std::optional<manyforge::core::ErrorDTO> cause = std::nullopt);
 
   [[nodiscard]] bool release_invoked_in_this_call() const noexcept;
   [[nodiscard]] const manyforge::core::ConfigurationFenceStatusQueryDTO& status_query()

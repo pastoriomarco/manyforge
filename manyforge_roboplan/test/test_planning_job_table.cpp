@@ -32,7 +32,7 @@ PlanningJobOutcome PlanResult(const std::string &status) {
 }
 
 PlanningJobOutcome PlanError(const char *code) {
-  return PlanningJobFailure{core::ErrorDTO{code, "planning failed", {}}, {}};
+  return PlanningJobFailure{core::MakeError(code), {}};
 }
 
 /// Whether two outcomes are the same result, or failures of the same code.
@@ -201,9 +201,9 @@ TEST(PlanningJobTable, ReleaseDropsOnlyAFinishedJob) {
   auto unfinished = table.Release("job");
   ASSERT_FALSE(unfinished.ok());
   EXPECT_EQ(unfinished.error().code, "planning_job_unfinished");
-  EXPECT_EQ(unfinished.error().details.at("state"), "accepted");
+  EXPECT_EQ(core::DetailsOf<link::ErrorDetailsPlanningJobT>(unfinished.error())->state, "accepted");
   ASSERT_TRUE(table.Begin(ticket).has_value());
-  EXPECT_EQ(table.Release("job").error().details.at("state"), "planning");
+  EXPECT_EQ(core::DetailsOf<link::ErrorDetailsPlanningJobT>(table.Release("job").error())->state, "planning");
   table.Finish(ticket, PlanResult("planned"));
   ASSERT_TRUE(table.Release("job").ok());
   EXPECT_EQ(table.Read("job").error().code, "planning_job_unknown");

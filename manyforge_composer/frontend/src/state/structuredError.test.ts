@@ -3,6 +3,7 @@ import { describe, expect, it } from 'vitest';
 import {
   failureContextText,
   formatStructuredError,
+  historianEventText,
   humanizeReasonCode,
   structuredErrorRows,
   structuredErrorText,
@@ -151,5 +152,22 @@ describe('structured error display', () => {
       origin: { kind: 'program_node', nodeInstanceId: 'wait', ownerApi: null },
     })).toBe("node input unavailable (Origin: node 'wait')");
     expect(humanizeReasonCode(' stop_fault ')).toBe('stop fault');
+  });
+});
+
+describe('History row text', () => {
+  const row = { eventType: 'clock_anchor' } as const;
+
+  it('renders an event token from the catalogue, without a reason', () => {
+    expect(historianEventText({ ...row, code: 'history_clock_anchor' })).toBe('Clock anchor');
+  });
+
+  it('renders an error code with its reason', () => {
+    expect(historianEventText({ ...row, code: 'historian_queue_overflow', reason: 'member_over_capacity' }))
+      .toBe('Event history queue full: Member too large');
+  });
+
+  it('falls back to the humanized event type without a code', () => {
+    expect(historianEventText(row)).toBe('clock anchor');
   });
 });

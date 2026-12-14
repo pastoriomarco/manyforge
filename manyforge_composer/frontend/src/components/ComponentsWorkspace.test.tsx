@@ -86,8 +86,8 @@ function deploymentController(components: JsonValue[], appliedIds: string[]) {
 const armState: ComponentState = {
   component_id: 'arm',
   lifecycle: 'fault',
-  fault: { code: 'fault_protective_stop', message: 'C31', clearable: true, operator_action: 'enable',
-    vendor_code: 'C31', vendor_text: 'Abnormal current', since_ns: 1 },
+  fault: { code: 'fault_protective_stop', clearable: true, operator_action: 'enable',
+    vendor_code: 'C31', external_text: { text: 'Abnormal current', cut: false }, since_ns: 1 },
   activity: 'idle',
   streams: [{ stream_id: 'joint_states', freshness: 'fresh', age_ns: 4_000_000 }],
   capabilities: ['reset_position', 'io_manual_write'],
@@ -122,7 +122,8 @@ describe('Components section', () => {
     // Right: the first component's page with its state and actions.
     expect(html).toContain('id="component-page-title">arm</h3>');
     expect(html).toContain('aria-label="arm status"');
-    expect(html).toContain('Vendor: C31 · Abnormal current');
+    expect(html).toContain('Vendor: C31');
+    expect(html).toContain('&quot;Abnormal current&quot;');
     expect(html).toContain('Operator action: Enable');
     expect(html).toContain('>Reset position</button>');
     expect(html).not.toContain('>io manual write</button>');

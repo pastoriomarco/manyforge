@@ -14,7 +14,7 @@
 // - its request's `accepted` and ok result: the kind's own latch
 //   (LatchAccepted, LatchResult: scalars, typed enums, fixed text);
 // - a refusal of its request, its cancel or its publication frame, the
-//   publication frame's result, a failed result's ExecutionError, a motion's
+//   publication frame's result, a failed result's LinkError, a motion's
 //   or gripper's result and F4 rows: a typed copy (TypedError, TypedCopy,
 //   typed_copy.hpp: the whole table) in storage reserved at run open
 //   (LeafLatches); the io,
@@ -129,9 +129,9 @@ struct LeafLatches {
   /// Left for io.set_output(s), scene commit, recovery apply, planning and
   /// answer, pending the maintainer's per-kind decision (p3.md).
   LatchedFrame result_failure;
-  /// A failed result's ExecutionError (SetTcp, Reset, Simulation, a gripper
-  /// command), read at Act; bounded by kExecutionErrorMaxWireBytes.
-  TypedCopy<link::ExecutionError> result_error;
+  /// A failed result's LinkError (SetTcp, Reset, Simulation, a gripper
+  /// command), read at Act; bounded by latch_bounds::ResultErrorBytes.
+  TypedCopy<link::LinkError> result_error;
   /// A stop selection's node indices (motion.stop_groups' accepted
   /// selection), reserved at run open to the run's node count.
   std::vector<std::uint64_t> selected_nodes;
@@ -145,16 +145,14 @@ struct LeafLatches {
 
 /// `error` (null: none) kept in `into` (a branch's result_error) at a
 /// result's arrival; one past its schema capacities is not kept.
-void KeepError(TypedCopy<link::ExecutionError> &into, const link::ExecutionError *error);
+void KeepError(TypedCopy<link::LinkError> &into, const link::LinkError *error);
 
-/// A typed error inside a result value (the bounded ExecutionError of every
-/// result that carries one: SubmitResult, GripperCommandResult, OD-502 (67);
-/// StopResult, ResetResult, SimulationResult, OD-505 (72) C) as the node's
-/// failure, `fallback` its code when it names none
-/// (production_ports.py: the owner's failure, producer `owner`). Failure
-/// path only (Act): read once at this edge into the code's typed shape (every
-/// member the shape has no field for kept as text, OD-491).
-[[nodiscard]] NodeFailure TerminalFailure(const link::ExecutionError *error, std::string_view fallback);
+/// A typed error inside a result value (the LinkError of every result that
+/// carries one: SubmitResult, GripperCommandResult, OD-502 (67); StopResult,
+/// ResetResult, SimulationResult, OD-505 (72) C) as the node's failure, copied
+/// whole (its producer, else `owner`: production_ports.py); `fallback` its
+/// code when it names none. Failure path only (Act).
+[[nodiscard]] NodeFailure TerminalFailure(const link::LinkError *error, std::string_view fallback);
 /// One schema table as its JSON object (the one generated converter,
 /// OD-470 (bj) 130): only where the table's content becomes a Program value
 /// (a key the node writes).
@@ -187,32 +185,30 @@ void KeepError(TypedCopy<link::ExecutionError> &into, const link::ExecutionError
 [[nodiscard]] std::optional<double> NumberOf(const CanonicalValue *value);
 [[nodiscard]] std::optional<bool> BoolOf(const CanonicalValue *value);
 
-/// The engine's own failure without details (no producer: the engine's own,
-/// S2b ruling 8).
-[[nodiscard]] NodeFailure Failure(std::string_view code, std::string_view message);
-/// A plain FAILURE without a stable reason (the runner's
-/// `program_node_failed`, program_runtime.py:298), its feedback as message.
-[[nodiscard]] NodeFailure PlainFailure(std::string_view feedback);
+/// The engine's own failure without members (no producer: the engine's own,
+/// S2b ruling 8), `reason` when given, `parts`' cause or outside text.
+[[nodiscard]] NodeFailure Failure(std::string_view code, std::optional<ErrorReason> reason = std::nullopt,
+                                  const ErrorParts &parts = {});
+/// A plain FAILURE (the runner's `program_node_failed`,
+/// program_runtime.py:298) with its reason.
+[[nodiscard]] NodeFailure PlainFailure(ErrorReason reason);
 /// A receiver's typed refusal as the node's failure, by value (its frame's
-/// bytes copied). The message is the receiver's own; it is described at
-/// presentation (PresentedMessage).
+/// bytes copied).
 [[nodiscard]] NodeFailure RefusalOf(const LinkFrame &frame);
 /// The refusal a latch holds (it must hold one: not `empty()`), as the
 /// node's failure (Act: the failure path owns its copy).
 [[nodiscard]] inline NodeFailure RefusalOf(const TypedError &latched) { return latched; }
 
-/// `cause` under `code` (a refused cancel's `owner_cancellation_failed`):
-/// its message, producer and details kept, `extra` members added. Cold: the
-/// failure path only (one JSON edge maps the details into the new code's
-/// shape; a member it has no field for is kept as text, OD-491).
-[[nodiscard]] NodeFailure Recoded(const NodeFailure &cause, std::string_view code, const Object &extra);
+/// The node's own failure `code` (`reason` when given) caused by `cause` (a
+/// refused cancel's `owner_cancellation_failed`, a host refusal): the peer's
+/// error whole as the typed cause (C18, OD-517 E-1). Cold.
+[[nodiscard]] NodeFailure Recoded(const NodeFailure &cause, std::string_view code,
+                                  std::optional<ErrorReason> reason = std::nullopt);
 /// A request whose link closed before its result (OD-405): `code` (the
-/// kind's LostRequestCode) with {outcome: unknown, reason: the link's code}.
-/// C18: `cause` (null: none) is the link's error frame, named by its
-/// `cause_code` and `cause_producer` (error_details.yaml convention) where
-/// the shape has open members.
-[[nodiscard]] NodeFailure LostFailure(std::string_view code, std::string_view reason,
-                                      const link::LinkError *cause = nullptr);
+/// kind's LostRequestCode) with reason `link_lost`, member outcome unknown,
+/// and the link's typed error as cause (OD-517 E-5): its error frame's
+/// error, else the connection-lost code with the close cause as reason.
+[[nodiscard]] NodeFailure LostFailure(std::string_view code, const LinkLost &lost);
 
 /// The refusal codes of a Start the element held before admission (E4 row 1,
 /// contract §5.1: the node's or the run's Stop fence; a simulator that is

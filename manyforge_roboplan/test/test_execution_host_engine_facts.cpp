@@ -404,8 +404,7 @@ TEST_F(FactsTest, ARefusalIsSequencedLikeAResult) {
   EXPECT_EQ(Names(Drain()), (std::vector<std::string>{"accepted:7"}));
   met = true;
   {
-    const el::PlainError refusal("execution_command_invalid", "no", "execution_host");
-    EXPECT_TRUE(publisher_.Refuse(7U, refusal.in()));
+    EXPECT_TRUE(publisher_.Refuse(7U, el::CodeError("execution_command_invalid", std::nullopt, "execution_host")));
   }
   EXPECT_EQ(Names(Drain()), (std::vector<std::string>{"fact:watch_matched", "refusal:7"}));
 }
@@ -418,8 +417,7 @@ TEST_F(FactsTest, ARefusalOverItsSchemaCapacityIsAnsweredWithTheSharedFallback) 
   EXPECT_TRUE(publisher_.Answer(AcceptedFrame(8U)));
   const std::string code(static_cast<std::size_t>(link::TextCapacity::identity) + 1U, 'x');
   {
-    const el::PlainError defect(code, "no", "execution_host");
-    EXPECT_TRUE(publisher_.Refuse(8U, defect.in()));
+    EXPECT_TRUE(publisher_.Refuse(8U, el::CodeError(code, std::nullopt, "execution_host")));
   }
   const auto frames = Drain();
   ASSERT_EQ(Names(frames), (std::vector<std::string>{"accepted:8", "refusal:8"}));

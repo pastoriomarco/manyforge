@@ -205,7 +205,7 @@ TEST(Publication, ARefusedFrameIsSourceLossDeclaredNextByALostFrame) {
   // The host's typed loss proof confirms the loss.
   std::vector<PublicationFrame> none;
   EXPECT_EQ(source.publisher.OnResult(
-                next[0], Refused("bb_sequence_gap", std::string(kSourceLostReason)), none),
+                next[0], Refused("stale_generation", ErrorReason::program_bb_source_lost), none),
             FrameOutcome::kRecorded);
   EXPECT_TRUE(source.publisher.loss_confirmed());
   EXPECT_EQ(source.faults.settled, (std::vector<bool>{true}));
@@ -308,7 +308,8 @@ TEST(Publication, AnUnknownAnswerIsSourceLoss) {
   source.Install();
   PreparedWrite write = source.Prepare("count", Int(1));
   std::vector<PublicationFrame> next;
-  EXPECT_EQ(source.publisher.OnUnknown(*write.frame, "execution_engine_connection_lost", next),
+  const TypedError lost = TypedError::Make("execution_engine_connection_lost");
+  EXPECT_EQ(source.publisher.OnUnknown(*write.frame, lost.error(), next),
             FrameOutcome::kLost);
   EXPECT_EQ(next.size(), 1U);
 }

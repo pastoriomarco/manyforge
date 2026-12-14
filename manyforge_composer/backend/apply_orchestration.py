@@ -29,6 +29,7 @@ from dataclasses import dataclass, field
 import json
 import logging
 import threading
+from collections.abc import Mapping
 from typing import Any, Protocol, TypeVar
 
 from manyforge_headless_api.component_model import (
@@ -37,6 +38,7 @@ from manyforge_headless_api.component_model import (
     wait_for_action,
 )
 from manyforge_headless_api.command_rows import CommandRowTable
+from manyforge_headless_api.error_render import render_error, typed_error
 
 # The Runner cycle state in which no Program run is in progress.
 _IDLE_CYCLE_STATE = "idle_after_reset"
@@ -69,9 +71,14 @@ class ApplyStepFailed(Exception):
         component_id: str | None = None,
         *,
         before_effect: bool = False,
+        error: Mapping[str, Any] | None = None,
     ) -> None:
         super().__init__(message)
         self.code = code
+        # The owner's typed error whole (code, reason, details, producer,
+        # cause, external_text) the failure was made from, if it has one: the
+        # row's end carries it as it is.
+        self.error = None if error is None else deepcopy(dict(error))
         # The component the failure names, if any: reported on its row.
         self.component_id = component_id
         # The owner stated that this failure made no configuration, runtime,
@@ -316,11 +323,14 @@ def _run_action(
     )
     if result["outcome"] != "succeeded":
         error = result.get("error")
+        # The action's typed error (ActionError: no text of its own, OD-518
+        # D-C4), its text rendered from the catalog here.
         raise ApplyStepFailed(
             error["code"] if error else "component_action_outcome_unknown",
-            error["message"]
+            render_error(typed_error(error))
             if error
             else f"{action} of {component_id} ended {result['outcome']}",
+            error=error,
         )
 
 
@@ -395,7 +405,11 @@ def run_apply(
     except ApplyRefused:
         raise
     except Exception as failure:  # noqa: BLE001 - the Apply's result
-        return {"outcome": "failed", "components": [], "error": failed(failure)}
+        error = failed(failure)
+        command = apply_command()
+        if command is not None and isinstance(failure, ApplyStepFailed):
+            command.error = failure.error
+        return {"outcome": "failed", "components": [], "error": error}
     apply_step("previewing")
     preview = ports.preview()
     unconfirmed = unconfirmed_collision_rules(preview, confirmed_collision_rule_ids)
@@ -414,11 +428,17 @@ def run_apply(
     errors: dict[str, dict[str, str]] = {}
     first: list[dict[str, str]] = []
 
-    def record(component_id: str | None, error: dict[str, str]) -> None:
+    def record(
+        component_id: str | None, error: dict[str, str], failure: Exception | None = None
+    ) -> None:
         if component_id is not None:
             errors[component_id] = error
         if not first:
             first.append(error)
+            command = apply_command()
+            if command is not None and isinstance(failure, ApplyStepFailed):
+                # The first failure's owner error, whole, for the row's end.
+                command.error = failure.error
 
     def step(states: list[ComponentState], component_id: str, action: str) -> bool:
         apply_step(
@@ -429,7 +449,7 @@ def run_apply(
             _run_action(ports, states, component_id, action)
             return True
         except Exception as failure:  # noqa: BLE001 - reported on the row
-            record(component_id, failed(failure))
+            record(component_id, failed(failure), failure)
             return False
 
     try:
@@ -513,7 +533,7 @@ def run_apply(
                 states = ports.components()
     except Exception as failure:  # noqa: BLE001 - Manager step
         named = getattr(failure, "component_id", None)
-        record(named if named in disposition else None, failed(failure))
+        record(named if named in disposition else None, failed(failure), failure)
     lifecycle = {state["component_id"]: state["lifecycle"] for state in ports.components()}
     components: list[dict[str, Any]] = []
     for component_id, kind in disposition.items():
@@ -550,16 +570,35 @@ def _apply_terminal(result: Any) -> dict[str, Any]:
     return {"outcome": "succeeded" if status == "applied" else "accepted"}
 
 
+_TYPED_ERROR_MEMBERS = ("reason", "details", "cause", "external_text")
+
+
+def _typed_members(error: dict[str, Any]) -> dict[str, Any]:
+    """The typed members of an error (History records no message: its text
+    is rendered from the catalog where it is shown)."""
+
+    return {key: error[key] for key in _TYPED_ERROR_MEMBERS if key in error}
+
+
+def _history_error(error: dict[str, Any]) -> dict[str, Any]:
+    return {"code": error["code"], **_typed_members(error)}
+
+
 def _apply_failure(error: Exception) -> dict[str, Any]:
     detail = getattr(error, "detail", None)
-    detail = detail if isinstance(detail, dict) else {}
+    if not isinstance(detail, dict):
+        # A typed carrier (HeadlessClientError, HeadlessApiError ...): its members.
+        detail = {
+            name: getattr(error, name)
+            for name in _TYPED_ERROR_MEMBERS
+            if getattr(error, name, None) is not None
+        }
     code = detail.get("code") or getattr(error, "code", None) or "composer_internal_failure"
-    message = detail.get("message") or str(error) or code
     status = getattr(error, "status_code", 500)
     return {
         # Refused before any effect (4xx) or failed while running (5xx).
         "outcome": "refused" if isinstance(status, int) and status < 500 else "failed",
-        "error": {"code": str(code), "message": str(message)},
+        "error": {"code": str(code), **_typed_members(detail)},
     }
 
 
@@ -581,10 +620,9 @@ def recorded_apply(client: Any, apply_kind: str, run: Callable[[], _T]) -> _T:
 # OD-214: Apply, Load, New and Revert answer at acceptance; their row
 # carries the step and the end.
 APPLY_COMMAND_REPLY_SCHEMA = "manyforge.apply_command_reply.v1"
-# Bound of the component rows an ended row's details carry (as History).
+# Bound of the component rows an ended row carries (as History).
 _MAXIMUM_ROW_COMPONENTS = 256
 _INTERRUPTED_CODE = "component_action_interrupted_by_stop"
-_UNKNOWN_CODE = "manager_apply_unknown_effect"
 
 
 class ApplyCommand:
@@ -606,13 +644,16 @@ class ApplyCommand:
         self.accept_step: str | None = None
         self.hidden = 0
         self.effect_unknown = False
+        # The first failure's typed error whole, when its owner sent one.
+        self.error: dict[str, Any] | None = None
         self._step: str | None = None
 
     def accept(self) -> None:
         if self.accepted:
             return
         self._rows.accept(
-            self.kind, self.request_key, step=self.accept_step, step_source=None
+            self.kind, self.request_key, step=self.accept_step, step_source=None,
+            components=None,
         )
         self._step = self.accept_step
         self.accepted = True
@@ -688,35 +729,78 @@ def apply_command_reply(row: dict[str, Any]) -> dict[str, Any]:
     return {"schema_version": APPLY_COMMAND_REPLY_SCHEMA, "command": row}
 
 
+_ROW_ERROR_MEMBERS = ("reason", "cause", "external_text", "reference")
+
+
+def _row_error(source: Any, code: str | None = None) -> dict[str, Any]:
+    """One typed error whole as a row's end carries it (LinkError: ``code``,
+    ``details``, ``producer`` and, when set, ``reason``, ``cause``,
+    ``external_text``; no text). ``source`` is the error's members as a
+    mapping; the producer is the raising owner's, else Composer's."""
+
+    def member(name: str) -> Any:
+        return source.get(name) if isinstance(source, dict) else None
+
+    # The details are the error's own; an HTTP refusal of a Draft session or a
+    # Scenario artifact names them `context`.
+    details = member("details")
+    if not isinstance(details, dict):
+        details = member("context")
+    error: dict[str, Any] = {
+        "code": code or str(member("code") or "composer_internal_failure"),
+        "details": deepcopy(details) if isinstance(details, dict) else {},
+        "producer": member("producer") or _ROW_PRODUCER,
+    }
+    for name in _ROW_ERROR_MEMBERS:
+        if member(name) is not None:
+            error[name] = deepcopy(member(name))
+    return error
+
+
+def _exception_members(error: BaseException) -> dict[str, Any]:
+    """The typed members of a raised error: its ``detail`` object (an HTTP
+    error) or its own attributes (a typed carrier)."""
+
+    if isinstance(error, ApplyStepFailed) and error.error is not None:
+        return error.error
+    detail = getattr(error, "detail", None)
+    if isinstance(detail, dict):
+        return detail
+    return {
+        name: getattr(error, name, None)
+        for name in ("code", "details", "producer", *_ROW_ERROR_MEMBERS)
+    }
+
+
 def _row_end(
-    terminal: dict[str, Any], error_details: Any, effect_unknown: bool
-) -> tuple[str, str | None, dict[str, Any] | None]:
-    """A History terminal as a row's ``(outcome, code, details)`` (§3.1)."""
+    terminal: dict[str, Any], error: Any, effect_unknown: bool
+) -> tuple[str, dict[str, Any] | None, list[Any] | None]:
+    """A History terminal as a row's ``(outcome, error, components)`` (§3.1).
+    ``error`` holds the typed members of the failure when it was raised; a
+    route's own result carries them in its terminal."""
 
     outcome = terminal.get("outcome")
-    details: dict[str, Any] = {}
     components = terminal.get("components")
-    if isinstance(components, list):
-        details["components"] = deepcopy(components[:_MAXIMUM_ROW_COMPONENTS])
+    kept = deepcopy(components[:_MAXIMUM_ROW_COMPONENTS]) if isinstance(components, list) else None
     if outcome in ("succeeded", "accepted"):
         # A Program Apply/Revert ends once the Manager accepted its Apply
         # (History: `accepted`); the ended row's `step_source` names that
-        # Manager Apply. A succeeded row keeps its component rows.
-        return "succeeded", None, details or None
-    error = terminal.get("error") if isinstance(terminal.get("error"), dict) else {}
-    code = str(error.get("code") or "composer_internal_failure")
-    if isinstance(error_details, dict):
-        details = {**deepcopy(error_details), **details}
+        # Manager Apply.
+        return "succeeded", None, kept
+    members = error if isinstance(error, dict) else terminal.get("error")
+    whole = _row_error(members)
+    code = str((terminal.get("error") or {}).get("code") or whole["code"])
     if outcome == "refused":
-        return "refused", code, details or None
+        return "refused", whole, kept
     if code == _INTERRUPTED_CODE:
-        return "interrupted", code, details or None
-    if code == _UNKNOWN_CODE or effect_unknown:
-        return "unknown", code, details or None
-    return "failed", code, details or None
+        return "interrupted", whole, kept
+    if effect_unknown:
+        return "unknown", whole, kept
+    return "failed", whole, kept
 
 
 _UNTYPED_CODE = "program_runtime_control_outcome_unknown"
+_ROW_PRODUCER = "composer"
 
 
 def _typed(error: BaseException) -> bool:
@@ -727,15 +811,11 @@ def _typed(error: BaseException) -> bool:
     return isinstance(code, str) and bool(code)
 
 
-def _untyped_details(kind: str, error: BaseException) -> dict[str, Any]:
-    return {"command_kind": kind, "cause_code": type(error).__name__}
-
-
-def _error_details(error: BaseException) -> Any:
-    detail = getattr(error, "detail", None)
-    if isinstance(detail, dict):
-        return detail.get("details")
-    return getattr(error, "details", None)
+def _untyped_error(kind: str, error: BaseException) -> dict[str, Any]:
+    return _row_error({
+        "code": _UNTYPED_CODE,
+        "details": {"command_kind": kind, "cause_code": type(error).__name__},
+    })
 
 
 class ApplyCommands:
@@ -763,24 +843,22 @@ class ApplyCommands:
 
     def _refused(self, command: ApplyCommand, error: BaseException) -> None:
         if _typed(error):
-            code = _apply_failure(error)["error"]["code"]
-            details = _error_details(error)
             self.rows.refuse(
                 command.kind,
                 command.request_key,
-                code,
-                details if isinstance(details, dict) else None,
+                _row_error(_exception_members(error)),
                 step_source=None,
+                components=None,
             )
         else:
             # An untyped failure before acceptance: unknown, with no step.
             self.rows.refuse(
                 command.kind,
                 command.request_key,
-                _UNTYPED_CODE,
-                _untyped_details(command.kind, error),
+                _untyped_error(command.kind, error),
                 outcome="unknown",
                 step_source=None,
+                components=None,
             )
         kept = {
             row["request_key"] for row in self.rows.snapshot()["ended"]
@@ -813,15 +891,18 @@ class ApplyCommands:
             except BaseException as error:  # noqa: BLE001 - the row's end
                 if command.accepted and not _typed(error):
                     self.rows.end(
-                        request_key, "unknown", _UNTYPED_CODE,
-                        _untyped_details(apply_kind, error),
+                        request_key, "unknown", _untyped_error(apply_kind, error),
+                        components=None,
                     )
                 elif command.accepted:
-                    outcome, code, details = _row_end(
-                        _apply_failure(error), _error_details(error),
+                    outcome, row_error, components = _row_end(
+                        _apply_failure(error), _exception_members(error),
                         command.effect_unknown,
                     )
-                    self.rows.end(request_key, outcome, code, details)  # type: ignore[arg-type]
+                    self.rows.end(
+                        request_key, outcome, row_error,  # type: ignore[arg-type]
+                        components=components,
+                    )
                 else:
                     failure.append(error)
                     self._refused(command, error)
@@ -829,10 +910,13 @@ class ApplyCommands:
                     raise
             else:
                 command.accept()
-                outcome, code, details = _row_end(
-                    _apply_terminal(result), None, command.effect_unknown
+                outcome, row_error, components = _row_end(
+                    _apply_terminal(result), command.error, command.effect_unknown
                 )
-                self.rows.end(request_key, outcome, code, details)  # type: ignore[arg-type]
+                self.rows.end(
+                    request_key, outcome, row_error,  # type: ignore[arg-type]
+                    components=components,
+                )
             finally:
                 command.decided.set()
 
@@ -863,6 +947,14 @@ class ApplyCommands:
 def _record_apply(client: Any, apply_kind: str, terminal: dict[str, Any]) -> None:
     if client is None:
         return
+    terminal = {
+        **terminal,
+        **({"error": _history_error(terminal["error"])} if terminal.get("error") else {}),
+        **({"components": [
+            {**row, **({"error": _history_error(row["error"])} if row.get("error") else {})}
+            for row in terminal["components"]
+        ]} if "components" in terminal else {}),
+    }
     try:
         client.record_apply_outcome({"apply_kind": apply_kind, **terminal})
     except Exception:  # noqa: BLE001 - a lost History line never fails the Apply

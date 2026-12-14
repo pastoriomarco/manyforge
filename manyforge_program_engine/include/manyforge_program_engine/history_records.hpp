@@ -213,7 +213,7 @@ struct RunEventFacts {
 
 /// One Program Reset's outcome (`manyforge.program_reset_outcome.v1`, the
 /// runner's ProgramResetOutcomeRequest body with its schema): outcome
-/// succeeded | refused | failed | unknown; `error` {code, message} exactly
+/// succeeded | refused | failed | unknown; `error` the typed error exactly
 /// when it did not succeed; `reset` its options and run.
 struct ResetOutcomeFacts {
   std::string outcome;
@@ -243,9 +243,7 @@ inline constexpr Nanoseconds kNodeCountsPeriod = 5'000'000'000;
 inline constexpr std::size_t kFlightRecorderAttempts = 200U;
 /// The nodes one count record lists; a window with more is split in parts.
 inline constexpr std::size_t kNodeCountsPerRecord = 512U;
-/// A flight-recorder attempt keeps the first 256 bytes of its error message,
-/// marked `truncated` when cut (its own batch entry keeps the whole error).
-inline constexpr std::size_t kFlightRecorderMessageBytes = 256U;
+
 /// History's one record ceiling (history_record.hpp
 /// kMaximumHistorianPayloadBytes, OD-510 (4)) less 1 KiB left for the
 /// members History adds (its clock owner and row text).

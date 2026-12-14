@@ -7,27 +7,29 @@
 #include <utility>
 #include <variant>
 
+#include <manyforge_core/types/error_catalog.generated.hpp>
 #include <manyforge_core/geometry/pose_math.hpp>
+#include <manyforge_core/types/typed_error.hpp>
 #include <manyforge_deployment/cell_kinematic_index.hpp>
 
 namespace manyforge::roboplan_backend {
 namespace {
 
-[[noreturn]] void fail(const std::string &message) {
-  throw std::invalid_argument("retained tool context: " + message);
+[[noreturn]] void fail(std::string path, const core::ProblemKind kind) {
+  throw core::ProblemError(std::move(path), kind);
 }
 
 [[nodiscard]] core::Result<core::ToolContextDTO>
-refused(std::string reason, std::string message, const std::string &frame) {
-  return core::Result<core::ToolContextDTO>::Err(core::ErrorDTO{
-      std::string(core::to_string(core::ErrorCode::kExecutionRejected)),
-      std::move(message), {{"reason", std::move(reason)}, {"frame", frame}}});
+refused(const core::ErrorReason reason, const std::string &frame) {
+  link::ErrorDetailsKernelRefusalT arm;
+  arm.frame_id = frame;
+  return core::Result<core::ToolContextDTO>::Err(
+      core::MakeError(core::error_codes::kExecutionRejected, reason, std::move(arm)));
 }
 
 [[nodiscard]] core::Result<core::ToolContextDTO>
 not_rigid(const std::string &frame) {
-  return refused("tool_context_frame_not_rigid",
-                 "the frame is not rigidly fixed to the robot's flange", frame);
+  return refused(core::ErrorReason::tool_context_frame_not_rigid, frame);
 }
 
 [[nodiscard]] const std::string *
@@ -72,16 +74,19 @@ RetainedToolContextFrames retained_tool_context_frames(
     const core::CommandTargetId &motion_target) {
   RetainedToolContextFrames result;
   const auto *target = model_map.find_target(robot, motion_target);
-  if (target == nullptr) fail("the robot's motion target is absent");
+  if (target == nullptr)
+    fail("retained_tool_context.motion_target", core::ProblemKind::missing);
   const auto *flange = own_frame(*target, core::FrameRoleId("flange"));
-  if (flange == nullptr) fail("the robot's motion target has no flange frame");
+  if (flange == nullptr)
+    fail("retained_tool_context.flange_link", core::ProblemKind::missing);
   result.flange_link = *flange;
   const auto &index = model_map.kinematic_index();
   // B1/B2: the End-effector mark's own frame row; no mark, no default.
   if (const auto mark = index.end_effector_entry(robot, motion_target)) {
     const auto *owner = model_map.find_target(mark->component_id, mark->target_id);
     const auto *tcp = owner == nullptr ? nullptr : own_frame(*owner, mark->frame_role_id);
-    if (tcp == nullptr) fail("the end-effector TCP is absent from the model map");
+    if (tcp == nullptr)
+      fail("retained_tool_context.end_effector_tcp", core::ProblemKind::missing);
     result.end_effector_tcp_frame = *tcp;
   }
 
@@ -109,16 +114,19 @@ RetainedToolContextFrames retained_tool_context_frames(
         !result.carriers.contains(attachment->child_component_id))
       continue;
     const auto instance_id = link_instances.find(connection.compiled_child_link_name);
-    if (instance_id == link_instances.end()) fail("a mount link has no model");
+    if (instance_id == link_instances.end())
+      fail("retained_tool_context.mount_link.model", core::ProblemKind::missing);
     const auto instance = std::find_if(
         graph.model_instances.begin(), graph.model_instances.end(),
         [&](const auto &row) { return row.model_instance_id == instance_id->second; });
-    if (instance == graph.model_instances.end()) fail("a mounted model is absent");
+    if (instance == graph.model_instances.end())
+      fail("retained_tool_context.mounted_model", core::ProblemKind::missing);
     const auto source = std::find_if(sources.begin(), sources.end(), [&](const auto &row) {
       return row.model_asset_id == instance->model_asset_id &&
              row.model_revision == instance->model_revision;
     });
-    if (source == sources.end()) fail("a mounted model's source is absent");
+    if (source == sources.end())
+      fail("retained_tool_context.mounted_model.source", core::ProblemKind::missing);
     if (source->payload)
       result.tool_payloads.emplace_back(connection.compiled_child_link_name,
                                         *source->payload);
@@ -140,7 +148,7 @@ RetainedToolContextSource::RetainedToolContextSource(
   for (const auto &[mount_link, payload] : frames_.tool_payloads) {
     if (payload.mass_kg <= 0.0) continue;
     const auto mount = PoseInFlange(mount_link);
-    if (!mount) fail("a mounted tool is not rigidly fixed to the flange");
+    if (!mount) fail("retained_tool_context.tool_mount", core::ProblemKind::not_allowed);
     const auto at = core::multiply_poses(*mount, point(payload.center_of_mass_m));
     tool_masses_.push_back(
         {payload.mass_kg, {at.position_m.x_m, at.position_m.y_m, at.position_m.z_m}});
@@ -209,8 +217,7 @@ core::Result<core::ToolContextDTO> RetainedToolContextSource::ComposeSnapshot(
       const auto carrier = frames_.carrier_frames.find(RetainedToolContextFrames::CarrierKey{
           ref->controllable_component_id, ref->frame_role_id});
       if (carrier == frames_.carrier_frames.end())
-        return refused("tool_context_frame_unknown",
-                       "an attached object's carrier frame is unknown",
+        return refused(core::ErrorReason::tool_context_frame_unknown,
                        ref->frame_role_id.value());
       const auto carrier_pose = PoseInFlange(carrier->second);
       if (!carrier_pose) return not_rigid(carrier->second);

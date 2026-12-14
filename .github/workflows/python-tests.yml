@@ -129,9 +129,11 @@ jobs:
       # Same configuration as setup_expression_binding in scripts/test-all.sh,
       # minus the C++ unit tests: the binding target does not need GTest,
       # which the runner (unlike the development image) does not have.
+      - uses: ./.github/actions/pinned-flatbuffers
       - name: Build the expression binding (manyforge_headless_py)
         run: |
           cmake -S manyforge_headless -B "$HEADLESS_BUILD" -G Ninja \
+            -DMANYFORGE_FLATBUFFERS_ROOT="$GITHUB_WORKSPACE/.flatbuffers-25.12.19" \
             -DCMAKE_BUILD_TYPE=Release \
             -DBUILD_TESTING=OFF \
             -DMANYFORGE_CORE_BUILD_SQLITE_OPERATION_JOURNAL=ON \

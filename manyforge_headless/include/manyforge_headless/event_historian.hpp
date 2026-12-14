@@ -23,6 +23,8 @@
 #include <utility>
 #include <vector>
 
+#include <manyforge_core/types/error_code.hpp>
+
 #include <manyforge_content_identity/canonical_value.hpp>
 #include <manyforge_core/journal_record.hpp>
 #include <manyforge_core/types/typed_error.hpp>
@@ -44,7 +46,7 @@ inline constexpr std::string_view kHistorianPageSchemaVersion =
 inline constexpr std::string_view kHistorianSummaryPageSchemaVersion =
     "manyforge.historian_summary_page.v3";
 inline constexpr std::string_view kHistorianEventSummarySchemaVersion =
-    "manyforge.historian_event_summary.v3";
+    "manyforge.historian_event_summary.v4";
 inline constexpr std::string_view kHistorianDetailSchemaVersion =
     "manyforge.historian_detail.v3";
 inline constexpr std::string_view kHistorianCapturePageSchemaVersion =
@@ -75,9 +77,10 @@ inline constexpr std::size_t kMaximumHistorianPageSize = 10000U;
 inline constexpr std::size_t kMaximumHistorianPayloadBytes =
     private_stream::history::kMaximumHistorianPayloadBytes;
 
+/// A typed failure of History: the one error type, kept whole.
 class EventHistorianError : public manyforge::core::TypedError {
 public:
-  EventHistorianError(std::string code, std::string message);
+  explicit EventHistorianError(manyforge::core::ErrorDTO error);
   [[nodiscard]] const std::string &code() const noexcept;
 };
 
@@ -211,13 +214,11 @@ HistorianPageValue(const HistorianPage &page);
 /// parse and discard large nested records.
 [[nodiscard]] manyforge::content_identity::CanonicalValue
 HistorianSummaryPageValue(const HistorianPage &page);
-/// Bounded display text from an operation snapshot's original participant
-/// errors. The producer stores it as message; retained older events are
-/// unchanged.
-[[nodiscard]] std::string OperationFailureHistoryMessage(
-    const manyforge::content_identity::CanonicalValue &operation_state);
 /// Compact projection of an already validated original. Storage binds its
 /// exact bytes to the original digest; list reads never decode full payloads.
+/// It carries the record's one typed error as `code` and `reason` (C19,
+/// OD-547), both absent when the record keeps none (C20). Built on the
+/// History writer at append and on store open, never on a hot path.
 [[nodiscard]] manyforge::content_identity::CanonicalValue HistorianSummaryEventValue(
     const HistorianEvent& event, std::optional<std::int64_t> occurred_at_utc_ns,
     const std::optional<std::string>& clock_owner, bool wall_clock_regressed);
@@ -280,6 +281,8 @@ public:
   [[nodiscard]] virtual manyforge::content_identity::CanonicalValue Discover(
       const std::string &kind, const std::string &after, std::size_t limit,
       const std::optional<std::string> &application_start_id = std::nullopt) = 0;
+  /// The record of one `event_id` (OD-547 (1)); nullopt when none is retained.
+  [[nodiscard]] virtual std::optional<HistorianStoredEvent> ReadEvent(const std::string &event_id) = 0;
   virtual void Close() = 0;
   /// The store owner's writer health (`AsyncHistorianHealthValue`) and disk
   /// signals (`{queue_full, storage_full}`, OD-215) when the store is another
@@ -349,6 +352,7 @@ public:
         const std::string &kind, const std::string &after, std::size_t limit,
         const std::optional<std::string> &application_start_id);
     [[nodiscard]] std::optional<HistorianStoredEvent> Read(std::uint64_t sequence);
+    [[nodiscard]] std::optional<HistorianStoredEvent> ReadEvent(const std::string &event_id);
 
   private:
     friend class SqliteEventHistoryStore;
@@ -381,6 +385,7 @@ public:
       const std::optional<std::string>& application_start_id = std::nullopt) override;
   [[nodiscard]] std::optional<HistorianStoredEvent>
   Read(std::uint64_t sequence) override;
+  [[nodiscard]] std::optional<HistorianStoredEvent> ReadEvent(const std::string &event_id) override;
   void Close() override;
 
 private:
@@ -401,8 +406,7 @@ struct AsyncHistorianHealth final {
   /// Advances whenever the loss cause or the episode changes.
   std::uint64_t health_generation;
   /// The latest loss cause of the current episode; empty outside one.
-  std::optional<std::string> error_code;
-  std::optional<std::string> error_message;
+  std::optional<manyforge::core::ErrorDTO> error;
   std::size_t queue_depth;
   /// Ordinary capacity plus the Stop share: the most queue_depth can reach
   /// (OD-499 (49)).
@@ -449,7 +453,7 @@ public:
   [[nodiscard]] bool TryEnqueue(HistorianEvent event);
   /// A committed fact could not be made into a History entry (for example
   /// during encoding): it is counted as dropped like any other lost record.
-  void ReportDeliveryFailure(std::string code, std::string message);
+  void ReportDeliveryFailure(manyforge::core::ErrorDTO error);
   [[nodiscard]] AsyncHistorianHealth Health() const;
   /// The disk check's reading; takes only this writer's lock (memory only).
   [[nodiscard]] AsyncHistorianDiskSignals DiskSignals() const;
@@ -460,7 +464,7 @@ private:
   void Run();
   /// Starts or continues the loss episode with this cause. The writer logs
   /// one line per episode, outside the lock.
-  void MarkLossLocked(std::string code, std::string message);
+  void MarkLossLocked(manyforge::core::ErrorDTO error);
 
   std::shared_ptr<IEventHistoryStore> store_;
   std::size_t queue_capacity_;
@@ -491,8 +495,7 @@ private:
   /// Losses counted when the previous episode ended.
   std::uint64_t reported_losses_{};
   std::uint64_t health_generation_{};
-  std::optional<std::string> error_code_;
-  std::optional<std::string> error_message_;
+  std::optional<manyforge::core::ErrorDTO> error_;
   std::uint64_t accepted_count_{};
   std::uint64_t delivered_count_{};
   std::uint64_t duplicate_count_{};

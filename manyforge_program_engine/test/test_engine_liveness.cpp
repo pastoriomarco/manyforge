@@ -124,7 +124,7 @@ TEST(EngineLiveness, StartsUnreconciledAndAcceptsOnlyAFreshExactHeartbeat) {
   EXPECT_EQ(receiver.liveness.Refusal()->producer(), "program_runner");
   const link::P3HeartbeatAck *ack = receiver.Ack(Heartbeat());
   ASSERT_NE(ack, nullptr);
-  EXPECT_EQ(ack->schema_version(), link::P3StatusSchema::v3);
+  EXPECT_EQ(ack->schema_version(), link::P3StatusSchema::v4);
   EXPECT_EQ(ack->state(), link::P3PresenceState::current);
   EXPECT_FALSE(ack->command_fenced());
   EXPECT_EQ(ack->receiver_status_sequence(), 2U);
@@ -190,7 +190,12 @@ TEST(EngineLiveness, AnotherSchemaVersionIsAnsweredWithTheMismatchErrorFrame) {
   ASSERT_NE(error, nullptr);
   EXPECT_EQ(error->error()->code()->str(), "link_schema_version_mismatch");
   EXPECT_EQ(error->error()->producer()->str(), "program_runner");
-  EXPECT_EQ(error->error()->details_type(), link::HistErrorDetails::fallback);
+  EXPECT_EQ(error->error()->details_type(), link::ErrorDetails::link_version);
+  ASSERT_NE(error->error()->details_as_link_version(), nullptr);
+  EXPECT_EQ(error->error()->details_as_link_version()->expected(), std::optional<std::int64_t>(
+                                                                     catalog::kP3FrameSchemaVersion));
+  EXPECT_EQ(error->error()->details_as_link_version()->received(),
+            std::optional<std::int64_t>(catalog::kP3FrameSchemaVersion + 1U));
   EXPECT_FALSE(receiver.liveness.Status().current);
 }
 
@@ -214,7 +219,9 @@ TEST(EngineLiveness, AProbeIsAnsweredWithTheReceiversIdentity) {
 TEST(EngineLiveness, AnInternalErrorFencesEveryCommandAndIsTheLivenessFaultForGood) {
   Receiver receiver;
   ASSERT_NE(receiver.Send(Heartbeat()), nullptr);
-  receiver.liveness.LatchInternalError("std::logic_error: a tick failed");
+  receiver.liveness.LatchInternalError(
+      TypedError::Make("program_engine_internal_error", std::nullopt,
+                       {.external_text = "std::logic_error: a tick failed"}));
   const auto refusal = receiver.liveness.Refusal();
   ASSERT_TRUE(refusal.has_value());
   EXPECT_EQ(refusal->code(), "program_engine_internal_error");
@@ -223,28 +230,51 @@ TEST(EngineLiveness, AnInternalErrorFencesEveryCommandAndIsTheLivenessFaultForGo
   EXPECT_TRUE(ack->command_fenced());
   ASSERT_NE(ack->runner_fault(), nullptr);
   EXPECT_EQ(ack->runner_fault()->code(), link::P3RunnerFaultCode::program_engine_internal_error);
-  EXPECT_EQ(ack->runner_fault()->message()->str(), "std::logic_error: a tick failed");
+  // The fault's typed error travels whole as its cause: the exception's own
+  // text is outside text.
+  ASSERT_NE(ack->runner_fault()->cause(), nullptr);
+  EXPECT_EQ(ack->runner_fault()->cause()->code()->string_view(), "program_engine_internal_error");
+  ASSERT_NE(ack->runner_fault()->cause()->external_text(), nullptr);
+  EXPECT_EQ(ack->runner_fault()->cause()->external_text()->text()->string_view(),
+            "std::logic_error: a tick failed");
   ASSERT_NE(ack->fault_reference(), nullptr);
   const std::string reference = ack->fault_reference()->str();
   EXPECT_TRUE(content_identity::is_sha256_digest(reference));
   // Never cleared, never replaced by a publication fault.
-  EXPECT_FALSE(receiver.liveness.LatchPublicationFault("late").has_value());
+  EXPECT_FALSE(receiver.liveness.LatchPublicationFault(
+                   TypedError::Make("program_bbkey_publication_failed"))
+                   .has_value());
   EXPECT_FALSE(receiver.liveness.ClearPublicationFault(reference));
   EXPECT_TRUE(receiver.liveness.Refusal().has_value());
-  // A message that is not NFC text is replaced, not passed on.
+  // Outside text that is not valid UTF-8 is made valid where it enters (C19,
+  // OD-552): each invalid byte kept as `\xNN`, not cut. Latching it never
+  // throws, and the fault keeps its reference.
   Receiver other;
-  other.liveness.LatchInternalError(std::string("\xff\xfe", 2U));
-  EXPECT_EQ(other.liveness.Status().fault->message, "the Program engine failed with an internal error");
-  // A long message is cut to 1024 bytes on a character boundary.
+  other.liveness.LatchInternalError(
+      TypedError::Make("program_engine_internal_error", std::nullopt,
+                       {.external_text = std::string("\xff\xfe", 2U)}));
+  ASSERT_TRUE(other.liveness.Status().fault.has_value());
+  const link::ExternalText *invalid = other.liveness.Status().fault->error.external_text();
+  ASSERT_NE(invalid, nullptr);
+  EXPECT_EQ(invalid->text()->string_view(), "\\xFF\\xFE");
+  EXPECT_FALSE(invalid->cut());
+  EXPECT_TRUE(content_identity::is_sha256_digest(other.liveness.Status().fault->reference));
+  // A long text is cut to the external ceiling on a character boundary.
   Receiver long_message;
-  long_message.liveness.LatchInternalError(std::string(1023U, 'a') + "\xc3\xa9");
-  EXPECT_EQ(long_message.liveness.Status().fault->message, std::string(1023U, 'a'));
+  long_message.liveness.LatchInternalError(
+      TypedError::Make("program_engine_internal_error", std::nullopt,
+                       {.external_text = std::string(1023U, 'a') + "\xc3\xa9"}));
+  const link::ExternalText *cut = long_message.liveness.Status().fault->error.external_text();
+  ASSERT_NE(cut, nullptr);
+  EXPECT_EQ(cut->text()->string_view(), std::string(1023U, 'a'));
+  EXPECT_TRUE(cut->cut());
 }
 
 TEST(EngineLiveness, APublicationFaultClearsOnlyByItsReference) {
   Receiver receiver;
   ASSERT_NE(receiver.Send(Heartbeat()), nullptr);
-  const auto latched = receiver.liveness.LatchPublicationFault("source lost");
+  const auto latched = receiver.liveness.LatchPublicationFault(
+      TypedError::Make("program_bbkey_publication_failed"));
   ASSERT_TRUE(latched.has_value());
   const LivenessStatus status = receiver.liveness.Status();
   ASSERT_TRUE(status.fault.has_value());
@@ -256,11 +286,13 @@ TEST(EngineLiveness, APublicationFaultClearsOnlyByItsReference) {
 }
 
 // The reference is liveness v3's identity value: the sha256 of the canonical
-// JSON {code, details: {}, message}, the bytes 0.4.1 digested (pinned).
+// JSON {code, details: {}, reason?}, the typed fault digested (OD-517 E-2;
+// pinned).
 TEST(EngineLiveness, TheFaultReferenceKeepsItsBytes) {
   Receiver receiver;
-  EXPECT_EQ(receiver.liveness.LatchPublicationFault("source lost"),
-            "sha256:b81d992ddd08af798d847fa3977e43e2080a779f46da7a148d3679ce5ae1314e");
+  EXPECT_EQ(receiver.liveness.LatchPublicationFault(
+                TypedError::Make("program_bbkey_publication_failed")),
+            "sha256:6762f4a3024b1eba6f41af7f82ed3725aee21c4126574c4e21c0d6659385dcda");
 }
 
 // OD-470 (bd): a lost engine link is the engine's component fault, with the
@@ -269,28 +301,33 @@ TEST(EngineLiveness, TheFaultReferenceKeepsItsBytes) {
 TEST(EngineLiveness, ALostLinkIsTheLivenessFaultWithItsConnectionLostCode) {
   Receiver receiver;
   ASSERT_NE(receiver.Send(Heartbeat()), nullptr);
-  ASSERT_TRUE(receiver.liveness.LatchPublicationFault("source lost").has_value());
-  receiver.liveness.LatchLinkFault(LinkId::kExecutionHost, "the host link closed");
+  ASSERT_TRUE(
+      receiver.liveness.LatchPublicationFault(TypedError::Make("program_bbkey_publication_failed"))
+          .has_value());
+  receiver.liveness.LatchLinkFault(LinkId::kExecutionHost,
+                                   TypedError::Make("execution_owner_connection_lost"));
   EXPECT_EQ(receiver.liveness.Refusal()->code(), "execution_owner_connection_lost");
   const link::P3HeartbeatAck *ack = receiver.Ack(Heartbeat(Sequence(2)));
   ASSERT_NE(ack, nullptr);
   EXPECT_TRUE(ack->command_fenced());
   EXPECT_EQ(ack->runner_fault()->code(), link::P3RunnerFaultCode::execution_owner_connection_lost);
   const std::string reference = ack->fault_reference()->str();
-  EXPECT_FALSE(receiver.liveness.LatchPublicationFault("late").has_value());
+  EXPECT_FALSE(
+      receiver.liveness.LatchPublicationFault(TypedError::Make("program_bbkey_publication_failed"))
+          .has_value());
   EXPECT_FALSE(receiver.liveness.ClearPublicationFault(reference));
-  receiver.liveness.LatchLinkFault(LinkId::kManager, "the Manager link closed");
+  receiver.liveness.LatchLinkFault(LinkId::kManager, TypedError::Make("manager_connection_lost"));
   EXPECT_EQ(receiver.liveness.Refusal()->code(), "execution_owner_connection_lost");  // the first stays
-  receiver.liveness.LatchInternalError("failed");
+  receiver.liveness.LatchInternalError(TypedError::Make("program_engine_internal_error"));
   EXPECT_EQ(receiver.liveness.Refusal()->code(), "program_engine_internal_error");
-  receiver.liveness.LatchLinkFault(LinkId::kManager, "the Manager link closed");
+  receiver.liveness.LatchLinkFault(LinkId::kManager, TypedError::Make("manager_connection_lost"));
   EXPECT_EQ(receiver.liveness.Refusal()->code(), "program_engine_internal_error");
 }
 
 TEST(EngineLiveness, WithoutTheLivenessSocketOnlyTheFaultFences) {
   Receiver receiver(false);
   EXPECT_FALSE(receiver.liveness.Refusal().has_value());
-  receiver.liveness.LatchInternalError("failed");
+  receiver.liveness.LatchInternalError(TypedError::Make("program_engine_internal_error"));
   EXPECT_TRUE(receiver.liveness.Refusal().has_value());
 }
 
@@ -385,7 +422,7 @@ TEST(RunUntil, ASourceWatchingWritabilityIsServedWhenItsSocketHasRoom) {
   loop.AddSource(source);
   loop.WatchWritable(source, true);
   LoopProgress progress;
-  loop.RunUntil(stop, progress, [](std::string) { FAIL(); });
+  loop.RunUntil(stop, progress, [](core::ErrorDTO) { FAIL(); });
   EXPECT_EQ(source.writable, 1);
   EXPECT_EQ(source.readable, 0);
   loop.RemoveSource(source);
@@ -407,7 +444,7 @@ TEST(RunUntil, TurnsAreCountedAndAWakeIsPendingWorkUntilItsTurn) {
   progress.epoll_fd.store(loop.epoll_fd());
   wake.Signal();
   EXPECT_TRUE(progress.work_pending());
-  loop.RunUntil(stop, progress, [](std::string) { FAIL(); });
+  loop.RunUntil(stop, progress, [](core::ErrorDTO) { FAIL(); });
   EXPECT_EQ(progress.turns.load(), 3U);
   EXPECT_FALSE(progress.work_pending());
 }
@@ -423,15 +460,18 @@ TEST(RunUntil, AnExceptionOutOfATurnIsTheInternalErrorOnceAndTheLoopTurnsNoMore)
   client.throw_at = 3;
   loop.SetClient(client);
   LoopProgress progress;
-  std::vector<std::string> errors;
-  loop.RunUntil(stop, progress, [&](std::string message) {
-    errors.push_back(std::move(message));
+  std::vector<core::ErrorDTO> errors;
+  loop.RunUntil(stop, progress, [&](core::ErrorDTO error) {
+    errors.push_back(std::move(error));
     // The application ends (OD-122): the stop signal's write.
     stop.store(true);
     wake.Signal();
   });
   ASSERT_EQ(errors.size(), 1U);
-  EXPECT_EQ(errors.front(), "a turn failed");
+  // The escaping exception is outside text on the internal error.
+  EXPECT_EQ(errors.front().code, "program_engine_internal_error");
+  ASSERT_TRUE(errors.front().external_text != nullptr);
+  EXPECT_EQ(errors.front().external_text->text, "a turn failed");
   // Three turns, the third of which failed; then only the wake descriptor.
   EXPECT_EQ(client.turns, 3);
   EXPECT_EQ(progress.turns.load(), 3U);

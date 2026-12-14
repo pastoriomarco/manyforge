@@ -2,6 +2,7 @@
 #include <cmath>
 #include <manyforge_content_identity/canonical_value.hpp>
 #include <manyforge_core/prepared_planning_codec.hpp>
+#include <manyforge_core/types/typed_error.hpp>
 #include <manyforge_core/types/operation_member_id_json.hpp>
 #include <set>
 #include <stdexcept>
@@ -14,18 +15,13 @@ using content_identity::CanonicalValue;
 constexpr std::size_t kMaxCoordinates = 4096U;
 constexpr std::size_t kMaxWaypoints = 1'000'000U;
 
-class Invalid final : public std::invalid_argument {
- public:
-  using std::invalid_argument::invalid_argument;
-};
-[[noreturn]] void fail(std::string reason) {
-  throw Invalid(std::move(reason));
+constexpr std::string_view kInvalidCode = "prepared_planning_value_invalid";
+[[noreturn]] void fail(const ErrorReason reason) {
+  throw TypedError(MakeError(kInvalidCode, reason));
 }
 template <class T>
-Result<T> rejected(std::string reason) {
-  return Result<T>::Err(ErrorDTO{"prepared_planning_value_invalid",
-                                 "prepared planning value is not exact and closed",
-                                 {{"reason", std::move(reason)}}});
+Result<T> rejected(const std::exception& error) {
+  return Result<T>::Err(CauseOf(error, kInvalidCode, {}));
 }
 CanonicalValue strings(const std::vector<std::string>& values) {
   CanonicalValue::Array rows;
@@ -48,7 +44,7 @@ CanonicalValue numbers(const std::vector<double>& values) {
 }
 
 [[nodiscard]] CanonicalValue cartesian_fidelity_value(const CartesianFidelityMetricsDTO& value) {
-  if (!valid_cartesian_fidelity_metrics(value)) fail("trajectory_cartesian_fidelity_invalid");
+  if (!valid_cartesian_fidelity_metrics(value)) fail(ErrorReason::trajectory_cartesian_fidelity_invalid);
   return CanonicalValue(CanonicalValue::Object{
       {"certified_max_rotation_error_rad", CanonicalValue(value.certified_max_rotation_error_rad)},
       {"certified_max_translation_error_m",
@@ -95,12 +91,12 @@ void validate_replacement_input(const MovingReplacementInputDTO& input) {
       !validate_controlled_state(input.suffix_start_state).ok() ||
       input.suffix_start_state.resources != prefix.resources ||
       input.suffix_start_state.joint_names != prefix.joint_names) {
-    fail("moving_replacement_input_invalid");
+    fail(ErrorReason::moving_replacement_input_invalid);
   }
   for (const auto& point : prefix.waypoints) {
     if (point.velocities_rad_s.size() != prefix.resources.size() ||
         point.accelerations_rad_s2.size() != prefix.resources.size())
-      fail("moving_replacement_prefix_pva_required");
+      fail(ErrorReason::moving_replacement_prefix_pva_required);
   }
   std::set<ResourceId> limited;
   for (const auto& row : input.source_per_resource_dynamics_limits) {
@@ -110,7 +106,7 @@ void validate_replacement_input(const MovingReplacementInputDTO& input) {
         (row.limit.max_velocity_rad_s && !positive(*row.limit.max_velocity_rad_s)) ||
         (row.limit.max_acceleration_rad_s2 && !positive(*row.limit.max_acceleration_rad_s2)) ||
         (row.limit.max_jerk_rad_s3 && !positive(*row.limit.max_jerk_rad_s3)))
-      fail("moving_replacement_source_limits_invalid");
+      fail(ErrorReason::moving_replacement_source_limits_invalid);
   }
 }
 
@@ -120,7 +116,7 @@ void validate_replacement_prefix(const TrajectoryDTO& value,
   const auto& prefix = replacement.source_prefix_trajectory;
   if (value.resources != prefix.resources || value.joint_names != prefix.joint_names ||
       value.waypoints.size() <= prefix.waypoints.size())
-    fail("moving_replacement_source_prefix_mismatch");
+    fail(ErrorReason::moving_replacement_source_prefix_mismatch);
   for (std::size_t index = 0; index < prefix.waypoints.size(); ++index) {
     const auto& source = prefix.waypoints[index];
     const auto& actual = value.waypoints[index];
@@ -128,7 +124,7 @@ void validate_replacement_prefix(const TrajectoryDTO& value,
         actual.positions_rad != source.positions_rad ||
         actual.velocities_rad_s != source.velocities_rad_s ||
         actual.accelerations_rad_s2 != source.accelerations_rad_s2)
-      fail("moving_replacement_source_prefix_mismatch");
+      fail(ErrorReason::moving_replacement_source_prefix_mismatch);
   }
 }
 
@@ -142,7 +138,7 @@ void validate_trajectory(const TrajectoryDTO& value, const MovingReplacementInpu
       std::any_of(value.joint_names.begin(), value.joint_names.end(),
                   [](const auto& name) { return name.empty(); }) ||
       std::set<ResourceId>(value.resources.begin(), value.resources.end()).size() != width) {
-    fail("trajectory_envelope_invalid");
+    fail(ErrorReason::trajectory_envelope_invalid);
   }
   double prior = -1.0;
   for (const auto& waypoint : value.waypoints) {
@@ -150,14 +146,14 @@ void validate_trajectory(const TrajectoryDTO& value, const MovingReplacementInpu
         waypoint.time_from_start_s <= prior || waypoint.positions_rad.size() != width ||
         (!waypoint.velocities_rad_s.empty() && waypoint.velocities_rad_s.size() != width) ||
         (!waypoint.accelerations_rad_s2.empty() && waypoint.accelerations_rad_s2.size() != width)) {
-      fail("trajectory_waypoint_invalid");
+      fail(ErrorReason::trajectory_waypoint_invalid);
     }
     const auto finite = [](double item) { return std::isfinite(item); };
     if (!std::all_of(waypoint.positions_rad.begin(), waypoint.positions_rad.end(), finite) ||
         !std::all_of(waypoint.velocities_rad_s.begin(), waypoint.velocities_rad_s.end(), finite) ||
         !std::all_of(waypoint.accelerations_rad_s2.begin(), waypoint.accelerations_rad_s2.end(),
                      finite)) {
-      fail("trajectory_number_invalid");
+      fail(ErrorReason::trajectory_number_invalid);
     }
     prior = waypoint.time_from_start_s;
   }
@@ -169,10 +165,10 @@ void validate_trajectory(const TrajectoryDTO& value, const MovingReplacementInpu
        !std::is_sorted(milestones.begin(), milestones.end()) ||
        !std::all_of(milestones.begin(), milestones.end(),
                     [](double time) { return std::isfinite(time) && time >= 0.0; })))
-    fail("trajectory_cartesian_milestones_invalid");
+    fail(ErrorReason::trajectory_cartesian_milestones_invalid);
   if (value.cartesian_fidelity_metrics &&
       (milestones.empty() || !valid_cartesian_fidelity_metrics(*value.cartesian_fidelity_metrics)))
-    fail("trajectory_cartesian_fidelity_invalid");
+    fail(ErrorReason::trajectory_cartesian_fidelity_invalid);
   if (value.runtime_scale_bounds) {
     const auto& bounds = *value.runtime_scale_bounds;
     if (!std::isfinite(bounds.max_rate_per_s) || bounds.max_rate_per_s <= 0.0 ||
@@ -181,12 +177,12 @@ void validate_trajectory(const TrajectoryDTO& value, const MovingReplacementInpu
         (bounds.nominal_time_multiplier && (!std::isfinite(*bounds.nominal_time_multiplier) ||
                                             *bounds.nominal_time_multiplier < 1.0)) ||
         value.waypoints.front().time_from_start_s != 0.0) {
-      fail("trajectory_runtime_scale_bounds_invalid");
+      fail(ErrorReason::trajectory_runtime_scale_bounds_invalid);
     }
     for (const auto& waypoint : value.waypoints) {
       if (waypoint.velocities_rad_s.size() != width ||
           waypoint.accelerations_rad_s2.size() != width) {
-        fail("trajectory_runtime_scale_derivatives_incomplete");
+        fail(ErrorReason::trajectory_runtime_scale_derivatives_incomplete);
       }
     }
     const auto rest = [](const auto& waypoint) {
@@ -198,11 +194,11 @@ void validate_trajectory(const TrajectoryDTO& value, const MovingReplacementInpu
     };
     if (!retained_source_prefix &&
         ((!replacement && !rest(value.waypoints.front())) || !rest(value.waypoints.back()))) {
-      fail("trajectory_runtime_scale_rest_boundary_required");
+      fail(ErrorReason::trajectory_runtime_scale_rest_boundary_required);
     }
   }
   if (replacement) {
-    if (!value.runtime_scale_bounds) fail("moving_replacement_runtime_bounds_required");
+    if (!value.runtime_scale_bounds) fail(ErrorReason::moving_replacement_runtime_bounds_required);
     validate_replacement_prefix(value, *replacement);
   }
 }
@@ -252,21 +248,13 @@ Result<std::string> EncodePreparedTrajectory(const TrajectoryDTO& value,
     return Result<std::string>::Ok(
         content_identity::canonical_json(trajectory_value(value, replacement)));
   } catch (const std::exception& error) {
-    return rejected<std::string>(error.what());
+    return rejected<std::string>(error);
   }
 }
 
 namespace {
-CanonicalValue error_value(const ErrorDTO& error) {
-  CanonicalValue::Object details;
-  details.reserve(error.details.size());
-  for (const auto& [key, value] : error.details) details.emplace_back(key, CanonicalValue(value));
-  return CanonicalValue(CanonicalValue::Object{{"code", CanonicalValue(error.code)},
-                                               {"message", CanonicalValue(error.message)},
-                                               {"details", CanonicalValue(std::move(details))}});
-}
 CanonicalValue projection_value(const ProjectionRevisionDTO& value) {
-  if (!value.valid()) fail("projection_revision_invalid");
+  if (!value.valid()) fail(ErrorReason::projection_revision_invalid);
   return CanonicalValue(CanonicalValue::Object{
       {"retained_bundle_id", CanonicalValue(value.retained_bundle_id.value())},
       {"graph_revision", CanonicalValue(value.graph_revision.value())},
@@ -278,15 +266,15 @@ CanonicalValue projection_value(const ProjectionRevisionDTO& value) {
 }
 CanonicalValue plan_result_value(const PlanResultDTO& value,
                                  const MovingReplacementInputDTO* replacement) {
-  if (value.trajectory.has_value() == value.error.has_value()) fail("plan_result_xor_invalid");
+  if (value.trajectory.has_value() == value.error.has_value()) fail(ErrorReason::plan_result_xor_invalid);
   CanonicalValue::Object fields;
   fields.reserve(value.trajectory.has_value() ? 2U : 1U);
   if (value.trajectory.has_value()) {
     fields.emplace_back("trajectory", trajectory_value(*value.trajectory, replacement));
     fields.emplace_back("projection_revision", projection_value(value.projection_revision));
   } else {
-    if (value.projection_revision.valid()) fail("failed_plan_projection_forbidden");
-    fields.emplace_back("error", error_value(*value.error));
+    if (value.projection_revision.valid()) fail(ErrorReason::failed_plan_projection_forbidden);
+    fields.emplace_back("error", ErrorCanonicalValue(*value.error));
   }
   return CanonicalValue(std::move(fields));
 }
@@ -298,7 +286,7 @@ Result<std::string> EncodePreparedPlanResult(const PlanResultDTO& value,
     return Result<std::string>::Ok(
         content_identity::canonical_json(plan_result_value(value, replacement)));
   } catch (const std::exception& error) {
-    return rejected<std::string>(error.what());
+    return rejected<std::string>(error);
   }
 }
 
@@ -456,7 +444,7 @@ CanonicalValue motion_value(const ResolvedMotionSpecDTO& m) {
           return CanonicalValue(CanonicalValue::Object{
               {"cartesian_path", CanonicalValue(std::move(path))}});
         } else
-          fail("unresolved_named_target_forbidden");
+          fail(ErrorReason::unresolved_named_target_forbidden);
       },
       m);
 }
@@ -513,11 +501,11 @@ void validate_replacement_request(const PlanRequestDTO& r) {
       prefix.joint_names != r.model_group_binding.compiled_joint_names || !positions.ok() ||
       positions.value() != prefix.waypoints.front().positions_rad || !r.start_state.velocities ||
       r.start_state.velocities->size() != prefix.resources.size())
-    fail("moving_replacement_start_authority_mismatch");
+    fail(ErrorReason::moving_replacement_start_authority_mismatch);
   for (std::size_t j = 0; j < prefix.resources.size(); ++j) {
     const auto* v = std::get_if<AngularVelocityDTO>(&(*r.start_state.velocities)[j]);
     if (!v || v->value_rad_s != prefix.waypoints.front().velocities_rad_s[j])
-      fail("moving_replacement_start_authority_mismatch");
+      fail(ErrorReason::moving_replacement_start_authority_mismatch);
   }
 }
 CanonicalValue replacement_value(const MovingReplacementInputDTO& m) {
@@ -543,14 +531,14 @@ CanonicalValue replacement_value(const MovingReplacementInputDTO& m) {
 
 CanonicalValue plan_request_value(const PlanRequestDTO& r) {
   if (r.collision_mode != PlannerCollisionMode::kEnforced || r.diagnostic_qualified_target)
-    fail("diagnostic_planning_not_preparable");
+    fail(ErrorReason::diagnostic_planning_not_preparable);
   validate_replacement_request(r);
   if (r.retained_collision_world || r.retained_collision_policy || r.retained_clearance_margins)
-    fail("private_collision_handles_must_be_null");
+    fail(ErrorReason::private_collision_handles_must_be_null);
   if (!r.active_control_configuration_generation.nonzero() ||
       static_cast<double>(r.active_control_configuration_generation.value()) >
           9'007'199'254'740'991.0) {
-    fail("active_control_configuration_generation_invalid");
+    fail(ErrorReason::active_control_configuration_generation_invalid);
   }
   CanonicalValue::Array models;
   for (const auto& m : r.model_bindings)
@@ -652,14 +640,14 @@ Result<std::string> EncodePreparedPlanRequest(const PlanRequestDTO& value) {
   try {
     return Result<std::string>::Ok(content_identity::canonical_json(plan_request_value(value)));
   } catch (const std::exception& e) {
-    return rejected<std::string>(e.what());
+    return rejected<std::string>(e);
   }
 }
 Result<std::string> EncodePreparedControlledState(const ControlledStateDTO& value) {
   try {
     return Result<std::string>::Ok(content_identity::canonical_json(state_value(value)));
   } catch (const std::exception& error) {
-    return rejected<std::string>(error.what());
+    return rejected<std::string>(error);
   }
 }
 }  // namespace manyforge::core

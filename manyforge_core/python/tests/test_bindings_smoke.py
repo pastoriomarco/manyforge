@@ -131,12 +131,16 @@ def test_internal_execution_requests_are_not_python_constructible():
 
 
 def test_error_dto():
-    """Test ErrorDTO creation and attributes."""
+    """ErrorDTO is the typed error, read-only: no message, no Python constructor."""
     import manyforge_core_py
-    
-    e = manyforge_core_py.ErrorDTO("test_code", "test message", {})
-    assert e.code == "test_code"
-    assert e.message == "test message"
+
+    error_type = manyforge_core_py.ErrorDTO
+    for name in ("code", "reason", "producer", "to_json"):
+        assert hasattr(error_type, name)
+    assert not hasattr(error_type, "message")
+    assert not hasattr(error_type, "details")
+    with pytest.raises(TypeError):
+        error_type("test_code", "test message", {})
 
 
 def test_joint_goal_dto():

@@ -11,6 +11,7 @@
 #include <manyforge_core/motion_interrupt/soft_on_path_stop_planner.hpp>
 #include <manyforge_core/trajectory/trajectory_sampler.hpp>
 #include <manyforge_core/time/fake_clock.hpp>
+#include <manyforge_core/types/typed_error.hpp>
 #include <manyforge_roboplan/detail/cartesian_path_densification.hpp>
 #include <manyforge_roboplan/detail/cartesian_trajectory_contract.hpp>
 #include <manyforge_roboplan/roboplan_candidate_computer.hpp>
@@ -236,7 +237,7 @@ TEST(RoboPlanCandidateComputerTest, QualifiedTargetEvidenceRequiresFiniteInLimit
   input.diagnostic_qualified_target = invalid_target;
   const auto rejected = computer.compute(input);
   ASSERT_FALSE(rejected.ok());
-  EXPECT_EQ(rejected.error().details.at("reason"), "native_diagnostic_target_invalid");
+  EXPECT_TRUE(core::HasReason(rejected.error(), core::ErrorReason::native_diagnostic_target_invalid));
 }
 
 TEST(
@@ -263,7 +264,7 @@ TEST(
 
   const auto result = computer.compute(input);
 
-  ASSERT_TRUE(result.ok()) << result.error().message;
+  ASSERT_TRUE(result.ok()) << core::ErrorJson(result.error());
   const auto &curve = result.value();
   const auto &prefix = input.moving_replacement->source_prefix_trajectory;
   ASSERT_GT(curve.waypoints.size(), prefix.waypoints.size());
@@ -300,7 +301,7 @@ TEST(
       "arm", "base", "tool0", input.speed_profile, {}};
   const auto chord = detail::measure_tcp_chord_speed_ratio(
       tcp_contract, fixture.scene, native_trajectory(suffix), {});
-  ASSERT_TRUE(chord.ok()) << chord.error().message;
+  ASSERT_TRUE(chord.ok()) << core::ErrorJson(chord.error());
   EXPECT_LE(chord.value(), 1.0 + 1e-9);
   // Independently measure the delivered connector alone. Its fixed P/V/A
   // must retain ordinary planning's nominal acceleration and enabled jerk
@@ -380,20 +381,15 @@ TEST(RoboPlanCandidateComputerTest,
                                      {0x1234U, 65'536U, 0.01});
   const auto result = computer.compute(request(fixture, joint_goal(fixture)));
   ASSERT_FALSE(result.ok());
-  for (const auto* key : {"reason", "classification", "collision_signed_distance_m",
-                          "collision_clearance_m"}) {
-    ASSERT_NE(result.error().details.find(key), result.error().details.end())
-        << "missing " << key << "; " << result.error().message << "; details: "
-        << ::testing::PrintToString(result.error().details)
-        << "; collision results before compute:" << prior_collision_results
-        << "; collision results after compute:" << collision_results();
-  }
-  EXPECT_EQ(result.error().details.at("reason"), "native_start_state_collision");
-  EXPECT_EQ(result.error().details.at("classification"), "clearance");
-  EXPECT_GT(std::stod(result.error().details.at("collision_signed_distance_m")), 0.0);
-  EXPECT_DOUBLE_EQ(std::stod(result.error().details.at("collision_clearance_m")), 10.0);
-  EXPECT_NE(result.error().message.find("closer than the collision clearance"),
-            std::string::npos);
+  EXPECT_EQ(result.error().code, "planning_failed");
+  EXPECT_TRUE(core::HasReason(result.error(),
+                              core::ErrorReason::native_start_state_collision))
+      << core::ErrorJson(result.error())
+      << "; collision results before compute:" << prior_collision_results
+      << "; collision results after compute:" << collision_results();
+  // CHANGED-BY: sx-3045 (typed errors): the start-state refusal carries its
+  // reason only; the classification/body/distance members and the message text
+  // the old map read are not emitted (handback proposal).
 }
 
 TEST(RoboPlanCandidateComputerTest, MeasuresSceneDistanceAndInactivePairBehavior) {
@@ -496,14 +492,12 @@ TEST(RoboPlanCandidateComputerTest, MeasuresSceneDistanceAndInactivePairBehavior
                                      {0x1234U, 65'536U, 0.01});
   const auto first = computer.compute(request(fixture, joint_goal(fixture)));
   ASSERT_FALSE(first.ok());
-  const auto& details = first.error().details;
-  EXPECT_EQ(details.at("reason"), "native_start_state_collision");
-  EXPECT_EQ(details.at("failure_stage"), "start_state");
-  EXPECT_EQ(details.count("classification"), 0U);
-  const auto& pair = model.collisionPairs[pair_index];
-  EXPECT_EQ(details.at("collision_body_a"), model.geometryObjects[pair.first].name);
-  EXPECT_EQ(details.at("collision_body_b"), model.geometryObjects[pair.second].name);
-  EXPECT_LT(std::stod(details.at("collision_signed_distance_m")), 0.0);
+  EXPECT_EQ(first.error().code, "planning_failed");
+  EXPECT_TRUE(core::HasReason(first.error(),
+                              core::ErrorReason::native_start_state_collision));
+  // CHANGED-BY: sx-3045 (typed errors): the old map's failure_stage,
+  // classification absence, collision_body_a/b and signed distance are not
+  // emitted by the start-state refusal (handback proposal).
   ASSERT_TRUE(data.activeCollisionPairs[competitor]);
   ASSERT_GT(data.distanceResults[competitor].min_distance, 0.0);
   ASSERT_LT(data.distanceResults[competitor].min_distance, margins[competitor]);
@@ -516,17 +510,26 @@ TEST(RoboPlanCandidateComputerTest, MeasuresSceneDistanceAndInactivePairBehavior
   ASSERT_DOUBLE_EQ(data.distanceResults[pair_index].min_distance, stale_contact);
   for (std::size_t i = 0; i < pair_index; ++i)
     ASSERT_GT(data.distanceResults[i].min_distance, 0.0);
-  EXPECT_EQ(second.error().details.at("reason"), "native_start_state_collision");
-  EXPECT_EQ(second.error().details.at("failure_stage"), "start_state");
-  EXPECT_EQ(second.error().details.at("classification"), "clearance");
-  EXPECT_GT(std::stod(second.error().details.at("collision_signed_distance_m")), 0.0);
+  EXPECT_EQ(second.error().code, "planning_failed");
+  EXPECT_TRUE(core::HasReason(second.error(),
+                              core::ErrorReason::native_start_state_collision));
+  // CHANGED-BY: sx-3045 (typed errors): failure_stage, classification and the
+  // signed distance are not emitted by the start-state refusal.
 }
 
 TEST(RoboPlanCandidateComputerTest, CollisionCheckStepMustBePositive) {
   auto fixture = make_fixture();
-  EXPECT_THROW(RoboPlanCandidateComputer(fixture.scene, fixture.binding,
-                                         {0x1234U, 65'536U, 0.01, 0.0}),
-               std::invalid_argument);
+  // CHANGED-BY: sx-3045 (typed ctor refusal): a failed binding validation is
+  // the typed invalid_request, not a prose std::invalid_argument.
+  try {
+    RoboPlanCandidateComputer computer(fixture.scene, fixture.binding,
+                                       {0x1234U, 65'536U, 0.01, 0.0});
+    FAIL() << "a zero collision-check step must be refused";
+  } catch (const TypedError &error) {
+    EXPECT_EQ(error.error().code, "invalid_request");
+    EXPECT_TRUE(core::HasReason(error.error(),
+                                core::ErrorReason::native_candidate_binding_invalid));
+  }
   EXPECT_NO_THROW(RoboPlanCandidateComputer(fixture.scene, fixture.binding,
                                             {0x1234U, 65'536U, 0.01, 0.02}));
 }
@@ -541,7 +544,7 @@ TEST(RoboPlanCandidateComputerTest,
   RoboPlanCandidateComputer computer(fixture.scene, fixture.binding,
                                      {0x1234U, 65'536U, 0.01});
   const auto result = computer.compute(input);
-  ASSERT_TRUE(result.ok()) << result.error().message;
+  ASSERT_TRUE(result.ok()) << core::ErrorJson(result.error());
   const auto &final = result.value().waypoints.back().positions_rad;
   const Eigen::VectorXd positions =
       Eigen::Map<const Eigen::VectorXd>(final.data(), final.size());
@@ -571,7 +574,7 @@ TEST(RoboPlanCandidateComputerTest,
   RoboPlanCandidateComputer computer(fixture.scene, fixture.binding,
                                      {0x1234U, 65'536U, 0.01});
   const auto result = computer.compute(input);
-  ASSERT_TRUE(result.ok()) << result.error().message;
+  ASSERT_TRUE(result.ok()) << core::ErrorJson(result.error());
   EXPECT_EQ(result.value().waypoints.back().positions_rad,
             values(fixture.goal));
 }
@@ -601,8 +604,8 @@ TEST(RoboPlanCandidateComputerTest,
                                      {0x1234U, 65'536U, 0.01});
   const auto result = computer.compute(input);
   ASSERT_FALSE(result.ok());
-  EXPECT_EQ(result.error().details.at("reason"),
-            "native_moving_connector_unqualified");
+  EXPECT_TRUE(core::HasReason(result.error(),
+                              core::ErrorReason::native_moving_connector_unqualified));
 }
 
 TEST(RoboPlanCandidateComputerTest,
@@ -617,8 +620,8 @@ TEST(RoboPlanCandidateComputerTest,
                                      {0x1234U, 65'536U, 0.01});
   const auto result = computer.compute(input);
   ASSERT_FALSE(result.ok());
-  EXPECT_EQ(result.error().details.at("reason"),
-            "native_moving_position_bounds_unqualified");
+  EXPECT_TRUE(core::HasReason(result.error(),
+                              core::ErrorReason::native_moving_position_bounds_unqualified));
 }
 
 TEST(RoboPlanCandidateComputerTest,
@@ -635,7 +638,7 @@ TEST(RoboPlanCandidateComputerTest,
 
   const auto result = computer.compute(input);
 
-  ASSERT_TRUE(result.ok()) << result.error().message;
+  ASSERT_TRUE(result.ok()) << core::ErrorJson(result.error());
   auto expected = values(fixture.start);
   expected[index] = fixture.goal[static_cast<Eigen::Index>(index)];
   EXPECT_EQ(result.value().waypoints.back().positions_rad, expected);
@@ -658,8 +661,8 @@ TEST(RoboPlanCandidateComputerTest,
                                      {0x1234U, 65'536U, 0.01});
   const auto result = computer.compute(input);
   ASSERT_FALSE(result.ok());
-  EXPECT_EQ(result.error().details.at("reason"),
-            "native_moving_incoming_limits_violated");
+  EXPECT_TRUE(core::HasReason(result.error(),
+                              core::ErrorReason::native_moving_incoming_limits_violated));
 }
 
 TEST(RoboPlanCandidateComputerTest,
@@ -703,7 +706,7 @@ TEST(RoboPlanCandidateComputerTest,
   RoboPlanCandidateComputer computer(fixture.scene, fixture.binding,
                                      {0x1234U, 65'536U, 0.01});
   const auto result = computer.compute(input);
-  ASSERT_TRUE(result.ok()) << result.error().message;
+  ASSERT_TRUE(result.ok()) << core::ErrorJson(result.error());
   ASSERT_TRUE(result.value().runtime_scale_bounds);
   const auto &bounds = *result.value().runtime_scale_bounds;
   EXPECT_GT(bounds.max_rate_per_s, 0.0);
@@ -730,8 +733,8 @@ TEST(
                                      {0x1234U, 65'536U, 0.01});
   const auto result = computer.compute(input);
   ASSERT_FALSE(result.ok());
-  EXPECT_EQ(result.error().details.at("reason"),
-            "native_moving_cartesian_blend_proof_unavailable");
+  EXPECT_TRUE(core::HasReason(
+      result.error(), core::ErrorReason::native_moving_cartesian_blend_proof_unavailable));
 }
 
 TEST(RoboPlanCandidateComputerTest,
@@ -742,11 +745,11 @@ TEST(RoboPlanCandidateComputerTest,
                                      {0x1234U, 65'536U, 0.01});
   const auto cancelled = computer.compute(input, {[] { return true; }, {}});
   ASSERT_FALSE(cancelled.ok());
-  EXPECT_EQ(cancelled.error().details.at("reason"),
-            "planning_cancelled_by_interrupt");
+  EXPECT_TRUE(core::HasReason(cancelled.error(),
+                              core::ErrorReason::planning_cancelled_by_interrupt));
   const auto expired = computer.compute(input, {{}, [] { return true; }});
   ASSERT_FALSE(expired.ok());
-  EXPECT_EQ(expired.error().details.at("reason"), "planning_timeout");
+  EXPECT_TRUE(core::HasReason(expired.error(), core::ErrorReason::planning_timeout));
 }
 
 TEST(RoboPlanCandidateComputerTest,
@@ -759,7 +762,7 @@ TEST(RoboPlanCandidateComputerTest,
   const auto result = computer.compute(
       request(fixture, ResolvedMotionSpecDTO{joint_goal(fixture)}));
 
-  ASSERT_TRUE(result.ok()) << result.error().message;
+  ASSERT_TRUE(result.ok()) << core::ErrorJson(result.error());
   ASSERT_TRUE(result.value().runtime_scale_bounds);
   ASSERT_TRUE(result.value().runtime_scale_bounds->nominal_time_multiplier);
   EXPECT_GE(*result.value().runtime_scale_bounds->nominal_time_multiplier, 1.0);
@@ -788,7 +791,7 @@ TEST(RoboPlanCandidateComputerTest,
          fixture.binding.compiled_joint_names[index], limit});
   }
   const auto result = computer.compute(input);
-  ASSERT_TRUE(result.ok()) << result.error().message;
+  ASSERT_TRUE(result.ok()) << core::ErrorJson(result.error());
   ASSERT_TRUE(result.value().runtime_scale_bounds);
   roboplan::JointTrajectory native;
   native.joint_names = result.value().joint_names;
@@ -845,7 +848,7 @@ TEST(RoboPlanCandidateComputerTest,
   auto input = request(fixture, ResolvedMotionSpecDTO{joint_goal(fixture)});
   input.speed_profile.max_tcp_linear_speed_mps = 0.05;
   const auto result = computer.compute(input);
-  ASSERT_TRUE(result.ok()) << result.error().message;
+  ASSERT_TRUE(result.ok()) << core::ErrorJson(result.error());
   ASSERT_TRUE(result.value().runtime_scale_bounds);
   const double rate = result.value().runtime_scale_bounds->max_stop_path_rate;
   ASSERT_GE(rate, 1.0);
@@ -935,7 +938,7 @@ TEST(RoboPlanCandidateComputerTest,
   auto input = request(fixture, ResolvedMotionSpecDTO{joint_goal(fixture)});
   input.speed_profile.max_tcp_linear_speed_mps = 100.0;  // never binds
   const auto result = computer.compute(input);
-  ASSERT_TRUE(result.ok()) << result.error().message;
+  ASSERT_TRUE(result.ok()) << core::ErrorJson(result.error());
   ASSERT_TRUE(result.value().runtime_scale_bounds);
   const auto &bounds = *result.value().runtime_scale_bounds;
   ASSERT_TRUE(bounds.nominal_time_multiplier);
@@ -1003,7 +1006,7 @@ TEST(RoboPlanCandidateComputerTest, TcpChordFindsMotionBetweenZeroVelocitySample
   const auto sampled = detail::measure_tcp_sample_speed_ratio(contract, nullptr, fixture.scene, trajectory);
   const auto chord = detail::measure_tcp_chord_speed_ratio(contract, fixture.scene, trajectory, {});
   ASSERT_TRUE(sampled);
-  ASSERT_TRUE(chord.ok()) << chord.error().message;
+  ASSERT_TRUE(chord.ok()) << core::ErrorJson(chord.error());
   EXPECT_NEAR(*sampled, 0.0, 1e-12);
   const double cap = *input.speed_profile.max_tcp_linear_speed_mps * input.speed_profile.velocity_scale;
   EXPECT_NEAR(chord.value(), displacement / (0.001 * cap), 1e-8);
@@ -1012,7 +1015,7 @@ TEST(RoboPlanCandidateComputerTest, TcpChordFindsMotionBetweenZeroVelocitySample
   tcp_as_base.compiled_base_frame = "tool0";
   const auto relative_to_itself = detail::measure_tcp_chord_speed_ratio(
       tcp_as_base, fixture.scene, trajectory, {});
-  ASSERT_TRUE(relative_to_itself.ok()) << relative_to_itself.error().message;
+  ASSERT_TRUE(relative_to_itself.ok()) << core::ErrorJson(relative_to_itself.error());
   EXPECT_NEAR(relative_to_itself.value(), 0.0, 1e-9);
 
   // The validator compares absolute m/s to its admitted cap with 1e-8
@@ -1024,7 +1027,7 @@ TEST(RoboPlanCandidateComputerTest, TcpChordFindsMotionBetweenZeroVelocitySample
     at_threshold.times = {0.0, displacement / (validator_cap + delta)};
     const auto speed = detail::measure_tcp_chord_speed_mps(
         contract, fixture.scene, at_threshold, {}, 1.0);
-    ASSERT_TRUE(speed.ok()) << speed.error().message;
+    ASSERT_TRUE(speed.ok()) << core::ErrorJson(speed.error());
     EXPECT_NEAR(speed.value(), validator_cap + delta, 1e-12);
     EXPECT_EQ(speed.value() > validator_cap + 1e-8, delta > 1e-8);
   }
@@ -1033,7 +1036,7 @@ TEST(RoboPlanCandidateComputerTest, TcpChordFindsMotionBetweenZeroVelocitySample
   constexpr double multiplier = 1.3;
   const auto rounded = detail::measure_tcp_chord_speed_mps(
       contract, fixture.scene, late, {}, multiplier);
-  ASSERT_TRUE(rounded.ok()) << rounded.error().message;
+  ASSERT_TRUE(rounded.ok()) << core::ErrorJson(rounded.error());
   const volatile double later_time = late.times[1] * multiplier;
   const volatile double earlier_time = late.times[0] * multiplier;
   EXPECT_DOUBLE_EQ(rounded.value(), displacement / (later_time - earlier_time));
@@ -1041,7 +1044,7 @@ TEST(RoboPlanCandidateComputerTest, TcpChordFindsMotionBetweenZeroVelocitySample
   // A single stretch by the stricter peak yields the approved 0.98 target.
   trajectory.times.back() *= std::max(*sampled, chord.value()) / detail::kTcpSpeedTargetFraction;
   const auto stretched = detail::measure_tcp_chord_speed_ratio(contract, fixture.scene, trajectory, {});
-  ASSERT_TRUE(stretched.ok()) << stretched.error().message;
+  ASSERT_TRUE(stretched.ok()) << core::ErrorJson(stretched.error());
   EXPECT_NEAR(stretched.value(), detail::kTcpSpeedTargetFraction, 1e-9);
 }
 
@@ -1090,14 +1093,14 @@ TEST(RoboPlanCandidateComputerTest,
     config.motion_timing = timing;
     RoboPlanCandidateComputer computer(fixture.scene, fixture.binding, config);
     const auto result = computer.compute(input);
-    ASSERT_TRUE(result.ok()) << result.error().message;
+    ASSERT_TRUE(result.ok()) << core::ErrorJson(result.error());
     ASSERT_TRUE(result.value().runtime_scale_bounds);
     const auto tcp = detail::measure_tcp_sample_speed_ratio(
         contract, nullptr, fixture.scene, native_trajectory(result.value()));
     ASSERT_TRUE(tcp.has_value());
     const auto chord = detail::measure_tcp_chord_speed_ratio(
         contract, fixture.scene, native_trajectory(result.value()), {});
-    ASSERT_TRUE(chord.ok()) << chord.error().message;
+    ASSERT_TRUE(chord.ok()) << core::ErrorJson(chord.error());
     EXPECT_LE(*tcp, 1.0 + 1e-9);
     EXPECT_LE(chord.value(), 1.0 + 1e-9);
     const double multiplier =
@@ -1159,7 +1162,7 @@ TEST(RoboPlanCandidateComputerTest, JerkLimitsStackOnBothMotionTimings) {
     config.motion_timing = timing;
     RoboPlanCandidateComputer computer(fixture.scene, fixture.binding, config);
     const auto result = computer.compute(input);
-    ASSERT_TRUE(result.ok()) << result.error().message;
+    ASSERT_TRUE(result.ok()) << core::ErrorJson(result.error());
     const auto native = native_trajectory(result.value());
     const auto measured = detail::measure_cartesian_joint_dynamics_envelope(
         contract, native, values(model_v->second), values(model_a->second),
@@ -1195,7 +1198,7 @@ TEST(RoboPlanCandidateComputerTest,
                                      {0x1234U, 65'536U, 0.01});
   const auto candidate = computer.compute(
       request(fixture, ResolvedMotionSpecDTO{joint_goal(fixture)}));
-  ASSERT_TRUE(candidate.ok()) << candidate.error().message;
+  ASSERT_TRUE(candidate.ok()) << core::ErrorJson(candidate.error());
   const auto &trajectory = candidate.value();
   MotionInterruptStopProfileDTO profile;
   profile.profile_id = "test-stop";
@@ -1221,7 +1224,7 @@ TEST(RoboPlanCandidateComputerTest,
     const auto stopped =
         plan_soft_on_path_stop(trajectory, profile, initial, config);
     ASSERT_TRUE(stopped.ok())
-        << "fraction=" << fraction << ": " << stopped.error().message;
+        << "fraction=" << fraction << ": " << core::ErrorJson(stopped.error());
     EXPECT_EQ(stopped.value().jerk_limit_source, "disabled");
     for (double velocity : stopped.value()
                                .replacement_trajectory.waypoints.back()
@@ -1243,7 +1246,7 @@ TEST(RoboPlanCandidateComputerTest,
 
   const auto result = computer.compute(request(fixture, ResolvedMotionSpecDTO{subset}));
 
-  ASSERT_TRUE(result.ok()) << result.error().message;
+  ASSERT_TRUE(result.ok()) << core::ErrorJson(result.error());
   auto expected = fixture.start;
   expected[0] = fixture.goal[0];
   expected[static_cast<Eigen::Index>(last)] = fixture.goal[static_cast<Eigen::Index>(last)];
@@ -1274,7 +1277,7 @@ TEST(RoboPlanCandidateComputerTest, ScalesAbsoluteJointCapsIndependentlyAfterRes
            {0.7, 1.2, std::nullopt}});
     }
     const auto result = computer.compute(input);
-    ASSERT_TRUE(result.ok()) << result.error().message;
+    ASSERT_TRUE(result.ok()) << core::ErrorJson(result.error());
     ASSERT_TRUE(result.value().runtime_scale_bounds);
     const double stop_rate =
         result.value().runtime_scale_bounds->max_stop_path_rate;
@@ -1308,7 +1311,7 @@ TEST(RoboPlanCandidateComputerTest,
            joint_goal(fixture), PoseGoalDTO{current}, path}) {
     SCOPED_TRACE(motion.index());
     const auto result = computer.compute(request(fixture, motion));
-    EXPECT_TRUE(result.ok()) << result.error().message;
+    EXPECT_TRUE(result.ok()) << core::ErrorJson(result.error());
     if (!result.ok())
       continue;
     ASSERT_GE(result.value().waypoints.size(), 2U);
@@ -1346,7 +1349,7 @@ TEST(RoboPlanCandidateComputerTest,
   path.max_rotation_step_rad = 0.05;
   const auto candidate_request = request(fixture, path);
   const auto result = computer.compute(candidate_request);
-  ASSERT_TRUE(result.ok()) << result.error().message;
+  ASSERT_TRUE(result.ok()) << core::ErrorJson(result.error());
   ASSERT_TRUE(result.value().cartesian_fidelity_metrics.has_value());
   const auto &fidelity = *result.value().cartesian_fidelity_metrics;
   EXPECT_DOUBLE_EQ(fidelity.requested_translation_tolerance_m,
@@ -1390,7 +1393,7 @@ TEST(RoboPlanCandidateComputerTest,
         request(fixture, ResolvedMotionSpecDTO{PoseGoalDTO{pose(target)}});
     input.tolerances = TolerancesDTO{1.0e-4, 5.0e-3, 5.0e-2};
     const auto result = computer.compute(input);
-    ASSERT_TRUE(result.ok()) << result.error().message << " delta " << delta_m;
+    ASSERT_TRUE(result.ok()) << core::ErrorJson(result.error()) << " delta " << delta_m;
     const auto &final = result.value().waypoints.back().positions_rad;
     const Eigen::VectorXd positions =
         Eigen::Map<const Eigen::VectorXd>(final.data(), final.size());
@@ -1435,10 +1438,17 @@ TEST(RoboPlanCandidateComputerTest,
           input, cancel ? RoboPlanCandidateControl{tripped, {}}
                         : RoboPlanCandidateControl{{}, tripped});
       if (result.ok()) return std::string("completed");
-      EXPECT_EQ(result.error().details.at("reason"),
-                cancel ? "planning_cancelled_by_interrupt"
-                       : "planning_timeout");
-      return result.error().details.at("failure_stage");
+      if (cancel) {
+        EXPECT_TRUE(core::HasReason(
+            result.error(), core::ErrorReason::planning_cancelled_by_interrupt));
+        const auto* details =
+            core::DetailsOf<link::ErrorDetailsPlanningFailureT>(result.error());
+        return details != nullptr ? details->failure_stage : std::string{};
+      }
+      EXPECT_TRUE(core::HasReason(result.error(), core::ErrorReason::planning_timeout));
+      const auto* details =
+          core::DetailsOf<link::ErrorDetailsPlanningJobT>(result.error());
+      return details != nullptr ? details->failure_stage : std::string{};
     };
     std::size_t before_ik = 0U;
     for (std::size_t trip = 1U; before_ik == 0U && trip <= 8U; ++trip) {
@@ -1468,7 +1478,7 @@ TEST(RoboPlanCandidateComputerTest,
   input.tolerances = TolerancesDTO{1.0e-4, 5.0e-3, 5.0e-2};
   input.planning_timeout_s = 1.0e-9;
   const auto result = computer.compute(input);
-  ASSERT_TRUE(result.ok()) << result.error().message;
+  ASSERT_TRUE(result.ok()) << core::ErrorJson(result.error());
   EXPECT_EQ(result.value().waypoints.back().positions_rad,
             values(fixture.start));
 }
@@ -1484,7 +1494,7 @@ TEST(RoboPlanCandidateComputerTest,
 
   const auto pose_result = computer.compute(
       request(fixture, ResolvedMotionSpecDTO{PoseGoalDTO{goal_pose}}));
-  ASSERT_TRUE(pose_result.ok()) << pose_result.error().message;
+  ASSERT_TRUE(pose_result.ok()) << core::ErrorJson(pose_result.error());
   EXPECT_EQ(pose_result.value().resources, fixture.binding.resources);
 
   const Eigen::VectorXd cartesian_start =
@@ -1504,7 +1514,7 @@ TEST(RoboPlanCandidateComputerTest,
   path.max_angular_acceleration_rad_s2 = 1.0;
   const auto cartesian_result = computer.compute(request(
       fixture, ResolvedMotionSpecDTO{std::move(path)}, &cartesian_start));
-  ASSERT_TRUE(cartesian_result.ok()) << cartesian_result.error().message;
+  ASSERT_TRUE(cartesian_result.ok()) << core::ErrorJson(cartesian_result.error());
   ASSERT_TRUE(cartesian_result.value().cartesian_fidelity_metrics.has_value());
   EXPECT_EQ(cartesian_result.value().resources, fixture.binding.resources);
   EXPECT_EQ(cartesian_result.value().joint_names,
@@ -1540,16 +1550,16 @@ TEST(RoboPlanCandidateComputerTest,
 
   const auto model_result = computer.compute(mismatched);
   ASSERT_FALSE(model_result.ok());
-  EXPECT_EQ(model_result.error().details.at("reason"),
-            "native_candidate_request_binding_mismatch");
+  EXPECT_TRUE(core::HasReason(model_result.error(),
+                              core::ErrorReason::native_candidate_request_binding_mismatch));
 
   mismatched = request(fixture, ResolvedMotionSpecDTO{joint_goal(fixture)});
   auto& goal = std::get<ResolvedJointGoalDTO>(mismatched.motion);
   goal.joint_names.front() = "caller_selected_joint";
   const auto name_result = computer.compute(mismatched);
   ASSERT_FALSE(name_result.ok());
-  EXPECT_EQ(name_result.error().details.at("reason"),
-            "native_joint_goal_binding_mismatch");
+  EXPECT_TRUE(core::HasReason(name_result.error(),
+                              core::ErrorReason::native_joint_goal_binding_mismatch));
 }
 
 TEST(RoboPlanCandidateComputerTest,
@@ -1561,8 +1571,7 @@ TEST(RoboPlanCandidateComputerTest,
   const auto named = computer.compute(request(
       fixture, ResolvedMotionSpecDTO{NamedTargetDTO{"home"}}));
   ASSERT_FALSE(named.ok());
-  EXPECT_EQ(named.error().details.at("reason"),
-            "unresolved_named_target");
+  EXPECT_TRUE(core::HasReason(named.error(), core::ErrorReason::unresolved_named_target));
 
   auto capped = request(fixture,
                         ResolvedMotionSpecDTO{joint_goal(fixture)});
@@ -1573,27 +1582,27 @@ TEST(RoboPlanCandidateComputerTest,
       fixture.binding.compiled_joint_names.front(), jerk});
   const auto cap_result = computer.compute(capped);
   ASSERT_FALSE(cap_result.ok());
-  EXPECT_EQ(cap_result.error().details.at("reason"),
-            "invalid_joint_dynamics_limit");
+  EXPECT_TRUE(core::HasReason(cap_result.error(),
+                              core::ErrorReason::invalid_joint_dynamics_limit));
 
   capped.dynamics_limits.front().limit.max_jerk_rad_s3 = 1.0;
   capped.dynamics_limits.front().compiled_joint_name = "absent_joint";
   const auto absent_joint = computer.compute(capped);
   ASSERT_FALSE(absent_joint.ok());
-  EXPECT_EQ(absent_joint.error().details.at("reason"),
-            "invalid_joint_dynamics_limit");
+  EXPECT_TRUE(core::HasReason(absent_joint.error(),
+                              core::ErrorReason::invalid_joint_dynamics_limit));
   capped.dynamics_limits.front().resource_id = ResourceId("absent_resource");
   const auto absent_resource = computer.compute(capped);
   ASSERT_FALSE(absent_resource.ok());
-  EXPECT_EQ(absent_resource.error().details.at("reason"),
-            "unsupported_joint_dynamics_limit");
+  EXPECT_TRUE(core::HasReason(absent_resource.error(),
+                              core::ErrorReason::unsupported_joint_dynamics_limit));
 
   const RoboPlanCandidateControl cancelled{[] { return true; }, {}};
   const auto cancelled_result = computer.compute(
       request(fixture, ResolvedMotionSpecDTO{joint_goal(fixture)}), cancelled);
   ASSERT_FALSE(cancelled_result.ok());
-  EXPECT_EQ(cancelled_result.error().details.at("reason"),
-            "planning_cancelled_by_interrupt");
+  EXPECT_TRUE(core::HasReason(cancelled_result.error(),
+                              core::ErrorReason::planning_cancelled_by_interrupt));
 }
 
 // Core supplies the stationary successor's already-clamped PlanRequest timeout;
@@ -1637,7 +1646,7 @@ TEST(RoboPlanCandidateComputerTest, EveryPlannerBlockPlansTheJointGoal) {
     auto input = request(fixture, ResolvedMotionSpecDTO{joint_goal(fixture)});
     input.planner = planner;
     const auto result = computer.compute(input);
-    ASSERT_TRUE(result.ok()) << result.error().message;
+    ASSERT_TRUE(result.ok()) << core::ErrorJson(result.error());
     EXPECT_EQ(result.value().waypoints.back().positions_rad,
               values(fixture.goal));
   }
@@ -1658,8 +1667,8 @@ TEST(RoboPlanCandidateComputerTest, OutOfRangePlannerOverrideIsRefused) {
     input.planner = planner;
     const auto result = computer.compute(input);
     ASSERT_FALSE(result.ok());
-    EXPECT_EQ(result.error().details.at("reason"),
-              "native_candidate_request_numeric_invalid");
+    EXPECT_TRUE(core::HasReason(result.error(),
+                                core::ErrorReason::native_candidate_request_numeric_invalid));
   }
 }
 
@@ -1693,7 +1702,7 @@ TEST(RoboPlanCandidateComputerTest,
       const RoboPlanCandidateControl control{{}, deadline_expired};
       const auto expired = computer.compute(input, control);
       ASSERT_FALSE(expired.ok());
-      EXPECT_EQ(expired.error().details.at("reason"), "planning_timeout");
+      EXPECT_TRUE(core::HasReason(expired.error(), core::ErrorReason::planning_timeout));
       EXPECT_GT(deadline_checks, 0U);
     }
   }
@@ -1710,14 +1719,14 @@ TEST(RoboPlanCandidateComputerTest, MovingPlanningDeadlineIsSuffixOnlyAndDoesNot
       {}, [] { return false; }, [&] { ++suffix_checks; return true; }};
   const auto expired = computer.compute(input, control);
   ASSERT_FALSE(expired.ok());
-  EXPECT_EQ(expired.error().details.at("reason"), "planning_timeout");
+  EXPECT_TRUE(core::HasReason(expired.error(), core::ErrorReason::planning_timeout));
   EXPECT_GT(suffix_checks, 0U);
 
   // The same private suffix callback has no authority over ordinary requests.
   const auto before = suffix_checks;
   const auto ordinary = computer.compute(
       request(fixture, ResolvedMotionSpecDTO{joint_goal(fixture)}), control);
-  ASSERT_TRUE(ordinary.ok()) << ordinary.error().message;
+  ASSERT_TRUE(ordinary.ok()) << core::ErrorJson(ordinary.error());
   EXPECT_EQ(suffix_checks, before);
 }
 
@@ -1731,14 +1740,14 @@ TEST(RoboPlanCandidateComputerTest, MovingPlanningBudgetRejectsInvalidOrAlreadyC
     input.moving_replacement->remaining_planning_budget_s = cap;
     const auto result = computer.compute(input);
     ASSERT_FALSE(result.ok());
-    EXPECT_EQ(result.error().details.at("reason"), "native_moving_source_invalid");
+    EXPECT_TRUE(core::HasReason(result.error(), core::ErrorReason::native_moving_source_invalid));
   }
   // A positive cap smaller than one clock tick expires during local setup.
   // The whole preparation budget remains available; this is the suffix cap.
   input.moving_replacement->remaining_planning_budget_s = 1e-300;
   const auto expired = computer.compute(input);
   ASSERT_FALSE(expired.ok());
-  EXPECT_EQ(expired.error().details.at("reason"), "planning_timeout");
+  EXPECT_TRUE(core::HasReason(expired.error(), core::ErrorReason::planning_timeout));
 }
 
 
@@ -1775,7 +1784,7 @@ TEST(CartesianCornerBlendTest, RoundsCornerWithArcTangentToBothSegments) {
                    planar_pose(0.1, 0.1)},
                   {0.0, 0.02, 0.0}),
       RoboPlanCandidateControl{});
-  ASSERT_TRUE(dense.ok()) << dense.error().message;
+  ASSERT_TRUE(dense.ok()) << core::ErrorJson(dense.error());
   const auto &poses = dense.value().poses;
   // Tangent points 0.02 m before and after the corner; the corner itself is cut.
   EXPECT_TRUE(contains_position(poses, {0.08, 0.0, 0.0}));
@@ -1822,7 +1831,7 @@ TEST(CartesianCornerBlendTest, ClampsRadiusToHalfOfEachAdjacentSegment) {
                    planar_pose(0.1, 0.04)},
                   {0.0, 1.0, 0.0}),
       RoboPlanCandidateControl{});
-  ASSERT_TRUE(dense.ok()) << dense.error().message;
+  ASSERT_TRUE(dense.ok()) << core::ErrorJson(dense.error());
   // Half of the 0.04 m segment: the arc ends where the last segment ends its
   // first half and starts 0.02 m before the corner.
   EXPECT_TRUE(contains_position(dense.value().poses, {0.08, 0.0, 0.0}));
@@ -1839,7 +1848,7 @@ TEST(CartesianCornerBlendTest, TenMillimetreCornerIsResolvedWithinAMillimetre) {
                    planar_pose(0.1, 0.1)},
                   {0.0, 0.01, 0.0}),
       RoboPlanCandidateControl{});
-  ASSERT_TRUE(dense.ok()) << dense.error().message;
+  ASSERT_TRUE(dense.ok()) << core::ErrorJson(dense.error());
   EXPECT_NEAR(dense.value().smallest_corner_radius_m, 0.01, 1e-12);
   const auto &poses = dense.value().poses;
   for (std::size_t index = 1U; index < poses.size(); ++index) {
@@ -1867,7 +1876,7 @@ TEST(CartesianCornerBlendTest, TenMillimetreCornerIsResolvedWithinAMillimetre) {
                     {0.0, 0.08, 0.0})}) {
     const auto coarse =
         detail::densify_cartesian_path(path, RoboPlanCandidateControl{});
-    ASSERT_TRUE(coarse.ok()) << coarse.error().message;
+    ASSERT_TRUE(coarse.ok()) << core::ErrorJson(coarse.error());
     const auto unchanged =
         detail::cartesian_resolution_tolerances(coarse.value(), 0.005, 0.01);
     EXPECT_DOUBLE_EQ(unchanged.translation_m, 0.005);
@@ -1888,7 +1897,7 @@ TEST(CartesianCornerBlendTest, ZeroRadiusAndReversalKeepTheExactCorner) {
                     {0.0, 0.02, 0.0})}) {
     const auto dense =
         detail::densify_cartesian_path(path, RoboPlanCandidateControl{});
-    ASSERT_TRUE(dense.ok()) << dense.error().message;
+    ASSERT_TRUE(dense.ok()) << core::ErrorJson(dense.error());
     const auto &corner =
         dense.value().poses[dense.value().source_waypoint_dense_indices[1]];
     EXPECT_NEAR((corner.block<3, 1>(0, 3) - Eigen::Vector3d(0.1, 0.0, 0.0))
@@ -1905,7 +1914,7 @@ TEST(CartesianCornerBlendTest, RoundedCornerKeepsOrientationAndItsRateContinuous
                    planar_pose(0.1, 0.1, 0.4)},
                   {0.0, 0.02, 0.0}),
       RoboPlanCandidateControl{});
-  ASSERT_TRUE(dense.ok()) << dense.error().message;
+  ASSERT_TRUE(dense.ok()) << core::ErrorJson(dense.error());
   const auto &poses = dense.value().poses;
   const auto yaw = [](const Eigen::Matrix4d &pose) {
     return std::atan2(pose(1, 0), pose(0, 0));
@@ -1942,7 +1951,7 @@ TEST(CartesianCornerBlendTest, RejectsBlendRadiiThatDoNotMatchTheWaypoints) {
                     radii),
         RoboPlanCandidateControl{});
     ASSERT_FALSE(dense.ok());
-    EXPECT_EQ(dense.error().details.at("reason"), "cartesian_request_invalid");
+    EXPECT_TRUE(core::HasReason(dense.error(), core::ErrorReason::cartesian_request_invalid));
   }
 }
 
@@ -1969,13 +1978,13 @@ TEST(RoboPlanCandidateComputerTest,
       fixture.scene, fixture.binding,
       RoboPlanCandidateComputerConfig{0x4321U, 65'536U, 0.01});
   const auto bounded = constant_speed.compute(request(fixture, path));
-  ASSERT_TRUE(bounded.ok()) << bounded.error().message;
+  ASSERT_TRUE(bounded.ok()) << core::ErrorJson(bounded.error());
 
   auto time_optimal_path = path;
   time_optimal_path.speed_mode = CartesianSpeedModeDTO::kTimeOptimal;
   const auto from_move =
       constant_speed.compute(request(fixture, time_optimal_path));
-  ASSERT_TRUE(from_move.ok()) << from_move.error().message;
+  ASSERT_TRUE(from_move.ok()) << core::ErrorJson(from_move.error());
   ASSERT_TRUE(from_move.value().cartesian_fidelity_metrics.has_value());
   EXPECT_LE(from_move.value().cartesian_fidelity_metrics
                 ->certified_max_translation_error_m,
@@ -1988,7 +1997,7 @@ TEST(RoboPlanCandidateComputerTest,
   RoboPlanCandidateComputer time_optimal(fixture.scene, fixture.binding,
                                          deployment_time_optimal);
   const auto from_deployment = time_optimal.compute(request(fixture, path));
-  ASSERT_TRUE(from_deployment.ok()) << from_deployment.error().message;
+  ASSERT_TRUE(from_deployment.ok()) << core::ErrorJson(from_deployment.error());
   EXPECT_EQ(from_deployment.value().waypoints.size(),
             from_move.value().waypoints.size());
   EXPECT_DOUBLE_EQ(from_deployment.value().waypoints.back().time_from_start_s,
@@ -2017,7 +2026,7 @@ TEST(RoboPlanCandidateComputerTest,
       RoboPlanCandidateComputerConfig{0x4321U, 65'536U, 0.01});
   const auto input = request(fixture, path);  // velocity_scale 0.5, 0.1 m/s
   const auto result = computer.compute(input);
-  ASSERT_TRUE(result.ok()) << result.error().message;
+  ASSERT_TRUE(result.ok()) << core::ErrorJson(result.error());
   ASSERT_TRUE(result.value().runtime_scale_bounds);
   ASSERT_TRUE(result.value().runtime_scale_bounds->nominal_time_multiplier);
   // Only the quintic's acceleration overshoot between samples remains.
@@ -2029,7 +2038,7 @@ TEST(RoboPlanCandidateComputerTest,
       "arm", "base", "tool0", input.speed_profile, {}};
   const auto chord = detail::measure_tcp_chord_speed_ratio(
       contract, fixture.scene, native_trajectory(result.value()), {});
-  ASSERT_TRUE(chord.ok()) << chord.error().message;
+  ASSERT_TRUE(chord.ok()) << core::ErrorJson(chord.error());
   EXPECT_LE(chord.value(), 1.0 + 1e-9);
   double peak = 0.0;
   for (const auto &waypoint : result.value().waypoints) {
@@ -2068,7 +2077,7 @@ TEST(RoboPlanCandidateComputerTest,
   const auto input = request(
       fixture, ResolvedMotionSpecDTO{PoseGoalDTO{pose(end), LinearPoseMotionDTO{}}});
   const auto result = computer.compute(input);
-  ASSERT_TRUE(result.ok()) << result.error().message;
+  ASSERT_TRUE(result.ok()) << core::ErrorJson(result.error());
   ASSERT_TRUE(result.value().cartesian_fidelity_metrics.has_value());
   EXPECT_LE(result.value().cartesian_fidelity_metrics->certified_max_translation_error_m,
             input.tolerances.translation_tol_m);
@@ -2102,7 +2111,7 @@ TEST(RoboPlanCandidateComputerTest,
   CartesianPathDTO path;
   path.waypoints = {pose(start), pose(end)};
   const auto as_path = computer.compute(request(fixture, path));
-  ASSERT_TRUE(as_path.ok()) << as_path.error().message;
+  ASSERT_TRUE(as_path.ok()) << core::ErrorJson(as_path.error());
   EXPECT_NEAR(as_path.value().waypoints.back().time_from_start_s,
               result.value().waypoints.back().time_from_start_s, 1e-6);
 }
@@ -2120,7 +2129,11 @@ TEST(RoboPlanCandidateComputerTest,
   const auto result = computer.compute(request(
       fixture, ResolvedMotionSpecDTO{PoseGoalDTO{pose(end), LinearPoseMotionDTO{}}}));
   ASSERT_FALSE(result.ok());
-  const auto &reason = result.error().details.at("reason");
+  EXPECT_EQ(result.error().code, std::string(kErrorCartesianIncomplete));
+  // The classifier's reason (stalled, tolerance, IK, or its default
+  // cartesian_path_incomplete) is one of the cartesian_* reasons.
+  ASSERT_TRUE(result.error().reason.has_value());
+  const std::string_view reason = link::EnumNameErrorReason(*result.error().reason);
   EXPECT_EQ(reason.rfind("cartesian_", 0), 0U) << reason;
   EXPECT_NE(result.error().code, std::string(kErrorIkFailed));
 }
@@ -2185,7 +2198,7 @@ TEST(RoboPlanCandidateComputerTest,
   RoboPlanCandidateComputer computer(fixture.scene, fixture.binding,
                                      {0x1234U, 65'536U, 0.01});
   const auto result = computer.compute(input);
-  ASSERT_TRUE(result.ok()) << result.error().message;
+  ASSERT_TRUE(result.ok()) << core::ErrorJson(result.error());
   ASSERT_TRUE(result.value().runtime_scale_bounds);
   // The incumbent's prefix is kept unchanged up to the divergence.
   const auto &prefix = input.moving_replacement->source_prefix_trajectory;
@@ -2264,18 +2277,21 @@ TEST(RoboPlanCandidateComputerTest,
                                      {0x1234U, 65'536U, 0.01});
   const auto result = computer.compute(input);
   ASSERT_FALSE(result.ok());
-  EXPECT_EQ(result.error().details.at("reason"),
-            "native_moving_cartesian_blend_proof_unavailable")
-      << result.error().message;
-  EXPECT_GT(std::stod(result.error().details.at("max_rotation_error_rad")),
-            input.tolerances.rotation_tol_rad);
+  EXPECT_TRUE(core::HasReason(
+      result.error(),
+      core::ErrorReason::native_moving_cartesian_blend_proof_unavailable));
+  const auto* details =
+      core::DetailsOf<link::ErrorDetailsCartesianPathT>(result.error());
+  ASSERT_NE(details, nullptr);
+  ASSERT_TRUE(details->max_rotation_error_rad.has_value());
+  EXPECT_GT(*details->max_rotation_error_rad, input.tolerances.rotation_tol_rad);
 
   // From rest (the stop-first fallback) the same line plans.
   auto from_rest = input;
   from_rest.moving_replacement.reset();
   from_rest.start_state = input.moving_replacement->suffix_start_state;
   const auto rest = computer.compute(from_rest);
-  EXPECT_TRUE(rest.ok()) << rest.error().message;
+  EXPECT_TRUE(rest.ok()) << core::ErrorJson(rest.error());
 }
 
 } // namespace

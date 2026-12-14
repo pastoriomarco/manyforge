@@ -51,6 +51,7 @@ from manyforge_operator.filesystem_roots import (
 from scripts.lib.export_retention import create_host_ros_log_session, run_session
 from scripts.lib import startup_progress
 from scripts.lib.workbench_session import Session
+from scripts.lib import ros_discovery
 
 
 WORKSPACE = Path("/workspace")
@@ -105,6 +106,7 @@ ALARM_CATALOG = (
     WORKSPACE / "manyforge_headless/resources/operator-alarm-catalog.v1.yaml"
 )
 FRONTEND_ROOT = WORKSPACE / "manyforge_composer/frontend"
+FRONTEND_CHECK = WORKSPACE / "scripts/frontend-check.sh"
 # The built GUI Composer serves without Vite (its first static candidate).
 FRONTEND_DIST = FRONTEND_ROOT / "dist"
 # Inside dist: the frontend source hash it was built from. Vite empties dist
@@ -678,14 +680,24 @@ def _remove_stale_socket(path: Path, label: str) -> None:
     path.unlink()
 
 
+def _frontend_check(*steps: str) -> None:
+    """Run steps of the one frontend build entry (OD-562 (2))."""
+
+    _run(("bash", str(FRONTEND_CHECK), *steps))
+
+
 def _ensure_frontend_dependencies() -> None:
     lock_path = FRONTEND_ROOT / "package-lock.json"
     marker = FRONTEND_ROOT / "node_modules/.manyforge-lock.sha256"
     digest = hashlib.sha256(lock_path.read_bytes()).hexdigest()
-    if marker.is_file() and marker.read_text(encoding="utf-8").strip() == digest:
-        return
-    _run(("npm", "ci"), cwd=FRONTEND_ROOT)
-    marker.write_text(digest + "\n", encoding="utf-8")
+    if not (marker.is_file() and marker.read_text(encoding="utf-8").strip() == digest):
+        _frontend_check("--install")
+        marker.write_text(digest + "\n", encoding="utf-8")
+    # Then the generated TypeScript, never checked in (OD-470 (bb)): the link
+    # schemas' readers and descriptors, and the FlatBuffers runtime compiled
+    # with the installed TypeScript (OD-562 (3)). The frontend source hash
+    # below covers src/generated.
+    _frontend_check("--generate")
 
 
 def _frontend_source_hash() -> str:
@@ -710,7 +722,7 @@ def _ensure_frontend_build() -> None:
         and FRONTEND_DIST_SOURCE_HASH.read_text(encoding="utf-8").strip() == source_hash
     ):
         return
-    _run(("npm", "run", "build"), cwd=FRONTEND_ROOT)
+    _frontend_check("--typecheck", "--bundle")
     FRONTEND_DIST_SOURCE_HASH.write_text(source_hash + "\n", encoding="utf-8")
 
 
@@ -887,6 +899,8 @@ class Workbench:
         self.alarm_catalog_path = alarm_catalog_path or ALARM_CATALOG
         self.scenario_id: str | None = None
         self.manager: subprocess.Popen[bytes] | None = None
+        self.zenoh_router: subprocess.Popen[bytes] | None = None
+        self.ros_discovery_environment: dict[str, str] = {}
         # Dev mode only: Vite HMR, this launcher's own child (not listed).
         self._vite_command: tuple[str, ...] | None = None
         self.vite: subprocess.Popen[bytes] | None = None
@@ -904,9 +918,13 @@ class Workbench:
                     f"{variable} is no longer read: set {member} in the site settings file "
                     "(MANYFORGE_DEV_SITE_SETTINGS) and unset the variable")
         # The disk limits: the site settings file's, or the defaults.
-        self.disk_limits = run_session.read_site_disk_limits(site_settings)
+        site = run_session.read_site_document(site_settings) if site_settings else {
+            "schema": run_session.SITE_SETTINGS_SCHEMA,
+        }
+        self.disk_limits = run_session.site_disk_limits(site)
         # Soft core-file limit of the Manager (site `core_dumps`; 0 when off).
-        self.core_dump_limit_bytes = run_session.read_site_core_dump_limit(site_settings)
+        self.core_dump_limit_bytes = run_session.site_core_dump_limit(site)
+        self.ros_discovery_setting = run_session.site_ros_discovery(site)
         self.runtime_root = STATE_ROOT / "current"
 
     def _paths(self) -> dict[str, Path]:
@@ -1331,7 +1349,7 @@ class Workbench:
         print(f"starting Manager: {' '.join(command)}", flush=True)
         self.manager = subprocess.Popen(
             command,
-            env={**os.environ, **environment},
+            env={**os.environ, **self.ros_discovery_environment, **environment},
             preexec_fn=parent_death_preexec(self.core_dump_limit_bytes),
         )
 
@@ -1380,6 +1398,42 @@ class Workbench:
             vite.wait(timeout=5)
             return False
 
+    def _start_ros_discovery(self) -> None:
+        directory = self.runtime_root / "ros-discovery"
+        discovery = ros_discovery.configure(
+            self.ros_discovery_setting, os.environ, directory,
+            isaac_host=os.environ.get("MANYFORGE_DEV_ISAAC_HOST"),
+        )
+        directory.mkdir(exist_ok=True)
+        status = directory / "status.json"
+        status.write_text(_json(discovery.status), encoding="utf-8")
+        self.ros_discovery_environment = {
+            **discovery.environment, "MANYFORGE_ROS_DISCOVERY_STATUS": str(status),
+        }
+        print(discovery.summary(), flush=True)
+        if not discovery.starts_router:
+            return
+        from ament_index_python.packages import PackageNotFoundError, get_package_prefix
+
+        try:
+            ros_prefix = Path(get_package_prefix("rmw_zenoh_cpp"))
+        except PackageNotFoundError as error:
+            raise WorkbenchError("the runtime image does not contain rmw_zenoh_cpp") from error
+        executable = ros_prefix / "lib/rmw_zenoh_cpp/rmw_zenohd"
+        self.zenoh_router = subprocess.Popen(
+            [str(executable)], env={**os.environ, **discovery.environment},
+            preexec_fn=parent_death_preexec(self.core_dump_limit_bytes),
+        )
+        until = time.monotonic() + 10
+        while self.zenoh_router.poll() is None and not self.stop_requested:
+            remaining = until - time.monotonic()
+            if remaining <= 0:
+                break
+            if ros_discovery.router_listening(self.zenoh_router.pid):
+                return
+            time.sleep(min(remaining, 0.1))
+        raise WorkbenchError("Zenoh router did not start listening on loopback")
+
     def close(self) -> None:
         verified = (self.stop_requested and self.manager is not None and self.manager.poll() is None
                     and (self.vite is None or self.vite.poll() is None))
@@ -1387,6 +1441,13 @@ class Workbench:
         # waits for nothing else (OD-187); Vite serves only the frontend.
         verified = self._stop_manager() and verified
         verified = self._stop_vite() and verified
+        if self.zenoh_router is not None and self.zenoh_router.poll() is None:
+            self.zenoh_router.terminate()
+            try:
+                self.zenoh_router.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                self.zenoh_router.kill()
+                self.zenoh_router.wait()
         if self.session is not None:
             try:
                 self.session.stopped(
@@ -1407,6 +1468,7 @@ class Workbench:
             STATE_ROOT.mkdir(parents=True, exist_ok=True)
             selected = os.environ.get("MANYFORGE_DEV_COLD_SESSION_ID")
             self.session = Session(STATE_ROOT, selected) if selected else Session.direct(STATE_ROOT, self.disk_limits)
+            self._start_ros_discovery()
             self.start()
             next_prune = time.monotonic() + run_session.DISK_PRUNE_PERIOD_SECONDS
             # Wait on the Manager for its whole life. It ends the application
@@ -1415,6 +1477,8 @@ class Workbench:
                 try:
                     status = self.manager.wait(timeout=0.5)
                 except subprocess.TimeoutExpired:
+                    if self.zenoh_router is not None and self.zenoh_router.poll() is not None:
+                        raise WorkbenchError(f"Zenoh router exited with status {self.zenoh_router.returncode}")
                     # A Vite exit ends the session as before: close() stops
                     # the Manager, which ends the application.
                     if self.vite is not None and self.vite.poll() is not None:
@@ -1492,6 +1556,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                     scenario_id=scenario_id,
                     composer_port=args.composer_port,
                 )
+            discovery_status = STATE_ROOT / "current/ros-discovery/status.json"
+            if discovery_status.is_file():
+                result["ros_discovery"] = json.loads(discovery_status.read_text(encoding="utf-8"))
             print(_json(result))
             return 0 if result["ready"] else 69
         if args.operator_runtime != (args.operator_install_root is not None):
@@ -1514,6 +1581,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             alarm_catalog_path=args.alarm_catalog_path,
         ).serve()
         return 0
+    except run_session.RosDiscoverySettingsError as error:
+        print(f"{error.code}: {error}", file=sys.stderr)
+        return 64
     except run_session.DiskBelowFloor as error:
         print(f"{error.code}: {error}", file=sys.stderr)
         return 69

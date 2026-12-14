@@ -148,6 +148,10 @@ struct CollisionValidationDecisionBundle {
   std::optional<std::string> cancellation_reason;
   std::optional<std::int64_t> cancelled_at_waypoint_index;
   std::vector<CollisionValidationWaypointRecord> waypoint_records;
+  /// Set when the pass ended inconclusive because a validation step threw or
+  /// an ordered-contact summary was invalid: that typed error (C18). The
+  /// error that reports this bundle's failure takes it as its cause.
+  std::optional<ErrorDTO> cause;
 };
 
 /// CollisionValidationCoordinator.

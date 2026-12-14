@@ -8,9 +8,11 @@ repository (like node_parameters.fbs; regen.py --check fails CI when stale),
 from:
 
 - data/*.yaml (format `manyforge.history_closed_shapes.v1`): the closed shapes
-  built from today's producers (per-code error details, per-definition alarm
-  details and correlations, the activity facts, the operation journal rows,
-  the node-attempt triggers, the model template arguments);
+  built from today's producers (per-definition alarm details and
+  correlations, the activity facts, the operation journal rows, the
+  node-attempt triggers, the model template arguments);
+- data/error_details.yaml (format `manyforge.error_details.v1`, below): the
+  one typed error model of every link (OD-516 (3.3), (3.4));
 - schema/p4.fbs: the run events' facts, flattened as History stores them
   (RunEventActivityRecord, history_records.cpp:1212-1285 of 0.4.1).
 
@@ -44,26 +46,47 @@ keeps each member's JSON type and presence as the producers write them:
 
 Generated names: `Hist` + CamelCase(shape name), nested parts appended.
 Run-event facts: one table `HistRunEvent<Event>Facts` per P4RunEventFacts arm,
-union `HistRunEventFacts` (json_bare, arm json = the event name). Error
-details: union `HistErrorDetails` (json_discriminator on the error's `code`,
-arm json = the code) with the fallback arm (json "") from the shape
-`_fallback`: the owners' ErrorDTO string->string details (manyforge_core
-error_code.hpp:15) as `rest: string`, beside the typed members the engine
-appends to an owner's code. `rest: string` on a shape: every member not
-listed is text (common.fbs json_rest). The operation journal shapes
-(`journal_payload` and what it reaches) go to operation_journal.fbs, which
-includes only shared.fbs (execution_reply.fbs includes it).
-Alarm details and correlations: unions `HistAlarmDetails` and
+union `HistRunEventFacts` (json_bare, arm json = the event name). The
+operation journal shapes (`journal_payload` and what it reaches) go to
+operation_journal.fbs, which includes only shared.fbs (execution_reply.fbs
+includes it). Alarm details and correlations: unions `HistAlarmDetails` and
 `HistAlarmCorrelations` (json_discriminator on `definition_id`, arm json = the
 definition id; the acknowledge-all row has no definition: its arm json "").
 
-ExecutionError details (OD-491 (157)): data/execution_error_details.yaml
-keys its shapes by the error code like error_details.yaml; they go to
-schema/execution_error_details.fbs (includes only common.fbs; shared.fbs
-includes it), named CamelCase(shape name) without `Hist`, union
-`ExecutionErrorDetails` (json_discriminator on `code`, the fallback arm json
-""). Its top-level `rest_entry` names the bounded entry table of every shape's
-`rest` and its count (`{name, key_capacity, value_capacity, count}`).
+The error model (data/error_details.yaml, OD-516 (3.3)-(3.5), OD-511 (b)):
+
+    schema_version: manyforge.error_details.v1
+    reasons: [token, ...]   # ErrorReason, append-only: new tokens at the end
+    codes:                  # every code that carries members or a reason
+      <code>: {arm: <arm>, members: [name, ...], reasons: [token, ...], producers: [...], note: ...}
+    arms:                   # one per concept (OD-520); a code fills only its `members`
+      <arm>: {members: {...}, note: ...}
+
+It goes to schema/error_details.fbs (includes only common.fbs; shared.fbs
+includes it, so every link reaches the one error), with the hand-written
+data/error_details.fbs.in (the error tables, ExternalText and the few tables
+an arm refers to) copied verbatim after it:
+
+- `enum ErrorReason : ushort`, the tokens in file order (the catalog CI keeps
+  the order of the release baseline); each value's `error_codes` attribute
+  lists the codes that allow it (the generated allowed set per wrapper);
+- one table `ErrorDetails<Arm>` per arm (at most 64 members) and the empty
+  table `ErrorDetailsNone`;
+- `union ErrorDetails`: one arm per concept, its `json` the codes that
+  carry it, space-separated (json_discriminator on the error's `code`:
+  schema_json_reader.cpp and the Python runtime pick the arm whose list holds
+  the code); `none` (json "") for every code without members. At most 255
+  arms (a union's type is a ubyte).
+
+Every live code is listed (OD-518 B2), with its producers; a code without
+members and without reasons names no arm (the union's `none`). A member typed
+as a second-level reason (`ref: ErrorReason`, OD-518 C-3) may list its own
+allowed values in `reasons` (field attribute `error_reasons`).
+
+Two arms with the same members, an arm no code names, a code that is not
+snake_case, a reason neither a code nor a reason member allows, or a code
+naming an unknown reason fail generation. The encoders check a table marked `error_shape` against these
+sets (generate_link_schema.py).
 
 Bounds (C3; OD-491 (157), (160)): a member's `capacity` (common.fbs: a number,
 a TextCapacity name or `runtime:<RuntimeCapacity>`) becomes the field's
@@ -111,19 +134,24 @@ BOXES = {"bool": "BoolValue", "integer": "Int64Value", "unsigned": "Int64Value",
 MAXIMUM_EVENT_FACTS = 29
 RUN_EVENT_ADDED = ("program_run_id", "occurred_at_ns", "occurred_at_wall")
 CALLER_MOVED = ("request_key", "source_label")
-FALLBACK_KEY = "_fallback"  # error_details.yaml: the shape of every other code
-REST_FIELD = "rest_members"  # json_rest: never a JSON member of its own
+ERRORS_DATA = DATA_DIR / "error_details.yaml"
+ERRORS_SCHEMA = "manyforge.error_details.v1"
 ERRORS_OUT = SCHEMA_DIR / "error_details.fbs"
-ERRORS_INCLUDES = ["shared.fbs"]
-RECOVERY_OFFER_IN = DATA_DIR / "recovery_offer.fbs.in"  # hand-written, copied verbatim
+ERRORS_INCLUDES = ["common.fbs"]
+ERRORS_IN = DATA_DIR / "error_details.fbs.in"  # hand-written, copied verbatim
+ERROR_UNION = "ErrorDetails"
+ERROR_REASON = "ErrorReason"
+MAXIMUM_ERROR_MEMBERS = 64  # OD-511 (b)
+# OD-547 (2): a details list of at most this many entries stays whole on the
+# carriers; a longer one, or one sized at run time, keeps its first item plus
+# a total (lean_cut).
+LEAN_WHOLE_ENTRIES = 4
+MAXIMUM_UNION_ARMS = 255  # a union's type is a ubyte, 0 = NONE
+MAXIMUM_REASONS = 0xFFFF  # ErrorReason : ushort
+CODE = re.compile(r"[a-z][a-z0-9]*(?:_[a-z0-9]+)+")
 JOURNAL_SHAPE = "journal_payload"
 JOURNAL_OUT = SCHEMA_DIR / "operation_journal.fbs"
 JOURNAL_INCLUDES = ["shared.fbs"]
-EXEC_PREFIX = "execution_error_details."
-EXEC_DATA = DATA_DIR / "execution_error_details.yaml"
-EXEC_OUT = SCHEMA_DIR / "execution_error_details.fbs"
-EXEC_INCLUDES = ["common.fbs"]
-EXEC_UNION = "ExecutionErrorDetails"
 
 
 class Unmapped(Exception):
@@ -177,6 +205,8 @@ class EnumDecl:
     name: str
     values: list[str]
     doc: list[str]
+    underlying: str = "ubyte"
+    value_attrs: dict[str, dict[str, str]] = field(default_factory=dict)  # value -> attributes
 
 
 @dataclass
@@ -190,13 +220,9 @@ class Typed:
 
 
 class Generator:
-    def __init__(self, existing: Schema, shapes: dict[str, dict], rest_entry: str = "TextEntry",
-                 rest_count: str | None = None):
+    def __init__(self, existing: Schema, shapes: dict[str, dict]):
         self.existing = existing
         self.shapes = shapes
-        # A shape's `rest`: the entry table and the most entries (None: unbounded).
-        self.rest_entry = rest_entry
-        self.rest_count = rest_count
         self.decls: dict[str, TableDecl | UnionDecl | EnumDecl] = {}
         self.enum_names: dict[tuple[str, ...], str] = {}
         self.shape_types: dict[str, Typed] = {}
@@ -215,6 +241,8 @@ class Generator:
         if name in self.existing.enums:
             e = self.existing.enums[name]
             return Typed(name, kind="union" if e.is_union else "enum")
+        if isinstance(self.decls.get(name), EnumDecl):  # ErrorReason (a second-level reason, OD-518 C-3)
+            return Typed(name, kind="enum")
         raise Unmapped(f"{where}: ref {name} is declared nowhere in schema/")
 
     def enum(self, values: list[str], name: str, where: str) -> Typed:
@@ -266,8 +294,8 @@ class Generator:
             if item.vector or item.kind == "union":
                 raise Unmapped(f"{where}: an array of {item.type} (vector or union items)")
             return Typed(item.type, vector=True, kind=item.kind)
-        if t == "object" or "members" in spec or "rest" in spec:
-            return self.table(spec.get("members") or {}, name, where, rest=spec.get("rest"))
+        if t == "object" or "members" in spec:
+            return self.table(spec.get("members") or {}, name, where)
         raise Unmapped(f"{where}: no mapping for {spec!r}")
 
     def field(self, json: str, t: Typed, presence: str, doc: list[str],
@@ -332,10 +360,7 @@ class Generator:
                  "/// field omittable, this wrapper's value nullable."], {"json_bare": "true"})
         return name
 
-    def table(self, members: dict, name: str, where: str, drop: str | None = None,
-              rest: str | None = None) -> Typed:
-        """`rest: string`: every member not listed is text (the owners'
-        string -> string details carried flat; common.fbs `json_rest`)."""
+    def table(self, members: dict, name: str, where: str, drop: str | None = None) -> Typed:
         if name in self.decls:
             raise Unmapped(f"{where}: {name} generated twice")
         self.new(name, where)
@@ -347,18 +372,12 @@ class Generator:
             spec = spec or {}
             t = self.typed(spec, name + camel(json), f"{where}.{json}")
             doc = [f"/// {spec['note']}"] if spec.get("note") else []
-            fields.append(self.field(json, t, spec.get("presence", "required"), doc,
-                                     self.bounds(spec, t, f"{where}.{json}")))
-        if rest is not None:
-            if rest != "string":
-                raise Unmapped(f"{where}: rest {rest!r} (only string)")
-            if REST_FIELD in (members or {}):
-                raise Unmapped(f"{where}: a member is named {REST_FIELD}")
-            count = {"capacity": self.rest_count} if self.rest_count else {}
-            fields.append(FieldDecl(REST_FIELD, self.rest_entry, True, None, {
-                "omittable": "true", "json_map": "true", "json_rest": "true", **count}, [
-                "/// Every other member, each text: the owner's string -> string details",
-                "/// carried flat beside these members (common.fbs json_rest)."]))
+            bounds = self.bounds(spec, t, f"{where}.{json}")
+            if "reasons" in spec:  # the member's own allowed ErrorReason values (OD-518 C-3)
+                if t.type != ERROR_REASON:
+                    raise Unmapped(f"{where}.{json}: `reasons` on a member that is no {ERROR_REASON}")
+                bounds = {**bounds, "error_reasons": " ".join(str(r) for r in spec["reasons"])}
+            fields.append(self.field(json, t, spec.get("presence", "required"), doc, bounds))
         self.decls[name] = TableDecl(name, fields, [f"/// {where}."])
         return Typed(name)
 
@@ -368,11 +387,11 @@ class Generator:
             if spec is None:
                 raise Unmapped(f"{where}: shape {shape} is in no data file")
             self.shape_types[shape] = Typed("")  # guard against cycles
-            name = ("" if shape.startswith(EXEC_PREFIX) else "Hist") + camel(shape)
+            name = "Hist" + camel(shape)
             if "one_of" in spec:
                 t = self.one_of(spec["one_of"], name, shape)
-            elif "members" in spec or "rest" in spec:
-                t = self.table(spec.get("members") or {}, name, shape, rest=spec.get("rest"))
+            elif "members" in spec:
+                t = self.table(spec.get("members") or {}, name, shape)
             else:  # a map (`values`), a ref, a scalar or an empty object
                 t = self.typed(spec, name, shape)
             self.shape_types[shape] = t
@@ -390,7 +409,11 @@ class Generator:
             return "", True
         if t == "array" and (spec.get("items") or {}).get("type") == "string":
             return "TextListValue", False
-        if t in BOXES:
+        if t in BOXES and t != "string":
+            return self.scalar_box(t, where), False
+        if t == "string":
+            if "capacity" in spec and BOXES[t] not in self.existing.tables:
+                return self.text_box(spec["capacity"], where), False
             return BOXES[t], False
         raise Unmapped(f"{where}: scalar variant {spec!r}")
 
@@ -400,9 +423,25 @@ class Generator:
         (`HistTextValue<Capacity>`; shared.fbs TextValue is the Program value
         text, 1 MiB)."""
         arms = [(k + "_value", self.text_box(capacity, where) if k == "string" and capacity
-                 else BOXES[k], {"json": k}) for k in kinds]
+                 else self.scalar_box(k, where), {"json": k}) for k in kinds]
         self.decls[self.new(name, where)] = UnionDecl(name, arms, [f"/// {where}: by JSON kind."])
         return Typed(name, kind="union", attrs={"json_bare": "true"})
+
+    def scalar_box(self, kind: str, where: str) -> str:
+        """The shared one-field table of a JSON kind (shared.fbs); below
+        shared.fbs (error_details.fbs includes only common.fbs) an own copy
+        `Hist<Box>` of the same shape."""
+        name = BOXES[kind]
+        if name in self.existing.tables:
+            return name
+        own = "Hist" + name
+        if own not in self.decls:
+            value = {"bool": "bool", "integer": "long", "unsigned": "long", "number": "double"}.get(kind)
+            if value is None:
+                raise Unmapped(f"{where}: a `{kind}` arm below shared.fbs needs a capacity")
+            self.decls[self.new(own, where)] = TableDecl(own, [FieldDecl("value", value)], [
+                f"/// shared.fbs {name}'s form, for the tables below shared.fbs."])
+        return own
 
     def text_box(self, capacity: str, where: str) -> str:
         name = "HistTextValue" + camel(str(capacity))
@@ -436,7 +475,7 @@ class Generator:
             attrs = {"json": str(token)}
             if "members" in v:
                 table = self.table(v["members"], name + camel(str(token)), f"{where}#{token}",
-                                   drop=disc if tagged else None, rest=v.get("rest")).type
+                                   drop=disc if tagged else None).type
             elif tagged:
                 # A shape holding the tag: its table without D, the shape
                 # reserved to this arm (shape() refuses it elsewhere).
@@ -444,8 +483,8 @@ class Generator:
                 if shape in self.shape_types:
                     raise Unmapped(f"{where}#{token}: shape {shape} is also used untagged")
                 spec = self.shapes[shape]
-                table = self.table(spec["members"], ("" if shape.startswith(EXEC_PREFIX) else "Hist")
-                                   + camel(shape), shape, drop=disc, rest=spec.get("rest")).type
+                table = self.table(spec["members"], "Hist" + camel(shape), shape,
+                                   drop=disc).type
                 self.shape_types[shape] = Typed("", attrs={"arm_only": where})
             elif "shape" in v and "members" not in self.shapes.get(v["shape"], {}) and \
                     "one_of" not in self.shapes.get(v["shape"], {}) and \
@@ -528,12 +567,20 @@ class Generator:
 
     # --- the catalogs' unions ------------------------------------------------
     def keyed_union(self, prefix: str, union: str, doc: list[str], fallback: str | None = None,
-                    keyless: str | None = None) -> None:
+                    keyless: str | None = None, base: str | None = None) -> None:
         """`keyless`: the shape whose rows have no key (a null discriminator):
-        it is the fallback arm (json "")."""
+        it is the fallback arm (json "").
+        `base`: an older version's union (OD-520): every key of the `base`
+        prefix, its shape under `prefix` where that version differs, else the
+        `base` shape."""
         arms = []
-        for shape in sorted(s for s in self.shapes if s.startswith(prefix)):
-            key = shape[len(prefix):]
+        keys = {s[len(prefix):]: s for s in self.shapes if s.startswith(prefix)}
+        if base:
+            stray = sorted(k for k in keys if base + k not in self.shapes)
+            if stray:
+                raise Unmapped(f"{union}: {prefix}{stray[0]} has no {base} shape")
+            keys = {s[len(base):]: keys.get(s[len(base):], s) for s in self.shapes if s.startswith(base)}
+        for key, shape in sorted(keys.items()):
             t = self.shape(shape, shape)
             if t.kind != "table" or t.vector:
                 raise Unmapped(f"{shape}: a keyed shape must be an object")
@@ -547,40 +594,145 @@ class Generator:
             arms.append(("fallback", fallback, {"json": ""}))
         self.decls[self.new(union, prefix)] = UnionDecl(union, arms, doc)
 
-    def generate_errors(self) -> None:
-        """The typed error details (every `error_details.*` shape and the union
-        HistErrorDetails): their own file, error_details.fbs, together with the
-        hand-written recovery offer (data/recovery_offer.fbs.in) they refer to
-        both ways. p2.fbs includes it."""
-        for shape in self.shapes:
-            if shape.startswith("error_details."):
-                self.shape(shape, shape)
-        self.keyed_union("error_details.", "HistErrorDetails",
-                         ["/// A typed error's details by its `code` (json_discriminator; the",
-                          "/// fallback arm, json \"\", for every other code)."],
-                         keyless=FALLBACK_KEY)
+    def generate_errors(self, model: dict) -> None:
+        """The one typed error model (data/error_details.yaml): ErrorReason, the
+        arm tables and the union ErrorDetails, for schema/error_details.fbs."""
+        where = ERRORS_DATA.name
+        if model.get("schema_version") != ERRORS_SCHEMA:
+            raise Unmapped(f"{where}: schema_version (expected {ERRORS_SCHEMA})")
+        unknown = set(model) - {"schema_version", "reasons", "codes", "arms"}
+        if unknown:
+            raise Unmapped(f"{where}: unknown top-level keys {sorted(unknown)}")
+        reasons = [str(r) for r in model.get("reasons") or []]
+        codes: dict[str, dict] = model.get("codes") or {}
+        arms: dict[str, dict] = model.get("arms") or {}
+        if len(set(reasons)) != len(reasons):
+            raise Unmapped(f"{where}: a reason is listed twice")
+        if len(reasons) > MAXIMUM_REASONS:
+            raise Unmapped(f"{where}: {len(reasons)} reasons, ErrorReason (ushort) holds {MAXIMUM_REASONS}")
+        allowed: dict[str, list[str]] = {r: [] for r in reasons}
+        arm_codes: dict[str, list[str]] = {a: [] for a in arms}
+        for code, spec in codes.items():
+            spec = spec or {}
+            if not CODE.fullmatch(code):
+                raise Unmapped(f"{where}: code {code!r} is not snake_case")
+            extra = set(spec) - {"arm", "members", "reasons", "producers", "note"}
+            if extra:
+                raise Unmapped(f"{where}: code {code}: unknown keys {sorted(extra)}")
+            own = [str(r) for r in spec.get("reasons") or []]
+            if len(set(own)) != len(own):
+                raise Unmapped(f"{where}: code {code} lists a reason twice")
+            for r in own:
+                if r not in allowed:
+                    raise Unmapped(f"{where}: code {code} allows reason {r}, which `reasons` lacks")
+                allowed[r].append(code)
+            if "arm" in spec:
+                if spec["arm"] not in arms:
+                    raise Unmapped(f"{where}: code {code} names arm {spec['arm']}, which `arms` lacks")
+                arm_codes[spec["arm"]].append(code)
+            # OD-520: a code fills only its own members of its concept's arm.
+            own_members = [str(m) for m in spec.get("members") or []]
+            if own_members and "arm" not in spec:
+                raise Unmapped(f"{where}: code {code} lists members but names no arm")
+            missing = [m for m in own_members
+                       if m not in ((arms.get(spec.get("arm")) or {}).get("members") or {})]
+            if missing:
+                raise Unmapped(f"{where}: code {code} lists members {missing}, which arm {spec['arm']} lacks")
+        # A second-level reason member's own allowed set (OD-518 C-3) names reasons too.
+        member_reasons: set[str] = set()
 
-    def generate_execution_errors(self, entry: dict) -> None:
-        """ExecutionError's typed details (OD-491 (157); every `execution_error_details.*`
-        shape, the bounded rest entry and the union ExecutionErrorDetails): their
-        own file, execution_error_details.fbs, which includes only common.fbs
-        (shared.fbs includes it)."""
-        name = self.new(str(entry["name"]), "rest_entry")
-        self.decls[name] = TableDecl(name, [
-            FieldDecl("key", "string", attrs={"key": "true", "required": "true",
-                                              "capacity": str(entry["key_capacity"])}),
-            FieldDecl("value", "string", attrs={"required": "true",
-                                                "capacity": str(entry["value_capacity"])})],
-            ["/// One member of an ExecutionError's details that no typed field names",
-             "/// (core::ErrorDTO::details is std::map<string,string>): JSON key -> string,",
-             f"/// bounded (OD-491 (157)); at most {entry['count']} per error (data/execution_error_details.yaml)."])
-        for shape in self.shapes:
-            if shape.startswith(EXEC_PREFIX):
-                self.shape(shape, shape)
-        self.keyed_union(EXEC_PREFIX, EXEC_UNION,
-                         ["/// ExecutionError's details by its `code` (json_discriminator; the",
-                          "/// fallback arm, json \"\", for every other code)."],
-                         keyless=FALLBACK_KEY)
+        def walk(members: dict, at: str) -> None:
+            for json, m in (members or {}).items():
+                m = m or {}
+                for r in m.get("reasons") or []:
+                    if str(r) not in allowed:
+                        raise Unmapped(f"{at}.{json} allows reason {r}, which `reasons` lacks")
+                    member_reasons.add(str(r))
+                walk(m.get("members") or {}, f"{at}.{json}")
+                walk({"[]": m["items"]} if isinstance(m.get("items"), dict) else {}, f"{at}.{json}")
+
+        for arm, spec in arms.items():
+            walk((spec or {}).get("members") or {}, f"{where}: arm {arm}")
+        for r, users in allowed.items():
+            if not users and r in member_reasons:
+                continue
+            if not users:
+                raise Unmapped(f"{where}: reason {r} is allowed by no code")
+        signatures: dict[str, str] = {}
+        for arm, spec in arms.items():
+            spec = spec or {}
+            members = spec.get("members") or {}
+            if not arm_codes[arm]:
+                raise Unmapped(f"{where}: arm {arm} is named by no code")
+            if not members:
+                raise Unmapped(f"{where}: arm {arm} has no members (a code without members names no arm)")
+            if len(members) > MAXIMUM_ERROR_MEMBERS:
+                raise Unmapped(f"{where}: arm {arm} has {len(members)} members, at most "
+                               f"{MAXIMUM_ERROR_MEMBERS} (OD-511 (b))")
+            signature = repr(_without_notes(members))
+            if signature in signatures:
+                raise Unmapped(f"{where}: arms {signatures[signature]} and {arm} have the same "
+                               "members; their codes share one arm")
+            signatures[signature] = arm
+        if len(arms) + 1 > MAXIMUM_UNION_ARMS:
+            raise Unmapped(f"{where}: {len(arms) + 1} arms, a union holds {MAXIMUM_UNION_ARMS}")
+        name = self.new(ERROR_REASON, where)
+        self.decls[name] = EnumDecl(name, reasons, [
+            "/// Why an error happened, within its code (OD-516 (3.3)): one append-only",
+            "/// enum of every reason token (new tokens at the end, never re-sorted); each",
+            "/// value's `error_codes` are the codes that allow it, checked at encode",
+            "/// (error_shape) and by the catalog CI. Each token is a catalog row."],
+            "ushort", {r: {"error_codes": " ".join(sorted(users))} for r, users in allowed.items()})
+        union_arms: list[tuple[str, str, dict[str, str]]] = []
+        for arm, spec in arms.items():
+            spec = spec or {}
+            table = self.table(spec["members"], "ErrorDetails" + camel(arm), f"error_details.arms.{arm}").type
+            if spec.get("note"):
+                self.decls[table].doc.append(f"/// {spec['note']}")
+            union_arms.append((ident(arm)[0], table, {"json": " ".join(sorted(arm_codes[arm]))}))
+        self.lean_cut(where)
+        none = self.new("ErrorDetailsNone", where)
+        self.decls[none] = TableDecl(none, [], ["/// The details of a code without members."])
+        union_arms.append(("none", none, {"json": ""}))
+        self.decls[self.new(ERROR_UNION, where)] = UnionDecl(ERROR_UNION, union_arms, [
+            "/// A typed error's details by its `code` (json_discriminator): the arm whose",
+            "/// json lists the code; `none` (json \"\") for every code without members."])
+
+    def lean_cut(self, where: str) -> None:
+        """OD-547 (2): every list of an error's details longer than
+        LEAN_WHOLE_ENTRIES or sized at run time (no numeric capacity) carries
+        its first item plus a total on every carrier: the list takes
+        `capacity: "1"` and `lean_cut` (the encoders and the JSON reader write
+        the first item and set the total, generate_link_schema.py), and a
+        `<name>_total` member right after it (the list's size before the cut).
+        The error stays whole in its writer's record (OD-547 (1))."""
+        for decl in self.decls.values():
+            if not isinstance(decl, TableDecl):
+                continue
+            given = {f.name: f for f in decl.fields}
+            fields: list[FieldDecl] = []
+            for f in decl.fields:
+                fields.append(f)
+                capacity = f.attrs.get("capacity")
+                if not f.vector or (capacity is not None and capacity.isdigit()
+                                    and int(capacity) <= LEAN_WHOLE_ENTRIES):
+                    continue
+                total = f"{f.name}_total"
+                f.attrs = {**{k: v for k, v in f.attrs.items() if k != "capacity"},
+                           "capacity": "1", "lean_cut": "true"}
+                if total in given:
+                    # An OD-532 total of the same form: now the cut's total.
+                    t = given[total]
+                    if t.type != "ulong" or t.vector or t.default != "null" or "omittable" not in t.attrs:
+                        raise Unmapped(f"{where}: {decl.name}.{total} is no `ulong = null (omittable)` "
+                                       "(the lean cut's total)")
+                    continue
+                json = f.attrs.get("json", f.name)
+                fields.append(FieldDecl(total, "ulong", False, "null",
+                                        {**({"json": f"{json}_total"} if json != f.name else {}),
+                                         "omittable": "true"},
+                                        [f"/// `{json}`'s entries before the lean cut (OD-547 (2))."]))
+            decl.fields = fields
 
     def generate_journal(self) -> None:
         """The operation journal rows (shape `journal_payload` and what it
@@ -603,24 +755,40 @@ class Generator:
                          ["/// An alarm row's details by its `definition_id` (the fallback arm,",
                           "/// json \"\": the acknowledge-all row, definition_id null)."],
                          keyless="operator_alarms_acknowledged")
+        # 0.4.2 rows (OD-510 (8), OD-520): the definitions whose details changed
+        # in 0.5.0 keep their stored shape; read only.
+        self.keyed_union("alarm_details_v4.", "HistAlarmDetailsV4",
+                         ["/// A 0.4.2 alarm row's details by its `definition_id` (OD-510 (8),",
+                          "/// OD-520): the stored shape where 0.5.0 changed it, else as",
+                          "/// HistAlarmDetails; read only."],
+                         keyless="operator_alarms_acknowledged", base="alarm_details.")
         self.keyed_union("alarm_correlations.", "HistAlarmCorrelations",
                          ["/// An alarm row's correlations by its `definition_id` (fallback as above)."],
                          keyless="operator_alarms_acknowledged")
 
 
+def _without_notes(value: Any) -> Any:
+    """A member spec without its notes and producers (an arm's member set)."""
+    if isinstance(value, dict):
+        return {k: _without_notes(v) for k, v in sorted(value.items())
+                if k not in ("note", "producers")}
+    if isinstance(value, list):
+        return [_without_notes(v) for v in value]
+    return value
+
+
 def load_shapes() -> dict[str, dict]:
     shapes: dict[str, dict] = {}
     for path in sorted(DATA_DIR.glob("*.yaml")):
+        if path == ERRORS_DATA:  # the error model, its own format
+            continue
         data = yaml.safe_load(path.read_text(encoding="utf-8"))
         if data.get("schema_version") != "manyforge.history_closed_shapes.v1":
             raise Unmapped(f"{path.name}: schema_version")
         for name, spec in (data.get("shapes") or {}).items():
-            # error_details.yaml keys its shapes by the bare error code.
-            key = f"error_details.{name}" if path.name == "error_details.yaml" else \
-                f"{EXEC_PREFIX}{name}" if path == EXEC_DATA else name
-            if key in shapes:
-                raise Unmapped(f"{path.name}: shape {key} twice")
-            shapes[key] = spec or {}
+            if name in shapes:
+                raise Unmapped(f"{path.name}: shape {name} twice")
+            shapes[name] = spec or {}
     return shapes
 
 
@@ -644,8 +812,12 @@ def render(gen: Generator, includes: list[str], about: list[str], verbatim: str 
             vals = []
             for v in d.values:
                 n, a = ident(v)
-                vals.append(n + attrs_text(a))
-            lines += d.doc + [f"enum {d.name} : ubyte {{ {', '.join(vals)} }}", ""]
+                vals.append(n + attrs_text({**a, **d.value_attrs.get(v, {})}))
+            if d.value_attrs:  # one value per line (each lists its codes)
+                lines += d.doc + [f"enum {d.name} : {d.underlying} {{",
+                                  ",\n".join("  " + v for v in vals), "}", ""]
+            else:
+                lines += d.doc + [f"enum {d.name} : {d.underlying} {{ {', '.join(vals)} }}", ""]
     # Tables and unions in dependency order (flatc needs a union's arms first).
     done: set[str] = set()
 
@@ -684,7 +856,7 @@ def render(gen: Generator, includes: list[str], about: list[str], verbatim: str 
     # The hand-written part last: it names generated unions, and flatc takes a
     # name used before its declaration for a table (a union must come first).
     if verbatim:
-        lines += ["// --- hand-written (data/recovery_offer.fbs.in) ---", "",
+        lines += ["// --- hand-written (data/error_details.fbs.in) ---", "",
                   verbatim.rstrip("\n"), ""]
     return "\n".join(lines).rstrip("\n") + "\n"
 
@@ -695,35 +867,22 @@ def main() -> int:
     args = parser.parse_args()
     try:
         shapes = load_shapes()
-        offer_text = RECOVERY_OFFER_IN.read_text(encoding="utf-8")
-        entry = yaml.safe_load(EXEC_DATA.read_text(encoding="utf-8"))["rest_entry"]
+        errors_in = ERRORS_IN.read_text(encoding="utf-8")
+        model = yaml.safe_load(ERRORS_DATA.read_text(encoding="utf-8")) or {}
         with tempfile.TemporaryDirectory() as temp:
             for path in SCHEMA_DIR.glob("*.fbs"):
                 shutil.copy(path, temp)
-            # Phase E: ExecutionError's details, against common.fbs alone
-            # (shared.fbs includes the result, so it comes first).
-            execution = Generator(load([Path(temp) / name for name in EXEC_INCLUDES]), shapes,
-                                  rest_entry=str(entry["name"]), rest_count=str(entry["count"]))
-            execution.generate_execution_errors(entry)
-            execution_text = render(execution, EXEC_INCLUDES, [
-                "// ExecutionError's typed details (OD-491 (157)): one arm per error code a",
-                "// reader decides on, the fallback for every other code; every field bounded.",
-                "// Included by shared.fbs. Includes only common.fbs."])
-            (Path(temp) / EXEC_OUT.name).write_text(execution_text, encoding="utf-8")
-            # Phase 0: the error details with the recovery offer, against
-            # shared.fbs and the offer's hand-written declarations.
-            part = Path(temp) / "recovery_offer_part.fbs"
+            # Phase 0: the error model with its hand-written tables, against
+            # common.fbs alone (shared.fbs includes the result).
+            part = Path(temp) / "error_details_part.fbs"
             part.write_text("".join(f'include "{i}";\n' for i in ERRORS_INCLUDES) +
-                            "namespace manyforge.link;\n" + offer_text, encoding="utf-8")
-            # Their `rest` as ExecutionError's (OD-491 (157)): the same bounded
-            # entries (execution_error_details.fbs, through shared.fbs).
-            errors = Generator(load([part]), shapes, rest_entry=str(entry["name"]),
-                               rest_count=str(entry["count"]))
-            errors.generate_errors()
+                            "namespace manyforge.link;\n" + errors_in, encoding="utf-8")
+            errors = Generator(load([part]), shapes)
+            errors.generate_errors(model)
             errors_text = render(errors, ERRORS_INCLUDES, [
-                "// The typed error details (OD-470 (bh) 117, decision 8) and the recovery",
-                "// offer they refer to both ways (P2RecoveryOffer.details; an error's",
-                "// recovery_offer). Included by p2.fbs. Includes only shared.fbs."], offer_text)
+                "// The one typed error of every link (OD-516 (3.3)-(3.5)): ErrorReason, the",
+                "// details arms by member set and their union, then the hand-written error",
+                "// tables. Included by shared.fbs. Includes only common.fbs."], errors_in)
             (Path(temp) / ERRORS_OUT.name).write_text(errors_text, encoding="utf-8")
             # Phase 1: the operation journal, against shared.fbs alone.
             journal = Generator(load([Path(temp) / name for name in JOURNAL_INCLUDES]), shapes)
@@ -737,8 +896,8 @@ def main() -> int:
             # Phase 2: everything else, against the schemas as they will be (the
             # temporary copy holds phases 0 and 1, so --check writes nothing).
             closed = Generator(load([Path(temp) / name for name in INCLUDES]), shapes)
-            closed.shape_types = {**execution.shape_types, **errors.shape_types, **journal.shape_types}
-            closed.enum_names = {**errors.enum_names, **journal.enum_names}
+            closed.shape_types = dict(journal.shape_types)
+            closed.enum_names = dict(journal.enum_names)
             closed.generate()
         closed_text = render(closed, INCLUDES, [
             "// The History payloads' closed shapes (OD-470 (bh) 117; byte identity with the",
@@ -747,7 +906,7 @@ def main() -> int:
         print(f"generate_history_schema: {exc}", file=sys.stderr)
         return 2
     stale = []
-    for path, text in ((EXEC_OUT, execution_text), (ERRORS_OUT, errors_text), (JOURNAL_OUT, journal_text), (OUT, closed_text)):
+    for path, text in ((ERRORS_OUT, errors_text), (JOURNAL_OUT, journal_text), (OUT, closed_text)):
         if path.exists() and path.read_text(encoding="utf-8") == text:
             continue
         stale.append(path)

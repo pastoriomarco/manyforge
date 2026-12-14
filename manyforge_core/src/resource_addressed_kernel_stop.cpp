@@ -352,51 +352,106 @@ StopAcceptedDTO ResourceAddressedExecutionKernel::recognized_stop(
 
 void ResourceAddressedExecutionKernel::stop_program_run_after_runner_loss(
     const ProgramRunNumber& program_run_id) noexcept {
-  try {
-    // Once per loss: the caller calls it when a loss follows a report without one.
-    StopRequest request;
-    request.request_key = mint_kernel_request_key();
-    request.kind = StopKind::kRunnerLoss;
-    request.selector = StopSelectorKind::kProgramRun;
-    request.program_run_id = program_run_id;
-    request.source_label = "kernel.program_runner_loss";
-    request.reason = "program_runner_loss";
-    request.attribution_rank.attribution_class = StopAttributionClass::kOperator;
-    static_cast<void>(submit_stop(request));
-  } catch (...) {
-    // Only the reply's allocation can throw; the Stop is already applied.
+  // Once per loss: the caller calls it when a loss follows a report without one.
+  // Invoke request_stop_locked + complete_stop_handoff directly without
+  // building and discarding a StopAcceptedDTO reply.
+  StopRequest request;
+  request.request_key = mint_kernel_request_key();
+  request.kind = StopKind::kRunnerLoss;
+  request.selector = StopSelectorKind::kProgramRun;
+  request.program_run_id = program_run_id;
+  request.source_label = "kernel.program_runner_loss";
+  request.reason = "program_runner_loss";
+  request.attribution_rank.attribution_class = StopAttributionClass::kOperator;
+  auto scratch = acquire_stop_scratch();
+  auto& handoff = scratch.handoff();
+  {
+    std::lock_guard state_lock(state_mutex_);
+    static_cast<void>(request_stop_locked(request, handoff));
   }
+  complete_stop_handoff(handoff);
 }
 
 // ---------------------------------------------------------------------------
 // Hand-off and reply (§3.1 after-unlock steps, §7.2).
 // ---------------------------------------------------------------------------
 
-StopHandoff& ResourceAddressedExecutionKernel::thread_stop_handoff() {
-  // N1 (coordinator): owned per accepting thread, sized on the thread's
-  // first Stop for N_max and the component table, before the lock is taken.
-  thread_local StopHandoff handoff;
-  const auto lanes = prequalified_max_live_stop_participants_;
+namespace {
+void size_stop_scratch_slot(StopHandoff& handoff, StopEventRecord& copy, const std::size_t lanes,
+                            const std::size_t component_words) {
   const auto lane_words = (lanes + 63U) / 64U;
   if (handoff.lanes.size() < lane_words) handoff.lanes.resize(lane_words, 0U);
   if (handoff.fence_completions.size() < lanes) handoff.fence_completions.resize(lanes);
-  const auto component_words =
-      (stop_component_count_.load(std::memory_order_acquire) + 63U) / 64U;
   if (handoff.interrupt_components.size() < component_words)
     handoff.interrupt_components.resize(component_words, 0U);
   if (handoff.unconfirmed_components.size() < component_words)
     handoff.unconfirmed_components.resize(component_words, 0U);
-  return handoff;
-}
-
-StopEventRecord& ResourceAddressedExecutionKernel::thread_stop_record_copy() {
-  thread_local StopEventRecord copy;
-  const auto lanes = prequalified_max_live_stop_participants_;
   if (copy.covered.size() != lanes) copy.covered.resize(lanes);
   if (copy.stale.size() != lanes) copy.stale.resize(lanes);
-  const auto lane_words = (lanes + 63U) / 64U;
   if (copy.covered_lanes.size() != lane_words) copy.covered_lanes.resize(lane_words);
-  return copy;
+}
+
+void reset_stop_handoff(StopHandoff& handoff) noexcept {
+  std::fill(handoff.lanes.begin(), handoff.lanes.end(), 0U);
+  handoff.fence_completion_count = 0U;
+  handoff.fence_changed = false;
+  handoff.accepted = false;
+  handoff.interrupt_all_components = false;
+  std::fill(handoff.interrupt_components.begin(), handoff.interrupt_components.end(), 0U);
+  handoff.unconfirmed = false;
+  handoff.unconfirmed_all_components = false;
+  std::fill(handoff.unconfirmed_components.begin(), handoff.unconfirmed_components.end(), 0U);
+  handoff.component_table.reset();
+  handoff.journal_pending = false;
+}
+}  // namespace
+
+ResourceAddressedExecutionKernel::StopScratchLease::~StopScratchLease() noexcept {
+  if (slot_ != nullptr) reset_stop_handoff(slot_->handoff);
+  if (kernel_ != nullptr) kernel_->release_stop_scratch(index_);
+}
+
+void ResourceAddressedExecutionKernel::init_stop_scratch_pool(const std::size_t lanes,
+                                                              const std::size_t component_words) {
+  const std::size_t slot_count = kFixedStopAcceptingRoles + lanes;
+  stop_scratch_pool_.resize(slot_count);
+  stop_scratch_in_use_ = std::make_unique<std::atomic<bool>[]>(slot_count);
+  stop_scratch_component_words_ = component_words;
+  for (std::size_t index = 0U; index < slot_count; ++index) {
+    stop_scratch_in_use_[index].store(false, std::memory_order_relaxed);
+    size_stop_scratch_slot(stop_scratch_pool_[index].handoff, stop_scratch_pool_[index].record_copy,
+                           lanes, component_words);
+  }
+}
+
+void ResourceAddressedExecutionKernel::grow_stop_scratch_component_words_locked(
+    const std::size_t component_words) {
+  if (component_words <= stop_scratch_component_words_) return;
+  stop_scratch_component_words_ = component_words;
+  const auto lanes = prequalified_max_live_stop_participants_;
+  for (std::size_t index = 0U; index < stop_scratch_pool_.size(); ++index) {
+    if (stop_scratch_in_use_[index].exchange(true, std::memory_order_acquire)) continue;
+    size_stop_scratch_slot(stop_scratch_pool_[index].handoff, stop_scratch_pool_[index].record_copy,
+                           lanes, component_words);
+    stop_scratch_in_use_[index].store(false, std::memory_order_release);
+  }
+}
+
+ResourceAddressedExecutionKernel::StopScratchLease
+ResourceAddressedExecutionKernel::acquire_stop_scratch() noexcept {
+  const std::size_t count = stop_scratch_pool_.size();
+  for (;;) {
+    for (std::size_t index = 0U; index < count; ++index) {
+      if (!stop_scratch_in_use_[index].exchange(true, std::memory_order_acquire)) {
+        return StopScratchLease(*this, index, &stop_scratch_pool_[index]);
+      }
+    }
+    std::this_thread::yield();
+  }
+}
+
+void ResourceAddressedExecutionKernel::release_stop_scratch(const std::size_t index) noexcept {
+  stop_scratch_in_use_[index].store(false, std::memory_order_release);
 }
 
 void ResourceAddressedExecutionKernel::copy_stop_event_locked(const std::uint32_t record_index,
@@ -432,8 +487,9 @@ StopAcceptedDTO ResourceAddressedExecutionKernel::stop_accepted_from_record(
 }
 
 StopAcceptedDTO ResourceAddressedExecutionKernel::submit_stop(const StopRequest& request) {
-  auto& handoff = thread_stop_handoff();
-  auto& copy = thread_stop_record_copy();
+  auto scratch = acquire_stop_scratch();
+  auto& handoff = scratch.handoff();
+  auto& copy = scratch.record_copy();
   RequestReplayStatusDTO replay_status{RequestReplayStatusDTO::kAcceptedNew};
   {
     std::lock_guard state_lock(state_mutex_);
@@ -1079,9 +1135,7 @@ std::uint32_t ResourceAddressedExecutionKernel::request_stop_locked(const StopRe
         if (stop_lanes_.free_count == 0U) {
           stop.phase = StopPhase::kFailed;
           stop.lane_index = kNoStopLane;
-          stop.error = error("stop_lane_index_exhausted",
-                             "No Stop lane index was free for this participant",
-                             "stop_lane_index_exhausted");
+          stop.error = MakeError("stop_lane_index_exhausted", ErrorReason::stop_lane_index_exhausted);
           count_participant_phase_locked(participant, previous_phase, StopPhase::kFailed);
           // The participant's attempt ended (typed failure): its rule rows
           // get the outcome as at every other end (P4).
@@ -1335,8 +1389,12 @@ void ResourceAddressedExecutionKernel::complete_participant_stop_locked(
   const bool typed_cause_only =
       state_row != nullptr && contained && !work.stop_path_collision.has_value() &&
       ((work.carried_object_lost && state_row->state == OperationStateKind::kStopped) ||
-       (work.runtime_collision_containment && participant.runtime_collision_error.has_value() &&
-        state_row->terminal_error == participant.runtime_collision_error));
+       (work.runtime_collision_containment &&
+        ((participant.runtime_collision_error.has_value() &&
+          state_row->terminal_error == participant.runtime_collision_error) ||
+         (participant.component_fault_cause.has_value() &&
+          state_row->terminal_error.has_value() &&
+          state_row->terminal_error->code == error_codes::kComponentFault))));
   if (!typed_cause_only && state_row != nullptr && state_row->terminal_error.has_value()) {
     stop.error = state_row->terminal_error;
   } else if (!contained) {
@@ -1470,8 +1528,7 @@ Result<StopEventStatusDTO> ResourceAddressedExecutionKernel::read_stop(
   const auto& records = stop_events_.records;
   if (!event_id.nonzero() || records.empty() ||
       records[(event_id.value() - 1U) % records.size()].event_id != event_id) {
-    return reject<StopEventStatusDTO>("Stop event is not resident", "stop_status_not_resident",
-                                      ErrorCode::kMissingReference);
+    return reject<StopEventStatusDTO>(ErrorReason::stop_status_not_resident, ErrorCode::kMissingReference);
   }
   const auto& record = records[(event_id.value() - 1U) % records.size()];
   StopEventStatusDTO status;
@@ -1573,7 +1630,6 @@ void ResourceAddressedExecutionKernel::ProgressStop(const StopControlWorkToken t
     // Late cancellation replies of never-dispatched participants whose
     // Stop already ended are tidied up on this lane, before any Stop work.
     settle_deferred_pre_dispatch_cancellations();
-    auto& handoff = thread_stop_handoff();
     std::optional<OperationNumber> takeover_source_wakeup;
     const ScopeExit wake_takeover([&] {
       if (!takeover_source_wakeup) return;
@@ -1582,6 +1638,8 @@ void ResourceAddressedExecutionKernel::ProgressStop(const StopControlWorkToken t
       } catch (...) {
       }
     });
+    auto scratch = acquire_stop_scratch();
+    auto& handoff = scratch.handoff();
     struct PreparedCancellation final {
       OperationParticipantPayloadKind payload_kind{OperationParticipantPayloadKind::kMotion};
       IResolvedPreparedParticipantExecutionEngine* engine{};
@@ -1743,15 +1801,10 @@ void ResourceAddressedExecutionKernel::ProgressStop(const StopControlWorkToken t
                     .resolved_stage.command_qualification.stop_action_class ==
                 StopActionClass::kControlled;
         if (controlled) {
-          retain_first_error(error(std::string(to_string(ErrorCode::kExecutionTimeout)),
-                                   "Controlled Stop did not prove containment before its deadline",
-                                   "participant_stop_stage_deadline_expired"));
+          retain_first_error(MakeError(ErrorCode::kExecutionTimeout, ErrorReason::participant_stop_stage_deadline_expired));
         } else {
           // P7 (F4): the software-hard stage's port never reported.
-          retain_first_error(error("stop_stage_watchdog_expired",
-                                   "The Stop stage's port did not report before the Kernel's "
-                                   "watchdog of the stage expired",
-                                   "stop_stage_watchdog_expired"));
+          retain_first_error(MakeError("stop_stage_watchdog_expired", ErrorReason::stop_stage_watchdog_expired));
         }
         advance_after_failed_stage();
         return true;
@@ -1807,10 +1860,14 @@ void ResourceAddressedExecutionKernel::ProgressStop(const StopControlWorkToken t
                 item.controlled_stop_unsettled = true;
                 item.terminal = true;
                 item.contained = false;
-                if (item.terminal_error.has_value() && item.terminal_error->details.size() <= 6U) {
-                  item.terminal_error->details.insert_or_assign(
-                      "emergency_fallback", "not_attempted_controlled_stop_already_confirmed");
-                  item.terminal_error->details.insert_or_assign("hard_stop_transitioned", "false");
+                if (item.terminal_error.has_value()) {
+                  if (auto* facts =
+                          DetailsOf<link::ErrorDetailsStopFailureT>(
+                              *item.terminal_error)) {
+                    facts->emergency_fallback = decltype(facts->emergency_fallback)::value_type::
+                        not_attempted_controlled_stop_already_confirmed;
+                    facts->hard_stop_transitioned = false;
+                  }
                 }
               } else {
                 advance_after_failed_stage();
@@ -1821,9 +1878,7 @@ void ResourceAddressedExecutionKernel::ProgressStop(const StopControlWorkToken t
             advance_after_failed_stage();
           }
         } else if (!attempt.superseded) {
-          retain_first_error(error(std::string(to_string(ErrorCode::kInternalError)),
-                                   "Stop-stage execution lane failed without a result",
-                                   "stop_stage_attempt_infrastructure_failure"));
+          retain_first_error(MakeError(ErrorCode::kInternalError, ErrorReason::stop_stage_attempt_infrastructure_failure));
           advance_after_failed_stage();
         }
       }
@@ -1836,9 +1891,7 @@ void ResourceAddressedExecutionKernel::ProgressStop(const StopControlWorkToken t
           item.terminal = true;
           item.contained = false;
           if (!item.terminal_error.has_value())
-            item.terminal_error = error(std::string(to_string(ErrorCode::kExecutionRejected)),
-                                        "Stop cascade exhausted without proof of containment",
-                                        "participant_stop_cascade_exhausted");
+            item.terminal_error = MakeError(ErrorCode::kExecutionRejected, ErrorReason::participant_stop_cascade_exhausted);
           break;
         }
         auto& attempt = item.attempts[item.current_stage_index];
@@ -1863,16 +1916,12 @@ void ResourceAddressedExecutionKernel::ProgressStop(const StopControlWorkToken t
               dispatch_now);
         if (budget.remaining_controlled_deadline_ns.has_value() &&
             *budget.remaining_controlled_deadline_ns <= 0) {
-          retain_first_error(error(std::string(to_string(ErrorCode::kExecutionTimeout)),
-                                   "Controlled Stop deadline passed before its dispatch",
-                                   "participant_stop_stage_deadline_expired"));
+          retain_first_error(MakeError(ErrorCode::kExecutionTimeout, ErrorReason::participant_stop_stage_deadline_expired));
           advance_after_failed_stage();
           continue;
         }
         if (participant.stop_execution_port == nullptr) {
-          retain_first_error(error(std::string(to_string(ErrorCode::kInvariantViolation)),
-                                   "prepared Stop participant has no execution port",
-                                   "participant_stop_execution_port_missing"));
+          retain_first_error(MakeError(ErrorCode::kInvariantViolation, ErrorReason::participant_stop_execution_port_missing));
           advance_after_failed_stage();
           continue;
         }
@@ -1895,9 +1944,7 @@ void ResourceAddressedExecutionKernel::ProgressStop(const StopControlWorkToken t
           item.terminal = true;
           item.contained = false;
           item.terminal_error =
-              error(std::string(to_string(ErrorCode::kInvariantViolation)),
-                    "prequalified Stop-stage isolation could not accept prepared work",
-                    "stop_stage_attempt_prequalification_failed");
+              MakeError(ErrorCode::kInvariantViolation, ErrorReason::stop_stage_attempt_prequalification_failed);
           break;
         }
         attempt.started = true;
@@ -1940,9 +1987,7 @@ void ResourceAddressedExecutionKernel::ProgressStop(const StopControlWorkToken t
             if (participant.engine == nullptr || item.prepared_execution_id == 0U) {
               item.participant_settlement_complete = true;
               item.participant_settlement_error =
-                  error(std::string(to_string(ErrorCode::kInvariantViolation)),
-                        "Stopped participant lost its local execution owner",
-                        "participant_stop_settlement_authority_missing");
+                  MakeError(ErrorCode::kInvariantViolation, ErrorReason::participant_stop_settlement_authority_missing);
             } else {
               std::optional<ParticipantStopStageResultDTO> settlement_evidence;
               if (item.cancelled_pre_dispatch) {
@@ -1973,9 +2018,7 @@ void ResourceAddressedExecutionKernel::ProgressStop(const StopControlWorkToken t
               if (!item.participant_settlement_complete && !settlement_evidence.has_value()) {
                 item.participant_settlement_complete = true;
                 item.participant_settlement_error =
-                    error(std::string(to_string(ErrorCode::kInvariantViolation)),
-                          "Contained participant has no exact containment result",
-                          "participant_stop_containment_result_missing");
+                    MakeError(ErrorCode::kInvariantViolation, ErrorReason::participant_stop_containment_result_missing);
               } else if (settlement_evidence.has_value()) {
                 AddressedParticipantStopSettlementRequestDTO settlement_request{
                     item.prepared_execution_id, stop_event, std::move(*settlement_evidence),
@@ -2009,7 +2052,9 @@ void ResourceAddressedExecutionKernel::ProgressStop(const StopControlWorkToken t
               (!participant_settlement_required ||
                (item.participant_settlement_complete && !item.participant_settlement_error.has_value()));
           const bool runtime_collision_participant =
-              item.runtime_collision_containment && participant.runtime_collision_error.has_value();
+              item.runtime_collision_containment &&
+              (participant.runtime_collision_error.has_value() ||
+               participant.component_fault_cause.has_value());
           // OD-373 (A): a collision Stop that contained the participant
           // cleanly (contained and settled, not escalated, the same test as
           // its Stop record's `escalated`, and no I/O source lost) ends it
@@ -2018,6 +2063,7 @@ void ResourceAddressedExecutionKernel::ProgressStop(const StopControlWorkToken t
           // checks-stopped Stops (their own codes), stay intervention-required.
           const bool clean_collision_stop =
               runtime_collision_participant &&
+              participant.runtime_collision_error.has_value() &&
               participant.runtime_collision_error->code ==
                   to_string(ErrorCode::kExecutionAborted) &&
               participant_settled && !io_source_failed &&
@@ -2037,15 +2083,17 @@ void ResourceAddressedExecutionKernel::ProgressStop(const StopControlWorkToken t
                                                    : item.terminal_error;
           } else if (io_source_failed && participant_settled && !runtime_collision_participant) {
             participant_state.terminal_error =
-                error("interrupt_source_unavailable", "A required motion interrupt source failed",
-                      "io_rule_required_source_lost");
+                MakeError("interrupt_source_unavailable", ErrorReason::io_rule_required_source_lost);
           } else if (item.carried_object_lost && participant_settled &&
                      !runtime_collision_participant) {
             participant_state.terminal_error =
-                error("carried_object_lost", "The carried object was lost from its grasp",
-                      "carried_object_lost");
+                MakeError("carried_object_lost", ErrorReason::carried_object_lost);
           } else if (runtime_collision_participant) {
-            participant_state.terminal_error = participant.runtime_collision_error;
+            participant_state.terminal_error =
+                participant.runtime_collision_error
+                    ? participant.runtime_collision_error
+                    : std::optional<ErrorDTO>(
+                          component_fault_error(*participant.component_fault_cause));
           } else if (item.runtime_collision_containment &&
                      !participant_state.terminal_error.has_value()) {
             participant_state.terminal_error = participant.last_subordinate_error;
@@ -2179,20 +2227,16 @@ void ResourceAddressedExecutionKernel::ProgressStop(const StopControlWorkToken t
       const auto& handoff_request = participant_settlement->request;
       Result<AddressedParticipantStopSettlementDTO> settled =
           Result<AddressedParticipantStopSettlementDTO>::Err(
-              error(std::string(to_string(ErrorCode::kInternalError)),
-                    "addressed motion Stop settlement did not return a result",
-                    "participant_stop_settlement_failed"));
+              MakeError(ErrorCode::kInternalError, ErrorReason::participant_stop_settlement_failed));
       try {
         settled = participant_settlement->engine->settle_addressed_participant_stop(handoff_request);
       } catch (const std::exception& exception) {
         settled = Result<AddressedParticipantStopSettlementDTO>::Err(
-            error(std::string(to_string(ErrorCode::kInvariantViolation)),
-                  std::string("addressed motion Stop settlement threw: ") + exception.what(),
-                  "participant_stop_settlement_threw"));
+            caught_error(ErrorCode::kInvariantViolation,
+                         ErrorReason::participant_stop_settlement_threw, exception));
       } catch (...) {
         settled = Result<AddressedParticipantStopSettlementDTO>::Err(
-            error(std::string(to_string(ErrorCode::kInvariantViolation)),
-                  "addressed motion Stop settlement threw", "participant_stop_settlement_threw"));
+            MakeError(ErrorCode::kInvariantViolation, ErrorReason::participant_stop_settlement_threw));
       }
       if (settled.ok()) {
         const auto& value = settled.value();
@@ -2218,9 +2262,7 @@ void ResourceAddressedExecutionKernel::ProgressStop(const StopControlWorkToken t
                            recovery.stop_event_id == handoff_request.stop_event_id.value();
         if (!exact)
           settled = Result<AddressedParticipantStopSettlementDTO>::Err(
-              error(std::string(to_string(ErrorCode::kInvariantViolation)),
-                    "participant returned a mismatched addressed Stop settlement",
-                    "participant_stop_settlement_mismatch"));
+              MakeError(ErrorCode::kInvariantViolation, ErrorReason::participant_stop_settlement_mismatch));
       }
       std::lock_guard state_lock(state_mutex_);
       const auto found = participant_for_token();
@@ -2237,9 +2279,7 @@ void ResourceAddressedExecutionKernel::ProgressStop(const StopControlWorkToken t
             if ((state.terminal_fact && *state.terminal_fact != fact) ||
                 (state.terminal_error && state.terminal_error != fact.error)) {
               settled = Result<AddressedParticipantStopSettlementDTO>::Err(
-                  error(std::string(to_string(ErrorCode::kInvariantViolation)),
-                        "participant returned a different contained failure",
-                        "participant_stop_settlement_mismatch"));
+                  MakeError(ErrorCode::kInvariantViolation, ErrorReason::participant_stop_settlement_mismatch));
             } else {
               state.terminal_fact = fact;
               state.terminal_error = fact.error;
@@ -2255,9 +2295,7 @@ void ResourceAddressedExecutionKernel::ProgressStop(const StopControlWorkToken t
     if (prepared_cancellation.has_value()) {
       const auto& cancellation = *prepared_cancellation;
       std::optional<ExecutionStatus> current;
-      Result<void> cancelled = Result<void>::Err(error(
-          std::string(to_string(ErrorCode::kInternalError)),
-          "prepared motion cancellation did not return a result", "prepared_motion_cancel_failed"));
+      Result<void> cancelled = Result<void>::Err(MakeError(ErrorCode::kInternalError, ErrorReason::prepared_motion_cancel_failed));
       try {
         cancelled = cancellation.payload_kind == OperationParticipantPayloadKind::kCapabilityCommand
                         ? cancellation.engine->CancelPreparedCapabilityCommand(cancellation.execution_id)
@@ -2266,13 +2304,10 @@ void ResourceAddressedExecutionKernel::ProgressStop(const StopControlWorkToken t
           current = cancellation.execution_engine->get_status();
       } catch (const std::exception& exception) {
         cancelled = Result<void>::Err(
-            error(std::string(to_string(ErrorCode::kInvariantViolation)),
-                  std::string("prepared motion cancellation threw: ") + exception.what(),
-                  "prepared_motion_cancel_threw"));
+            caught_error(ErrorCode::kInvariantViolation, ErrorReason::prepared_motion_cancel_threw,
+                         exception));
       } catch (...) {
-        cancelled = Result<void>::Err(error(std::string(to_string(ErrorCode::kInvariantViolation)),
-                                            "prepared motion cancellation threw",
-                                            "prepared_motion_cancel_threw"));
+        cancelled = Result<void>::Err(MakeError(ErrorCode::kInvariantViolation, ErrorReason::prepared_motion_cancel_threw));
       }
       std::lock_guard state_lock(state_mutex_);
       const auto found = participant_for_token();
@@ -2336,9 +2371,7 @@ void ResourceAddressedExecutionKernel::ProgressStop(const StopControlWorkToken t
       CompleteOperationControlEffect(OperationControlEffectResult{
           identity.operation_id, identity.participant_id, identity.operation_revision,
           identity.control, false,
-          error(std::string(to_string(ErrorCode::kInvariantViolation)),
-                "prequalified operation-control lane rejected certified Reset work",
-                "operation_control_effect_handoff_failed")});
+          MakeError(ErrorCode::kInvariantViolation, ErrorReason::operation_control_effect_handoff_failed)});
     }
     if (operation_settled.has_value()) {
       // Reevaluate idle global rules once at this actual terminal boundary

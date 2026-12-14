@@ -318,13 +318,13 @@ public:
       state = ApplyFenceAcquireAttemptReconcileState::kConflicting;
       admission_fenced = true;
       direction = "inspect the conflicting request-ledger entry";
-      error = ErrorDTO{"fence_attempt_conflict", "conflict", {}};
+      error = core::MakeError("fence_attempt_conflict");
       break;
     case ReconcileScript::kUncertain:
       state = ApplyFenceAcquireAttemptReconcileState::kUncertain;
       admission_fenced = true;
       direction = "keep admission fenced and inspect the Kernel ledger";
-      error = ErrorDTO{"fence_attempt_uncertain", "uncertain", {}};
+      error = core::MakeError("fence_attempt_uncertain");
       break;
     }
 

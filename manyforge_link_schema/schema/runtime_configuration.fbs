@@ -4,9 +4,9 @@
 // manyforge_deployment/resources/closed_schema/value/manyforge.value_schema.runtime.empty.v1.yaml
 //   schema_revision: sha256:03457d535d31818fedaa7e44f48432a08feb705e4d22c9a8f5e50977c8dbf785
 // manyforge_deployment/resources/closed_schema/value/manyforge.value_schema.runtime.ros2_control_execution.v1.yaml
-//   schema_revision: sha256:8f039f42fbeca1c48efb9d8afd0465a999bea30dcd24de50f2376c5c492c2958
+//   schema_revision: sha256:d71073e0bdcb1a772156f3904fe7ed83ddd11f178597f876461f242085f92d28
 // manyforge_deployment/resources/closed_schema/value/manyforge.value_schema.runtime.io_provider_execution.v1.yaml
-//   schema_revision: sha256:829e709117459cc5378ec20ceda9e3ea7ac6d1e8dda1d1798f9a1373ef9acc39
+//   schema_revision: sha256:3ba1ea1c7f54b833c784ab86d568847b4754f0fb3f1ba35a3766b6bb62b2efb0
 // manyforge_deployment/resources/closed_schema/value/manyforge.value_schema.runtime.pose_source.v2.yaml
 //   schema_revision: sha256:a7e77850ee255f3bfc989e5105e1c37ca7c767fa63768160e75e81bb8e6e7173
 //
@@ -34,6 +34,16 @@ enum RuntimeConfigRos2ControlExecutionV1ControllerProfilesItemStopLeadInAnchor :
 
 /// grasp_confirmation.policy.
 enum RuntimeConfigGraspConfirmationPolicy : ubyte { not_required, required }
+
+/// ros2_control_execution_runtime_configuration.io_provider_devices[].device_settings.anomaly_reactions.output_externally_set.
+/// ros2_control_execution_runtime_configuration.io_provider_devices[].device_settings.anomaly_reactions.output_overwritten.
+/// io_provider_component_configuration.io_provider_devices[].device_settings.anomaly_reactions.output_externally_set.
+/// io_provider_component_configuration.io_provider_devices[].device_settings.anomaly_reactions.output_overwritten.
+enum IoAnomalyReactionKind : ubyte { alarm, fail_node, record }
+
+/// ros2_control_execution_runtime_configuration.io_provider_devices[].device_settings.anomaly_reactions.wrong_io_seq_number.
+/// io_provider_component_configuration.io_provider_devices[].device_settings.anomaly_reactions.wrong_io_seq_number.
+enum IoAnomalyAlarmReactionKind : ubyte { alarm, record }
 
 /// io_signal#input.provider#ros_bool.liveness.mode.
 enum RuntimeConfigIoSignalInputProviderRosBoolLivenessMode : ubyte { change_only, periodic }
@@ -220,15 +230,40 @@ table RuntimeConfigRos2ControlExecutionV1GripperTargetConfigurationsItem {
   tcp_frame:string (required);
 }
 
+/// ros2_control_execution_runtime_configuration.io_provider_devices[].device_settings.anomaly_reactions.
+/// io_provider_component_configuration.io_provider_devices[].device_settings.anomaly_reactions.
+table RuntimeConfigIoProviderDeviceDeviceSettingsAnomalyReactions {
+  output_externally_set:IoAnomalyReactionKind = null (omittable);
+  output_overwritten:IoAnomalyReactionKind = null (omittable);
+  wrong_io_seq_number:IoAnomalyAlarmReactionKind = null (omittable);
+}
+
+/// ros2_control_execution_runtime_configuration.io_provider_devices[].device_settings.
+/// io_provider_component_configuration.io_provider_devices[].device_settings.
+table RuntimeConfigIoProviderDeviceDeviceSettings {
+  anomaly_reactions:RuntimeConfigIoProviderDeviceDeviceSettingsAnomalyReactions (omittable);
+  send_period_factor:ulong = null (omittable);
+}
+
+/// ros2_control_execution_runtime_configuration.io_provider_devices[].real_lane_row.
+/// io_provider_component_configuration.io_provider_devices[].real_lane_row.
+table RuntimeConfigIoProviderDeviceRealLaneRow {
+  adapter:string (required);
+  bank:string (omittable);
+  rate_hz:double = null (omittable);
+}
+
 /// ros2_control_execution_runtime_configuration.io_provider_devices[].
 /// io_provider_component_configuration.io_provider_devices[].
 table RuntimeConfigIoProviderDevice {
   controllable_component_id:string (key, required);
+  device_settings:RuntimeConfigIoProviderDeviceDeviceSettings (omittable);
   /// Optional; the normalizer writes the default 10 when absent.
   lifecycle_command_timeout_s:double;
   member_role:string (omittable);
-  output_source_ack_timeout_s:double = null (omittable);
+  output_service_lost_after_s:double = null (omittable);
   owner_component_id:string (omittable);
+  real_lane_row:RuntimeConfigIoProviderDeviceRealLaneRow (omittable);
 }
 
 /// io_signal#input.freshness#provider_validity.
@@ -355,10 +390,19 @@ table RuntimeConfigIoSignalOutputProviderMockOutput {
   channel:string (required);
 }
 
+/// io_signal#output.provider#ros2_control_gpio.state.
+table RuntimeConfigIoSignalOutputProviderRos2ControlGpioState {
+  group:string (required);
+  interface_name:string (required);
+  rate_hz:double;
+  topic:string (required);
+}
+
 /// io_signal#output.provider#ros2_control_gpio.
 table RuntimeConfigIoSignalOutputProviderRos2ControlGpio {
   group:string (required);
   interface_name:string (required);
+  state:RuntimeConfigIoSignalOutputProviderRos2ControlGpioState (omittable);
   topic:string (required);
 }
 

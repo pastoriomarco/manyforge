@@ -49,9 +49,7 @@ RetainedAdmissionIdentity IdentityFromAdmission(
       value.retained_bundle_id != admission.retained_bundle_id() ||
       value.cell_graph.cell_id != admission.cell_id() ||
       value.cell_graph.graph_revision != admission.graph_revision()) {
-    throw std::invalid_argument(
-        "manager durable stores require one internally consistent "
-        "canonical-empty admission");
+    throw core::ProblemError("admission", core::ProblemKind::mismatch);
   }
   return {
       admission.admission_digest(),
@@ -64,19 +62,16 @@ RetainedAdmissionIdentity IdentityFromAdmission(
 std::filesystem::path ValidateStableStateDirectory(
     std::filesystem::path directory) {
   if (directory.empty()) {
-    throw std::invalid_argument(
-        "manager stable state directory cannot be empty");
+    throw core::ProblemError("stable_state_directory", core::ProblemKind::empty);
   }
   std::error_code error;
   const auto status = std::filesystem::symlink_status(directory, error);
   if (error) {
-    throw std::invalid_argument(
-        "cannot inspect manager stable state directory");
+    throw core::ProblemError("stable_state_directory", core::ProblemKind::integrity_failed);
   }
   if (std::filesystem::is_symlink(status) ||
       !std::filesystem::is_directory(status)) {
-    throw std::invalid_argument(
-        "manager stable state directory must be a non-symlink directory");
+    throw core::ProblemError("stable_state_directory", core::ProblemKind::wrong_type);
   }
   return directory;
 }
@@ -93,7 +88,7 @@ class StableStateDirectoryLock final {
         directory.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
     if (descriptor_ < 0) {
       throw ManagerBootstrapJournalError(
-          "cannot open manager durable-store startup lock: " +
+          "startup_lock", core::ProblemKind::not_allowed, std::nullopt,
           std::string(std::strerror(errno)));
     }
     struct stat status {};
@@ -102,8 +97,7 @@ class StableStateDirectoryLock final {
       close(descriptor_);
       descriptor_ = -1;
       throw ManagerBootstrapJournalError(
-          "manager durable-store startup lock root is not a directory: " +
-              detail);
+          "startup_lock", core::ProblemKind::wrong_type, std::nullopt, detail);
     }
     while (flock(descriptor_, LOCK_EX) != 0) {
       if (errno == EINTR) {
@@ -113,7 +107,7 @@ class StableStateDirectoryLock final {
       close(descriptor_);
       descriptor_ = -1;
       throw ManagerBootstrapJournalError(
-          "cannot acquire manager durable-store startup lock: " + detail);
+          "startup_lock", core::ProblemKind::not_allowed, std::nullopt, detail);
     }
   }
 
@@ -145,19 +139,22 @@ std::int64_t ReadSqliteScalar(
     if (statement != nullptr) {
       sqlite3_finalize(statement);
     }
-    throw std::runtime_error("cannot inspect SQLite store preflight");
+    throw ManagerProblemError("store_preflight",
+                              core::ProblemKind::integrity_failed, std::nullopt,
+                              sqlite3_errmsg(database));
   }
   const auto step = sqlite3_step(statement);
   if (step != SQLITE_ROW ||
       sqlite3_column_type(statement, 0) != SQLITE_INTEGER) {
     sqlite3_finalize(statement);
-    throw std::runtime_error("SQLite store preflight row is invalid");
+    throw ManagerProblemError("store_preflight",
+                              core::ProblemKind::integrity_failed);
   }
   const auto value = sqlite3_column_int64(statement, 0);
   if (sqlite3_step(statement) != SQLITE_DONE ||
       sqlite3_finalize(statement) != SQLITE_OK) {
-    throw std::runtime_error(
-        "SQLite store preflight result is invalid");
+    throw ManagerProblemError("store_preflight",
+                              core::ProblemKind::integrity_failed);
   }
   return value;
 }
@@ -192,19 +189,20 @@ void FsyncDirectory(const std::filesystem::path& directory) {
       directory.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
   if (descriptor < 0) {
     throw ManagerBootstrapJournalError(
-        "cannot open manager stable state directory for fsync: " +
+        "stable_state_directory", core::ProblemKind::not_allowed, std::nullopt,
         std::string(std::strerror(errno)));
   }
   if (fsync(descriptor) != 0) {
     const auto detail = std::string(std::strerror(errno));
     close(descriptor);
     throw ManagerBootstrapJournalError(
-        "cannot fsync manager stable state directory: " + detail);
+        "stable_state_directory", core::ProblemKind::integrity_failed,
+        std::nullopt, detail);
   }
   if (close(descriptor) != 0) {
     throw ManagerBootstrapJournalError(
-        "cannot close manager stable state directory after fsync: " +
-        std::string(std::strerror(errno)));
+        "stable_state_directory", core::ProblemKind::integrity_failed,
+        std::nullopt, std::string(std::strerror(errno)));
   }
 }
 
@@ -230,8 +228,7 @@ class ExternallyProvisionedManagerStores::Impl final {
         sqlite_startup_internal::TryAcquireManagerSqliteStoreStartupLock(
             std::chrono::seconds(10));
     if (!process_startup_lock.owns_lock()) {
-      throw ManagerBootstrapJournalBusyError(
-          "timed out waiting for process-local manager-store startup");
+      throw ManagerBootstrapJournalBusyError("startup_lock", core::ProblemKind::not_allowed);
     }
     try {
       const auto journal_path =
@@ -308,9 +305,7 @@ class ExternallyProvisionedManagerStores::Impl final {
       if (journal_report.cell_id != cell_id_ ||
           publication_report.cell_id != cell_id_ ||
           apply_report.cell_id != cell_id_) {
-        throw ManagerBootstrapJournalIntegrityError(
-            "manager durable stores do not share the configured cell "
-            "identity");
+        throw ManagerBootstrapJournalIntegrityError("cell_id", core::ProblemKind::mismatch);
       }
 
       // The stores' writer covers database/WAL writes. The external
@@ -404,8 +399,8 @@ ExternallyProvisionedManagerStores::StartupInventory() const {
   if (bootstrap.cell_id != impl_->cell_id_ ||
       publication.cell_id != impl_->cell_id_ ||
       apply.cell_id != impl_->cell_id_) {
-    throw ManagerBootstrapJournalIntegrityError(
-        "manager durable-store inventory cell identity changed");
+    throw ManagerBootstrapJournalIntegrityError("cell_id",
+                                               core::ProblemKind::mismatch);
   }
   return {bootstrap, publication, apply};
 }

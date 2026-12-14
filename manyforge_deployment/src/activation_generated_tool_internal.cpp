@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <manyforge_core/types/typed_error.hpp>
 #include <stdexcept>
 
 #include <manyforge_core/types/capability_definition.hpp>
@@ -21,41 +22,47 @@ constexpr std::array<std::string_view, 4U> kGripperCapabilities{{
     "tool.gripper.feedback",
 }};
 
-[[noreturn]] void fail(const std::string &message) {
-  throw std::invalid_argument("generated_component " + message);
+[[noreturn]] void fail(std::string_view path, const core::ProblemKind kind) {
+  throw core::ProblemError(std::string(path), kind);
 }
 
 const Value &member(const Value &value, std::string_view name) {
   const auto *result = value.is_object() ? value.find_object_member(name) : nullptr;
-  if (result == nullptr) fail("is missing " + std::string(name));
+  if (result == nullptr) fail(name, core::ProblemKind::missing);
   return *result;
 }
 
 const std::string &text(const Value &value, std::string_view name) {
   const auto &selected = member(value, name);
-  if (!selected.is_string() || selected.as_string().empty())
-    fail(std::string(name) + " must be a non-empty string");
+  if (!selected.is_string())
+    fail(name, core::ProblemKind::wrong_type);
+  if (selected.as_string().empty())
+    fail(name, core::ProblemKind::empty);
   return selected.as_string();
 }
 
 const Array &rows(const Value &value, std::string_view name) {
   const auto &selected = member(value, name);
-  if (!selected.is_array()) fail(std::string(name) + " must be a list");
+  if (!selected.is_array()) fail(name, core::ProblemKind::wrong_type);
   return selected.as_array();
 }
 
 double positive(const Value &value, std::string_view name) {
   const auto &selected = member(value, name);
-  if (!selected.is_number() || !(selected.as_number() > 0.0))
-    fail(std::string(name) + " must be a positive number");
+  if (!selected.is_number())
+    fail(name, core::ProblemKind::wrong_type);
+  if (!(selected.as_number() > 0.0))
+    fail(name, core::ProblemKind::out_of_range);
   return selected.as_number();
 }
 
 std::vector<std::string> names(const Value &value, std::string_view name) {
   std::vector<std::string> result;
   for (const auto &item : rows(value, name)) {
-    if (!item.is_string() || item.as_string().empty())
-      fail(std::string(name) + " must list non-empty strings");
+    if (!item.is_string())
+      fail(name, core::ProblemKind::wrong_type);
+    if (item.as_string().empty())
+      fail(name, core::ProblemKind::empty);
     result.push_back(item.as_string());
   }
   return result;
@@ -108,7 +115,7 @@ parse_generated_tool_component(const CanonicalValue &declared) {
   GeneratedToolComponent tool;
   tool.mount_link_name = text(declared, "mount_frame");
   const auto &bodies = member(declared, "collision_bodies");
-  if (!bodies.is_object()) fail("collision_bodies must be a mapping");
+  if (!bodies.is_object()) fail("collision_bodies", core::ProblemKind::wrong_type);
   for (const auto &[role, unused] : bodies.as_object()) {
     static_cast<void>(unused);
     tool.collision_bodies.emplace(role, names(bodies, role));
@@ -116,12 +123,14 @@ parse_generated_tool_component(const CanonicalValue &declared) {
   for (const auto &row : rows(declared, "tcps"))
     tool.tcps.push_back({text(row, "id"), text(row, "frame"),
                          names(row, "contact_body_role_ids")});
-  if (tool.tcps.empty()) fail("tcps must name the default TCP");
+  if (tool.tcps.empty()) fail("tcps", core::ProblemKind::empty);
   for (const auto &row : rows(declared, "gripper_targets")) {
     const auto &states = member(row, "states");
     const auto &duration = member(row, "command_duration_s");
-    if (!duration.is_number() || !(duration.as_number() > 0.0))
-      fail("command_duration_s must be a positive number");
+    if (!duration.is_number())
+      fail("gripper_targets.command_duration_s", core::ProblemKind::wrong_type);
+    if (!(duration.as_number() > 0.0))
+      fail("gripper_targets.command_duration_s", core::ProblemKind::out_of_range);
     tool.gripper_targets.push_back(
         {text(row, "command_target_id"), text(row, "group"), text(row, "joint"),
          names(row, "collision_body_role_ids"), text(row, "grip_body_role_id"),
@@ -133,12 +142,16 @@ parse_generated_tool_component(const CanonicalValue &declared) {
     slider.element_id = text(row, "collision_body_role_id");
     const auto body = tool.collision_bodies.find(slider.element_id);
     if (body == tool.collision_bodies.end() || body->second.size() != 1U)
-      fail("spring slider " + slider.element_id + " needs its collision body on one link");
+      fail("spring_sliders[" + slider.element_id + "].collision_body_role_id",
+           core::ProblemKind::cardinality);
     const auto &axis = rows(row, "axis");
     if (axis.size() != slider.axis.size())
-      fail("spring slider axis must list 3 numbers");
+      fail("spring_sliders[" + slider.element_id + "].axis",
+           core::ProblemKind::cardinality);
     for (std::size_t index = 0; index != axis.size(); ++index) {
-      if (!axis[index].is_number()) fail("spring slider axis must list 3 numbers");
+      if (!axis[index].is_number())
+        fail("spring_sliders[" + slider.element_id + "].axis",
+             core::ProblemKind::wrong_type);
       slider.axis[index] = axis[index].as_number();
     }
     slider.stroke_m = positive(row, "stroke_m");
@@ -163,14 +176,8 @@ generated_spring_slider(const GeneratedToolComponent &tool, std::string_view ele
 CanonicalValue generated_tool_gripper_rows(
     const GeneratedToolComponent &tool, std::string_view component_id,
     const CanonicalValue *wiring_rows) {
-  const auto refuse = [&](std::string_view code, const std::string &detail) -> void {
-    throw core::TypedError(
-        std::string(code),
-        "Activation component profiles: " + std::string(code) + ": " +
-            std::string(component_id) + " " + detail);
-  };
   if (wiring_rows != nullptr && !wiring_rows->is_array())
-    refuse("generated_tool_wiring_invalid", "gripper_target_configurations must be a list");
+    throw core::TypedError(core::MakeError("generated_tool_wiring_invalid"));
   const Array empty;
   const auto &wiring = wiring_rows == nullptr ? empty : wiring_rows->as_array();
   std::map<std::string, const Value *, std::less<>> by_end;
@@ -180,37 +187,26 @@ CanonicalValue generated_tool_gripper_rows(
                                         : nullptr;
     if (id == nullptr || !id->is_string() || owner == nullptr || !owner->is_string() ||
         owner->as_string() != component_id)
-      refuse("generated_tool_wiring_invalid",
-             "a wiring row names its tool (controllable_component_id) and one "
-             "jaw pair (command_target_id)");
+      throw core::TypedError(core::MakeError("generated_tool_wiring_invalid"));
     const auto known = std::any_of(
         tool.gripper_targets.begin(), tool.gripper_targets.end(),
         [&](const auto &target) { return target.command_target_id == id->as_string(); });
     if (!known || !by_end.emplace(id->as_string(), &row).second)
-      refuse("generated_tool_wiring_unknown",
-             "wiring row '" + id->as_string() +
-                 (known ? "' repeats its jaw pair"
-                        : "' names no actuated tool end (jaw pair) of its parameters"));
+      throw core::TypedError(core::MakeError("generated_tool_wiring_unknown"));
     for (const auto &[name, unused] : row.as_object()) {
       static_cast<void>(unused);
       if (name != "controllable_component_id" && name != "command_target_id" &&
           name != "pneumatic_io" && name != "grasp_confirmation")
-        refuse("generated_tool_wiring_invalid",
-               "wiring row '" + id->as_string() + "' authors " + name +
-                   "; a generated tool's row holds its wiring only (pneumatic_io), "
-                   "the rest comes from its parameters");
+        throw core::TypedError(core::MakeError("generated_tool_wiring_invalid"));
     }
     if (row.find_object_member("pneumatic_io") == nullptr)
-      refuse("generated_tool_wiring_invalid",
-             "wiring row '" + id->as_string() + "' needs pneumatic_io (its valve outputs)");
+      throw core::TypedError(core::MakeError("generated_tool_wiring_invalid"));
   }
   Array result;
   for (const auto &target : tool.gripper_targets) {
     const auto found = by_end.find(target.command_target_id);
     if (found == by_end.end())
-      refuse("generated_tool_wiring_missing",
-             "jaw pair '" + target.command_target_id +
-                 "' has no wiring row (pneumatic_io) in gripper_target_configurations");
+      throw core::TypedError(core::MakeError("generated_tool_wiring_missing"));
     const auto &wired = *found->second;
     Object row{
         {"actuation_kind", Value("pneumatic")},
@@ -334,8 +330,16 @@ CanonicalValue generated_tool_type_shape(const GeneratedToolComponent &tool) {
   Array capabilities;
   for (const auto name : kGripperCapabilities) {
     const auto *builtin = core::find_builtin_capability_definition(name);
-    if (builtin == nullptr)
-      throw std::logic_error("gripper capability is not qualified by this build");
+    if (builtin == nullptr) {
+      link::ErrorDetailsValidationProblemT details;
+      core::ValidationProblem problem;
+      problem.path = "capabilities";
+      problem.problem = core::ProblemKind::missing;
+      details.problem = std::make_unique<core::ValidationProblem>(std::move(problem));
+      throw core::TypedError(core::MakeError(
+          "invariant_violation", core::ErrorReason::deployment_internal_invariant,
+          std::move(details)));
+    }
     capabilities.emplace_back(Object{
         {"capability_id", Value(std::string(name))},
         {"capability_definition_revision",

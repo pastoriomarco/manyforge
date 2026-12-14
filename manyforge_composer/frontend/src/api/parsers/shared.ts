@@ -27,6 +27,13 @@ export function objectAt(value: unknown, path: string): JsonObject {
   return value as JsonObject;
 }
 
+export function oneOf<T extends string>(values: readonly T[], value: unknown, path: string): T {
+  if (typeof value !== 'string' || !(values as readonly string[]).includes(value)) {
+    return fail(path, `one of ${values.join(', ')}`);
+  }
+  return value as T;
+}
+
 export function exactKeysAt(
   value: JsonObject,
   expected: readonly string[],

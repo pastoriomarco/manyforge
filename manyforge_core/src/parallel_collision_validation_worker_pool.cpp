@@ -1,3 +1,5 @@
+#include <pthread.h>
+
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -8,13 +10,13 @@
 #include <manyforge_core/collision/ordered_contact_validation.hpp>
 #include <manyforge_core/collision/parallel_collision_validation_worker_pool.hpp>
 #include <manyforge_core/types/reason_codes.hpp>
+#include <manyforge_core/types/typed_error.hpp>
 #include <memory>
 #include <mutex>
 #include <stdexcept>
 #include <string>
 #include <thread>
 #include <utility>
-#include <pthread.h>
 
 namespace manyforge::core {
 
@@ -90,11 +92,13 @@ CollisionValidationDecisionBundle inconclusive_bundle() {
   return bundle;
 }
 
-CollisionValidationDecisionBundle exception_bundle(
-    const CollisionWorldSnapshot& snapshot,
-    const char* reason_code,
-    const char* exception_type,
-    const char* exception_message) {
+/// The inconclusive bundle of a pass that threw or whose ordered-contact
+/// summary was invalid: `reason_code` in the record's raw diagnostics and
+/// `cause`, the typed error, in the bundle (C18).
+constexpr char kOrderedContactSummaryInvalid[] = "ordered_contact_summary_invalid";
+
+CollisionValidationDecisionBundle exception_bundle(const CollisionWorldSnapshot& snapshot,
+                                                   const char* reason_code, ErrorDTO cause) {
   CollisionValidationDecisionBundle bundle = inconclusive_bundle();
   bundle.borrowed_world_revision = snapshot.revision;
   bundle.final_world_revision = snapshot.revision;
@@ -108,11 +112,17 @@ CollisionValidationDecisionBundle exception_bundle(
   record.result.decision = CollisionDecisionResult::kInconclusiveFail;
   record.result.engine_id = "parallel_collision_validation_worker_pool";
   record.result.raw_diagnostics["reason_code"] = reason_code;
-  record.result.raw_diagnostics["exception_type"] = exception_type;
-  record.result.raw_diagnostics["exception"] = exception_message;
   record.result.collision_world_revision = snapshot.revision;
   bundle.waypoint_records.push_back(std::move(record));
+  bundle.cause = std::move(cause);
   return bundle;
+}
+
+/// The typed error of an invalid ordered-contact summary.
+ErrorDTO summary_invalid(const std::optional<ErrorReason> reason) {
+  auto error = MakeError(kOrderedContactSummaryInvalid);
+  error.reason = reason;
+  return error;
 }
 
 CollisionValidationDecisionBundle run_serial_validation_with_pass_state(
@@ -139,7 +149,7 @@ CollisionValidationDecisionBundle run_serial_validation_with_pass_state(
 
   std::vector<OrderedContactChunkSummary> summaries;
   summaries.push_back(std::move(summary));
-  std::string summary_error;
+  std::optional<ErrorReason> summary_error;
   auto release_violations = merge_contact_release_summaries(
       policy, summaries, trajectory.waypoints.size(), &summary_error,
       pass_config.entering_contact_release_state
@@ -151,13 +161,13 @@ CollisionValidationDecisionBundle run_serial_validation_with_pass_state(
        spring_group_release_violations(policy, finalized.waypoint_records, pass_config)) {
     release_violations.push_back(std::move(violation));
   }
-  if (summary_error.empty()) {
+  if (!summary_error) {
     (void)apply_contact_release_violations(
         policy, release_violations, finalized, &summary_error);
   }
-  if (!summary_error.empty()) {
-    return exception_bundle(snapshot, "ordered_contact_summary_invalid",
-                            "summary_error", summary_error.c_str());
+  if (summary_error) {
+    return exception_bundle(snapshot, kOrderedContactSummaryInvalid,
+                            summary_invalid(summary_error));
   }
   return finalized;
 }
@@ -366,8 +376,7 @@ ParallelCollisionValidationWorkerPool::ParallelCollisionValidationWorkerPool(Con
   }
   if (config_.validation_wall_timeout > std::chrono::nanoseconds::zero() &&
       (config_.clock == nullptr || config_.scheduler == nullptr)) {
-    throw std::invalid_argument(
-        "positive validation_wall_timeout requires injected clock and scheduler");
+    throw ProblemError(config_.clock == nullptr ? "clock" : "scheduler", ProblemKind::missing);
   }
   try {
     ensure_worker_threads(config_.worker_count);
@@ -812,16 +821,11 @@ CollisionValidationDecisionBundle ParallelCollisionValidationWorkerPool::validat
             snapshot, *engine_ref.ptr, trajectory, *cancel, pass_config);
       } catch (const std::exception& e) {
         return exception_bundle(
-            snapshot,
-            reason_codes::kCollisionValidationSerialFallbackException,
-            "std_exception",
-            e.what());
+            snapshot, reason_codes::kCollisionValidationSerialFallbackException,
+            CauseOf(e, reason_codes::kCollisionValidationSerialFallbackException, {}));
       } catch (...) {
-        return exception_bundle(
-            snapshot,
-            reason_codes::kCollisionValidationSerialFallbackException,
-            reason_codes::kUnknownNonStdException,
-            reason_codes::kUnknownNonStdException);
+        return exception_bundle(snapshot, reason_codes::kCollisionValidationSerialFallbackException,
+                                MakeError(reason_codes::kUnknownNonStdException));
       }
     };
 
@@ -873,11 +877,11 @@ CollisionValidationDecisionBundle ParallelCollisionValidationWorkerPool::validat
             } catch (const std::exception& e) {
               out.bundle = exception_bundle(
                   *snapshot_copy, reason_codes::kCollisionValidationSerialFallbackException,
-                  "std_exception", e.what());
+                  CauseOf(e, reason_codes::kCollisionValidationSerialFallbackException, {}));
             } catch (...) {
               out.bundle = exception_bundle(
                   *snapshot_copy, reason_codes::kCollisionValidationSerialFallbackException,
-                  reason_codes::kUnknownNonStdException, reason_codes::kUnknownNonStdException);
+                  MakeError(reason_codes::kUnknownNonStdException));
             }
             out.wall_ns = steady_now_ns() - worker_t0;
             if (out.bundle.cancelled) {
@@ -1055,17 +1059,13 @@ CollisionValidationDecisionBundle ParallelCollisionValidationWorkerPool::validat
     } catch (const std::exception& e) {
       out.worker_exception = true;
       out.bundle =
-          exception_bundle(*snapshot_shared,
-                           reason_codes::kCollisionValidationWorkerException,
-                           "std_exception",
-                           e.what());
+          exception_bundle(*snapshot_shared, reason_codes::kCollisionValidationWorkerException,
+                           CauseOf(e, reason_codes::kCollisionValidationWorkerException, {}));
     } catch (...) {
       out.worker_exception = true;
       out.bundle =
-          exception_bundle(*snapshot_shared,
-                           reason_codes::kCollisionValidationWorkerException,
-                           reason_codes::kUnknownNonStdException,
-                           reason_codes::kUnknownNonStdException);
+          exception_bundle(*snapshot_shared, reason_codes::kCollisionValidationWorkerException,
+                           MakeError(reason_codes::kUnknownNonStdException));
     }
     out.wall_ns = steady_now_ns() - t0;
     return out;
@@ -1163,14 +1163,14 @@ CollisionValidationDecisionBundle ParallelCollisionValidationWorkerPool::validat
     std::vector<SupportContactEvaluationStateMap> expected_exit_states(outputs.size());
     auto prefix_state = pass_config.entering_support_contact_state.value_or(
         initial_support_contact_state(effective_policy));
-    std::string summary_error;
+    std::optional<ErrorReason> summary_error;
     for (std::size_t i = 0; i < outputs.size(); ++i) {
       entering_states[i] = prefix_state;
       ordered_contact_summaries.push_back(outputs[i].ordered_contact_summary);
       if (!advance_support_contact_state(outputs[i].ordered_contact_summary, prefix_state,
                                          &summary_error)) {
-        return exception_bundle(snapshot, "ordered_contact_summary_invalid", "summary_error",
-                                summary_error.c_str());
+        return exception_bundle(snapshot, kOrderedContactSummaryInvalid,
+                                summary_invalid(summary_error));
       }
       expected_exit_states[i] = prefix_state;
     }
@@ -1206,19 +1206,19 @@ CollisionValidationDecisionBundle ParallelCollisionValidationWorkerPool::validat
                   if (out.exiting_support_state != expected_exit) {
                     out.worker_exception = true;
                     out.bundle = exception_bundle(
-                        *snapshot_shared, "ordered_contact_summary_state_mismatch", "summary_error",
-                        "worker final state differed from bounded summary");
+                        *snapshot_shared, "ordered_contact_summary_state_mismatch",
+                        summary_invalid(ErrorReason::ordered_contact_summary_state_mismatch));
                   }
                 } catch (const std::exception& e) {
                   out.worker_exception = true;
-                  out.bundle = exception_bundle(*snapshot_shared,
-                                                "ordered_contact_rule_finalize_exception",
-                                                "std_exception", e.what());
+                  out.bundle =
+                      exception_bundle(*snapshot_shared, "ordered_contact_rule_finalize_exception",
+                                       CauseOf(e, "ordered_contact_rule_finalize_exception", {}));
                 } catch (...) {
                   out.worker_exception = true;
-                  out.bundle = exception_bundle(
-                      *snapshot_shared, "ordered_contact_rule_finalize_exception",
-                      reason_codes::kUnknownNonStdException, reason_codes::kUnknownNonStdException);
+                  out.bundle =
+                      exception_bundle(*snapshot_shared, "ordered_contact_rule_finalize_exception",
+                                       MakeError(reason_codes::kUnknownNonStdException));
                 }
                 out.wall_ns += steady_now_ns() - finalize_t0;
               };
@@ -1271,6 +1271,9 @@ CollisionValidationDecisionBundle ParallelCollisionValidationWorkerPool::validat
   bool ordered_worker_exception = false;
   for (const auto& out : outputs) {
     ordered_worker_exception = ordered_worker_exception || out.worker_exception;
+    if (!merged.cause && out.bundle.cause) {
+      merged.cause = out.bundle.cause;
+    }
     if (out.bundle.scene_changed_during_validation) {
       revision_mismatch = true;
     }
@@ -1396,7 +1399,7 @@ CollisionValidationDecisionBundle ParallelCollisionValidationWorkerPool::validat
   merged.decision.first_failing_time_ns = first_failing_time_ns;
   merged.decision.collision_world_revision = snapshot.revision;
   if (ordered_contact_path && !cancelled && !ordered_worker_exception) {
-    std::string summary_error;
+    std::optional<ErrorReason> summary_error;
     auto release_violations = merge_contact_release_summaries(
         effective_policy, ordered_contact_summaries, trajectory.waypoints.size(), &summary_error,
         pass_config.entering_contact_release_state ? &*pass_config.entering_contact_release_state
@@ -1408,11 +1411,12 @@ CollisionValidationDecisionBundle ParallelCollisionValidationWorkerPool::validat
          spring_group_release_violations(effective_policy, merged.waypoint_records, pass_config)) {
       release_violations.push_back(std::move(violation));
     }
-    if (summary_error.empty()) {
+    if (!summary_error) {
       (void)apply_contact_release_violations(effective_policy, release_violations, merged,
                                              &summary_error);
     }
-    if (!summary_error.empty()) {
+    if (summary_error) {
+      merged.cause = summary_invalid(summary_error);
       merged.decision.accepted = false;
       merged.decision.severity = CollisionDecisionSeverity::kBlock;
       merged.decision.action = CollisionDecisionAction::kInconclusive;
@@ -1420,7 +1424,6 @@ CollisionValidationDecisionBundle ParallelCollisionValidationWorkerPool::validat
         auto& first = merged.waypoint_records.front();
         first.result.decision = CollisionDecisionResult::kInconclusiveFail;
         first.produced_decision_change = true;
-        first.result.raw_diagnostics["ordered_contact_summary_error"] = summary_error;
         merged.decision.first_failing_waypoint = first.waypoint_index;
         merged.decision.first_failing_time_ns = first.time_from_start_ns;
       }
@@ -1555,7 +1558,7 @@ int resolve_validation_collision_workers(int configured_value, bool deployment_d
   const int upper_bound = std::max(1, max_workers);
   if (deployment_declared) {
     if (configured_value < 1 || configured_value > upper_bound) {
-      throw std::invalid_argument("declared validation collision worker count is outside capacity");
+      throw ProblemError("validation_collision_workers", ProblemKind::out_of_range);
     }
     return configured_value;
   }

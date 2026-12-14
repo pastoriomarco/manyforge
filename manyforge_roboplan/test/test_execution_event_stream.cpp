@@ -67,11 +67,11 @@ flatbuffers::Offset<link::ExecutionEventState> WriteState(Builder &fbb, const st
   const auto lost = Empty<link::CarriedObjectLostSignal>(fbb);
   const auto latch = link::CreateCellLatch(fbb, Empty<link::CellLatchCause>(fbb));
   const auto components = Empty<link::ComponentState>(fbb);
-  const auto blocks = Empty<link::ExecutionError>(fbb);
+  const auto blocks = Empty<link::LinkError>(fbb);
   const auto operations = link::CreateOperationTable(fbb, 0U, Empty<link::OperationTableEntry>(fbb), 0U,
                                                      Empty<link::ResidentOperation>(fbb), 0U);
   const auto jobs = Empty<link::PlanningJobStreamRow>(fbb);
-  const auto holds = Empty<link::ExecutionError>(fbb);
+  const auto holds = Empty<link::LinkError>(fbb);
   const auto faults = link::CreateRuntimeFaults(fbb);
   const auto samples = Empty<link::SignalSample>(fbb);
   const auto staging = link::CreateStagingProjection(fbb, 0U);
@@ -565,8 +565,8 @@ TEST_F(StreamFixture, MalformedSubscribeIsRefused) {
 }
 
 // BATCH-050-ROWS-2 C4 (OD-499 (59); C19, OD-491): the error frame carries the
-// cause cut at its 1024-byte message capacity and marked `truncated`; the
-// whole cause is written once to the host's diagnostic log.
+// library's text as external_text, cut at its 1 KiB bound and marked `cut`
+// (C19, OD-516); without History the whole text goes to the diagnostic log.
 TEST_F(StreamFixture, AStreamFailureSendsItsCauseCutAndLogsItWhole) {
   const std::string cause = std::string(1023U, 'c') + "\xc3\xa9" + std::string(2000U, 'd');
   {
@@ -580,13 +580,14 @@ TEST_F(StreamFixture, AStreamFailureSendsItsCauseCutAndLogsItWhole) {
   ASSERT_EQ(ErrorCode(error), "execution_event_stream_failed");
   const auto &link_error = *error.frame().message_as_error()->error();
   // Cut before the two-byte character that would cross the capacity.
-  EXPECT_EQ(link_error.message()->str(), std::string(1023U, 'c'));
-  ASSERT_TRUE(link_error.truncated().has_value());
-  EXPECT_TRUE(*link_error.truncated());
+  EXPECT_EQ(link_error.reason(), link::ErrorReason::read_failed);
+  ASSERT_NE(link_error.external_text(), nullptr);
+  EXPECT_EQ(link_error.external_text()->text()->str(), std::string(1023U, 'c'));
+  EXPECT_TRUE(link_error.external_text()->cut());
   EXPECT_EQ(link_error.producer()->str(), "kernel");
   // OD-501 (3): no History (no Manager run root): no record id; the whole
   // text goes to the log.
-  EXPECT_EQ(link_error.history_event_id(), nullptr);
+  EXPECT_EQ(link_error.external_text()->history_event_id(), nullptr);
   EXPECT_FALSE(Receive(client, 500ms).has_value());  // Closed after the error.
   const auto logged = ::testing::internal::GetCapturedStderr();
   EXPECT_NE(logged.find(cause), std::string::npos);
@@ -618,8 +619,10 @@ TEST_F(StreamFixture, AStreamFailureKeepsItsWholeTextInHistoryAndTheFrameCarries
     ASSERT_EQ(Next(client).type(), link::ExecutionEventMessage::snapshot);
     const auto error = Next(client);
     ASSERT_EQ(ErrorCode(error), "execution_event_stream_failed");
-    EXPECT_TRUE(*error.frame().message_as_error()->error()->truncated());
-    EXPECT_EQ(error.frame().message_as_error()->error()->history_event_id(), nullptr);
+    const auto *outside = error.frame().message_as_error()->error()->external_text();
+    ASSERT_NE(outside, nullptr);
+    EXPECT_TRUE(outside->cut());
+    EXPECT_EQ(outside->history_event_id(), nullptr);
     ::close(client);
   }
   // History listening (a stand-in reading the `writes` connection as the
@@ -638,10 +641,11 @@ TEST_F(StreamFixture, AStreamFailureKeepsItsWholeTextInHistoryAndTheFrameCarries
   const auto error = Next(client);
   ASSERT_EQ(ErrorCode(error), "execution_event_stream_failed");
   const auto &link_error = *error.frame().message_as_error()->error();
-  EXPECT_EQ(link_error.message()->str(), std::string(1024U, 'h'));
-  EXPECT_TRUE(*link_error.truncated());
-  ASSERT_NE(link_error.history_event_id(), nullptr);
-  const auto event_id = link_error.history_event_id()->str();
+  ASSERT_NE(link_error.external_text(), nullptr);
+  EXPECT_EQ(link_error.external_text()->text()->str(), std::string(1024U, 'h'));
+  EXPECT_TRUE(link_error.external_text()->cut());
+  ASSERT_NE(link_error.external_text()->history_event_id(), nullptr);
+  const auto event_id = link_error.external_text()->history_event_id()->str();
 
   pollfd ready{listener, POLLIN, 0};
   ASSERT_EQ(::poll(&ready, 1, 2000), 1);
@@ -665,10 +669,20 @@ TEST_F(StreamFixture, AStreamFailureKeepsItsWholeTextInHistoryAndTheFrameCarries
   EXPECT_EQ(event.find_object_member("event_type")->as_string(), "execution_event_stream_failed");
   EXPECT_EQ(event.find_object_member("severity")->as_string(), "ERROR");
   const auto &payload = *event.find_object_member("payload");
-  EXPECT_EQ(payload.find_object_member("message")->as_string(), cause);  // Whole.
-  EXPECT_EQ(payload.find_object_member("code")->as_string(), "execution_event_stream_failed");
-  EXPECT_EQ(payload.find_object_member("producer")->as_string(), "kernel");
-  EXPECT_EQ(payload.find_object_member("truncated"), nullptr);
+  // The record holds the error as its canonical value, its outside text whole.
+  const auto *kept = payload.find_object_member("error");
+  ASSERT_NE(kept, nullptr);
+  ASSERT_NE(kept->find_object_member("code"), nullptr);
+  EXPECT_EQ(kept->find_object_member("code")->as_string(), "execution_event_stream_failed");
+  ASSERT_NE(kept->find_object_member("producer"), nullptr);
+  EXPECT_EQ(kept->find_object_member("producer")->as_string(), "kernel");
+  const auto *kept_text = kept->find_object_member("external_text");
+  ASSERT_NE(kept_text, nullptr);
+  ASSERT_NE(kept_text->find_object_member("text"), nullptr);
+  EXPECT_EQ(kept_text->find_object_member("text")->as_string(), cause);  // Whole.
+  ASSERT_NE(kept_text->find_object_member("cut"), nullptr);
+  EXPECT_FALSE(kept_text->find_object_member("cut")->as_bool());
+  EXPECT_EQ(kept_text->find_object_member("history_event_id"), nullptr);
   // The id is History's own rule over the record as sent.
   EXPECT_EQ(history::HistoryEventId(event.find_object_member("component")->as_string(),
                                     event.find_object_member("event_type")->as_string(),

@@ -1,6 +1,6 @@
 api_version: manyforge.closed_schema.v1
 schema_id: manyforge.value_schema.runtime.ros2_control_execution.v1
-schema_revision: sha256:8f039f42fbeca1c48efb9d8afd0465a999bea30dcd24de50f2376c5c492c2958
+schema_revision: sha256:d71073e0bdcb1a772156f3904fe7ed83ddd11f178597f876461f242085f92d28
 schema_purpose: value
 root_definition_id: ros2_control_execution_runtime_configuration
 definitions:
@@ -1166,7 +1166,9 @@ definitions:
                     constraints:
                       - kind: "string_format"
                         value: "portable_id"
-                - field_id: "output_source_ack_timeout_s"
+                # OD-214 / OD-495 (7): the lost-peer bound of a SetBool output
+                # service; a sent call unanswered this long ends unknown.
+                - field_id: "output_service_lost_after_s"
                   presence: "optional"
                   default:
                     kind: "absent"
@@ -1176,6 +1178,106 @@ definitions:
                     constraints:
                       - kind: "exclusive_minimum"
                         value: 0
+                # OD-494 (9): the device settings of a model-form I/O device's
+                # Deployment row, checked again by its adapter family.
+                - field_id: "device_settings"
+                  presence: "optional"
+                  default:
+                    kind: "absent"
+                  value_schema:
+                    kind: "object"
+                    fields:
+                      - field_id: "anomaly_reactions"
+                        presence: "optional"
+                        default:
+                          kind: "absent"
+                        value_schema:
+                          kind: "object"
+                          fields:
+                            - field_id: "output_externally_set"
+                              presence: "optional"
+                              default:
+                                kind: "absent"
+                              value_schema:
+                                kind: "scalar"
+                                scalar_type: "string"
+                                constraints:
+                                  - kind: "enum"
+                                    values: ["record", "alarm", "fail_node"]
+                            - field_id: "output_overwritten"
+                              presence: "optional"
+                              default:
+                                kind: "absent"
+                              value_schema:
+                                kind: "scalar"
+                                scalar_type: "string"
+                                constraints:
+                                  - kind: "enum"
+                                    values: ["record", "alarm", "fail_node"]
+                            - field_id: "wrong_io_seq_number"
+                              presence: "optional"
+                              default:
+                                kind: "absent"
+                              value_schema:
+                                kind: "scalar"
+                                scalar_type: "string"
+                                constraints:
+                                  - kind: "enum"
+                                    values: ["record", "alarm"]
+                      - field_id: "send_period_factor"
+                        presence: "optional"
+                        default:
+                          kind: "absent"
+                        value_schema:
+                          kind: "scalar"
+                          scalar_type: "integer"
+                          constraints:
+                            - kind: "minimum"
+                              value: 1
+                            - kind: "maximum"
+                              value: 10
+                # OD-494 (9), Mock and Isaac: the model's `lanes.real` row of a
+                # model-form I/O device (its Mock outputs send at the period the
+                # real device's adapter family declares for it).
+                - field_id: "real_lane_row"
+                  presence: "optional"
+                  default:
+                    kind: "absent"
+                  value_schema:
+                    kind: "object"
+                    fields:
+                      - field_id: "adapter"
+                        presence: "required"
+                        default:
+                          kind: "absent"
+                        value_schema:
+                          kind: "scalar"
+                          scalar_type: "string"
+                          constraints:
+                            - kind: "string_format"
+                              value: "portable_id"
+                      - field_id: "bank"
+                        presence: "optional"
+                        default:
+                          kind: "absent"
+                        value_schema:
+                          kind: "scalar"
+                          scalar_type: "string"
+                          constraints:
+                            - kind: "string_format"
+                              value: "portable_id"
+                      - field_id: "rate_hz"
+                        presence: "optional"
+                        default:
+                          kind: "absent"
+                        value_schema:
+                          kind: "scalar"
+                          scalar_type: "number"
+                          constraints:
+                            - kind: "exclusive_minimum"
+                              value: 0
+                            - kind: "maximum"
+                              value: 1000
 
         - field_id: "pose_sources"
           presence: "optional"
@@ -2466,6 +2568,64 @@ definitions:
                                     value: 1
                                   - kind: "max_length"
                                     value: 4096
+                            # OD-495 (7): the read-back of this output, the
+                            # gpio_controllers state topic (~/gpio_states) and
+                            # the state interface that shows it.
+                            - field_id: "state"
+                              presence: "optional"
+                              default:
+                                kind: "absent"
+                              value_schema:
+                                kind: "object"
+                                fields:
+                                  - field_id: "topic"
+                                    presence: "required"
+                                    default:
+                                      kind: "absent"
+                                    value_schema:
+                                      kind: "scalar"
+                                      scalar_type: "string"
+                                      constraints:
+                                        - kind: "min_length"
+                                          value: 1
+                                        - kind: "max_length"
+                                          value: 4096
+                                  - field_id: "group"
+                                    presence: "required"
+                                    default:
+                                      kind: "absent"
+                                    value_schema:
+                                      kind: "scalar"
+                                      scalar_type: "string"
+                                      constraints:
+                                        - kind: "min_length"
+                                          value: 1
+                                        - kind: "max_length"
+                                          value: 4096
+                                  - field_id: "interface_name"
+                                    presence: "required"
+                                    default:
+                                      kind: "absent"
+                                    value_schema:
+                                      kind: "scalar"
+                                      scalar_type: "string"
+                                      constraints:
+                                        - kind: "min_length"
+                                          value: 1
+                                        - kind: "max_length"
+                                          value: 4096
+                                  - field_id: "rate_hz"
+                                    presence: "required"
+                                    default:
+                                      kind: "absent"
+                                    value_schema:
+                                      kind: "scalar"
+                                      scalar_type: "number"
+                                      constraints:
+                                        - kind: "exclusive_minimum"
+                                          value: 0
+                                        - kind: "maximum"
+                                          value: 1000
   - definition_id: pneumatic_io
     value_schema:
       kind: object

@@ -39,7 +39,18 @@ uint8 PARTIAL=2
 uint8 CANCELLED=3
 uint8 FAILED=4
 uint8 outcome
-string reason
+# Closed result reason (OD-518 D4); NONE means the result carries no failure
+# reason.
+uint8 REASON_NONE=0
+uint8 REASON_BUDGET_EXHAUSTED=1
+uint8 REASON_REGION_FRAME_MISMATCH=2
+uint8 REASON_INVALID_NATIVE_DETECTION=3
+uint8 REASON_NATIVE_PUBLICATION_FAILED=4
+uint8 REASON_NO_FRESH_CAPTURE=5
+uint8 REASON_DETECTION_TIMEOUT=6
+uint8 REASON_COMPLETION_GRACE_EXHAUSTED=7
+uint8 REASON_PREEMPTED=8
+uint8 reason
 # Original source capture, never the internal processing timestamp.
 std_msgs/Header capture
 uint32 capture_epoch

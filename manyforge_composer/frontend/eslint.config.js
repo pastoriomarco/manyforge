@@ -7,7 +7,7 @@ import { defineConfig, globalIgnores } from 'eslint/config'
 
 export default defineConfig([
   // src/generated: produced at build time from manyforge_link_schema.
-  globalIgnores(['dist', 'src/generated']),
+  globalIgnores(['dist', '.tsbuildinfo', 'src/generated']),
   {
     files: ['**/*.{ts,tsx}'],
     extends: [

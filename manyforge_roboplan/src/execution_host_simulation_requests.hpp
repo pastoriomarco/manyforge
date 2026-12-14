@@ -25,14 +25,13 @@ namespace manyforge::roboplan_backend::host_detail::engine_elements {
 ///                                         position_m, orientation_xyzw
 ///                                         | orientation_rpy_deg}}
 ///
-/// `body` is the row's typed body table. The end's outcome: `succeeded`; `failed` with `terminal_error`
-/// `simulation_control_failed` and the client's text (a service not
+/// `body` is the row's typed body table. The end's outcome: `succeeded`; `failed` with
+/// `simulation_control_failed` carrying the client's text as outside text (a service not
 /// available, a response timeout, a refused result) or
-/// `simulation_control_exception` and the client's refusal of its input (a
-/// step count outside 1 to 1000000, an invalid pose); `interrupted` with
-/// `simulation_request_cancelled` once `cancel` was requested: the call is
-/// never withdrawn, it settles first and its result is fenced. Messages are
-/// bounded to 4096 bytes.
+/// `simulation_control_exception` carrying the reason of the client's refusal of its input
+/// (a step count outside 1 to 1000000, an invalid pose); `interrupted` with
+/// `simulation_request_cancelled` once `cancel` was requested: the call is never withdrawn,
+/// it settles first and its result is fenced. Outside text is cut at the 1 KiB ceiling.
 [[nodiscard]] std::variant<SimulationEnd, core::ErrorDTO> ServeSimulationRequest(
     ISimulationRequests *requests, link::L1Request row, const void *body, const std::stop_token &cancel) noexcept;
 

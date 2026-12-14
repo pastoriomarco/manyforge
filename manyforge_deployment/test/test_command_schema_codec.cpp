@@ -1,4 +1,6 @@
 #include <gtest/gtest.h>
+#include <manyforge_core/types/typed_error.hpp>
+#include <string_view>
 
 #include <filesystem>
 #include <fstream>
@@ -96,6 +98,19 @@ reidentify_command_schema(std::string_view candidate_bytes) {
   return canonical_json(CanonicalValue(std::move(identified)));
 }
 
+/// Run `call` and assert it refuses with one typed problem.
+template <typename Call>
+void ExpectProblem(Call call, std::string_view path,
+                   const manyforge::core::ProblemKind kind) {
+  try {
+    call();
+    ADD_FAILURE() << "accepted; expected a refusal at " << path;
+  } catch (const manyforge::core::ProblemError &error) {
+    EXPECT_EQ(error.problem().path, std::string(path));
+    EXPECT_EQ(error.problem().problem, kind);
+  }
+}
+
 TEST(CommandSchemaCodec, QualifiesExactBuiltinGripperPositionFamily) {
   const auto stored_bytes = read_command_schema();
   const core::ContentAddressedStoreKey store_key{
@@ -179,9 +194,8 @@ TEST(CommandSchemaCodec, RejectsOpenStaleAndNonBuiltinSemanticContent) {
   auto open = original;
   open.append("unexpected: true\n");
   const auto open_reference = command_schema_reference(open, store_key);
-  EXPECT_THROW(
-      resolve_and_qualify_command_schema(open_reference, store_key, open),
-      ClosedSchemaError);
+  ExpectProblem([&] { (void)resolve_and_qualify_command_schema(open_reference, store_key, open); },
+                "manyforge.command_schema.v1.unexpected", core::ProblemKind::unknown_member);
 
   auto stale = original;
   const auto maximum = stale.find("maximum_resource_count: 4096");
@@ -215,9 +229,9 @@ TEST(CommandSchemaCodec, GripperBranchKeepsRequiredFields) {
     const auto position = missing.find(field);
     ASSERT_NE(position, std::string::npos);
     missing.erase(position, field.size());
-    EXPECT_THROW(resolve_and_qualify_command_schema(
-                     command_schema_reference(missing, key), key, missing),
-                 ClosedSchemaError);
+    ExpectProblem([&] { (void)resolve_and_qualify_command_schema(
+                     command_schema_reference(missing, key), key, missing); },
+                  "manyforge.command_schema.v1." + field.substr(0, field.find(':')), core::ProblemKind::missing);
   }
 }
 

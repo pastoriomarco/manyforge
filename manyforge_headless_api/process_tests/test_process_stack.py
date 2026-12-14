@@ -19,6 +19,8 @@ import time
 from typing import Callable, Iterator
 
 import pytest
+
+from manyforge_headless_api.process_tests.manager_shutdown import wait_manager_exit
 from manyforge_headless_api.process_tests.control_client_fixture import composer_snapshot_stream
 
 from manyforge_headless_api.client import HeadlessClientError, HeadlessHttpClient
@@ -754,28 +756,36 @@ class ProcessStack:
             self.manager = None
             return
         request = b'{"api_version":"manyforge.manager_command.v5",' b'"command":"shutdown_runtime"}'
-        try:
-            with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as client:
-                client.settimeout(1.0)
-                client.connect(str(self.manager_run_root / "manager-command.sock"))
-                client.sendall(request)
-                response = client.recv(16 * 1024)
-                if b'"ok":true' not in response:
-                    raise RuntimeError("Manager shutdown was rejected")
-            self.manager.wait(timeout=5)
-        except (OSError, RuntimeError, subprocess.TimeoutExpired):
-            # Cleanup must still terminate a failed or unresponsive Manager,
-            # without replacing the process-boundary assertion that led here.
-            pass
-        finally:
-            if self.manager.poll() is None:
-                self.manager.terminate()
-                try:
-                    self.manager.wait(timeout=5)
-                except subprocess.TimeoutExpired:
-                    self.manager.kill()
-                    self.manager.wait(timeout=5)
-            self.manager = None
+        already_failing = sys.exception() is not None
+        with (self.root / "process-stack.log").open("rb") as log:
+            log.seek(0, os.SEEK_END)
+            try:
+                with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as client:
+                    client.settimeout(1.0)
+                    client.connect(str(self.manager_run_root / "manager-command.sock"))
+                    client.sendall(request)
+                    # The Manager replies only after EndApplication. Keep the
+                    # socket open while following progress through process exit.
+                    wait_manager_exit(self.manager, log)
+                    if b'"ok":true' not in client.recv(16 * 1024):
+                        raise RuntimeError("Manager shutdown was rejected")
+            except (OSError, RuntimeError):
+                # The command channel may already be gone during cleanup.
+                pass
+            except subprocess.TimeoutExpired:
+                if not already_failing:
+                    raise
+            finally:
+                manager, self.manager = self.manager, None
+                if manager.poll() is None:
+                    manager.terminate()
+                    try:
+                        wait_manager_exit(manager, log)
+                    except subprocess.TimeoutExpired:
+                        manager.kill()
+                        manager.wait(timeout=5)
+                        if not already_failing:
+                            raise
 
     @staticmethod
     def _terminate(process: subprocess.Popen[bytes]) -> None:
@@ -2075,7 +2085,7 @@ def test_manager_robotiq_position_cell_has_no_motion_target_and_refuses_disabled
                     ), trusted_principal_id=None,
                 )
                 assert refused["ok"] is False, refused
-                assert refused["error"]["details"]["reason"] == (
+                assert refused["error"]["reason"] == (
                     "component_not_enabled"
                 ), refused
                 assert client.diagnostics()["status"]["control_state"][

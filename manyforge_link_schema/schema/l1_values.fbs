@@ -388,11 +388,11 @@ table SubmitResult {
   state:OperationStateName = null (omittable);
   // OD-502 (67): `triggers` deleted (always empty, no producer; it returns
   // with its capacity when trigger results, S4.x, are built). The errors are
-  // the bounded ExecutionError (one error shape, C19).
-  terminal_error:ExecutionError (omittable);
+  // the bounded LinkError (one error shape, C19).
+  terminal_error:LinkError (omittable);
   stop_pose:StopPose (omittable);
   grasp_confirmed:bool = null (omittable);
-  error:ExecutionError (omittable);
+  error:LinkError (omittable);
   /// The node whose failure stopped this one: set exactly when `outcome` is
   /// `stopped_by_earlier_failure`, else null (OD-498 (a) G3-1).
   caused_by:NodeAddress (nullable);
@@ -418,8 +418,8 @@ enum StopEndOutcome : ubyte { unknown }
 table StopResult {
   contained:bool = null (omittable);
   stop_status:StopStatus (omittable);
-  /// OD-505 (72) C: the bounded ExecutionError (one error shape, C19).
-  error:ExecutionError (omittable);
+  /// OD-505 (72) C: the bounded LinkError (one error shape, C19).
+  error:LinkError (omittable);
   outcome:StopEndOutcome = null (omittable);
 }
 
@@ -429,8 +429,8 @@ enum ControlOutcome : ubyte { succeeded, failed, unknown }
 table ResetResult {
   outcome:ControlOutcome;
   resident:bool = null (omittable);
-  /// OD-505 (72) C: the bounded ExecutionError (one error shape, C19).
-  error:ExecutionError (omittable);
+  /// OD-505 (72) C: the bounded LinkError (one error shape, C19).
+  error:LinkError (omittable);
 }
 
 /// gripper_command's acceptance (elements.cpp:1299).
@@ -449,7 +449,7 @@ table GripperCommandResult {
   valves_written:ulong;
   inputs_confirmed:bool = null (omittable);
   grasp_confirmed:bool = null (omittable);
-  error:ExecutionError (omittable);  // OD-502 (67): the bounded ExecutionError (C19)
+  error:LinkError (omittable);  // OD-502 (67): the bounded LinkError (C19)
   outcome:GripperCommandOutcome;
 }
 
@@ -504,8 +504,8 @@ table PlanningJobResult {
 enum SimulationOutcome : ubyte { succeeded, failed, interrupted }
 table SimulationResult {
   outcome:SimulationOutcome;
-  /// OD-505 (72) C: the bounded ExecutionError (one error shape, C19).
-  terminal_error:ExecutionError (omittable);
+  /// OD-505 (72) C: the bounded LinkError (one error shape, C19).
+  terminal_error:LinkError (omittable);
 }
 
 /// open_run's result (EngineOpenRunValue responses.cpp:907-916): the run's
@@ -715,11 +715,14 @@ table SystemValueFact {
 /// cycle_owner.cpp:801, 1624, 1714-1720, 1780-1790, 1954; scene_preparation.cpp:110.
 table CellSubject {}
 
+/// A component action's error on the F8 cell fact, the shape of shared.fbs
+/// ComponentActionError (OD-518 D-C4): no `message`; the controller's own
+/// text is `external_text` (OD-516 (3.5)).
 table VendorError {
   code:string (required);
-  message:string (required);
   vendor_code:string (omittable);
-  vendor_text:string (omittable);
+  reason:ErrorReason = null (omittable);
+  external_text:ExternalText (omittable);
 }
 
 table ActionPhase {
@@ -740,10 +743,10 @@ table CellValue {
   cell_latch:CellLatch (required);
   component_states:[ComponentState] (required, capacity: "runtime:components");  // one per Deployment component (ComponentStateValue, execution_host_surface.cpp:3486-3497)
   /// ErrorValue(hold) {code, details, message} (execution_host_responses.cpp
-  /// RuleHoldsValue :2436-2440): the execution host's error (shared.fbs ExecutionError).
-  rule_holds:[ExecutionError] (required, capacity: "runtime:rules");  // one per installed global I/O rule (resource_addressed_kernel_global_io_rules.cpp:685-690)
+  /// RuleHoldsValue :2436-2440): the execution host's error (shared.fbs LinkError).
+  rule_holds:[LinkError] (required, capacity: "runtime:rules");  // one per installed global I/O rule (resource_addressed_kernel_global_io_rules.cpp:685-690)
   /// As rule_holds; at most the one internal fault (resource_addressed_kernel_cell_latch.cpp:232-239).
-  execution_blocks:[ExecutionError] (required, capacity: 1);  // resource_addressed_kernel_cell_latch.cpp:232-239
+  execution_blocks:[LinkError] (required, capacity: 1);  // resource_addressed_kernel_cell_latch.cpp:232-239
   /// OD-510 (6): the active publication these capacities were derived from
   /// (as ExecutionIdentity.active_publication_generation; 0 with no physical
   /// composition). A run start matches it to its `targets` reply: the fact

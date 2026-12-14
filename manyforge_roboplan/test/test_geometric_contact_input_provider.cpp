@@ -153,8 +153,8 @@ protected:
     engine = std::make_shared<Engine>();
     auto subsystem = core::IoSignalSubsystem::Create(
         {1, {descriptor(age)}, {}},
-        {1, 1, depth, 4, 128, 1024}, *clock);
-    ASSERT_TRUE(subsystem.ok()) << subsystem.error().message;
+        {1, 1, depth, 4, 128}, *clock);
+    ASSERT_TRUE(subsystem.ok()) << subsystem.error().code;
     signals = std::shared_ptr<core::IoSignalSubsystem>(
         std::move(subsystem.value()));
     ASSERT_TRUE(signals->InstallSource(kSource, kIncarnation, std::nullopt).ok());
@@ -170,7 +170,7 @@ protected:
     if (customize) customize(binding);
     auto made = GeometricContactInputProvider::Create(
         ingress, clock, scheduler, std::move(binding), 1U);
-    ASSERT_TRUE(made.ok()) << made.error().message;
+    ASSERT_TRUE(made.ok()) << made.error().code;
     provider = std::move(made.value());
   }
 
@@ -251,8 +251,8 @@ protected:
       std::shared_ptr<core::IoSignalIngress> &next_ingress) {
     auto created = core::IoSignalSubsystem::Create(
         {2, {descriptor()}, {}},
-        {1, 1, 8, 4, 128, 1024}, *clock);
-    ASSERT_TRUE(created.ok()) << created.error().message;
+        {1, 1, 8, 4, 128}, *clock);
+    ASSERT_TRUE(created.ok()) << created.error().code;
     next_signals = std::shared_ptr<core::IoSignalSubsystem>(
         std::move(created.value()));
     ASSERT_TRUE(next_signals->InstallSource(kSource, incarnation, std::nullopt)
@@ -340,7 +340,7 @@ TEST_F(GeometricContactInputProviderTest, MeshDepthFailuresAreUnavailableWithThe
   auto observed = signals->ReadSignal(kSignal).value();
   ASSERT_TRUE(observed.latest_sample);
   EXPECT_EQ(observed.availability, core::IoSignalAvailability::kUnavailable);
-  EXPECT_EQ(observed.latest_sample->publication.error->details.at("reason"), "mesh_not_closed");
+  EXPECT_TRUE(core::HasReason(*observed.latest_sample->publication.error, core::ErrorReason::mesh_not_closed));
 
   engine->failure = core::RuntimeCollisionQueryFailureReason::kMeshDepthVertexCapReached;
   clock->set(110);
@@ -348,8 +348,7 @@ TEST_F(GeometricContactInputProviderTest, MeshDepthFailuresAreUnavailableWithThe
   ASSERT_TRUE(ingress->Drain(8).ok());
   observed = signals->ReadSignal(kSignal).value();
   ASSERT_TRUE(observed.latest_sample);
-  EXPECT_EQ(observed.latest_sample->publication.error->details.at("reason"),
-            "mesh_depth_vertex_cap_reached");
+  EXPECT_TRUE(core::HasReason(*observed.latest_sample->publication.error, core::ErrorReason::mesh_depth_vertex_cap_reached));
 }
 
 // OD-360: with a release depth the input has hysteresis like a real sensor:
@@ -410,7 +409,7 @@ TEST_F(GeometricContactInputProviderTest, ReleaseDepthMustBeBelowTheTripDepth) {
     const auto made = GeometricContactInputProvider::Create(
         ingress, clock, scheduler, std::move(binding), 1U);
     ASSERT_FALSE(made.ok()) << release;
-    EXPECT_EQ(made.error().details.at("reason"), "configuration_invalid");
+    EXPECT_TRUE(core::HasReason(made.error(), core::ErrorReason::configuration_invalid));
   }
 }
 
@@ -476,7 +475,7 @@ TEST_F(GeometricContactInputProviderTest, ACollisionBodyAndWhatItCarriesResolveI
 TEST_F(GeometricContactInputProviderTest, ImmediateContactUsesBothReportedStatesAndAuthoredAge) {
   Build();
   const auto baseline = provider->Resume(2);
-  ASSERT_TRUE(baseline.ok()) << baseline.error().message;
+  ASSERT_TRUE(baseline.ok()) << baseline.error().code;
   ASSERT_TRUE(ingress->Drain(8).ok());
   const auto observed = signals->ReadSignal(kSignal).value();
   ASSERT_TRUE(observed.latest_sample);
@@ -535,7 +534,7 @@ TEST_F(GeometricContactInputProviderTest, StaticAndUnknownBodiesAreUnavailableTh
   EXPECT_FALSE(observed.latest_sample->publication.value.has_value());
   ASSERT_TRUE(observed.latest_sample->publication.error);
   EXPECT_EQ(observed.latest_sample->publication.error->code, "io_source_unavailable");
-  EXPECT_EQ(observed.latest_sample->publication.error->details.at("reason"), "contact_bodies_static");
+  EXPECT_TRUE(core::HasReason(*observed.latest_sample->publication.error, core::ErrorReason::contact_bodies_static));
   EXPECT_EQ(engine->queries, 0U);
 
   body_classes[kEndpoint] = std::nullopt;
@@ -546,7 +545,7 @@ TEST_F(GeometricContactInputProviderTest, StaticAndUnknownBodiesAreUnavailableTh
   ASSERT_TRUE(observed.latest_sample);
   ASSERT_TRUE(observed.latest_sample->publication.error);
   EXPECT_EQ(observed.availability, core::IoSignalAvailability::kUnavailable);
-  EXPECT_EQ(observed.latest_sample->publication.error->details.at("reason"), "collision_geometry_unresolved");
+  EXPECT_TRUE(core::HasReason(*observed.latest_sample->publication.error, core::ErrorReason::collision_geometry_unresolved));
   EXPECT_EQ(engine->queries, 0U);
 
   body_classes[kEndpoint] = false;
@@ -568,13 +567,14 @@ TEST_F(GeometricContactInputProviderTest, StaticAndUnknownBodiesAreUnavailableTh
   ASSERT_TRUE(observed.latest_sample);
   EXPECT_EQ(observed.availability, core::IoSignalAvailability::kUnavailable);
   ASSERT_TRUE(observed.latest_sample->publication.error);
-  EXPECT_EQ(observed.latest_sample->publication.error->details.at("reason"), "contact_bodies_static");
+  EXPECT_TRUE(core::HasReason(*observed.latest_sample->publication.error, core::ErrorReason::contact_bodies_static));
   EXPECT_EQ(engine->queries, 1U);
 }
 
 TEST_F(GeometricContactInputProviderTest, UnavailableSelectionNeverPublishesFalse) {
   Build();
-  selection_error = core::ErrorDTO{"execution_rejected", "no Active TCP", {{"reason", "active_tcp_unavailable"}}};
+  selection_error =
+      core::MakeError("io_source_unavailable", core::ErrorReason::active_tcp_unavailable);
   ASSERT_TRUE(provider->Resume(2).ok());
   ASSERT_TRUE(ingress->Drain(8).ok());
   auto initial = signals->ReadSignal(kSignal).value();
@@ -583,10 +583,15 @@ TEST_F(GeometricContactInputProviderTest, UnavailableSelectionNeverPublishesFals
   EXPECT_FALSE(initial.latest_sample->publication.value.has_value());
   ASSERT_TRUE(initial.latest_sample->publication.error);
   EXPECT_EQ(initial.latest_sample->publication.error->code, "io_source_unavailable");
-  EXPECT_EQ(initial.latest_sample->publication.error->details.at("reason"), "active_tcp_unavailable");
+  EXPECT_TRUE(core::HasReason(*initial.latest_sample->publication.error,
+                              core::ErrorReason::active_tcp_contact_bodies_unavailable));
+  ASSERT_TRUE(initial.latest_sample->publication.error->cause);
+  EXPECT_EQ(initial.latest_sample->publication.error->cause->code, "io_source_unavailable");
+  EXPECT_EQ(initial.latest_sample->publication.error->cause->reason,
+            core::ErrorReason::active_tcp_unavailable);
   ASSERT_TRUE(provider->Pause(3));
   ASSERT_TRUE(ingress->Drain(8).ok());
-  selection_error = core::ErrorDTO{"execution_rejected", "tool not mounted", {{"reason", "tcp_tool_not_mounted"}}};
+  selection_error = core::MakeError("execution_rejected", core::ErrorReason::tcp_tool_not_mounted);
   ASSERT_TRUE(provider->Resume(4).ok());
   ASSERT_TRUE(ingress->Drain(8).ok());
   auto observed = signals->ReadSignal(kSignal).value();
@@ -594,7 +599,12 @@ TEST_F(GeometricContactInputProviderTest, UnavailableSelectionNeverPublishesFals
   EXPECT_EQ(observed.availability, core::IoSignalAvailability::kUnavailable);
   EXPECT_FALSE(observed.latest_sample->publication.value.has_value());
   ASSERT_TRUE(observed.latest_sample->publication.error);
-  EXPECT_EQ(observed.latest_sample->publication.error->details.at("reason"), "tcp_tool_not_mounted");
+  EXPECT_TRUE(core::HasReason(*observed.latest_sample->publication.error,
+                              core::ErrorReason::active_tcp_contact_bodies_unavailable));
+  ASSERT_TRUE(observed.latest_sample->publication.error->cause);
+  EXPECT_EQ(observed.latest_sample->publication.error->cause->code, "execution_rejected");
+  EXPECT_EQ(observed.latest_sample->publication.error->cause->reason,
+            core::ErrorReason::tcp_tool_not_mounted);
   ASSERT_TRUE(provider->Pause(5));
   ASSERT_TRUE(ingress->Drain(8).ok());
   selection_error.reset();
@@ -606,8 +616,7 @@ TEST_F(GeometricContactInputProviderTest, UnavailableSelectionNeverPublishesFals
   EXPECT_EQ(observed.availability, core::IoSignalAvailability::kUnavailable);
   EXPECT_FALSE(observed.latest_sample->publication.value.has_value());
   ASSERT_TRUE(observed.latest_sample->publication.error);
-  EXPECT_EQ(observed.latest_sample->publication.error->details.at("reason"),
-            "active_tcp_contact_bodies_unavailable");
+  EXPECT_TRUE(core::HasReason(*observed.latest_sample->publication.error, core::ErrorReason::active_tcp_contact_bodies_unavailable));
   EXPECT_EQ(engine->queries, 0U);
 }
 
@@ -622,7 +631,7 @@ TEST_F(GeometricContactInputProviderTest, StateReceivedAfterTheQueryClockIsCurre
                                finger, finger_position, velocity, 105, 105)
                   .published);
   const auto baseline = provider->Resume(2);
-  ASSERT_TRUE(baseline.ok()) << baseline.error().message;
+  ASSERT_TRUE(baseline.ok()) << baseline.error().code;
   ASSERT_TRUE(ingress->Drain(8).ok());
   const auto observed = signals->ReadSignal(kSignal).value();
   ASSERT_TRUE(observed.latest_sample);
@@ -635,7 +644,7 @@ TEST_F(GeometricContactInputProviderTest, StateReceivedAfterTheQueryClockIsCurre
 TEST_F(GeometricContactInputProviderTest, MissingStateIsExplicitUnavailableBaseline) {
   Build(false);
   const auto baseline = provider->Resume(2);
-  ASSERT_TRUE(baseline.ok()) << baseline.error().message;
+  ASSERT_TRUE(baseline.ok()) << baseline.error().code;
   ASSERT_TRUE(ingress->Drain(8).ok());
   const auto observed = signals->ReadSignal(kSignal).value();
   ASSERT_TRUE(observed.latest_sample);
@@ -650,7 +659,7 @@ TEST_F(GeometricContactInputProviderTest,
   Build();
   engine->status = core::RuntimeCollisionQueryStatus::kClear;
   auto baseline = provider->Resume(2);
-  ASSERT_TRUE(baseline.ok()) << baseline.error().message;
+  ASSERT_TRUE(baseline.ok()) << baseline.error().code;
   ASSERT_TRUE(ingress->Drain(8).ok());
   auto observed = signals->ReadSignal(kSignal).value();
   ASSERT_TRUE(observed.latest_sample);
@@ -662,7 +671,7 @@ TEST_F(GeometricContactInputProviderTest,
   engine->status = core::RuntimeCollisionQueryStatus::kInconclusive;
   engine->failure = core::RuntimeCollisionQueryFailureReason::kTimeout;
   baseline = provider->Resume(4);
-  ASSERT_TRUE(baseline.ok()) << baseline.error().message;
+  ASSERT_TRUE(baseline.ok()) << baseline.error().code;
   ASSERT_TRUE(ingress->Drain(8).ok());
   observed = signals->ReadSignal(kSignal).value();
   ASSERT_TRUE(observed.latest_sample);
@@ -676,7 +685,7 @@ TEST_F(GeometricContactInputProviderTest,
   Build();
   clock->set(151);
   auto baseline = provider->Resume(2);
-  ASSERT_TRUE(baseline.ok()) << baseline.error().message;
+  ASSERT_TRUE(baseline.ok()) << baseline.error().code;
   ASSERT_TRUE(ingress->Drain(8).ok());
   EXPECT_EQ(signals->ReadSignal(kSignal).value().availability,
             core::IoSignalAvailability::kUnavailable);
@@ -698,7 +707,7 @@ TEST_F(GeometricContactInputProviderTest,
                   .published);
   engine->snapshot_ready = false;
   baseline = provider->Resume(4);
-  ASSERT_TRUE(baseline.ok()) << baseline.error().message;
+  ASSERT_TRUE(baseline.ok()) << baseline.error().code;
   ASSERT_TRUE(ingress->Drain(8).ok());
   EXPECT_EQ(signals->ReadSignal(kSignal).value().availability,
             core::IoSignalAvailability::kUnavailable);
@@ -710,11 +719,10 @@ TEST_F(GeometricContactInputProviderTest, ResumeRefusesAnUnenqueuedBaseline) {
   ASSERT_TRUE(ingress->TryEnqueue(
       {kSource, kIncarnation, 1, clock->now(),
        {{kSignal, core::IoSampleValidity::kUnavailable, std::nullopt,
-         core::ErrorDTO{"io_source_unavailable", "old", {}}}}}));
+         core::MakeError("io_source_unavailable")}}}));
   const auto baseline = provider->Resume(2);
   ASSERT_FALSE(baseline.ok());
-  EXPECT_EQ(baseline.error().details.at("reason"),
-            "initial_acquisition_not_enqueued");
+  EXPECT_TRUE(core::HasReason(baseline.error(), core::ErrorReason::initial_acquisition_not_enqueued));
   EXPECT_EQ(engine->queries, 1U);
   clock->set(1'000);
   scheduler.advance_to(clock->now(), core::SchedulerPriority::Monitoring);
@@ -762,7 +770,7 @@ TEST_F(GeometricContactInputProviderTest,
             core::IoSignalAvailability::kUnavailable);
 
   const auto current = provider->Resume(3);
-  ASSERT_TRUE(current.ok()) << current.error().message;
+  ASSERT_TRUE(current.ok()) << current.error().code;
   EXPECT_FALSE(provider->AbortResume(2));
   ASSERT_TRUE(ingress->Drain(8).ok());
   const auto observed = signals->ReadSignal(kSignal).value();
@@ -801,7 +809,7 @@ TEST_F(GeometricContactInputProviderTest,
                                    {motion, gripper});
   const auto rebound = provider->RebindIngress(
       next_ingress, std::move(next_binding), 3);
-  ASSERT_TRUE(rebound.ok()) << rebound.error().message;
+  ASSERT_TRUE(rebound.ok()) << rebound.error().code;
 
   {
     std::lock_guard lock(engine->block_mutex);

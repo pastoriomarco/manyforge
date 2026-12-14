@@ -2,8 +2,8 @@
 
 A command row describes one command from the moment it holds its owner's slot
 until its end: ``kind``, ``request_key``, ``step``, ``accepted_at_ns`` and
-``end`` (``outcome``, typed ``code``, the error's ``details``,
-``finished_at_ns``); times are wall-clock ns as decimal text, as the runner's
+``end`` (``outcome``, ``error``, ``finished_at_ns``: the error is the whole
+typed error, null exactly when the command succeeded); times are wall-clock ns as decimal text, as the runner's
 (``program_cycle.RunnerCommandRowDTO``). The Program runner publishes its own rows; this table is
 the same shape for the commands Headless (activation preparation) and the
 Composer (Apply, Load, New, ...) run themselves. It holds the command in
@@ -22,7 +22,7 @@ import threading
 import time
 from typing import Any, Callable, Mapping
 
-from .program_cycle import MAXIMUM_ENDED_COMMAND_ROWS, CommandOutcome
+from .program_cycle import MAXIMUM_ENDED_COMMAND_ROWS, CommandOutcome, is_typed_error
 
 
 class CommandRowTable:
@@ -116,16 +116,19 @@ class CommandRowTable:
         self,
         request_key: str,
         outcome: CommandOutcome,
-        code: str | None = None,
-        details: Mapping[str, Any] | None = None,
+        error: Mapping[str, Any] | None = None,
+        **members: Any,
     ) -> dict[str, Any]:
-        """End the command in progress; its row moves to the ended rows."""
+        """End the command in progress; its row moves to the ended rows.
+        ``error`` is the typed error whole (none when it succeeded);
+        ``members`` are row members set with the end."""
 
         with self._lock:
             row = self._in_progress
             if row is None or row["request_key"] != request_key:
                 raise RuntimeError("the command row is not in progress")
-            row["end"] = _end(outcome, code, details, self._clock_ns())
+            row.update(members)
+            row["end"] = _end(outcome, error, self._clock_ns())
             self._in_progress = None
             self._ended.appendleft(row)
             ended = deepcopy(row)
@@ -136,8 +139,7 @@ class CommandRowTable:
         self,
         kind: str,
         request_key: str,
-        code: str,
-        details: Mapping[str, Any] | None = None,
+        error: Mapping[str, Any],
         *,
         outcome: CommandOutcome = "refused",
         **members: Any,
@@ -150,7 +152,7 @@ class CommandRowTable:
             "request_key": request_key,
             "step": None,
             "accepted_at_ns": None,
-            "end": _end(outcome, code, details, self._clock_ns()),
+            "end": _end(outcome, error, self._clock_ns()),
             **members,
         }
         with self._lock:
@@ -162,17 +164,16 @@ class CommandRowTable:
 
 def _end(
     outcome: CommandOutcome,
-    code: str | None,
-    details: Mapping[str, Any] | None,
+    error: Mapping[str, Any] | None,
     finished_at_ns: int,
 ) -> dict[str, Any]:
-    if (outcome == "succeeded") != (code is None):
-        raise ValueError("a command end has a code exactly when it did not succeed")
+    if (outcome == "succeeded") != (error is None):
+        raise ValueError("a command end has an error exactly when it did not succeed")
+    if error is not None and not is_typed_error(error):
+        raise ValueError("a command end's error is not a typed error")
     return {
         "outcome": outcome,
-        "code": code,
-        # A succeeded Apply-level row keeps its component rows (§3.1).
-        "details": deepcopy(dict(details)) if details else None,
+        "error": None if error is None else deepcopy(dict(error)),
         "finished_at_ns": str(finished_at_ns),
     }
 

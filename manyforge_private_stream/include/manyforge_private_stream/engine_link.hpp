@@ -99,38 +99,38 @@ inline constexpr std::string_view kSchemaVersionMismatchCode =
 
 // ---------------------------------------------------------------------------
 // Errors. A typed failure on the wire (error_details.fbs `LinkError`): a
-// refused request's result, or an error frame. Its `details` are closed by
-// its code (`HistErrorDetails`, decision 8): the code's own shape, else the
-// `fallback` arm (text members plus the typed forwarded ones). A sender
-// builds the generated input view (`LinkErrorIn`, views of its own storage,
-// encoded before the call returns); a reader reads the verified
-// `link::LinkError` zero-copy (ErrorOf, a result's `error()`).
+// refused request's result, or an error frame: its code, its `reason`
+// (closed per code), the code's details arm (`ErrorDetails`, one shape per
+// concept, OD-520 (1)), producer, cause and external text; no text of its
+// own (C19). A sender builds the generated input view (`LinkErrorIn`, views
+// of its own storage, encoded before the call returns); a reader reads the
+// verified `link::LinkError` zero-copy (ErrorOf, a result's `error()`).
 // ---------------------------------------------------------------------------
 
 using LinkErrorIn = link::LinkErrorIn;
 
-/// A LinkError of a code with no details shape of its own: the `fallback`
-/// arm with `members` (its text members; none: `{}`). Holds the view's
-/// storage, so it is neither copied nor moved; use it where it is made.
-class PlainError final {
- public:
-  PlainError(const std::string_view code, const std::string_view message, const std::string_view producer,
-             const link::Seq<link::ExecutionErrorDetailEntryIn> members = {}) noexcept {
-    if (members.size != 0U) fallback_.rest_members = members;
-    error_.code = code;
-    error_.message = message;
-    error_.details = {link::HistErrorDetails::fallback, &fallback_};
-    error_.producer = producer;
-  }
-  PlainError(const PlainError &) = delete;
-  PlainError &operator=(const PlainError &) = delete;
+/// The details arm `code` carries (the generated shape table,
+/// link::kErrorShapes); `none` for a code the table does not list.
+[[nodiscard]] link::ErrorDetails ArmOf(std::string_view code) noexcept;
 
-  [[nodiscard]] const LinkErrorIn &in() const noexcept { return error_; }
+/// A LinkError of `code` with no members filled: its own arm (ArmOf) without
+/// members, `reason` when given. A view of its arguments: use it where it is
+/// made. Encoded by EncodeError (every encoder of this header uses it).
+[[nodiscard]] inline LinkErrorIn CodeError(const std::string_view code,
+                                           const std::optional<link::ErrorReason> reason,
+                                           const std::string_view producer) noexcept {
+  LinkErrorIn error;
+  error.code = code;
+  error.reason = reason;
+  error.details.type = ArmOf(code);
+  error.producer = producer;
+  return error;
+}
 
- private:
-  link::HistErrorDetailsFallbackIn fallback_{};
-  LinkErrorIn error_{};
-};
+/// Encodes `error` into `encoder`. An arm named by its type alone (no value
+/// and nothing built: CodeError) is encoded without members (an empty table
+/// of that arm; every arm member is omittable, OD-520 (1)).
+[[nodiscard]] flatbuffers::Offset<link::LinkError> EncodeError(link::Encoder &encoder, const LinkErrorIn &error);
 
 // ---------------------------------------------------------------------------
 // Verify. A message is its root, verified with the root's generated options
@@ -193,11 +193,10 @@ enum class HelloCheck { kAccepted, kWrongRole, kOtherApplicationStart, kSchemaVe
 /// the generated schema maxima (OD-499 (50), C16): the root and the larger of
 /// its result and error frames at their own encoding (catalog::kMinWireBytes:
 /// the table, its smallest required members), the LinkError at its maxima
-/// (catalog::LinkErrorMaxWireBytes: every string at its capacity, the largest
-/// details arm; its configuration-dependent arms through `capacities`), and
-/// Finish's overhead. An upper bound: the minimal members are counted twice.
-[[nodiscard]] constexpr std::size_t TypedErrorMaxWireBytes(
-    const Link which, const link::catalog::RuntimeCapacities &capacities) noexcept {
+/// (catalog::kLinkErrorMaxWireBytes: a constant, its details lean and its
+/// cause by reference, OD-547), and Finish's overhead. An upper bound: the
+/// minimal members are counted twice.
+[[nodiscard]] constexpr std::size_t TypedErrorMaxWireBytes(const Link which) noexcept {
   namespace cat = link::catalog;
   std::size_t envelope = 0U;
   switch (which) {
@@ -211,28 +210,16 @@ enum class HelloCheck { kAccepted, kWrongRole, kOtherApplicationStart, kSchemaVe
       envelope = cat::kMinWireBytesL3Frame + std::max(cat::kMinWireBytesL3ResultFrame, cat::kMinWireBytesErrorFrame);
       break;
   }
-  return envelope + cat::LinkErrorMaxWireBytes(capacities) + link::Encoder::kFinishOverhead;
+  return envelope + cat::kLinkErrorMaxWireBytes + link::Encoder::kFinishOverhead;
 }
 
-// Every typed error with its configuration-independent members at their
-// schema maxima fits each link's answer bound (OD-499 (50)): only a producer
-// defect (a member over its capacity) is answered `frame_too_large_code`.
-static_assert(TypedErrorMaxWireBytes(Link::kL1, {}) <= AnswerBytes(Link::kL1));
-static_assert(TypedErrorMaxWireBytes(Link::kL2, {}) <= AnswerBytes(Link::kL2));
-static_assert(TypedErrorMaxWireBytes(Link::kL3, {}) <= AnswerBytes(Link::kL3));
-
-/// The first link on which a typed error at its schema maxima, with the
-/// configuration-dependent arms at `capacities`, passes the link's answer
-/// bound; nullopt when it fits every link. Checked where a run's
-/// RuntimeCapacities are built, at run open (OD-506 (83) L1, C16; the host's
-/// capacities from its `cell` fact, OD-510 (6)): a run whose capacities fail
-/// it is refused there, so a refusal of that run always encodes.
-[[nodiscard]] constexpr std::optional<Link> TypedErrorOverAnswerBound(
-    const link::catalog::RuntimeCapacities &capacities) noexcept {
-  for (const Link which : {Link::kL1, Link::kL2, Link::kL3})
-    if (TypedErrorMaxWireBytes(which, capacities) > AnswerBytes(which)) return which;
-  return std::nullopt;
-}
+// Every typed error at its schema maxima fits each link's answer bound
+// (OD-499 (50)); the bound has no configuration term (OD-547), so no run is
+// refused at open for it: only a producer defect (a member over its
+// capacity) is answered `frame_too_large_code`.
+static_assert(TypedErrorMaxWireBytes(Link::kL1) <= AnswerBytes(Link::kL1));
+static_assert(TypedErrorMaxWireBytes(Link::kL2) <= AnswerBytes(Link::kL2));
+static_assert(TypedErrorMaxWireBytes(Link::kL3) <= AnswerBytes(Link::kL3));
 
 /// A hello of `which`: `role`, this application start, the link's schema
 /// version and `owner_routes`: the engine's owner-route bound (its kOwnerRoutes;
@@ -244,6 +231,10 @@ static_assert(TypedErrorMaxWireBytes(Link::kL3, {}) <= AnswerBytes(Link::kL3));
 /// A refused request's result (`error`, no `value`).
 [[nodiscard]] std::optional<std::string> EncodeRefusal(Link which, std::uint64_t request_id,
                                                        const LinkErrorIn &error);
+/// The same with a verified typed error copied whole (a sender whose error is
+/// another component's: its cause, external text and producer kept, C18).
+[[nodiscard]] std::optional<std::string> EncodeRefusal(Link which, std::uint64_t request_id,
+                                                       const link::LinkError &error);
 
 // ---------------------------------------------------------------------------
 // Fact edges (OD-470 (bp), decision 145 A; WIRE-SWITCH-042.md §8b). A fact
@@ -433,6 +424,11 @@ struct ReceiverProfile {
   /// only for a refusal whose member passes its schema capacity, a defect of
   /// its producer (OD-499 (50), C21).
   std::string_view frame_too_large_code;
+  /// A frame this side produced that breaks its own link rules (an "ordered"
+  /// fact not encoded for its edges or over its declared capacity, an
+  /// undeclared subject): a defect of this side, not of the engine (OD-566
+  /// (1)); the link ends after this error frame.
+  std::string_view own_frame_invalid_code;
   /// The producer of the error frames and refusals the link itself sends.
   std::string_view producer;
 };
@@ -446,6 +442,7 @@ inline constexpr ReceiverProfile kExecutionHostReceiver{
     "execution_command_invalid",
     "execution_command_invalid",
     "execution_command_response_oversized",
+    "execution_command_response_invalid",
     "kernel"};
 
 inline constexpr ReceiverProfile kManagerReceiver{
@@ -457,6 +454,7 @@ inline constexpr ReceiverProfile kManagerReceiver{
     "invalid_request",
     "manager_command_oversized",
     "manager_command_response_oversized",
+    "manager_command_response_invalid",
     "component_manager"};
 
 inline constexpr ReceiverProfile kModelReceiverReceiver{
@@ -467,6 +465,7 @@ inline constexpr ReceiverProfile kModelReceiverReceiver{
     "model_receiver_request_invalid",
     "model_receiver_request_oversized",
     "model_receiver_response_oversized",
+    "model_receiver_response_invalid",
     "model_receiver"};
 
 /// A refused request's result from a receiver of `profile` (a cold path):
@@ -478,5 +477,7 @@ inline constexpr ReceiverProfile kModelReceiverReceiver{
 /// and the execution host's ordered results, OD-506 (83) L3).
 [[nodiscard]] std::string EncodeReceiverRefusal(const ReceiverProfile &profile, std::uint64_t request_id,
                                                 const LinkErrorIn &error);
+[[nodiscard]] std::string EncodeReceiverRefusal(const ReceiverProfile &profile, std::uint64_t request_id,
+                                                const link::LinkError &error);
 
 }  // namespace manyforge::engine_link

@@ -255,5 +255,53 @@ TEST(ContentIdentity, ValidatesAndComparesExactDigestSpelling) {
   EXPECT_FALSE(digest_equal(digest, "sha256:1234"));
 }
 
+
+// OD-552: outside text that is not valid UTF-8 is kept, each invalid byte as
+// `\xNN`; valid text is kept and NFC-normalized.
+TEST(Utf8NfcEscapingInvalid, ValidTextIsKept) {
+  EXPECT_EQ(utf8_nfc_escaping_invalid("plain ASCII"), "plain ASCII");
+  EXPECT_EQ(utf8_nfc_escaping_invalid("Gr\xC3\xBC\xC3\x9F \xE2\x82\xAC \xF0\x9F\x99\x82"),
+            "Gr\xC3\xBC\xC3\x9F \xE2\x82\xAC \xF0\x9F\x99\x82");
+  EXPECT_EQ(utf8_nfc_escaping_invalid(""), "");
+}
+
+TEST(Utf8NfcEscapingInvalid, ALoneInvalidByteIsEscaped) {
+  EXPECT_EQ(utf8_nfc_escaping_invalid("temp \xB0" "C"), "temp \\xB0C");
+  EXPECT_EQ(utf8_nfc_escaping_invalid("\xFF"), "\\xFF");
+}
+
+TEST(Utf8NfcEscapingInvalid, ATruncatedSequenceAtTheEndIsEscaped) {
+  // The first two bytes of a three-byte sequence (U+20AC).
+  EXPECT_EQ(utf8_nfc_escaping_invalid("cost \xE2\x82"), "cost \\xE2\\x82");
+}
+
+TEST(Utf8NfcEscapingInvalid, OverlongAndSurrogateEncodingsAreEscaped) {
+  // Overlong '/' (C0 AF) and the surrogate U+D800 (ED A0 80).
+  EXPECT_EQ(utf8_nfc_escaping_invalid("\xC0\xAF"), "\\xC0\\xAF");
+  EXPECT_EQ(utf8_nfc_escaping_invalid("\xED\xA0\x80"), "\\xED\\xA0\\x80");
+}
+
+TEST(Utf8NfcEscapingInvalid, TextIsNfcNormalized) {
+  // Already NFC: U+00E9; decomposed: 'e' + U+0301 composes to U+00E9.
+  EXPECT_EQ(utf8_nfc_escaping_invalid("caf\xC3\xA9"), "caf\xC3\xA9");
+  EXPECT_EQ(utf8_nfc_escaping_invalid("cafe\xCC\x81"), "caf\xC3\xA9");
+  EXPECT_EQ(utf8_nfc_escaping_invalid("cafe\xCC\x81 \xB0"), "caf\xC3\xA9 \\xB0");
+  EXPECT_TRUE(is_utf8_nfc(utf8_nfc_escaping_invalid("e\xCC\x81\xFE")));
+}
+
+TEST(Utf8NfcEscapingInvalid, ALiteralEscapeInValidTextIsKeptAsIs) {
+  // Not reversible-unique by design: valid "\xB0" text and an escaped 0xB0
+  // byte read the same (diagnostic text only).
+  EXPECT_EQ(utf8_nfc_escaping_invalid("\\xB0"), "\\xB0");
+}
+
 }  // namespace
 }  // namespace manyforge::content_identity
+
+// OD-552: NFC runs after escaping, so an escape's last hex letter followed by
+// a combining mark composes with it ('A' + U+0301 = U+00C1); documented, the
+// escape being diagnostic text.
+TEST(Utf8NfcEscapingInvalid, AHexLetterComposesWithAFollowingCombiningMark) {
+  EXPECT_EQ(manyforge::content_identity::utf8_nfc_escaping_invalid("\xCA\xCC\x81"), "\\xC\xC3\x81");
+  EXPECT_EQ(manyforge::content_identity::utf8_nfc_escaping_invalid("\xC3\xCC\x81"), "\\xC3\xCC\x81");  // a digit does not compose
+}

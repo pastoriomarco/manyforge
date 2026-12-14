@@ -46,6 +46,7 @@ jobs:
         uses: docker/build-push-action@v6
         with:
           context: .
+          target: native-toolchain
           platforms: linux/amd64
           load: true
           tags: manyforge-python-ci:${{ github.sha }}
@@ -114,9 +115,11 @@ jobs:
           key: ccache-headless-py-${{ github.run_id }}
           restore-keys: ccache-headless-py-
       # Same configuration as python-tests.yml (no C++ unit tests, no GTest).
+      - uses: ./.github/actions/pinned-flatbuffers
       - name: Build the expression binding (manyforge_headless_py)
         run: |
           cmake -S manyforge_headless -B "$HEADLESS_BUILD" -G Ninja \
+            -DMANYFORGE_FLATBUFFERS_ROOT="$GITHUB_WORKSPACE/.flatbuffers-25.12.19" \
             -DCMAKE_BUILD_TYPE=Release \
             -DBUILD_TESTING=OFF \
             -DMANYFORGE_CORE_BUILD_SQLITE_OPERATION_JOURNAL=ON \

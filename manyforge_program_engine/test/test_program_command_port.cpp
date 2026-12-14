@@ -121,9 +121,11 @@ class FakeFence final : public CommandFence {
 
 class FakeLatch final : public PublicationFaultLatch {
  public:
-  std::optional<std::string> LatchPublicationFault(std::string) override { return std::nullopt; }
+  std::optional<std::string> LatchPublicationFault(const TypedError &) override { return std::nullopt; }
   bool ClearPublicationFault(std::string_view) override { return false; }
-  void LatchLinkFault(const LinkId link, std::string) override { codes.emplace_back(LinkConnectionLostCode(link)); }
+  void LatchLinkFault(const LinkId link, const TypedError &) override {
+    codes.emplace_back(LinkConnectionLostCode(link));
+  }
   std::vector<std::string> codes;
 };
 
@@ -316,8 +318,8 @@ struct Rig {
   /// The cycle owner answers each `node_availability` with an answer of
   /// more than `bytes` bytes: a reply larger than the connection's send
   /// buffer (the kernel caps SO_SNDBUF at twice net.core.wmem_max, 425984
-  /// bytes by default). OD-491 (160): an error's message is bounded by its
-  /// schema capacity, so a large reply is an answer, not a refusal.
+  /// bytes by default). OD-491 (160): an error's typed members are bounded by
+  /// their schema capacities, so a large reply is an answer, not a refusal.
   void AnswerLarge(const std::size_t bytes) {
     commands.on_command = [this, answer = LargeAvailability(bytes)](const OperatorCommand &command) {
       port.Answered(command.reply_id, answer);
@@ -546,7 +548,7 @@ TEST(ProgramCommandPort, AFencedEngineAndAMissingKeyRefuseBeforeTheLoop) {
   const int client = rig.Greet();
   CanonicalValue envelope = test_fixtures::LoadFixtureValue("p1", "start_run");
   Object request = envelope.find_object_member("request")->as_object();
-  rig.fence.refusal = TypedError::Plain("program_engine_silent", "silent", "program_runner");
+  rig.fence.refusal = TypedError::Make("program_engine_silent", std::nullopt, {.producer = "program_runner"});
   EXPECT_EQ(rig.ErrorCode(client, "start_run", CanonicalValue(request)), "program_engine_silent");
   rig.fence.refusal.reset();
   test_fixtures::ReplaceFixtureMember(request, "request_key", Str(""));
@@ -564,9 +566,9 @@ TEST(ProgramCommandPort, TheCycleOwnersRefusalAndRowAreRepliesNamingTheRequest) 
   const CanonicalValue request =
       *test_fixtures::LoadFixtureValue("p1", "start_run").find_object_member("request");
   rig.commands.on_command = [&rig](const OperatorCommand &command) {
-    link::HistErrorDetailsExecutionControlIngressBusyIn busy;
+    link::ErrorDetailsExecutionControlIn busy;
     busy.maximum_admitted = 1;
-    rig.port.Refused(command.reply_id, TypedError::Encode("execution_control_ingress_busy", "busy", busy));
+    rig.port.Refused(command.reply_id, TypedError::Encode("execution_control_ingress_busy", busy));
   };
   const auto *refused = rig.Call(client, "start_run", request, 9U, 1000U);
   ASSERT_NE(refused, nullptr);
@@ -577,15 +579,14 @@ TEST(ProgramCommandPort, TheCycleOwnersRefusalAndRowAreRepliesNamingTheRequest) 
   ASSERT_NE(refused->error(), nullptr);
   EXPECT_EQ(refused->error()->code()->str(), "execution_control_ingress_busy");
   EXPECT_EQ(refused->error()->producer()->str(), "program_runner");
-  ASSERT_EQ(refused->error()->details_type(), link::HistErrorDetails::execution_control_ingress_busy);
-  EXPECT_EQ(refused->error()->details_as_execution_control_ingress_busy()->maximum_admitted(), std::optional<std::int64_t>{1});
-  // The refusal typed (OD-470 (bj) 130): today's {code, details, message,
-  // producer}.
+  ASSERT_EQ(refused->error()->details_type(), link::ErrorDetails::execution_control);
+  EXPECT_EQ(refused->error()->details_as_execution_control()->maximum_admitted(), std::optional<std::int64_t>{1});
+  // The refusal typed (OD-470 (bj) 130): the code, its arm's members and the
+  // producer.
   EXPECT_EQ(Json(jv::ToJson(reinterpret_cast<const flatbuffers::Table *>(refused->error()),
                             jv::TableIndex("LinkError"))),
             Json(CanonicalValue(Object{{"code", Str("execution_control_ingress_busy")},
                                        {"details", CanonicalValue(Object{{"maximum_admitted", Num(1)}})},
-                                       {"message", Str("busy")},
                                        {"producer", Str("program_runner")}})));
 
   CycleOwner::Row row;
@@ -627,8 +628,7 @@ TEST(ProgramCommandPort, ACommandsRowIsP2sRowAsTodaysReplyShowedIt) {
   row.kind = "reset_cycle";
   row.step = "stopping";
   row.finished_at = kFinishedAt;
-  const std::array<link::ExecutionErrorDetailEntryIn, 1> phase{link::ExecutionErrorDetailEntryIn{"phase", "stopping"}};
-  row.refusal = TypedError::Plain("program_reset_failed", "it failed", "kernel", {phase.data(), phase.size()});
+  row.refusal = TypedError::Make("program_reset_failed");
   EXPECT_EQ(AnswerJson(rig.Accept(client, "reset_cycle", Request("reset_cycle"), row), "P1CommandReply"),
             Json(CommandReply(row)));
   // A succeeded one: no code, no details.
@@ -679,7 +679,10 @@ TEST(ProgramCommandPort, AScenePreparationsAnswerAndItsReplayAreTodaysResultAndR
   EXPECT_EQ(AnswerJson(rig.Answer(client, "prepare_applied_scene", request, CanonicalValue(ProgramScene())),
                        "P1ScenePreparation"),
             Json(CanonicalValue(ProgramScene())));
-  const Object refusal{{"resource_id", Str("cup")}, {"code", Str("scene_resource_busy")}, {"message", Str("busy")}};
+  const Object refusal{{"resource_id", Str("cup")},
+                       {"error", CanonicalValue(Object{{"code", Str("scene_resource_busy")},
+                                                       {"details", CanonicalValue(Object{})},
+                                                       {"producer", Str("manager")}})}};
   const std::vector<Object> clears{
       {{"state", Str("succeeded")}, {"last_observed_remaining", List({})}, {"refused", List({})}},
       {{"state", Str("partial")},
@@ -687,26 +690,24 @@ TEST(ProgramCommandPort, AScenePreparationsAnswerAndItsReplayAreTodaysResultAndR
        {"refused", List({CanonicalValue(refusal)})}},
       {{"state", Str("failed")},
        {"reason", Str("apply_status_unavailable")},
-       {"message", Str("no status")},
        {"last_observed_remaining", List({Str("box")})},
        {"refused", List({})}},
       {{"state", Str("failed")},
        {"resource_id", Str("box")},
-       {"reason", Str("scene_resource_busy")},
-       {"message", Str("busy")},
+       {"reason", Str("owner_refused")},
        {"owner_refused", CanonicalValue(true)},
        {"last_observed_remaining", List({Str("box")})},
-       {"refused", List({CanonicalValue(refusal)})}},
+       {"refused", List({CanonicalValue(refusal)})},
+       {"cause", CanonicalValue(Object{{"code", Str("scene_resource_busy")},
+                                       {"producer", Str("manager")}})}},
       {{"state", Str("failed")},
        {"reason", Str("scene_changed")},
-       {"message", Str("changed")},
        {"last_observed_remaining", List({Str("box")})}},
       {{"state", Str("unknown")},
        {"resource_id", Str("box")},
        {"reason", Str("scene_outcome_unknown")},
-       {"message", Str("lost")},
-       {"cause_code", Str("manager_connection_lost")},
-       {"cause_details", CanonicalValue(Object{{"attempt", Num(1)}})},
+       {"cause", CanonicalValue(Object{{"code", Str("manager_connection_lost")},
+                                       {"producer", Str("manager")}})},
        {"last_observed_remaining", List({Str("box")})},
        {"refused", List({})}},
       {{"state", Str("superseded")}, {"last_observed_remaining", List({})}},
@@ -737,9 +738,7 @@ TEST(ProgramCommandPort, AScenePreparationsAnswerAndItsReplayAreTodaysResultAndR
             replay());
   row.request_key = kKey;
   row.result.reset();
-  link::HistErrorDetailsProgramScenePreparationFailedIn cause;
-  cause.cause_code = "x";
-  row.refusal = TypedError::Encode("program_scene_preparation_failed", "failed", cause);
+  row.refusal = TypedError::Make("program_scene_preparation_failed");
   EXPECT_EQ(AnswerJson(rig.Accept(client, "prepare_applied_scene", request, row), "P1ScenePreparationReplay"),
             replay());
   // A row of the other form is not this reply's: today's refusal.
@@ -837,7 +836,9 @@ TEST(ProgramCommandPort, ANodeCorrectionPreviewIsTodaysAnswer) {
   test_fixtures::ReplaceFixtureMember(preview, "target", Null());
   test_fixtures::ReplaceFixtureMember(
       preview, "unavailable_reason",
-      CanonicalValue(Object{{"code", Str("execution_owner_unavailable")}, {"message", Str("gone")}}));
+      CanonicalValue(Object{{"error", CanonicalValue(Object{{"code", Str("execution_owner_unavailable")},
+                                                            {"details", CanonicalValue(Object{})},
+                                                            {"producer", Str("program_runner")}})}}));
   EXPECT_EQ(AnswerJson(rig.Preview(client, request, PreviewReply(CanonicalValue(preview), std::nullopt)),
                        "P1NodeCorrectionPreview"),
             Json(CanonicalValue(preview)));
@@ -1157,7 +1158,6 @@ TEST(ProgramCommandPort, CandidateValueCapacityIsTodaysAnswer) {
             Json(none));
   const CanonicalValue excess(Object{
       {"excess", CanonicalValue(Object{{"code", Str("program_value_capacity_exceeded")},
-                                       {"message", Str("a stored value exceeds the capacity")},
                                        {"problem", Str("stored_value_exceeds_capacity")},
                                        {"values", List({CanonicalValue(Object{{"capacity", Num(64)},
                                                                               {"key", Str("label")},
@@ -1200,10 +1200,10 @@ TEST(ProgramCommandPort, TheValueReadsAreTheCycleOwnersValues) {
                                                                          {"command_target_id", Str("main")}})},
                                        {"frame", frame}})),
              CanonicalValue(Object{{"key", Str("unset")}, {"type", Str("string")}, {"value_state", Str("no_value")}})})}});
-  const auto edit = [](const std::string &action, const CanonicalValue &reason, const CanonicalValue &detail) {
+  const auto edit = [](const std::string &action, const CanonicalValue &reason, const CanonicalValue &error) {
     return CanonicalValue(Object{{"action", Str(action)},
                                  {"application_start_id", Str(std::string(kStart))},
-                                 {"detail", detail},
+                                 {"error", error},
                                  {"key", Str("count")},
                                  {"node_attempt_id", Null()},
                                  {"node_instance_id", Null()},
@@ -1237,7 +1237,12 @@ TEST(ProgramCommandPort, TheValueReadsAreTheCycleOwnersValues) {
                                            {"stored", CanonicalValue(false)},
                                            {"value", Null()},
                                            {"sequence", Null()}})})},
-      {"edits", List({edit("set", Null(), Null()), edit("dropped", Str("value_invalid"), Str("too long"))})}});
+      {"edits", List({edit("set", Null(), Null()),
+                      edit("dropped", Str("value_invalid"),
+                           CanonicalValue(Object{{"code", Str("persistent_key_value_invalid")},
+                                                 {"reason", Str("restored_not_persistent")},
+                                                 {"details", CanonicalValue(Object{})},
+                                                 {"producer", Str("")}}))})}});
   rig.values = Object{{"persistent_register_configured", CanonicalValue(true)},
                       {"runtime_blackboard", blackboard},
                       {"persistent_values", persistent}};

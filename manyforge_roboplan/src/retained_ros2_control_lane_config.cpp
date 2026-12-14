@@ -307,19 +307,18 @@ make_retained_ros2_control_measured_state_descriptor(
     const RetainedMeasuredJointStateLane &lane) {
   using Result = core::Result<core::MeasuredStateSourceDescriptor>;
   const auto &value = physical_binding.value();
-  const auto unavailable = [&](std::string reason) {
-    return Result::Err(core::ErrorDTO{
-        "configured_robot_measured_state_unavailable",
-        "Measured source has no exact qualified physical route",
-        {{"component_id", value.controllable_component_id.value()},
-         {"reason", std::move(reason)}}});
+  const auto unavailable = [&](const core::ErrorReason reason) {
+    link::ErrorDetailsComponentReferenceT arm;
+    arm.component_id = value.controllable_component_id.value();
+    return Result::Err(core::MakeError("configured_robot_measured_state_unavailable", reason,
+                                       std::move(arm)));
   };
   if (!value.control_path || lane.absolute_topic.empty() ||
       lane.absolute_topic.front() != '/' || lane.freshness_budget_ns <= 0 ||
       lane.measured_state_authority_id.value() !=
           kMeasuredJointStateAuthorityId ||
       lane.measured_source_profile_id != kMeasuredJointStateProfileId)
-    return unavailable("measured_lane_source_unqualified");
+    return unavailable(core::ErrorReason::measured_lane_source_unqualified);
   const auto &path = *value.control_path;
   if (!configuration.locally_valid() ||
       configuration.state !=
@@ -343,7 +342,7 @@ make_retained_ros2_control_measured_state_descriptor(
                                 path.control_binding_revision &&
                             route.control_route_id == path.control_route_id;
                    }))
-    return unavailable("measured_source_route_identity_mismatch");
+    return unavailable(core::ErrorReason::measured_source_route_identity_mismatch);
   std::vector<core::ResourceId> resources;
   std::vector<std::string> compiled_names;
   std::vector<core::CoordinateKind> kinds;
@@ -354,7 +353,7 @@ make_retained_ros2_control_measured_state_descriptor(
   source_names.reserve(value.resources.size());
   for (const auto &resource : value.resources) {
     if (!resource.source_joint_name || resource.source_joint_name->empty())
-      return unavailable("measured_source_coordinate_mapping_invalid");
+      return unavailable(core::ErrorReason::measured_source_coordinate_mapping_invalid);
     resources.push_back(resource.resource_id);
     compiled_names.push_back(resource.compiled_resource_name);
     kinds.push_back(resource.coordinate_kind);

@@ -165,13 +165,13 @@ TEST(ProviderModel, BudgetExpiryNoCaptureAndGraceExpiryAllowImmediateNext)
   model.Accept(FixtureRequest(), 0);
   auto failed = model.Tick(1'000'000'000);
   ASSERT_EQ(failed.results.size(), 1u);
-  EXPECT_EQ(failed.results[0].reason, "no_fresh_capture");
+  EXPECT_EQ(failed.results[0].reason, FailureReason::kNoFreshCapture);
   EXPECT_TRUE(model.Accept(FixtureRequest("next"), 1'000'000'000).accepted);
   const auto detect = model.ReceiveCapture(FixtureCapture(), 1'000'000'001).admission;
   ASSERT_TRUE(detect);
   auto timed_out = model.Tick(3'500'000'000);
   ASSERT_EQ(timed_out.results.size(), 1u);
-  EXPECT_EQ(timed_out.results[0].reason, "detection_timeout");
+  EXPECT_EQ(timed_out.results[0].reason, FailureReason::kDetectionTimeout);
   EXPECT_TRUE(model.Accept(FixtureRequest("third"), 3'500'000'000).accepted);
   EXPECT_TRUE(model.ReceiveDetections(detect->processing_stamp_ns, {},
         3'500'000'001).results.empty());
@@ -185,13 +185,13 @@ TEST(ProviderModel, AcceptEnforcesOverdueDeadlinesBeforeCheckingBusy)
   EXPECT_TRUE(next.accepted);
   ASSERT_EQ(next.results.size(), 1u);
   EXPECT_EQ(next.results[0].request_id, "old-capture");
-  EXPECT_EQ(next.results[0].reason, "no_fresh_capture");
+  EXPECT_EQ(next.results[0].reason, FailureReason::kNoFreshCapture);
   auto detect = model.ReceiveCapture(FixtureCapture(), 1'000'000'001).admission;
   ASSERT_TRUE(detect);
   auto after_detect_timeout = model.Accept(FixtureRequest("after-detect"), 3'500'000'000);
   EXPECT_TRUE(after_detect_timeout.accepted);
   ASSERT_EQ(after_detect_timeout.results.size(), 1u);
-  EXPECT_EQ(after_detect_timeout.results[0].reason, "detection_timeout");
+  EXPECT_EQ(after_detect_timeout.results[0].reason, FailureReason::kDetectionTimeout);
   detect = model.ReceiveCapture(FixtureCapture(), 3'500'000'001).admission;
   ASSERT_TRUE(detect);
   auto pose = model.ReceiveDetections(detect->processing_stamp_ns,
@@ -248,7 +248,7 @@ TEST(ProviderModel, MalformedDetectorOutputIsFailureNotAuthoritativeEmpty)
       {{0, std::numeric_limits<double>::quiet_NaN(), {0, 0, 1, 1}, 1, false}}, 2);
   ASSERT_EQ(failed.results.size(), 1u);
   EXPECT_EQ(failed.results[0].outcome, Outcome::Failed);
-  EXPECT_EQ(failed.results[0].reason, "invalid_native_detection");
+  EXPECT_EQ(failed.results[0].reason, FailureReason::kInvalidNativeDetection);
   EXPECT_FALSE(failed.admission);
 }
 
@@ -728,10 +728,10 @@ TEST(ProviderModel, NativeFaultReportsAttemptedFactWithoutCrossStampFailure)
     auto pose = model.ReceiveDetections(detect->processing_stamp_ns,
         {{0, 1, {0, 0, 1, 1}, 1, false}}, 2).admission;
     ASSERT_TRUE(pose);
-    EXPECT_TRUE(model.FailNative(detect->processing_stamp_ns, "old_fault", true,
+    EXPECT_TRUE(model.FailNative(detect->processing_stamp_ns, FailureReason::kNone, true,
           3).results.empty());
-    auto failed = model.FailNative(pose->processing_stamp_ns, "native_publication_failed",
-      publication_started, 4);
+    auto failed = model.FailNative(pose->processing_stamp_ns,
+      FailureReason::kNativePublicationFailed, publication_started, 4);
     ASSERT_EQ(failed.results.size(), 1u);
     EXPECT_EQ(failed.results.front().outcome, Outcome::Partial);
     EXPECT_EQ(failed.results.front().instances.front().status,
@@ -789,7 +789,7 @@ TEST(ActionAdmission, LateRealHandlePreservesOriginalBudgetBeforeAnyPublication)
   EXPECT_FALSE(committed.admission);
   ASSERT_EQ(committed.results.size(), 1u);
   EXPECT_EQ(committed.results.front().outcome, Outcome::Failed);
-  EXPECT_EQ(committed.results.front().reason, "budget_exhausted");
+  EXPECT_EQ(committed.results.front().reason, FailureReason::kBudgetExhausted);
   EXPECT_DOUBLE_EQ(committed.results.front().timing.total_ms, 1000);
   EXPECT_FALSE(model.awaited_stamp());
   ASSERT_FALSE(admission.Prepare(FixtureRequest("immediate-next"), id, 1'000'000'002));
@@ -812,7 +812,7 @@ TEST(ActionAdmission, DecisionIsNotBusyAndOverdueOldResultPrecedesActualPreempti
   EXPECT_TRUE(committed.accepted);
   ASSERT_EQ(committed.results.size(), 1u);
   EXPECT_EQ(committed.results.front().request_id, "replacement");
-  EXPECT_EQ(committed.results.front().reason, "no_fresh_capture");
+  EXPECT_EQ(committed.results.front().reason, FailureReason::kNoFreshCapture);
   EXPECT_TRUE(model.busy());
   EXPECT_EQ(*model.next_deadline(), 1'000'000'003);
 }

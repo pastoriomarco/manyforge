@@ -40,6 +40,7 @@ import {
   nullableStringAt,
   numberAt,
   objectAt,
+  oneOf,
   positiveNumberAt,
   quaternionAt,
   stringArrayAt,
@@ -263,6 +264,9 @@ export function parseHealthResponse(value: unknown): HealthResponse {
   if (mode === 'structural_only' && availability === null) {
     return fail('health.runtimeAvailability', 'an unavailable-runtime object');
   }
+  const discoveryPath = 'health.ros_discovery';
+  const discovery = record.ros_discovery === undefined
+    ? undefined : objectAt(record.ros_discovery, discoveryPath);
   return {
     status: stringAt(record.status, 'health.status'),
     mode,
@@ -283,6 +287,16 @@ export function parseHealthResponse(value: unknown): HealthResponse {
     startupScenarioNotice: record.startup_scenario_notice == null
       ? null
       : parseStartupScenarioNotice(record.startup_scenario_notice),
+    ...(discovery === undefined ? {} : { rosDiscovery: {
+      mode: oneOf(['site-default', 'site-setting', 'manual-env'], discovery.mode, `${discoveryPath}.mode`),
+      rmw: stringAt(discovery.rmw, `${discoveryPath}.rmw`),
+      scope: oneOf(['loopback', 'peers', 'manual'], discovery.scope, `${discoveryPath}.scope`),
+      peers: arrayAt(discovery.peers, `${discoveryPath}.peers`)
+        .map((peer, index) => stringAt(peer, `${discoveryPath}.peers[${index}]`)),
+      interface: nullableStringAt(discovery.interface, `${discoveryPath}.interface`),
+      shm: oneOf(['off', 'on', 'unknown'], discovery.shm, `${discoveryPath}.shm`),
+      duplicatesCollapsed: booleanAt(discovery.duplicates_collapsed, `${discoveryPath}.duplicates_collapsed`),
+    } }),
   };
 }
 

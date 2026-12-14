@@ -264,7 +264,8 @@ TEST(Routing, AClosedLinkReachesEveryRunAndItsWaitingLeaves) {
 TEST(Routing, ARequestTheLinkRefusesIsTheNodesResult) {
   Engine engine;
   RecordingObserver observer;
-  engine.host.refusal = TypedError::Plain("execution_command_oversized", "too large", "program_runner");
+  engine.host.refusal = TypedError::Make("execution_command_oversized", ErrorReason::member_over_capacity,
+                                         {.producer = "program_runner"});
   engine.leaves.scripts["a"] = Waits(Kind::kWaitRequest);
   ::manyforge::program_engine::Run &run = engine.Open(1, Leaf("a"), &observer);
   engine.Settle();

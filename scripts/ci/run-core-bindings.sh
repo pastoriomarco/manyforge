@@ -171,6 +171,7 @@ PYBIND11_CMAKE_DIR="$("${PYTHON_EXECUTABLE}" -c 'import pybind11; print(pybind11
   -DMANYFORGE_DEPLOYMENT_DIR="${DEPLOYMENT_BUILD}" \
   -DMANYFORGE_DEPLOYMENT_INCLUDE_DIR="${REPO_ROOT}/manyforge_deployment/include" \
   -DMANYFORGE_CONTENT_IDENTITY_SOURCE_DIR="${REPO_ROOT}/manyforge_content_identity" \
+  -DMANYFORGE_TEST_COMPILE_GIL=ON \
   -S "${REPO_ROOT}/manyforge_core/python" \
   -B "${MODULE_BUILD}"
 /usr/bin/ninja -C "${MODULE_BUILD}" -j "${PARALLEL}" -d keeprsp \

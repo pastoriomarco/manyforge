@@ -146,8 +146,7 @@ void RuntimeCollisionMonitor::stop(StopWait wait) {
 
 Result<void> RuntimeCollisionMonitor::detach() {
   if (in_callback())
-    return Result<void>::Err(ErrorDTO{kErrorExecutionRejected,
-        "Cannot detach a monitor from its own callback", {{"reason", "scheduler_not_ready"}}});
+    return Result<void>::Err(MakeError(kErrorExecutionRejected, ErrorReason::scheduler_not_ready));
   std::lock_guard detach_lock(detach_mutex_);
   {
     std::lock_guard<std::mutex> lock(mutex_);

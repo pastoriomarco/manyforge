@@ -181,20 +181,32 @@ TEST(NodesReference, TypedComparisonNeverCoercesBetweenKeyTypes) {
   };
   EXPECT_TRUE(check("lt", "f", "<", Num(3.5)).succeeded());
   EXPECT_TRUE(check("tol", "g", "==", Num(1.0000001), 1e-6).succeeded());
+  // A refused comparison names the node's parameter and the finding there
+  // (`program_node_failed` with reason `comparison_failed`).
   const auto refused = [&](const std::string &id, const std::string &key, const std::string &op,
-                           const CanonicalValue &value, const std::string &why) {
+                           const CanonicalValue &value, const std::string &parameter,
+                           const link::ProblemKind problem) {
     const LeafStep step = check(id, key, op, value);
     ASSERT_TRUE(step.failed()) << id;
-    EXPECT_NE(step.failure()->message().find(why), std::string::npos) << id << ": " << step.failure()->message();
+    EXPECT_EQ(step.failure()->code(), codes::kProgramNodeFailed) << id;
+    EXPECT_EQ(step.failure()->reason(), std::optional<ErrorReason>(ErrorReason::comparison_failed)) << id;
+    const auto *details = step.failure()->error().details_as_program_node();
+    ASSERT_NE(details, nullptr) << id;
+    ASSERT_NE(details->key(), nullptr) << id;
+    EXPECT_EQ(details->key()->string_view(), key) << id;
+    ASSERT_NE(details->problem(), nullptr) << id;
+    // The path names the node by its kind id (node_preview.cpp's convention).
+    EXPECT_EQ(details->problem()->path()->string_view(), "node[logic.check_value].parameters." + parameter) << id;
+    EXPECT_EQ(details->problem()->problem(), problem) << id;
   };
-  refused("bool", "flag", "==", Int(1), "not both bool");
-  refused("float", "f", "==", Flag(true), "finite numbers");
-  refused("string", "name", "<", Text("b"), "only == and !=");
+  refused("bool", "flag", "==", Int(1), "value", link::ProblemKind::wrong_type);
+  refused("float", "f", "==", Flag(true), "value", link::ProblemKind::not_finite);
+  refused("string", "name", "<", Text("b"), "operator", link::ProblemKind::not_allowed);
   // A pose key's value is a stored pose (OD-493: an empty object is no
   // Program value and is refused where the parameters are read).
   EXPECT_EQ(RefusedMember("logic.check_value", {{"key", Text("pose")}, {"operator", Text("==")}, {"value", Obj({})}}),
             "value");
-  refused("pose", "pose", "==", Pose(), "Check pose distance");
+  refused("pose", "pose", "==", Pose(), "value", link::ProblemKind::not_allowed);
 }
 
 // KEEP-AS-REFERENCE test_operator_stop_policy_holds_without_ticking_and_resumes_exact_run:

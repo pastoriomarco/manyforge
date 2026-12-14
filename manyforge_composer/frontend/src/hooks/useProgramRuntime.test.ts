@@ -442,18 +442,18 @@ describe('Program command settlement', () => {
       capture: { programRunId: 7 },
       nodeStatuses: { 'node.move': 'failure' },
       activeOperationCount: 0,
-      reason: {
+      error: {
         code: 'owner_request_failed',
-        message: 'planning failed after the Run request had returned',
         details: {
           reason: 'frame_unresolved',
           reference_type: 'component_frame',
           reference_id: 'tool0',
           component_id: 'arm',
         },
-        origin: { kind: 'owner', nodeInstanceId: 'node.move', ownerApi: 'scene.frames' },
+        producer: 'scene',
       },
-      message: 'planning failed after the Run request had returned',
+      reasonCode: null,
+      origin: { kind: 'owner', nodeInstanceId: 'node.move', ownerApi: 'scene.frames' },
     } as unknown as ProgramRunStatus;
     const message = programTerminalFailureMessage(run, null, {
       cycleGeneration: 12,
@@ -485,7 +485,6 @@ describe('Program command settlement', () => {
         actions: [],
         reason: {
           code: 'node_input_unavailable',
-          message: "missing input duration_s from blackboard_key 'delay'",
           details: {
             input_problem: 'missing',
             path: 'duration_s',
@@ -498,7 +497,7 @@ describe('Program command settlement', () => {
     } as unknown as ProgramRuntimeControlProjection;
     const summary = programCurrentStatusSummary(null, controls, null);
     expect(summary).toContain('Recovery reason: node_input_unavailable.');
-    expect(summary).toContain("Recovery message: missing input duration_s from blackboard_key 'delay'.");
+    expect(summary).toContain('Recovery message: Node input unavailable.');
     expect(summary).toContain(
       "Recovery failure details: Input: duration_s from blackboard key 'delay' (missing); "
       + "Origin: node 'wait'.",

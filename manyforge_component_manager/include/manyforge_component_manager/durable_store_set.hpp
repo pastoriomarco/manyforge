@@ -11,6 +11,7 @@
 #include <manyforge_component_manager/manager_apply_journal.hpp>
 #include <manyforge_component_manager/manager_bootstrap_journal.hpp>
 #include <manyforge_core/types/error_code.hpp>
+#include <manyforge_core/types/typed_error.hpp>
 
 namespace manyforge::deployment {
 class CanonicalEmptyRetainedBundleAdmission;
@@ -33,17 +34,9 @@ inline constexpr std::size_t kMaximumManagerStateMarkerBytes = 4096U;
 /// The marker is deliberately not a migration or compatibility reader. Its
 /// only public failure surface is the exact ErrorDTO needed by the daemon
 /// startup boundary.
-class ManagerStateMarkerError : public std::runtime_error {
+class ManagerStateMarkerError : public manyforge::core::TypedError {
  public:
-  explicit ManagerStateMarkerError(manyforge::core::ErrorDTO error)
-      : std::runtime_error(error.message), error_(std::move(error)) {}
-
-  [[nodiscard]] const manyforge::core::ErrorDTO& error() const noexcept {
-    return error_;
-  }
-
- private:
-  manyforge::core::ErrorDTO error_;
+  using manyforge::core::TypedError::TypedError;
 };
 
 class ManagerStateMarkerMissingError final : public ManagerStateMarkerError {

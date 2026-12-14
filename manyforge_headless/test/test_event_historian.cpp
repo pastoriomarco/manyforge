@@ -115,14 +115,7 @@ HistorianEvent OperationFailureEvent(const std::string &message) {
                                   {"code", CanonicalValue("planning_failed")},
                                   {"message",
                                    CanonicalValue(message)}})}})})}})}})}}));
-  const auto &state = *event.payload.find_object_member("journal_payload")
-                           ->find_object_member("operation_state");
-  auto payload = event.payload.as_object();
-  payload.emplace_back("message",
-                       CanonicalValue(OperationFailureHistoryMessage(state)));
-  return MakeHistorianEvent(event.component, event.event_type, event.severity,
-                            event.occurred_at_ns, event.occurred_at_wall,
-                            CanonicalValue(std::move(payload)));
+  return event;
 }
 
 // Partition-retention tests isolate ordinary pruning: each error capture
@@ -211,16 +204,15 @@ public:
     condition_.notify_all();
     condition_.wait(lock, [this]() { return !blocked_; });
     if (failing_ || failing_ids_.contains(event.event_id)) {
-      throw EventHistorianError(failure_code_,
-                                "injected historian failure");
+      throw EventHistorianError(core::MakeError(failure_code_));
     }
     const auto encoded =
         content_identity::canonical_json(HistorianEventValue(event));
     const auto found = events_.find(event.event_id);
     if (found != events_.end()) {
       if (found->second != encoded) {
-        throw EventHistorianError("historian_event_identity_conflict",
-                                  "injected identity conflict");
+        throw EventHistorianError(
+            core::MakeError("historian_event_identity_conflict"));
       }
       return AppendStatus::kDuplicate;
     }
@@ -237,7 +229,7 @@ public:
       batch_sizes_.push_back(events.size());
       if (batch_throws_) {
         // A failure of the whole write: nothing of the batch is committed.
-        throw EventHistorianError("historian_storage_busy", "injected write failure");
+        throw EventHistorianError(core::MakeError("historian_storage_busy"));
       }
     }
     return IEventHistoryStore::AppendBatch(events);
@@ -449,7 +441,18 @@ TEST(EventHistorian, IndexedFiltersFindOlderErrorsAcrossClockDomainsBeforePagina
   query.search = "unmatched";
   EXPECT_TRUE(store.Query(query).events.empty());
   query.search = "ab";
-  ExpectHistorianError([&] { (void)store.Query(query); }, "historian_query_invalid");
+  try {
+    static_cast<void>(store.Query(query));
+    ADD_FAILURE() << "a two-character search was accepted";
+  } catch (const EventHistorianError &error) {
+    EXPECT_EQ(error.code(), "historian_query_invalid");
+    // The refused filter is the typed problem's path (OD-516 (3.1)).
+    const auto *details = core::DetailsOf<link::ErrorDetailsValidationProblemT>(error.error());
+    ASSERT_NE(details, nullptr);
+    ASSERT_TRUE(details->problem != nullptr);
+    EXPECT_EQ(details->problem->path, "query.search");
+    EXPECT_EQ(details->problem->problem, core::ProblemKind::too_large);
+  }
   query.search.clear();
   query.start_ns = 0;
   ExpectHistorianError([&] { (void)store.Query(query); }, "historian_query_invalid");
@@ -982,15 +985,109 @@ TEST(EventHistorian, SummaryPageSelectsListFieldsWithoutPublishingPayload) {
 
   EXPECT_NE(encoded.find("manyforge.historian_summary_page.v3"),
             std::string::npos);
-  EXPECT_NE(encoded.find("manyforge.historian_event_summary.v3"),
+  EXPECT_NE(encoded.find("manyforge.historian_event_summary.v4"),
             std::string::npos);
-  EXPECT_NE(encoded.find("Control delayed resolved"), std::string::npos);
+  // A v4 summary row has no rendered line (OD-516 (3.7)).
+  EXPECT_EQ(encoded.find("\"message\":\"Control delayed resolved\""),
+            std::string::npos);
   EXPECT_NE(encoded.find("\"program_run_id\":\"7\""), std::string::npos);
   EXPECT_NE(encoded.find("\"operation_id\":\"9\""), std::string::npos);
   EXPECT_NE(encoded.find("\"occurred_at_ns\":\"9007199254740992\""),
             std::string::npos);
   EXPECT_EQ(encoded.find("diagnostic_blob"), std::string::npos);
   EXPECT_EQ(encoded.find(std::string(1024U, 'x')), std::string::npos);
+  // A client incident keeps no typed error: the row has no code and no
+  // reason, absent rather than null (C20).
+  const auto summary = HistorianSummaryEventValue(event, std::nullopt, std::nullopt, false);
+  EXPECT_EQ(summary.find_object_member("code"), nullptr);
+  EXPECT_EQ(summary.find_object_member("reason"), nullptr);
+}
+
+TEST(EventHistorian, SummaryCarriesTheRecordsOneTypedErrorCodeAndReason) {
+  const auto error = [](const std::string &code, const std::optional<std::string> &reason) {
+    CanonicalValue::Object value{{"code", CanonicalValue(code)},
+                                 {"details", CanonicalValue(CanonicalValue::Object{})},
+                                 {"producer", CanonicalValue("kernel")}};
+    if (reason) value.emplace_back("reason", CanonicalValue(*reason));
+    return CanonicalValue(std::move(value));
+  };
+  const auto summary = [](const std::string &event_type, CanonicalValue::Object payload) {
+    return HistorianSummaryEventValue(
+        MakeHistorianEvent("manyforge.test", event_type, "ERROR", 5, "2026-09-04T10:00:00Z",
+                           CanonicalValue(std::move(payload))),
+        std::nullopt, std::nullopt, false);
+  };
+  const auto member = [](const CanonicalValue &value, const std::string_view name) {
+    const auto *found = value.find_object_member(name);
+    return found == nullptr ? std::string("<absent>") : found->as_string();
+  };
+  // By event type: a refusal's record keeps its error whole; the record's own
+  // `code` member is the record's, the summary takes the error's.
+  const auto refused = summary("engine_request_refused",
+                               {{"code", CanonicalValue("record_code")},
+                                {"error", error("link_frame_too_large", "member_over_capacity")}});
+  EXPECT_EQ(member(refused, "code"), "link_frame_too_large");
+  EXPECT_EQ(member(refused, "reason"), "member_over_capacity");
+  // By alarm definition: the lifecycle row's details.
+  const auto alarm = summary(
+      "operator_alarm_activated",
+      {{"definition_id", CanonicalValue("manyforge.motion.execution_fault")},
+       {"details", CanonicalValue(CanonicalValue::Object{
+                       {"terminal_error", error("execution_failed", "controller_rejected")}})},
+       {"reason", CanonicalValue("operator text, not the error's")}});
+  EXPECT_EQ(member(alarm, "code"), "execution_failed");
+  EXPECT_EQ(member(alarm, "reason"), "controller_rejected");
+  // By payload schema: an operation's first participant's terminal error.
+  const auto participant = [](CanonicalValue terminal_error) {
+    return CanonicalValue(CanonicalValue::Object{{"terminal_error", std::move(terminal_error)}});
+  };
+  const auto operation = [&](CanonicalValue::Array participants) {
+    return summary("operation_failed",
+                   {{"schema_version", CanonicalValue("manyforge.operation_history_event.v3")},
+                    {"journal_payload",
+                     CanonicalValue(CanonicalValue::Object{
+                         {"operation_state", CanonicalValue(CanonicalValue::Object{
+                                                 {"participants",
+                                                  CanonicalValue(std::move(participants))}})}})}});
+  };
+  const auto failed = operation({participant(error("planning_failed", "no_solution")),
+                                 participant(error("execution_failed", std::nullopt))});
+  EXPECT_EQ(member(failed, "code"), "planning_failed");
+  EXPECT_EQ(member(failed, "reason"), "no_solution");
+  // A first participant without an error: none, though a later one has one.
+  const auto first_clean = operation({participant(CanonicalValue(nullptr)),
+                                      participant(error("execution_failed", std::nullopt))});
+  EXPECT_EQ(first_clean.find_object_member("code"), nullptr);
+  EXPECT_EQ(first_clean.find_object_member("reason"), nullptr);
+  // The rejection record is the error: its code, no reason.
+  const auto rejected =
+      summary("alarm_condition_rejected",
+              {{"code", CanonicalValue("operator_alarm_scope_full")},
+               {"definition_id", CanonicalValue("manyforge.motion.execution_fault")},
+               {"schema_version", CanonicalValue("manyforge.alarm_condition_rejection.v2")}});
+  EXPECT_EQ(member(rejected, "code"), "operator_alarm_scope_full");
+  EXPECT_EQ(rejected.find_object_member("reason"), nullptr);
+  // A Stop's record keeps no single error, though it shares the operation
+  // records' schema.
+  const auto stop = summary("stop_event_completed",
+                            {{"schema_version",
+                              CanonicalValue("manyforge.operation_history_event.v3")},
+                             {"journal_payload", CanonicalValue(CanonicalValue::Object{
+                                                     {"result", CanonicalValue("some_failed")}})}});
+  EXPECT_EQ(stop.find_object_member("code"), nullptr);
+  EXPECT_EQ(stop.find_object_member("reason"), nullptr);
+  // An event record carries its event token as `code` and never a reason
+  // (OD-561 (3)), though its own payload may name a cause.
+  const auto lost = summary("historian_records_lost",
+                            {{"code", CanonicalValue("history_records_lost")},
+                             {"reason_code", CanonicalValue("historian_queue_overflow")},
+                             {"reason", CanonicalValue("not_an_error_reason")}});
+  EXPECT_EQ(member(lost, "code"), "history_records_lost");
+  EXPECT_EQ(lost.find_object_member("reason"), nullptr);
+  // A stored 0.4.2 row of the same type keeps no `code`: the summary has none.
+  const auto old_lost = summary("historian_records_lost",
+                                {{"message", CanonicalValue("History lost 2 records")}});
+  EXPECT_EQ(old_lost.find_object_member("code"), nullptr);
 }
 
 TEST(EventHistorian,
@@ -1001,12 +1098,13 @@ TEST(EventHistorian,
   EXPECT_EQ(store.Append(event), IEventHistoryStore::AppendStatus::kStored);
   const auto summary =
       HistorianSummaryEventValue(event, std::nullopt, std::nullopt, false);
-  EXPECT_EQ(
-      summary.find_object_member("message")->as_string(),
-      "[move / 1] planning_failed: No path from authored target");
+  EXPECT_EQ(summary.find_object_member("message"), nullptr);
   EXPECT_EQ(summary.find_object_member("severity")->as_string(), "ERROR");
   EXPECT_EQ(summary.find_object_member("operation_id")->as_string(), "1");
   EXPECT_EQ(summary.find_object_member("program_run_id")->as_string(), "1");
+  // The first participant's terminal error, a code without a reason.
+  EXPECT_EQ(summary.find_object_member("code")->as_string(), "planning_failed");
+  EXPECT_EQ(summary.find_object_member("reason"), nullptr);
   const auto page = store.Query({});
   ASSERT_EQ(page.events.size(), 1U);
   EXPECT_EQ(page.events.front().event.payload, event.payload);
@@ -1017,15 +1115,15 @@ TEST(EventHistorian,
 }
 
 TEST(EventHistorian,
-     OperationFailureSummaryIsBoundedAndPreservesLegacyProjection) {
+     OperationFailureSummaryKeepsNoLineAndTheWholeEvidenceInDetail) {
+  // A terminal error's own text has no bound of its own: the payload keeps
+  // it whole, and so do the detail and the export (OD-501 (3)).
   const auto long_event = OperationFailureEvent(std::string(9000U, 'x'));
   const auto summary =
       HistorianSummaryEventValue(long_event, std::nullopt, std::nullopt, false);
-  const auto &message = summary.find_object_member("message")->as_string();
-  EXPECT_EQ(message.size(), 1024U);
-  EXPECT_EQ(message.find("[move / 1] planning_failed: "), 0U);
-  // The bounded list projection never clips the source evidence in
-  // detail/export.
+  EXPECT_EQ(summary.find_object_member("message"), nullptr);
+  EXPECT_EQ(summary.find_object_member("schema_version")->as_string(),
+            "manyforge.historian_event_summary.v4");
   EXPECT_EQ(long_event.payload.find_object_member("journal_payload")
                 ->find_object_member("operation_state")
                 ->find_object_member("participants")
@@ -1036,63 +1134,17 @@ TEST(EventHistorian,
                 ->as_string()
                 .size(),
             9000U);
-  auto legacy_payload = long_event.payload.as_object();
-  std::erase_if(legacy_payload,
-                [](const auto &field) { return field.first == "message"; });
-  const auto legacy = MakeHistorianEvent(
-      long_event.component, long_event.event_type, long_event.severity,
-      long_event.occurred_at_ns, long_event.occurred_at_wall,
-      CanonicalValue(std::move(legacy_payload)));
-  const auto legacy_summary =
-      HistorianSummaryEventValue(legacy, std::nullopt, std::nullopt, false);
-  EXPECT_EQ(legacy_summary.find_object_member("message")->as_string(),
-            "motion retry selected");
   TemporaryDirectory directory;
   {
     SqliteEventHistoryStore store(directory.path(), kStart);
-    EXPECT_EQ(store.Append(legacy), IEventHistoryStore::AppendStatus::kStored);
+    EXPECT_EQ(store.Append(long_event), IEventHistoryStore::AppendStatus::kStored);
   }
   SqliteEventHistoryStore reopened(directory.path(), kStart);
   EXPECT_EQ(reopened.Query({}).events.size(), 1U);
-  EXPECT_EQ(reopened.Read(1)->event.payload, legacy.payload);
-}
-
-TEST(EventHistorian,
-     OperationFailureMessageKeepsCoordinatedErrorsWithTheirOwnScopes) {
-  const auto participant = [](const char *node, const char *code,
-                              const char *message) {
-    return CanonicalValue(CanonicalValue::Object{
-        {"execution_scope",
-         CanonicalValue(CanonicalValue::Object{
-             {"node_instance_id", CanonicalValue(node)},
-             {"node_attempt_id", CanonicalValue(1.0)}})},
-        {"terminal_error", CanonicalValue(CanonicalValue::Object{
-                               {"code", CanonicalValue(code)},
-                               {"message", CanonicalValue(message)}})}});
-  };
-  const CanonicalValue state(CanonicalValue::Object{
-      {"participants", CanonicalValue(CanonicalValue::Array{
-                           participant("peer", "cancelled", "Peer stopped"),
-                           participant("origin", "runtime_collision_fault",
-                                       "Collision detected")})}});
-  EXPECT_EQ(OperationFailureHistoryMessage(state),
-            "[peer / 1] cancelled: Peer stopped; "
-            "[origin / 1] runtime_collision_fault: Collision "
-            "detected");
-  EXPECT_TRUE(OperationFailureHistoryMessage(CanonicalValue(nullptr)).empty());
-  // A collision whose details name both bodies shows them.
-  const CanonicalValue collision(CanonicalValue::Object{
-      {"participants",
-       CanonicalValue(CanonicalValue::Array{CanonicalValue(CanonicalValue::Object{
-           {"terminal_error",
-            CanonicalValue(CanonicalValue::Object{
-                {"code", CanonicalValue("runtime_collision_fault")},
-                {"details", CanonicalValue(CanonicalValue::Object{
-                                {"contact_a", CanonicalValue("arm/link_6")},
-                                {"contact_b", CanonicalValue("table")}})},
-                {"message", CanonicalValue("Collision detected")}})}})})}});
-  EXPECT_EQ(OperationFailureHistoryMessage(collision),
-            "runtime_collision_fault: Collision detected (arm/link_6 <-> table)");
+  EXPECT_EQ(reopened.Read(1)->event.payload, long_event.payload);
+  EXPECT_NE(content_identity::canonical_json(HistorianDetailValue(*reopened.Read(1)))
+                .find(std::string(9000U, 'x')),
+            std::string::npos);
 }
 
 TEST(EventHistorian, StoredSummariesMatchFullProjectionAcrossFiltersAndPages) {
@@ -1264,7 +1316,8 @@ TEST(EventHistorian,
   EXPECT_FALSE(historian.TryEnqueue(Event(4U)));
   auto health = historian.Health();
   EXPECT_FALSE(health.available);
-  EXPECT_EQ(health.error_code, "historian_queue_overflow");
+  ASSERT_TRUE(health.error.has_value());
+  EXPECT_EQ(health.error->code, "historian_queue_overflow");
   EXPECT_EQ(health.queue_depth, 2U);
   EXPECT_EQ(health.overflow_count, 2U);
   EXPECT_GT(health.health_generation, healthy_generation);
@@ -1277,8 +1330,7 @@ TEST(EventHistorian,
   ASSERT_TRUE(historian.WaitUntilIdle(2s));
   health = historian.Health();
   EXPECT_TRUE(health.available);
-  EXPECT_FALSE(health.error_code.has_value());
-  EXPECT_FALSE(health.error_message.has_value());
+  EXPECT_FALSE(health.error.has_value());
   EXPECT_EQ(health.overflow_count, 2U);
   // The two records written, and the episode's one loss row.
   EXPECT_EQ(store->StoredCount(), 3U);
@@ -1299,8 +1351,8 @@ TEST(EventHistorian,
 TEST(EventHistorian, AnEndedLossEpisodeIsPlacedInTheSequenceByOneWarnRow) {
   auto store = std::make_shared<ControllableStore>();
   AsyncEventHistorian historian(store, 4U);
-  historian.ReportDeliveryFailure("historian_projection_failure", "payload too large");
-  historian.ReportDeliveryFailure("historian_projection_failure", "payload too large");
+  historian.ReportDeliveryFailure(core::MakeError("historian_projection_failure"));
+  historian.ReportDeliveryFailure(core::MakeError("historian_projection_failure"));
   ASSERT_TRUE(historian.TryEnqueue(Event(1U)));
   ASSERT_TRUE(historian.WaitUntilIdle(2s));
   const auto rows = store->LossEvents();
@@ -1342,7 +1394,8 @@ TEST(EventHistorian, FailedWriteDropsAndCountsItsRecordAndTheWriterContinues) {
   ASSERT_TRUE(historian.WaitUntilIdle(2s));
   const auto failed = historian.Health();
   EXPECT_FALSE(failed.available);
-  EXPECT_EQ(failed.error_code, "historian_storage_full");
+  ASSERT_TRUE(failed.error.has_value());
+  EXPECT_EQ(failed.error->code, "historian_storage_full");
   EXPECT_EQ(failed.delivery_failure_count, 1U);
   EXPECT_EQ(failed.queue_depth, 0U);
   EXPECT_EQ(store->StoredCount(), 0U);
@@ -1357,7 +1410,7 @@ TEST(EventHistorian, FailedWriteDropsAndCountsItsRecordAndTheWriterContinues) {
   ASSERT_TRUE(historian.WaitUntilIdle(2s));
   const auto recovered = historian.Health();
   EXPECT_TRUE(recovered.available);
-  EXPECT_FALSE(recovered.error_code.has_value());
+  EXPECT_FALSE(recovered.error.has_value());
   EXPECT_EQ(recovered.delivery_failure_count, 1U);
   // Event 2 and the episode's loss row.
   EXPECT_EQ(store->StoredCount(), 2U);
@@ -1428,7 +1481,8 @@ TEST(EventHistorian, AFailedWriteDropsTheWholeBatchItAttempted) {
   ASSERT_TRUE(historian.WaitUntilIdle(2s));
   auto health = historian.Health();
   EXPECT_FALSE(health.available);
-  EXPECT_EQ(health.error_code, "historian_storage_busy");
+  ASSERT_TRUE(health.error.has_value());
+  EXPECT_EQ(health.error->code, "historian_storage_busy");
   EXPECT_EQ(health.delivery_failure_count, 3U);
   EXPECT_EQ(health.queue_depth, 0U);
   EXPECT_EQ(store->StoredCount(), 1U);
@@ -1470,16 +1524,17 @@ TEST(EventHistorian, WriterCommitsWhatArrivesWithinTheGapTogether) {
 TEST(EventHistorian, ProjectionFailureIsCountedAsALossThatTheNextWriteEnds) {
   auto store = std::make_shared<ControllableStore>();
   AsyncEventHistorian historian(store, 2U);
-  historian.ReportDeliveryFailure("historian_projection_failure", "payload too large");
+  historian.ReportDeliveryFailure(core::MakeError("historian_projection_failure"));
   const auto failure = historian.Health();
   EXPECT_FALSE(failure.available);
-  EXPECT_EQ(failure.error_code, "historian_projection_failure");
+  ASSERT_TRUE(failure.error.has_value());
+  EXPECT_EQ(failure.error->code, "historian_projection_failure");
   EXPECT_EQ(failure.delivery_failure_count, 1U);
   ASSERT_TRUE(historian.TryEnqueue(Event(1U)));
   ASSERT_TRUE(historian.WaitUntilIdle(2s));
   const auto recovered = historian.Health();
   EXPECT_TRUE(recovered.available);
-  EXPECT_FALSE(recovered.error_code.has_value());
+  EXPECT_FALSE(recovered.error.has_value());
   EXPECT_GT(recovered.health_generation, failure.health_generation);
   EXPECT_EQ(recovered.delivery_failure_count, 1U);
 }
@@ -2114,7 +2169,7 @@ class ProgramHistory {
     facts.node_id = kind;
     facts.outcome = outcome == "failed" ? link::P4AttemptOutcome::failed : link::P4AttemptOutcome::succeeded;
     if (outcome == "failed")
-      facts.error = program_engine::TypedError::Plain("program_node_failed", "condition is not true");
+      facts.error = program_engine::TypedError::Make("program_node_failed", program_engine::ErrorReason::condition_false);
     history_.AttemptFinished(std::move(facts), counted);
   }
   static HistorianEvent EventOf(const std::vector<std::uint8_t> &frame) {
@@ -2751,6 +2806,39 @@ TEST(EventHistorian, ReadersAnswerAsTheStoreOnTheirOwnConnections) {
   for (auto &read : reads) EXPECT_EQ(read.get(), 5U);
   store.Close();
   ExpectHistorianError([&] { (void)first->Read(1U); }, "historian_closed");
+}
+
+// OD-484: Close sets SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE so shutdown never blocks
+// on a WAL checkpoint; the -wal file stays present on disk and every committed
+// event is readable after reopen.
+TEST(EventHistorian, CloseSkipsWalCheckpointAndReopenReadsEveryCommittedEvent) {
+  TemporaryDirectory directory;
+  const std::filesystem::path db_path = SqliteEventHistoryStore::DatabasePath(directory.path());
+  const std::filesystem::path wal_path(db_path.string() + "-wal");
+  constexpr std::uint64_t kCount = 5U;
+  {
+    SqliteEventHistoryStore store(directory.path(), kStart, 100U);
+    for (std::uint64_t index = 1U; index <= kCount; ++index)
+      ASSERT_EQ(store.Append(Event(index)), IEventHistoryStore::AppendStatus::kStored);
+    store.Close();
+  }
+  ASSERT_TRUE(std::filesystem::exists(wal_path))
+      << "OD-484: expected uncheckpointed -wal file to remain after Close(): " << wal_path;
+  EXPECT_GT(std::filesystem::file_size(wal_path), 0U);
+
+  SqliteEventHistoryStore reopened(directory.path(), kStart, 100U);
+  EXPECT_EQ(reopened.LastCommittedSequence(), kCount);
+  HistorianQuery query;
+  query.limit = 100U;
+  const auto page = reopened.Query(query);
+  ASSERT_EQ(page.events.size(), kCount);
+  for (std::uint64_t index = 1U; index <= kCount; ++index) {
+    const auto expected = Event(index);
+    EXPECT_EQ(page.events[static_cast<std::size_t>(kCount - index)].event.event_id, expected.event_id);
+    const auto single = reopened.Read(index);
+    ASSERT_TRUE(single.has_value());
+    EXPECT_EQ(single->event.event_id, expected.event_id);
+  }
 }
 
 } // namespace

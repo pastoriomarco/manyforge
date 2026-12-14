@@ -98,7 +98,7 @@ def _open_startup_scenario_document(
         end = row["end"]
         if end["outcome"] != "succeeded":
             # The orchestrated Load ended at a failed step; nothing is retried.
-            raise _StartupLoadFailed({"code": end["code"], "message": end["code"]})
+            raise _StartupLoadFailed(end["error"])
     except Exception as error:  # Every refused startup load takes this one path.
         detail = getattr(error, "detail", None)
         code = detail.get("code") if isinstance(detail, dict) else None
@@ -107,7 +107,9 @@ def _open_startup_scenario_document(
             or type(error).__name__
         )
         message = f"Startup project {project_path} was not activated: {reason}"
-        logging.getLogger(__name__).warning("%s", message, exc_info=code is None)
+        logging.getLogger(__name__).warning(
+            "%s; typed error: %s", message, getattr(error, "typed", None), exc_info=code is None
+        )
         state.startup_scenario_notice = {
             "path": project_path,
             "code": code if isinstance(code, str) else "startup_scenario_load_failed",
@@ -144,8 +146,11 @@ class _StartupLoadFailed(RuntimeError):
     """The startup Load's row ended other than `succeeded`; carries its code."""
 
     def __init__(self, error: dict) -> None:
-        super().__init__(error.get("message", ""))
-        self.detail = error
+        super().__init__(error["code"])
+        # The row's typed error whole (cause, producer, external_text), logged;
+        # the notice names its code.
+        self.typed = error
+        self.detail = {"code": error["code"], "message": error["code"]}
 
 
 def _application_start_id(text: str) -> int:

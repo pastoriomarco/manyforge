@@ -2,25 +2,25 @@
 
 #include <algorithm>
 #include <manyforge_core/io_rule_stop_response.hpp>
+#include <manyforge_core/types/typed_error.hpp>
 #include <manyforge_deployment/content_identity.hpp>
 #include <map>
 #include <set>
-#include <stdexcept>
 
 #include "control_domain_control_internal.hpp"
 
 namespace manyforge::deployment {
 namespace {
-class Invalid final : public std::runtime_error {
-public:
-  explicit Invalid(std::string reason)
-      : std::runtime_error(std::move(reason)) {}
-};
+/// One refusal of this validator: `invalid_request` with its reason
+/// (OD-516 (3.1), OD-514); the token carries the meaning, not text.
+[[nodiscard]] core::TypedError refused(const core::ErrorReason reason) {
+  return core::TypedError(core::MakeError("invalid_request", reason));
+}
 const CanonicalValue &member(const CanonicalValue &value,
                              std::string_view name) {
   const auto *found = value.find_object_member(name);
   if (!found)
-    throw Invalid("io_rule_stop_declaration_invalid");
+    throw refused(core::ErrorReason::io_rule_stop_declaration_invalid);
   return *found;
 }
 void exact_inputs(const ProgramBindingContract &program,
@@ -30,7 +30,7 @@ void exact_inputs(const ProgramBindingContract &program,
       bound.node_environment != program.value().node_environment ||
       bound.retained_bundle_id != bundle.retained_bundle_id() ||
       bound.graph_revision != bundle.value().cell_graph.graph_revision)
-    throw Invalid("program_capture_product_mismatch");
+    throw refused(core::ErrorReason::program_capture_product_mismatch);
 }
 
 template <class Visitor>
@@ -39,9 +39,9 @@ void nodes(const CanonicalValue &node, const Visitor &visit) {
   if (id == "motion.move_until_signal" || id == "motion.probe_search") {
     const auto &parameters = member(node, "parameters");
     if (parameters.find_object_member("interrupt_policy_id"))
-      throw Invalid("interrupt_node_policy_reference_refused");
+      throw refused(core::ErrorReason::interrupt_node_policy_reference_refused);
     if (parameters.find_object_member("fallback_outcome"))
-      throw Invalid("interrupt_node_fallback_outcome_refused");
+      throw refused(core::ErrorReason::interrupt_node_fallback_outcome_refused);
     if (const auto *sources = node.find_object_member("value_sources"))
       for (const auto &[path, unused] : sources->as_object()) {
         (void)unused;
@@ -51,7 +51,7 @@ void nodes(const CanonicalValue &node, const Visitor &visit) {
               "success_through_stage_id", "fallback_outcome"})
           if (path == literal || path.starts_with(std::string(literal) + ".") ||
               path.starts_with(std::string(literal) + "["))
-            throw Invalid("io_rule_stop_selection_requires_literal");
+            throw refused(core::ErrorReason::io_rule_stop_selection_requires_literal);
       }
     visit(node);
   }
@@ -65,7 +65,7 @@ const core::ControlBindingDTO &node_binding(const CanonicalValue &node,
   const auto &parameters = member(node, "parameters");
   const auto &reference = member(parameters, "target");
   if (!reference.is_object() || reference.as_object().size() != 2U)
-    throw Invalid("io_rule_stop_target_unbound");
+    throw refused(core::ErrorReason::io_rule_stop_target_unbound);
   const core::ProgramTargetReferenceDTO requested{
       core::ControllableComponentId(member(reference, "component_id").as_string()),
       core::CommandTargetId(member(reference, "command_target_id").as_string())};
@@ -73,21 +73,21 @@ const core::ControlBindingDTO &node_binding(const CanonicalValue &node,
   for (const auto &row : binding.value().target_bindings)
     if (row.target == requested) {
       if (target)
-        throw Invalid("io_rule_stop_target_ambiguous");
+        throw refused(core::ErrorReason::io_rule_stop_target_ambiguous);
       target = &row;
     }
   if (!target)
-    throw Invalid("io_rule_stop_target_unbound");
+    throw refused(core::ErrorReason::io_rule_stop_target_unbound);
   const core::ProgramControlBindingRefDTO *selected = nullptr;
   for (const auto &capability : target->capability_bindings)
     if (capability.capability_id.value() == "execution.trajectory.execute" &&
         capability.control_binding) {
       if (selected && *selected != *capability.control_binding)
-        throw Invalid("io_rule_stop_target_ambiguous");
+        throw refused(core::ErrorReason::io_rule_stop_target_ambiguous);
       selected = &*capability.control_binding;
     }
   if (!selected)
-    throw Invalid("io_rule_stop_target_unbound");
+    throw refused(core::ErrorReason::io_rule_stop_target_unbound);
   const auto &graph = bundle.value().cell_graph;
   const auto found = std::find_if(
       graph.control_bindings.begin(), graph.control_bindings.end(),
@@ -99,7 +99,7 @@ const core::ControlBindingDTO &node_binding(const CanonicalValue &node,
   if (found == graph.control_bindings.end() ||
       found->controllable_component_id != target->target.component_id ||
       found->command_target_id != target->target.command_target_id)
-    throw Invalid("io_rule_stop_target_unbound");
+    throw refused(core::ErrorReason::io_rule_stop_target_unbound);
   return *found;
 }
 
@@ -113,11 +113,11 @@ const core::RetainedProductDTO &product(const RetainedBundle &bundle,
         if (candidate.product_kind ==
             core::RetainedProductKind::kControlDomainControl) {
           if (selected)
-            throw Invalid("io_rule_stop_product_ambiguous");
+            throw refused(core::ErrorReason::io_rule_stop_product_ambiguous);
           selected = &candidate;
         }
   if (!selected)
-    throw Invalid("io_rule_stop_product_missing");
+    throw refused(core::ErrorReason::io_rule_stop_product_missing);
   return *selected;
 }
 const core::RetainedArtifactRefDTO &
@@ -127,11 +127,11 @@ control_ref(const core::RetainedProductDTO &product) {
     if (ref.artifact_role_id.value() ==
         detail::kControlDomainControlArtifactRole) {
       if (selected)
-        throw Invalid("io_rule_stop_product_ambiguous");
+        throw refused(core::ErrorReason::io_rule_stop_product_ambiguous);
       selected = &ref;
     }
   if (!selected)
-    throw Invalid("io_rule_stop_product_missing");
+    throw refused(core::ErrorReason::io_rule_stop_product_missing);
   return *selected;
 }
 
@@ -143,7 +143,7 @@ core::ControlRouteId desired_route(const core::ControlBindingDTO &binding,
         return row.control_domain_id == binding.control_domain_id;
       });
   if (domain == domains.end())
-    throw Invalid("io_rule_stop_route_missing");
+    throw refused(core::ErrorReason::io_rule_stop_route_missing);
   const core::DesiredControlBindingRouteDTO *selected = nullptr;
   for (const auto &configuration :
        bundle.value().desired_control_configurations)
@@ -155,11 +155,11 @@ core::ControlRouteId desired_route(const core::ControlBindingDTO &binding,
             route.control_binding_revision ==
                 binding.control_binding_revision) {
           if (selected)
-            throw Invalid("io_rule_stop_route_ambiguous");
+            throw refused(core::ErrorReason::io_rule_stop_route_ambiguous);
           selected = &route;
         }
   if (!selected)
-    throw Invalid("io_rule_stop_route_missing");
+    throw refused(core::ErrorReason::io_rule_stop_route_missing);
   return selected->control_route_id;
 }
 
@@ -175,7 +175,7 @@ entry_rows(const CanonicalValue &stop) {
         : kind == "software_hard" ? core::StopEscalationStageKind::kSoftwareHard
         : kind == "safety_system_request"
             ? core::StopEscalationStageKind::kSafetySystemRequest
-            : throw Invalid("io_rule_stop_declaration_invalid");
+            : throw refused(core::ErrorReason::io_rule_stop_declaration_invalid);
     const auto &command = member(stage, "containment_command");
     const auto &token = member(command, "command_kind").as_string();
     const auto command_kind =
@@ -185,14 +185,14 @@ entry_rows(const CanonicalValue &stop) {
             ? core::StopContainmentCommandKind::kControllerGoalCancel
         : token == "registered"
             ? core::StopContainmentCommandKind::kRegistered
-            : throw Invalid("io_rule_stop_declaration_invalid");
+            : throw refused(core::ErrorReason::io_rule_stop_declaration_invalid);
     auto action = core::StopActionClass::kControlled;
     if (command_kind == core::StopContainmentCommandKind::kRegistered) {
       const auto *definition = core::find_registered_stop_command_definition(
           core::RegisteredStopCommandKindId(
               member(command, "registered_command_kind_id").as_string()));
       if (!definition)
-        throw Invalid("io_rule_stop_declaration_invalid");
+        throw refused(core::ErrorReason::io_rule_stop_declaration_invalid);
       action = definition->stop_action_class;
     }
     rows.push_back({core::StopEscalationStageId(
@@ -215,7 +215,7 @@ qualified_binding(const RetainedBundle &bundle,
       std::count_if(bindings.begin(), bindings.end(), [&](const auto &row) {
         return row.control_binding_id == binding_id;
       }) != 1)
-    throw Invalid("io_rule_stop_target_unbound");
+    throw refused(core::ErrorReason::io_rule_stop_target_unbound);
   return *found;
 }
 
@@ -224,13 +224,13 @@ CanonicalValue verified_control(const RetainedBundle &bundle,
                                 const core::ControlBindingDTO &bound,
                                 const PreparedActivationArtifact &loaded) {
   if (model_map.query().retained_bundle_id != bundle.retained_bundle_id())
-    throw Invalid("io_rule_stop_model_map_mismatch");
+    throw refused(core::ErrorReason::io_rule_stop_model_map_mismatch);
   const auto &ref = control_ref(product(bundle, bound.control_domain_id));
   if (loaded.content_addressed_store_key != ref.content_addressed_store_key ||
       loaded.content_digest != ref.content_digest ||
       loaded.bytes.size() != ref.byte_size ||
       sha256_digest(loaded.bytes) != ref.content_digest.value())
-    throw Invalid("io_rule_stop_product_missing");
+    throw refused(core::ErrorReason::io_rule_stop_product_missing);
   detail::require_control_domain_control_matches_retained_bundle(
       loaded.bytes, bundle.value(), bound.control_domain_id, {}, {}, {},
       model_map.control_bindings());
@@ -249,19 +249,14 @@ const CanonicalValue &qualified_stop_row(const CanonicalValue &control,
             bound.control_binding_revision.value() &&
         member(row, "control_route_id").as_string() == route.value()) {
       if (stop)
-        throw Invalid("io_rule_stop_route_ambiguous");
+        throw refused(core::ErrorReason::io_rule_stop_route_ambiguous);
       stop = &row;
     }
   if (!stop || member(*stop, "disposition").as_string() != "stoppable")
-    throw Invalid("io_rule_stop_route_missing");
+    throw refused(core::ErrorReason::io_rule_stop_route_missing);
   return *stop;
 }
 
-core::ErrorDTO invalid(const std::exception &error) {
-  return {"invalid_request",
-          "Program I/O Stop response is not qualified",
-          {{"reason", error.what()}}};
-}
 } // namespace
 
 core::Result<std::vector<core::RetainedArtifactRefDTO>>
@@ -280,7 +275,7 @@ required_program_io_stop_artifacts(const ProgramBindingContract &program,
             const auto [found, inserted] =
                 refs.emplace(ref.content_addressed_store_key, ref);
             if (!inserted && found->second != ref)
-              throw Invalid("io_rule_stop_product_ambiguous");
+              throw refused(core::ErrorReason::io_rule_stop_product_ambiguous);
           });
     std::vector<core::RetainedArtifactRefDTO> result;
     for (const auto &[key, ref] : refs) {
@@ -289,7 +284,7 @@ required_program_io_stop_artifacts(const ProgramBindingContract &program,
     }
     return Reply::Ok(std::move(result));
   } catch (const std::exception &error) {
-    return Reply::Err(invalid(error));
+    return Reply::Err(core::CauseOf<link::ErrorDetailsInvalidRequestT>(error, "invalid_request", ""));
   }
 }
 
@@ -302,7 +297,7 @@ required_io_stop_artifact_for_binding(
     const auto &bound = qualified_binding(bundle, binding_id, binding_revision);
     return Reply::Ok(control_ref(product(bundle, bound.control_domain_id)));
   } catch (const std::exception &error) {
-    return Reply::Err(invalid(error));
+    return Reply::Err(core::CauseOf<link::ErrorDetailsInvalidRequestT>(error, "invalid_request", ""));
   }
 }
 
@@ -319,22 +314,22 @@ read_qualified_io_stop_stage_rows(
     if (std::find(bound.legal_control_route_ids.begin(),
                   bound.legal_control_route_ids.end(),
                   route_id) == bound.legal_control_route_ids.end())
-      throw Invalid("io_rule_stop_route_missing");
+      throw refused(core::ErrorReason::io_rule_stop_route_missing);
     const auto &ref = control_ref(product(bundle, bound.control_domain_id));
     const PreparedActivationArtifact *loaded = nullptr;
     for (const auto &candidate : raw_artifacts)
       if (candidate.content_addressed_store_key ==
           ref.content_addressed_store_key) {
         if (loaded)
-          throw Invalid("io_rule_stop_product_ambiguous");
+          throw refused(core::ErrorReason::io_rule_stop_product_ambiguous);
         loaded = &candidate;
       }
     if (!loaded)
-      throw Invalid("io_rule_stop_product_missing");
+      throw refused(core::ErrorReason::io_rule_stop_product_missing);
     const auto control = verified_control(bundle, model_map, bound, *loaded);
     return Reply::Ok(entry_rows(qualified_stop_row(control, bound, route_id)));
   } catch (const std::exception &error) {
-    return Reply::Err(invalid(error));
+    return Reply::Err(core::CauseOf<link::ErrorDetailsInvalidRequestT>(error, "invalid_request", ""));
   }
 }
 
@@ -350,7 +345,7 @@ core::Result<CanonicalValue> read_qualified_io_stop_response_metadata(
     if (std::find(bound.legal_control_route_ids.begin(),
                   bound.legal_control_route_ids.end(),
                   route_id) == bound.legal_control_route_ids.end())
-      throw Invalid("io_rule_stop_route_missing");
+      throw refused(core::ErrorReason::io_rule_stop_route_missing);
     const auto &compiled = product(bundle, bound.control_domain_id);
     const auto &ref = control_ref(compiled);
     const RetainedProductArtifactQuery query{
@@ -361,7 +356,7 @@ core::Result<CanonicalValue> read_qualified_io_stop_response_metadata(
         loaded->product_contract_id() != compiled.product_contract_id ||
         loaded->product_contract_revision() !=
             compiled.product_contract_revision)
-      throw Invalid("io_rule_stop_product_missing");
+      throw refused(core::ErrorReason::io_rule_stop_product_missing);
     const auto control =
         verified_control(bundle, model_map, bound,
                          {ref.content_addressed_store_key, ref.content_digest,
@@ -389,7 +384,7 @@ core::Result<CanonicalValue> read_qualified_io_stop_response_metadata(
         {"nominal_stop_mode", std::move(nominal)},
         {"stages", CanonicalValue(std::move(stages))}}));
   } catch (const std::exception &error) {
-    return Reply::Err(invalid(error));
+    return Reply::Err(core::CauseOf<link::ErrorDetailsInvalidRequestT>(error, "invalid_request", ""));
   }
 }
 
@@ -400,7 +395,7 @@ core::Result<void> validate_program_io_stop_responses(
   try {
     exact_inputs(program, binding, bundle);
     if (model_map.query().retained_bundle_id != bundle.retained_bundle_id())
-      throw Invalid("io_rule_stop_model_map_mismatch");
+      throw refused(core::ErrorReason::io_rule_stop_model_map_mismatch);
     std::map<core::ControlDomainId, CanonicalValue> controls;
     const auto refs =
         required_program_io_stop_artifacts(program, binding, bundle);
@@ -417,11 +412,11 @@ core::Result<void> validate_program_io_stop_responses(
           if (artifact.content_addressed_store_key ==
               ref.content_addressed_store_key) {
             if (loaded)
-              throw Invalid("io_rule_stop_product_ambiguous");
+              throw refused(core::ErrorReason::io_rule_stop_product_ambiguous);
             loaded = &artifact;
           }
         if (!loaded)
-          throw Invalid("io_rule_stop_product_missing");
+          throw refused(core::ErrorReason::io_rule_stop_product_missing);
         found =
             controls
                 .emplace(bound.control_domain_id,
@@ -442,21 +437,21 @@ core::Result<void> validate_program_io_stop_responses(
       const auto selection =
           core::ResolveIoRuleSuccessThroughIndex(rows, entry, success_through);
       if (!selection.ok())
-        throw Invalid(selection.error().details.at("reason"));
+        throw core::TypedError(selection.error());
       const auto &mode = member(parameters, "stop_mode").as_string();
       if (mode != "soft_on_path" && mode != "spring_back_hold" &&
           mode != "spring_back_fast" && mode != "hard_deceleration")
-        throw Invalid("io_rule_stop_mode_invalid");
+        throw refused(core::ErrorReason::io_rule_stop_mode_invalid);
       const auto &defaults = member(
           member(*stop, "escalation_stages").as_array().front(),
           "default_contract_parameters");
       if (mode != "hard_deceleration" &&
           member(defaults, "stop_mode").as_string() == "hard_deceleration")
-        throw Invalid("io_rule_stop_mode_parameters_unavailable");
+        throw refused(core::ErrorReason::io_rule_stop_mode_parameters_unavailable);
     });
     return core::Result<void>::Ok();
   } catch (const std::exception &error) {
-    return core::Result<void>::Err(invalid(error));
+    return core::Result<void>::Err(core::CauseOf<link::ErrorDetailsInvalidRequestT>(error, "invalid_request", ""));
   }
 }
 } // namespace manyforge::deployment

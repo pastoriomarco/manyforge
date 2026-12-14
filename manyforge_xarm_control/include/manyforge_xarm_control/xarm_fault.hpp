@@ -27,6 +27,11 @@ namespace manyforge::xarm_control {
 /// `controller_error_interpreter`).
 [[nodiscard]] std::string_view xarm_error_text(int code) noexcept;
 
+/// The vendor's wording of `code` as outside text (OD-516 (3.1)): cut at the
+/// controller-text ceiling (256 B) and marked when cut. Every fault, stop and
+/// action error that carries the vendor's text uses it.
+[[nodiscard]] core::ExternalText xarm_vendor_text(int code);
+
 /// `C<code>`, the vendor code as UFactory writes it.
 [[nodiscard]] std::string xarm_vendor_code(int code);
 

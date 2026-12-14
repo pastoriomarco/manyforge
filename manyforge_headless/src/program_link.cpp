@@ -8,6 +8,7 @@
 #include <manyforge_link_schema/encoder.hpp>
 #include <manyforge_link_schema/link_catalog.generated.hpp>
 #include <manyforge_link_schema/p4_encode.generated.hpp>
+#include <manyforge_core/types/typed_error.hpp>
 #include <manyforge_private_stream/packet_framing.hpp>
 #include <manyforge_private_stream/private_stream_server.hpp>
 
@@ -45,6 +46,7 @@ using Sent = private_stream::MessageSent;
 
 constexpr std::string_view kRunnerProducer = "program_runner";
 constexpr std::string_view kSocketUnavailable = "program_runner_socket_unavailable";
+constexpr std::string_view kRunnerUnavailable = "program_runner_unavailable";
 /// A records reader that takes no frame for this long is dropped (the
 /// WebSocket's former ping timeout).
 constexpr std::chrono::milliseconds kStatusSendDeadline{20000};
@@ -55,30 +57,34 @@ void Signal(const int wake) noexcept {
   [[maybe_unused]] const auto written = ::write(wake, &one, sizeof(one));
 }
 
+/// A failure of this package: `code` with the reason naming it, produced by
+/// the Program runner.
+[[nodiscard]] core::ErrorDTO Failure(const std::string_view code,
+                                     const link::ErrorReason reason) {
+  auto error = core::MakeError(code, reason);
+  error.producer = std::string(kRunnerProducer);
+  return error;
+}
+
+/// The same, with the operating system's text for the failed call.
+[[nodiscard]] core::ErrorDTO OsFailure(const std::string_view code,
+                                       const link::ErrorReason reason,
+                                       const int error) {
+  auto failure = Failure(code, reason);
+  core::SetExternalText(failure, std::strerror(error));
+  return failure;
+}
+
 [[nodiscard]] Fd NewEventFd() {
   Fd wake(::eventfd(0U, EFD_CLOEXEC | EFD_NONBLOCK));
   if (wake.get() < 0)
-    throw std::runtime_error(std::string("eventfd failed: ") +
-                             std::strerror(errno));
+    throw GatewayError(OsFailure(kRunnerUnavailable,
+                                 link::ErrorReason::eventfd_unavailable, errno));
   return wake;
 }
 
-[[nodiscard]] GatewayError RunnerError(const std::string_view code,
-                                       const std::string_view message,
-                                       const std::string_view transport_error = {}) {
-  content_identity::CanonicalValue::Object details;
-  if (!transport_error.empty())
-    details.emplace_back(
-        "transport_error",
-        content_identity::CanonicalValue(std::string(transport_error)));
-  return GatewayError(std::string(code), std::string(message), std::move(details),
-                      std::string(kRunnerProducer));
-}
-
-[[nodiscard]] GatewayError Unavailable(const std::string_view transport_error) {
-  return RunnerError("program_runner_unavailable",
-                     "independent Program runner is unavailable",
-                     transport_error);
+[[nodiscard]] GatewayError Unavailable(const link::ErrorReason reason) {
+  return GatewayError(Failure(kRunnerUnavailable, reason));
 }
 
 }  // namespace
@@ -92,30 +98,26 @@ struct ProgramSocket::State {
       : leaf(leaf_name) {
     directory = std::make_unique<Fd>(::open(
         root.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW));
-    if (directory->get() < 0)
-      Fail("open the Program socket root");
+    if (directory->get() < 0) Fail(link::ErrorReason::open);
     struct stat status {};
-    if (::fstat(directory->get(), &status) != 0)
-      Fail("inspect the Program socket root");
+    if (::fstat(directory->get(), &status) != 0) Fail(link::ErrorReason::stat);
     if (!S_ISDIR(status.st_mode) || status.st_uid != ::geteuid() ||
         (status.st_mode & (S_IWGRP | S_IWOTH)) != 0 ||
         (status.st_mode & S_IRWXU) != S_IRWXU)
-      Refuse("the Program socket root is not a private directory of this user");
+      Refuse(link::ErrorReason::root_unsafe);
     const std::string lock_name = "." + leaf + ".lock";
     lock = std::make_unique<Fd>(::openat(
         directory->get(), lock_name.c_str(),
         O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, S_IRUSR | S_IWUSR));
-    if (lock->get() < 0)
-      Fail("open the Program socket lock");
+    if (lock->get() < 0) Fail(link::ErrorReason::open);
     struct stat lock_status {};
-    if (::fstat(lock->get(), &lock_status) != 0)
-      Fail("inspect the Program socket lock");
+    if (::fstat(lock->get(), &lock_status) != 0) Fail(link::ErrorReason::stat);
     if (!S_ISREG(lock_status.st_mode))
-      Refuse("the Program socket lock is not a regular file");
+      Refuse(link::ErrorReason::lock_not_regular);
     if (::flock(lock->get(), LOCK_EX | LOCK_NB) != 0) {
       if (errno == EWOULDBLOCK)
-        Refuse("another Program runner already serves " + leaf + " in this root");
-      Fail("acquire the Program socket lock");
+        Refuse(link::ErrorReason::server_already_running);
+      Fail(link::ErrorReason::acquire);
     }
     struct stat existing {};
     if (::fstatat(directory->get(), leaf.c_str(), &existing,
@@ -123,45 +125,43 @@ struct ProgramSocket::State {
       // Under the lock: a socket left by an ended server of this user is
       // replaced.
       if (!S_ISSOCK(existing.st_mode) || existing.st_uid != ::geteuid())
-        Refuse("the Program socket path is not a socket");
+        Refuse(link::ErrorReason::path_not_socket);
       if (::unlinkat(directory->get(), leaf.c_str(), 0) != 0)
-        Fail("remove a stale Program socket");
+        Fail(link::ErrorReason::remove);
     } else if (errno != ENOENT) {
-      Fail("inspect the Program socket path");
+      Fail(link::ErrorReason::stat);
     }
     const std::string address_text = "/proc/self/fd/" +
                                       std::to_string(directory->get()) + "/" +
                                       leaf;
     sockaddr_un address{};
     if (address_text.size() >= sizeof(address.sun_path))
-      Refuse("the Program socket path exceeds the AF_UNIX bound");
+      Refuse(link::ErrorReason::filename_invalid);
     address.sun_family = AF_UNIX;
     std::memcpy(address.sun_path, address_text.c_str(), address_text.size() + 1U);
     listener = std::make_unique<Fd>(
         ::socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC | SOCK_NONBLOCK, 0));
-    if (listener->get() < 0)
-      Fail("create the Program socket");
+    if (listener->get() < 0) Fail(link::ErrorReason::socket);
     if (::bind(listener->get(), reinterpret_cast<const sockaddr *>(&address),
                sizeof(address)) != 0)
-      Fail("bind the Program socket");
+      Fail(link::ErrorReason::bind);
     struct stat bound_status {};
     if (::fstatat(directory->get(), leaf.c_str(), &bound_status,
                   AT_SYMLINK_NOFOLLOW) != 0)
-      Fail("inspect the bound Program socket");
+      Fail(link::ErrorReason::stat);
     device = bound_status.st_dev;
     inode = bound_status.st_ino;
     bound = true;
     if (::fchmodat(directory->get(), leaf.c_str(), S_IRUSR | S_IWUSR, 0) != 0)
-      Fail("restrict the Program socket");
+      Fail(link::ErrorReason::chmod);
     struct stat current {};
     if (::fstatat(directory->get(), leaf.c_str(), &current,
                   AT_SYMLINK_NOFOLLOW) != 0 ||
         current.st_dev != device || current.st_ino != inode ||
         !S_ISSOCK(current.st_mode) || current.st_uid != ::geteuid() ||
         current.st_nlink != 1 || (current.st_mode & 07777) != 0600)
-      Refuse("the Program socket changed while binding");
-    if (::listen(listener->get(), 64) != 0)
-      Fail("listen on the Program socket");
+      Refuse(link::ErrorReason::socket_changed);
+    if (::listen(listener->get(), 64) != 0) Fail(link::ErrorReason::listen);
   }
 
   /// Removes the socket, then (members) releases the lock.
@@ -174,13 +174,11 @@ struct ProgramSocket::State {
       static_cast<void>(::unlinkat(directory->get(), leaf.c_str(), 0));
   }
 
-  [[noreturn]] static void Refuse(const std::string &message) {
-    throw GatewayError(std::string(kSocketUnavailable), message, {},
-                       std::string(kRunnerProducer));
+  [[noreturn]] static void Refuse(const link::ErrorReason reason) {
+    throw GatewayError(Failure(kSocketUnavailable, reason));
   }
-  [[noreturn]] static void Fail(const std::string_view what) {
-    Refuse(std::string("cannot ") + std::string(what) + ": " +
-           std::strerror(errno));
+  [[noreturn]] static void Fail(const link::ErrorReason reason) {
+    throw GatewayError(OsFailure(kSocketUnavailable, reason, errno));
   }
 
   std::string leaf;
@@ -208,9 +206,10 @@ int ProgramSocket::fd() const noexcept { return state_->listener->get(); }
 ProgramRunnerLink::Subscription::Subscription(const int fd)
     : fd_(fd), wake_(::eventfd(0U, EFD_CLOEXEC | EFD_NONBLOCK)) {
   if (wake_ < 0) {
+    const int error = errno;
     ::close(fd_);
-    throw std::runtime_error(std::string("eventfd failed: ") +
-                             std::strerror(errno));
+    throw GatewayError(OsFailure(kRunnerUnavailable,
+                                 link::ErrorReason::eventfd_unavailable, error));
   }
 }
 
@@ -236,23 +235,26 @@ ProgramRunnerLink::Subscription::Next(const std::chrono::milliseconds timeout) {
         continue;
       case Read::kLast: {
         if (over_)
-          throw RunnerError("program_runner_response_oversized",
-                            "Program-runner response exceeds its byte bound");
+          throw GatewayError(Failure("program_runner_response_oversized",
+                                     link::ErrorReason::response_over_bound));
         std::string message;
         message.swap(partial_);
         return message;
       }
       case Read::kTimedOut:
         return std::nullopt;
+      case Read::kMalformed:
+        throw GatewayError(Failure("program_runner_response_invalid",
+                                   link::ErrorReason::malformed_packet));
       case Read::kEnd:
       case Read::kTruncated:
-        throw Unavailable("closed_by_runner");
+        throw Unavailable(link::ErrorReason::closed_by_runner);
       case Read::kStopped:
-        throw Unavailable("subscription_closed");
+        throw Unavailable(link::ErrorReason::subscription_closed);
       case Read::kFailed:
         break;
     }
-    throw Unavailable("receive_failed");
+    throw Unavailable(link::ErrorReason::receive_failed);
   }
 }
 
@@ -277,8 +279,15 @@ ProgramRunnerLink::Exchange ProgramRunnerLink::Call(
     raw = root_->Connect(command_socket_,
                          limit.has_value() ? std::min(connect_limit_, *limit)
                                            : connect_limit_);
-  } catch (const std::exception &) {
-    throw Unavailable("connect_failed");
+  } catch (const GatewayError &error) {
+    // The runner is unavailable; the socket root's own failure is the cause.
+    auto unavailable = Failure(kRunnerUnavailable, link::ErrorReason::connect_failed);
+    core::SetCause(unavailable, error.error());
+    throw GatewayError(std::move(unavailable));
+  } catch (const std::exception &error) {
+    throw GatewayError(core::CauseOf(
+        error, std::string(kRunnerUnavailable), kRunnerProducer,
+        link::ErrorReason::connect_failed));
   }
   const Fd connection(raw);
   // A send the server ended early (it answered a refusal and closed) still
@@ -287,7 +296,7 @@ ProgramRunnerLink::Exchange ProgramRunnerLink::Call(
     if (SendMessage(connection.get(), -1, message,
                     kMaximumProgramCommandRequestBytes,
                     deadline) == Sent::kTimedOut)
-      throw Unavailable("write_timeout");
+      throw Unavailable(link::ErrorReason::write_timeout);
   Exchange answer;
   for (std::string *message : {&answer.hello, &answer.reply}) {
     bool over = false;
@@ -296,21 +305,24 @@ ProgramRunnerLink::Exchange ProgramRunnerLink::Call(
       case Read::kLast:
         break;
       case Read::kEnd:
-        throw Unavailable("closed_without_reply");
+        throw Unavailable(link::ErrorReason::closed_without_reply);
       case Read::kTruncated:
         // As an HTTP response cut short: the server is unavailable.
-        throw Unavailable("closed_mid_reply");
+        throw Unavailable(link::ErrorReason::closed_mid_reply);
       case Read::kTimedOut:
         // The former HTTP read timeout of a non-command read.
-        throw Unavailable("read_timeout");
+        throw Unavailable(link::ErrorReason::read_timeout);
+      case Read::kMalformed:
+        throw GatewayError(Failure("program_runner_response_invalid",
+                                   link::ErrorReason::malformed_packet));
       case Read::kMore:
       case Read::kStopped:
       case Read::kFailed:
-        throw Unavailable("receive_failed");
+        throw Unavailable(link::ErrorReason::receive_failed);
     }
     if (over)
-      throw RunnerError("program_runner_response_oversized",
-                        "Program-runner response exceeds its byte bound");
+      throw GatewayError(Failure("program_runner_response_oversized",
+                                 link::ErrorReason::response_over_bound));
   }
   return answer;
 }
@@ -320,15 +332,22 @@ ProgramRunnerLink::SubscribeStatus(const std::string_view hello) const {
   int raw = -1;
   try {
     raw = root_->Connect(status_socket_, connect_limit_);
-  } catch (const std::exception &) {
-    throw Unavailable("connect_failed");
+  } catch (const GatewayError &error) {
+    // The runner is unavailable; the socket root's own failure is the cause.
+    auto unavailable = Failure(kRunnerUnavailable, link::ErrorReason::connect_failed);
+    core::SetCause(unavailable, error.error());
+    throw GatewayError(std::move(unavailable));
+  } catch (const std::exception &error) {
+    throw GatewayError(core::CauseOf(
+        error, std::string(kRunnerUnavailable), kRunnerProducer,
+        link::ErrorReason::connect_failed));
   }
   auto subscription = std::make_unique<Subscription>(raw);
   // A fresh connection's send buffer holds the Hello.
   if (!hello.empty() &&
       SendMessage(raw, -1, hello, kMaximumProgramCommandRequestBytes,
                   Deadline(Clock::now() + connect_limit_)) != Sent::kSent)
-    throw Unavailable("write_timeout");
+    throw Unavailable(link::ErrorReason::write_timeout);
   return subscription;
 }
 
@@ -399,12 +418,17 @@ struct ProgramRecordsPublisher::State {
           admitted = true;
         }
       }
-      if (!admitted)
+      if (!admitted) {
+        link::LinkErrorIn refusal;
+        refusal.code = "program_runner_unavailable";
+        refusal.reason = link::ErrorReason::second_subscriber;
+        refusal.details = {link::ErrorDetails::none, nullptr};
+        refusal.producer = kRunnerProducer;
         static_cast<void>(SendMessage(client.get(), stop.get(),
-                                      ErrorFrame("program_runner_unavailable",
-                                                 "the Program engine serves one records subscription"),
+                                      ErrorFrame(refusal),
                                       kMaximumProgramRecordMessageBytes,
                                       Deadline(Clock::now() + kStatusSendDeadline)));
+      }
     }
   }
 
@@ -427,24 +451,36 @@ struct ProgramRecordsPublisher::State {
         greeting.reset();
         return;
     }
-    std::string_view code;
-    std::string message;
+    link::ValidationProblemIn problem;
+    link::ErrorDetailsValidationProblemIn validation;
+    link::ErrorDetailsLinkVersionIn version;
+    link::LinkErrorIn error;
+    error.producer = kRunnerProducer;
+    bool refused = false;
     const link::P4Frame *frame = over ? nullptr : Verified(partial);
     const link::Hello *peer = frame != nullptr ? frame->message_as_hello() : nullptr;
     if (peer == nullptr || peer->role() != link::Role::manager) {
-      code = "program_records_frame_invalid";
-      message = "the first P4 frame is not the Manager's hello";
+      problem.path = "p4.hello";
+      problem.problem = link::ProblemKind::mismatch;
+      validation.problem = &problem;
+      error.code = "program_records_frame_invalid";
+      error.reason = link::ErrorReason::first_frame_not_hello;
+      error.details = {link::ErrorDetails::validation_problem, &validation};
+      refused = true;
     } else if (peer->schema_version() != link::catalog::kP4FrameSchemaVersion) {
-      code = "link_schema_version_mismatch";
-      message = "the Program engine sends P4 schema version " +
-                std::to_string(link::catalog::kP4FrameSchemaVersion) +
-                ", the Manager reads version " + std::to_string(peer->schema_version());
+      version.link = "P4";
+      version.expected_version =
+          std::uint64_t{link::catalog::kP4FrameSchemaVersion};
+      version.received_version = std::uint64_t{peer->schema_version()};
+      error.code = "link_schema_version_mismatch";
+      error.details = {link::ErrorDetails::link_version, &version};
+      refused = true;
     }
     partial.clear();
     over = false;
     const Deadline deadline(Clock::now() + kStatusSendDeadline);
-    if (!code.empty()) {
-      static_cast<void>(SendMessage(fd, stop.get(), ErrorFrame(code, message),
+    if (refused) {
+      static_cast<void>(SendMessage(fd, stop.get(), ErrorFrame(error),
                                     kMaximumProgramRecordMessageBytes, deadline));
       greeting.reset();
       return;
@@ -473,22 +509,26 @@ struct ProgramRecordsPublisher::State {
   /// The P4 error frame (p4.fbs) that ends a connection: a second records
   /// subscriber, a first message that is not the Manager's Hello of P4's
   /// schema version.
-  [[nodiscard]] static std::string ErrorFrame(const std::string_view code,
-                                              const std::string_view message) {
-    // None of these codes has a details shape of its own.
-    link::HistErrorDetailsFallbackIn none;
-    link::LinkErrorIn error;
-    error.code = code;
-    error.message = message;
-    error.details = {link::HistErrorDetails::fallback, &none};
-    error.producer = kRunnerProducer;
-    link::ErrorFrameIn ended;
-    ended.error = &error;
-    link::P4FrameIn root;
-    root.message = {link::P4Message::error, &ended};
+  [[nodiscard]] static std::string ErrorFrame(const link::LinkErrorIn &error) {
     link::Encoder encoder(link::catalog::kP4FrameRequestBytes,
                           link::catalog::kP4FrameRequestOffsets, false);
     encoder.Begin();
+    link::LinkErrorIn in = error;
+    if (in.details.value == nullptr && in.details.built.IsNull()) {
+      // The code's arm named by its type alone: an empty table of that arm.
+      if (encoder.failed() ||
+          !encoder.Reserve(link::catalog::kErrorDetailsNoneMaxWireBytes))
+        return {};
+      auto &builder = encoder.builder();
+      in.details.built =
+          flatbuffers::Offset<void>(builder.EndTable(builder.StartTable()));
+    }
+    link::LinkErrorIn built;
+    built.built = link::Encode(encoder, in);
+    link::ErrorFrameIn ended;
+    ended.error = &built;
+    link::P4FrameIn root;
+    root.message = {link::P4Message::error, &ended};
     const auto bytes = encoder.Finish(link::Encode(encoder, root), link::P4FrameIdentifier());
     return std::string(reinterpret_cast<const char *>(bytes.data()), bytes.size());
   }
@@ -524,7 +564,8 @@ void ProgramRecordsPublisher::Start() {
   {
     const std::lock_guard lock(state_->mutex);
     if (state_->started || state_->closed)
-      throw std::runtime_error("the Program records publisher starts once");
+      throw GatewayError(Failure(kRunnerUnavailable,
+                                 link::ErrorReason::already_started));
     state_->started = true;
   }
   state_->socket =
@@ -678,15 +719,15 @@ void ProgramLivenessServer::Start() {
   {
     const std::lock_guard lock(state_->mutex);
     if (state_->started || state_->closed)
-      throw std::runtime_error("the Program liveness server starts once");
+      throw GatewayError(Failure(kRunnerUnavailable,
+                                 link::ErrorReason::already_started));
     state_->started = true;
   }
   const auto &path = state_->path;
   if (!path.is_absolute() || !path.has_filename() ||
       path.filename() == "." || path.filename() == "..")
-    throw GatewayError(std::string(kSocketUnavailable),
-                       "the Program liveness socket path must be absolute", {},
-                       std::string(kRunnerProducer));
+    throw GatewayError(Failure(kSocketUnavailable,
+                               link::ErrorReason::path_not_absolute));
   state_->socket = std::make_unique<ProgramSocket>(path.parent_path(),
                                                    path.filename().string());
   state_->server = std::jthread(

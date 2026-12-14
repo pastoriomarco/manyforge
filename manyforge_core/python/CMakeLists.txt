@@ -88,6 +88,8 @@ target_link_libraries(
   manyforge_deployment_verification_core_archive INTERFACE
   # Verification's I/O-provider domain calls Core lifecycle-plan functions.
   "${MANYFORGE_CORE_DIR}/libmanyforge_core.a"
+  # Core's typed errors encode through the link schema's canonical codec.
+  "${MANYFORGE_DEPLOYMENT_DIR}/manyforge_link_schema/libmanyforge_link_schema_canonical.a"
   manyforge_expression_archive
   manyforge_content_identity_archive
 )
@@ -147,6 +149,10 @@ pybind11_add_module(manyforge_core_py NO_EXTRAS
   bindings_strong_identity.cpp
 )
 
+if(MANYFORGE_TEST_COMPILE_GIL)
+  target_compile_definitions(manyforge_core_py PRIVATE MANYFORGE_TEST_COMPILE_GIL)
+endif()
+
 # Reuse existing graph targets without rebuilding another Core/Deployment tree.
 if(TARGET manyforge_core AND TARGET manyforge_deployment)
   target_link_libraries(manyforge_core_py PRIVATE
@@ -167,6 +173,16 @@ target_include_directories(manyforge_core_py PRIVATE
   ${CMAKE_CURRENT_SOURCE_DIR}
   ${CMAKE_CURRENT_SOURCE_DIR}/../../manyforge_deployment/src
 )
+# The typed errors' generated link schema headers (error_details): the
+# Deployment build generates them; the pinned FlatBuffers runtime headers.
+if(NOT TARGET manyforge_core OR NOT TARGET manyforge_deployment)
+  target_include_directories(manyforge_core_py BEFORE PRIVATE
+    ${MANYFORGE_DEPLOYMENT_DIR}/manyforge_link_schema/generated_object_api
+    ${MANYFORGE_DEPLOYMENT_DIR}/manyforge_link_schema/generated
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../manyforge_link_schema/include
+    /opt/manyforge/flatbuffers-25.12.19/include
+  )
+endif()
 
 # Install the Python module
 install(TARGETS manyforge_core_py

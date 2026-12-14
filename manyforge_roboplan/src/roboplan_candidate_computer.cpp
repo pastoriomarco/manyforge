@@ -1,5 +1,6 @@
 #include <manyforge_roboplan/roboplan_candidate_computer.hpp>
 
+#include <manyforge_core/types/typed_error.hpp>
 #include <manyforge_core/trajectory/trajectory_sampler.hpp>
 #include <manyforge_core/trajectory/trajectory_splice.hpp>
 #include <manyforge_roboplan/cartesian_planning_contract.hpp>
@@ -11,9 +12,9 @@
 #include <array>
 #include <chrono>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <limits>
-#include <map>
 #include <numbers>
 #include <optional>
 #include <set>
@@ -36,25 +37,13 @@
 namespace manyforge::roboplan_backend {
 namespace {
 
-using core::ErrorCode;
 using core::ErrorDTO;
 
 constexpr double kNominalScalingHeadroom = 0.20;
 
-[[nodiscard]] ErrorDTO
-make_error(ErrorCode code, std::string message, std::string reason,
-           std::map<std::string, std::string> details = {}) {
-  details["reason"] = std::move(reason);
-  return ErrorDTO{std::string(core::to_string(code)), std::move(message),
-                  std::move(details)};
-}
-
 template <typename Value>
-[[nodiscard]] core::Result<Value>
-fail(ErrorCode code, std::string message, std::string reason,
-     std::map<std::string, std::string> details = {}) {
-  return core::Result<Value>::Err(make_error(
-      code, std::move(message), std::move(reason), std::move(details)));
+[[nodiscard]] core::Result<Value> fail(ErrorDTO error) {
+  return core::Result<Value>::Err(std::move(error));
 }
 
 [[nodiscard]] bool finite(double value) noexcept {
@@ -86,16 +75,15 @@ fail(ErrorCode code, std::string message, std::string reason,
                                 original);
 }
 
-[[nodiscard]] std::map<std::string, std::string>
+
+/// The colliding pair of an already-failed state check (planning_failure).
+[[nodiscard]] link::ErrorDetailsPlanningFailureT
 collision_failure_details(const roboplan::Scene &scene,
                           const Eigen::VectorXd &positions,
-                          std::string failure_stage, std::string source_field,
-                          std::string source_value) {
+                          std::string failure_stage) {
   const bool start_state = failure_stage == "start_state";
-  std::map<std::string, std::string> details{
-      {"failure_stage", std::move(failure_stage)},
-      {std::move(source_field), std::move(source_value)},
-  };
+  link::ErrorDetailsPlanningFailureT details;
+  details.failure_stage = std::move(failure_stage);
   // RoboPlan's production broadphase query stops at the first collision but
   // does not populate Scene::getCollisionData().collisionResults. Recompute
   // distances only on this already-failed path so the diagnostic can name the
@@ -114,10 +102,8 @@ collision_failure_details(const roboplan::Scene &scene,
     const auto &pair = model.collisionPairs[index];
     if (pair.first < model.geometryObjects.size() &&
         pair.second < model.geometryObjects.size()) {
-      details.emplace("collision_body_a",
-                      model.geometryObjects[pair.first].name);
-      details.emplace("collision_body_b",
-                      model.geometryObjects[pair.second].name);
+      details.collision_body_a = model.geometryObjects[pair.first].name;
+      details.collision_body_b = model.geometryObjects[pair.second].name;
     }
     return details;
   }
@@ -140,35 +126,18 @@ collision_failure_details(const roboplan::Scene &scene,
       const auto &pair = model.collisionPairs[index];
       if (pair.first < model.geometryObjects.size() &&
           pair.second < model.geometryObjects.size()) {
-        details.emplace("collision_body_a",
-                        model.geometryObjects[pair.first].name);
-        details.emplace("collision_body_b",
-                        model.geometryObjects[pair.second].name);
-        details.emplace("collision_signed_distance_m", std::to_string(distance));
+        details.collision_body_a = model.geometryObjects[pair.first].name;
+        details.collision_body_b = model.geometryObjects[pair.second].name;
+        details.collision_signed_distance_m = std::to_string(distance);
       }
       if (clearance) {
-        details.emplace("classification", "clearance");
-        details.emplace("collision_clearance_m", std::to_string(margin));
+        details.classification = "clearance";
+        details.collision_clearance_m = std::to_string(margin);
       }
       return details;
     }
   }
   return details;
-}
-
-[[nodiscard]] std::string collision_failure_message(
-    std::string message, const std::map<std::string, std::string> &details) {
-  if (const auto classification = details.find("classification");
-      classification != details.end() && classification->second == "clearance") {
-    message += " (closer than the collision clearance)";
-  }
-  const auto body_a = details.find("collision_body_a");
-  const auto body_b = details.find("collision_body_b");
-  if (body_a != details.end() && body_b != details.end()) {
-    message += ": " + body_a->second.substr(0U, 256U) + " <-> " +
-               body_b->second.substr(0U, 256U);
-  }
-  return message;
 }
 
 template <typename Value>
@@ -236,16 +205,18 @@ standard_vector(const Eigen::VectorXd &values) {
 [[nodiscard]] std::optional<ErrorDTO>
 control_error(const RoboPlanCandidateControl &control, std::string stage) {
   if (control.cancellation_requested && control.cancellation_requested()) {
-    return make_error(ErrorCode::kPlanningFailed,
-                      "RoboPlan candidate computation was cancelled",
-                      "planning_cancelled_by_interrupt",
-                      {{"failure_stage", std::move(stage)}});
+    link::ErrorDetailsPlanningFailureT details;
+    details.failure_stage = std::move(stage);
+    return core::MakeError("planning_failed",
+                           core::ErrorReason::planning_cancelled_by_interrupt,
+                           std::move(details));
   }
   if (control.deadline_expired && control.deadline_expired()) {
-    return make_error(ErrorCode::kPlanningTimeout,
-                      "RoboPlan candidate computation exceeded its deadline",
-                      "planning_timeout",
-                      {{"failure_stage", std::move(stage)}});
+    link::ErrorDetailsPlanningJobT details;
+    details.failure_stage = std::move(stage);
+    return core::MakeError("planning_timeout",
+                           core::ErrorReason::planning_timeout,
+                           std::move(details));
   }
   return std::nullopt;
 }
@@ -343,11 +314,11 @@ portable_trajectory(const roboplan::JointTrajectory &native,
        native.velocities.size() != sample_count) ||
       (!native.accelerations.empty() &&
        native.accelerations.size() != sample_count)) {
-    return fail<core::TrajectoryDTO>(
-        ErrorCode::kPlanningFailed,
-        "RoboPlan returned a trajectory with an invalid bounded shape",
-        "native_trajectory_shape_invalid",
-        {{"sample_count", std::to_string(sample_count)}});
+    link::ErrorDetailsPlanningFailureT details;
+    details.sample_count = static_cast<std::int64_t>(sample_count);
+    return fail<core::TrajectoryDTO>(core::MakeError(
+        "planning_failed", core::ErrorReason::native_trajectory_shape_invalid,
+        std::move(details)));
   }
 
   core::TrajectoryDTO result;
@@ -374,11 +345,11 @@ portable_trajectory(const roboplan::JointTrajectory &native,
     const double time = native.times[index];
     if (!dimensions_valid || !finite_values || !finite(time) || time < 0.0 ||
         (index > 0U && time <= previous_time)) {
-      return fail<core::TrajectoryDTO>(
-          ErrorCode::kPlanningFailed,
-          "RoboPlan returned an invalid trajectory sample",
-          "native_trajectory_sample_invalid",
-          {{"sample_index", std::to_string(index)}});
+      link::ErrorDetailsPlanningFailureT details;
+      details.sample_index = static_cast<std::int64_t>(index);
+      return fail<core::TrajectoryDTO>(core::MakeError(
+          "planning_failed", core::ErrorReason::native_trajectory_sample_invalid,
+          std::move(details)));
     }
     core::TrajectoryWaypointDTO waypoint;
     waypoint.time_from_start_s = time;
@@ -459,18 +430,14 @@ validate_binding(const roboplan::Scene &scene,
       !finite_positive(config.trajectory_sample_period_s) ||
       !core::valid_planner_settings(config.planner_defaults())) {
     return core::Result<void>::Err(
-        make_error(ErrorCode::kInvalidRequest,
-                   "RoboPlan candidate binding is incomplete or inconsistent",
-                   "native_candidate_binding_invalid"));
+        core::MakeError("invalid_request", core::ErrorReason::native_candidate_binding_invalid));
   }
   const auto group = scene.getJointGroupInfo(binding.compiled_group_name);
   if (!group.has_value() ||
       group->joint_names != binding.compiled_joint_names ||
       group->nq_collapsed != binding.compiled_joint_names.size()) {
-    return core::Result<void>::Err(make_error(
-        ErrorCode::kInvalidRequest,
-        "RoboPlan group differs from the retained resource projection",
-        "native_candidate_group_mismatch"));
+    return core::Result<void>::Err(core::MakeError(
+        "invalid_request", core::ErrorReason::native_candidate_group_mismatch));
   }
   return core::Result<void>::Ok();
 }
@@ -486,10 +453,9 @@ validate_request_binding(const RoboPlanCandidateBindingDTO &binding,
       !contains_frame(binding.permitted_frames, request.base_frame) ||
       !contains_frame(binding.permitted_frames, request.tcp_frame)) {
     return core::Result<void>::Err(
-        make_error(ErrorCode::kInvalidRequest,
-                   "RoboPlan request does not match the exact retained "
-                   "participant binding",
-                   "native_candidate_request_binding_mismatch"));
+        core::MakeError(
+            "invalid_request",
+            core::ErrorReason::native_candidate_request_binding_mismatch));
   }
   const auto state_validation =
       core::validate_controlled_state(request.start_state);
@@ -501,10 +467,8 @@ validate_request_binding(const RoboPlanCandidateBindingDTO &binding,
       request.start_state.command_target_id != binding.command_target_id ||
       request.start_state.resources != binding.resources ||
       request.start_state.joint_names != binding.compiled_joint_names) {
-    return core::Result<void>::Err(make_error(
-        ErrorCode::kStartStateMismatch,
-        "RoboPlan start state does not match the exact retained participant",
-        "native_candidate_start_state_binding_mismatch"));
+    return core::Result<void>::Err(core::MakeError(
+        "start_state_mismatch", core::ErrorReason::native_candidate_start_state_binding_mismatch));
   }
   const auto &speed = request.speed_profile;
   const auto &tolerances = request.tolerances;
@@ -518,10 +482,8 @@ validate_request_binding(const RoboPlanCandidateBindingDTO &binding,
       !finite_nonnegative(tolerances.translation_tol_m) ||
       !finite_nonnegative(tolerances.rotation_tol_rad) ||
       !core::valid_planner_override(request.planner)) {
-    return core::Result<void>::Err(make_error(
-        ErrorCode::kInvalidRequest,
-        "RoboPlan request has invalid tolerances, limits, timeout, or planner",
-        "native_candidate_request_numeric_invalid"));
+    return core::Result<void>::Err(core::MakeError(
+        "invalid_request", core::ErrorReason::native_candidate_request_numeric_invalid));
   }
   return core::Result<void>::Ok();
 }
@@ -539,22 +501,23 @@ resolve_dynamics_caps(const RoboPlanCandidateBindingDTO &binding,
     const auto resource = std::find(binding.resources.begin(),
                                     binding.resources.end(), entry.resource_id);
     if (resource == binding.resources.end()) {
-      return fail<ResolvedDynamicsCaps>(
-          ErrorCode::kUnsupportedCapability,
-          "Dynamics cap names a resource outside the planning target",
-          "unsupported_joint_dynamics_limit",
-          {{"resource_id", entry.resource_id.value()}});
+      link::ErrorDetailsCartesianPathT details;
+      details.resource_id = entry.resource_id.value();
+      return fail<ResolvedDynamicsCaps>(core::MakeError(
+          "unsupported_capability",
+          core::ErrorReason::unsupported_joint_dynamics_limit,
+          std::move(details)));
     }
     const auto index = static_cast<std::size_t>(
         std::distance(binding.resources.begin(), resource));
     if (entry.compiled_joint_name != binding.compiled_joint_names[index] ||
         (previous_index.has_value() && index <= *previous_index)) {
-      return fail<ResolvedDynamicsCaps>(
-          ErrorCode::kInvalidRequest,
-          "Dynamics caps do not preserve the resolved resource/joint order",
-          "invalid_joint_dynamics_limit",
-          {{"resource_id", entry.resource_id.value()},
-           {"compiled_joint_name", entry.compiled_joint_name}});
+      link::ErrorDetailsInvalidRequestT details;
+      details.resource_id = entry.resource_id.value();
+      details.compiled_joint_name = entry.compiled_joint_name;
+      return fail<ResolvedDynamicsCaps>(core::MakeError(
+          "invalid_request", core::ErrorReason::invalid_joint_dynamics_limit,
+          std::move(details)));
     }
     previous_index = index;
     const auto &limit = entry.limit;
@@ -564,12 +527,12 @@ resolve_dynamics_caps(const RoboPlanCandidateBindingDTO &binding,
     if (malformed(limit.max_velocity_rad_s) ||
         malformed(limit.max_acceleration_rad_s2) ||
         malformed(limit.max_jerk_rad_s3)) {
-      return fail<ResolvedDynamicsCaps>(
-          ErrorCode::kInvalidRequest,
-          "Dynamics caps must be finite and strictly positive",
-          "invalid_joint_dynamics_limit",
-          {{"resource_id", entry.resource_id.value()},
-           {"compiled_joint_name", entry.compiled_joint_name}});
+      link::ErrorDetailsInvalidRequestT details;
+      details.resource_id = entry.resource_id.value();
+      details.compiled_joint_name = entry.compiled_joint_name;
+      return fail<ResolvedDynamicsCaps>(core::MakeError(
+          "invalid_request", core::ErrorReason::invalid_joint_dynamics_limit,
+          std::move(details)));
     }
     result.portable_by_joint.emplace(entry.compiled_joint_name, limit);
   }
@@ -721,11 +684,8 @@ densify_cartesian_path(const core::CartesianPathDTO &path,
        path.blend_radii_m.size() != path.waypoints.size()) ||
       std::any_of(path.blend_radii_m.begin(), path.blend_radii_m.end(),
                   invalid_radius)) {
-    return fail<DensifiedCartesianPath>(
-        ErrorCode::kInvalidRequest,
-        "Cartesian request shape, policy, steps, limits or blend radii are "
-        "invalid",
-        "cartesian_request_invalid");
+    return fail<DensifiedCartesianPath>(core::MakeError(
+        "invalid_request", core::ErrorReason::cartesian_request_invalid));
   }
 
   const std::size_t count = path.waypoints.size();
@@ -741,11 +701,11 @@ densify_cartesian_path(const core::CartesianPathDTO &path,
       }
     }
     if (!valid_pose(path.waypoints[index])) {
-      return fail<DensifiedCartesianPath>(
-          ErrorCode::kInvalidRequest,
-          "Cartesian waypoint contains a non-finite or zero-norm pose",
-          "cartesian_waypoint_not_finite",
-          {{"waypoint_index", std::to_string(index)}});
+      link::ErrorDetailsInvalidRequestT details;
+      details.waypoint_index = static_cast<std::uint64_t>(index);
+      return fail<DensifiedCartesianPath>(core::MakeError(
+          "invalid_request", core::ErrorReason::cartesian_waypoint_not_finite,
+          std::move(details)));
     }
     const Eigen::Matrix4d pose = native_pose(path.waypoints[index]);
     positions.push_back(pose.block<3, 1>(0, 3));
@@ -819,12 +779,13 @@ densify_cartesian_path(const core::CartesianPathDTO &path,
     if (finite(required) && required <= static_cast<double>(remaining)) {
       return std::optional<core::ErrorDTO>{};
     }
-    return std::optional<core::ErrorDTO>{make_error(
-        ErrorCode::kInvalidRequest,
-        "Cartesian path exceeds its bounded densification budget",
-        "cartesian_path_too_dense",
-        {{"segment_index", std::to_string(segment)},
-         {"maximum_waypoints", std::to_string(kMaximumDensifiedWaypoints)}})};
+    link::ErrorDetailsInvalidRequestT details;
+    details.segment_index = static_cast<std::uint64_t>(segment);
+    details.maximum_waypoints =
+        static_cast<std::int64_t>(kMaximumDensifiedWaypoints);
+    return std::optional<core::ErrorDTO>{core::MakeError(
+        "invalid_request", core::ErrorReason::cartesian_path_too_dense,
+        std::move(details))};
   };
   for (std::size_t segment = 0U; segment + 1U < count; ++segment) {
     if (auto error = control_error(control, "cartesian_path_densification");
@@ -982,10 +943,8 @@ prepare_candidate_time_law(
     std::vector<double>* cartesian_waypoint_times_s = nullptr,
     bool retain_moving_evidence = false) {
   const auto incomplete = [] {
-    return fail<core::TrajectoryRuntimeScaleBoundsDTO>(
-        ErrorCode::kValidationLimitsViolation,
-        "Trajectory lacks a complete runtime dynamics preparation",
-        "execution_host_scale_preparation_invalid");
+    return fail<core::TrajectoryRuntimeScaleBoundsDTO>(core::MakeError(
+        "validation_limits_violation", core::ErrorReason::execution_host_scale_preparation_invalid));
   };
   if (trajectory.positions.size() < 2U ||
       trajectory.times.size() != trajectory.positions.size() ||
@@ -1254,13 +1213,11 @@ native_trajectory(const core::TrajectoryDTO &trajectory) {
   const auto width = static_cast<Eigen::Index>(trajectory.joint_names.size());
   if (!positions || positions->first.size() != width ||
       positions->second.size() != width)
-    return fail<void>(ErrorCode::kValidationLimitsViolation,
-                      "Moving position limits are unavailable",
-                      "execution_host_scale_preparation_invalid");
+    return fail<void>(core::MakeError(
+        "validation_limits_violation", core::ErrorReason::execution_host_scale_preparation_invalid));
   const auto invalid = [] {
-    return fail<void>(ErrorCode::kValidationLimitsViolation,
-                      "Moving position bounds are not finite",
-                      "execution_host_scale_preparation_invalid");
+    return fail<void>(core::MakeError(
+        "validation_limits_violation", core::ErrorReason::execution_host_scale_preparation_invalid));
   };
   // Bernstein subdivision is bounded independently of numeric convergence.
   // Exhaustion is inconclusive and never an acceptance of a joint limit.
@@ -1284,9 +1241,8 @@ native_trajectory(const core::TrajectoryDTO &trajectory) {
         return core::Result<void>::Err(qualified.error());
       if (qualified.value() !=
           detail::QuinticPositionBoundResult::kProvenWithin)
-        return fail<void>(ErrorCode::kValidationLimitsViolation,
-                          "Moving trajectory position bounds were not proved",
-                          "native_moving_position_bounds_unqualified");
+        return fail<void>(core::MakeError(
+            "validation_limits_violation", core::ErrorReason::native_moving_position_bounds_unqualified));
     }
   }
   return core::Result<void>::Ok();
@@ -1304,10 +1260,8 @@ measure_fixed_piece(const detail::CartesianTrajectoryContractInput &contract,
     measurements.future_v_ratio = measurements.future_a_ratio =
         measurements.future_j_ratio = measurements.future_tcp_ratio = 0.0;
   const auto invalid = [] {
-    return fail<FixedPieceMeasurement>(
-        ErrorCode::kValidationLimitsViolation,
-        "Moving trajectory lacks a complete exact-curve qualification",
-        "execution_host_scale_preparation_invalid");
+    return fail<FixedPieceMeasurement>(core::MakeError(
+        "validation_limits_violation", core::ErrorReason::execution_host_scale_preparation_invalid));
   };
   // Both callers supply complete P/V/A curves already checked by the input
   // contract or shared splice builder. Keep absolute output times here: a
@@ -1469,11 +1423,8 @@ plan_cartesian_candidate(const std::shared_ptr<roboplan::Scene> &scene,
                          core::CartesianFidelityMetricsDTO& fidelity_metrics) {
   if (!finite_positive(request.tolerances.translation_tol_m) ||
       !finite_positive(request.tolerances.rotation_tol_rad)) {
-    return fail<roboplan::JointTrajectory>(
-        ErrorCode::kInvalidRequest,
-        "Cartesian planning requires positive translation and rotation "
-        "tolerances",
-        "cartesian_numeric_option_invalid");
+    return fail<roboplan::JointTrajectory>(core::MakeError(
+        "invalid_request", core::ErrorReason::cartesian_numeric_option_invalid));
   }
   auto dense = detail::densify_cartesian_path(path, control);
   if (!dense.ok()) {
@@ -1498,12 +1449,12 @@ plan_cartesian_candidate(const std::shared_ptr<roboplan::Scene> &scene,
                         dense.value().poses.front().block<3, 3>(0, 0));
   if (start_translation_error > request.tolerances.translation_tol_m ||
       start_rotation_error > request.tolerances.rotation_tol_rad) {
-    return fail<roboplan::JointTrajectory>(
-        ErrorCode::kInvalidRequest,
-        "Cartesian first waypoint does not match the captured start state",
-        "cartesian_start_waypoint_mismatch",
-        {{"translation_error_m", std::to_string(start_translation_error)},
-         {"rotation_error_rad", std::to_string(start_rotation_error)}});
+    link::ErrorDetailsInvalidRequestT details;
+    details.translation_error_m = start_translation_error;
+    details.rotation_error_rad = start_rotation_error;
+    return fail<roboplan::JointTrajectory>(core::MakeError(
+        "invalid_request", core::ErrorReason::cartesian_start_waypoint_mismatch,
+        std::move(details)));
   }
 
   const auto group = scene->getJointGroupInfo(binding.compiled_group_name);
@@ -1520,10 +1471,8 @@ plan_cartesian_candidate(const std::shared_ptr<roboplan::Scene> &scene,
       model_acceleration_limits->second.size() !=
           static_cast<Eigen::Index>(binding.resources.size())) {
     return fail<roboplan::JointTrajectory>(
-        ErrorCode::kUnsupportedCapability,
-        "Cartesian planning requires a complete retained model dynamics "
-        "projection",
-        "cartesian_model_dynamics_limits_unavailable");
+        core::MakeError("unsupported_capability",
+                        core::ErrorReason::cartesian_model_dynamics_limits_unavailable));
   }
 
   const auto contract = cartesian_contract_input(binding, request, caps);
@@ -1540,10 +1489,8 @@ plan_cartesian_candidate(const std::shared_ptr<roboplan::Scene> &scene,
   options.speed_mode = time_optimal ? roboplan::CartesianSpeedMode::TimeOptimal
                                     : roboplan::CartesianSpeedMode::Bounded;
   if (!request.speed_profile.max_tcp_linear_speed_mps.has_value()) {
-    return fail<roboplan::JointTrajectory>(
-        ErrorCode::kInvalidRequest,
-        "Cartesian planning requires the admitted TCP linear speed",
-        "cartesian_tcp_linear_speed_missing");
+    return fail<roboplan::JointTrajectory>(core::MakeError(
+        "invalid_request", core::ErrorReason::cartesian_tcp_linear_speed_missing));
   }
   options.position_tolerance = request.tolerances.translation_tol_m;
   options.orientation_tolerance = request.tolerances.rotation_tol_rad;
@@ -1585,10 +1532,8 @@ plan_cartesian_candidate(const std::shared_ptr<roboplan::Scene> &scene,
     auto bound =
         detail::make_tcp_speed_path_velocity_bound(contract, &timed, scene);
     if (!bound)
-      return fail<roboplan::JointTrajectory>(
-          ErrorCode::kValidationLimitsViolation,
-          "Trajectory lacks a complete runtime dynamics preparation",
-          "execution_host_scale_preparation_invalid");
+      return fail<roboplan::JointTrajectory>(core::MakeError(
+          "validation_limits_violation", core::ErrorReason::execution_host_scale_preparation_invalid));
     options.toppra_max_path_velocity = std::move(*bound);
   }
 
@@ -1659,12 +1604,13 @@ plan_cartesian_candidate(const std::shared_ptr<roboplan::Scene> &scene,
       interpolant.value().unsampled_rotation_bound_rad;
   if (!finite_positive(certified_translation) ||
       !finite_positive(certified_rotation)) {
-    return fail<roboplan::JointTrajectory>(
-        ErrorCode::kCartesianIncomplete,
-        "Cartesian continuous-path fidelity margin cannot be represented",
-        "cartesian_resource_budget_exceeded",
-        {{"failure_stage", "cartesian_output_validation"},
-         {"resource", "interpolant_fidelity_margin"}});
+    link::ErrorDetailsCartesianPathT details;
+    details.failure_stage = "cartesian_output_validation";
+    details.resource = "interpolant_fidelity_margin";
+    return fail<roboplan::JointTrajectory>(core::MakeError(
+        "cartesian_incomplete",
+        core::ErrorReason::cartesian_resource_budget_exceeded,
+        std::move(details)));
   }
   auto fidelity = verify_cartesian_path_fidelity_controlled(
       dense.value().poses, interpolant.value().poses, certified_translation,
@@ -1674,42 +1620,34 @@ plan_cartesian_candidate(const std::shared_ptr<roboplan::Scene> &scene,
     return core::Result<roboplan::JointTrajectory>::Err(fidelity.error());
   }
   if (!fidelity.value().complete) {
-    std::map<std::string, std::string> details{
-        {"reason", "cartesian_path_tolerance_exceeded"},
-        {"failure_stage", "cartesian_output_validation"},
-        {"cartesian_timing",
-         std::string(core::cartesian_speed_mode_name(*timed.speed_mode))},
-        {"fraction_completed",
-         std::to_string(fidelity.value().fraction_completed)},
-        {"max_translation_error_m",
-         std::to_string(fidelity.value().max_translation_error_m)},
-        {"max_rotation_error_rad",
-         std::to_string(fidelity.value().max_rotation_error_rad)}};
+    link::ErrorDetailsCartesianPathT details;
+    details.failure_stage = "cartesian_output_validation";
+    details.cartesian_timing =
+        std::string(core::cartesian_speed_mode_name(*timed.speed_mode));
+    details.fraction_completed = fidelity.value().fraction_completed;
+    details.max_translation_error_m = fidelity.value().max_translation_error_m;
+    details.max_rotation_error_rad = fidelity.value().max_rotation_error_rad;
     if (fidelity.value().first_failing_path_sample_index.has_value()) {
-      details["first_failing_path_sample_index"] =
-          std::to_string(*fidelity.value().first_failing_path_sample_index);
+      details.first_failing_path_sample_index =
+          *fidelity.value().first_failing_path_sample_index;
     }
-    return core::Result<roboplan::JointTrajectory>::Err(
-        make_error(ErrorCode::kCartesianIncomplete,
-                   "Cartesian trajectory deviated from the requested path",
-                   "cartesian_path_tolerance_exceeded", std::move(details)));
+    return core::Result<roboplan::JointTrajectory>::Err(core::MakeError(
+        "cartesian_incomplete",
+        core::ErrorReason::cartesian_path_tolerance_exceeded,
+        std::move(details)));
   }
 
   const auto &matches = fidelity.value().waypoint_actual_sample_indices;
   if (matches.size() != path.waypoints.size() ||
       interpolant.value().times_s.size() != interpolant.value().poses.size())
-    return fail<roboplan::JointTrajectory>(
-        ErrorCode::kCartesianIncomplete,
-        "Cartesian source waypoint correspondence is incomplete",
-        "cartesian_waypoint_correspondence_invalid");
+    return fail<roboplan::JointTrajectory>(core::MakeError(
+        "cartesian_incomplete", core::ErrorReason::cartesian_waypoint_correspondence_invalid));
   waypoint_times_s.clear();
   waypoint_times_s.reserve(matches.size());
   for (std::size_t i = 0; i < matches.size(); ++i) {
     if (matches[i] >= interpolant.value().poses.size())
-      return fail<roboplan::JointTrajectory>(
-          ErrorCode::kCartesianIncomplete,
-          "Cartesian source waypoint has no reached trajectory sample",
-          "cartesian_waypoint_correspondence_invalid");
+      return fail<roboplan::JointTrajectory>(core::MakeError(
+          "cartesian_incomplete", core::ErrorReason::cartesian_waypoint_correspondence_invalid));
     const auto &actual = interpolant.value().poses[matches[i]];
     const auto &requested =
         dense.value().poses[dense.value().source_waypoint_dense_indices[i]];
@@ -1718,10 +1656,8 @@ plan_cartesian_candidate(const std::shared_ptr<roboplan::Scene> &scene,
         rotation_distance(actual.block<3, 3>(0, 0),
                           requested.block<3, 3>(0, 0)) >
             request.tolerances.rotation_tol_rad)
-      return fail<roboplan::JointTrajectory>(
-          ErrorCode::kCartesianIncomplete,
-          "Cartesian waypoint milestone is outside its pose tolerance",
-          "cartesian_waypoint_correspondence_invalid");
+      return fail<roboplan::JointTrajectory>(core::MakeError(
+          "cartesian_incomplete", core::ErrorReason::cartesian_waypoint_correspondence_invalid));
     waypoint_times_s.push_back(interpolant.value().times_s[matches[i]]);
   }
   // Cartesian moves follow `cartesian_timing`, never `motion_timing`:
@@ -1781,23 +1717,19 @@ plan_cartesian_candidate(const std::shared_ptr<roboplan::Scene> &scene,
     auto bound =
         detail::make_tcp_speed_path_velocity_bound(contract, nullptr, scene);
     if (!bound)
-      return fail<roboplan::JointTrajectory>(
-          ErrorCode::kValidationLimitsViolation,
-          "Trajectory lacks a complete runtime dynamics preparation",
-          "execution_host_scale_preparation_invalid");
+      return fail<roboplan::JointTrajectory>(core::MakeError(
+          "validation_limits_violation", core::ErrorReason::execution_host_scale_preparation_invalid));
     options.max_path_velocity = std::move(*bound);
   }
   auto generated = parameterizer.generate(path, options);
   if (auto error = control_error(control, "joint_time_parameterization");
       error.has_value())
     return core::Result<roboplan::JointTrajectory>::Err(std::move(*error));
-  if (!generated.has_value())
-    return fail<roboplan::JointTrajectory>(
-        ErrorCode::kPlanningFailed,
-        "RoboPlan TOPP-RA could not time-parameterize the candidate",
-        "native_time_parameterization_failed",
-        {{"planner_error", generated.error()}});
-
+  if (!generated.has_value()) {
+    auto failure = core::MakeError("planning_failed", core::ErrorReason::native_time_parameterization_failed);
+    core::SetExternalText(failure, generated.error());
+    return fail<roboplan::JointTrajectory>(std::move(failure));
+  }
   auto trajectory = std::move(generated.value());
   anchor_trajectory_endpoints(trajectory, start, goal);
   // The caller checks the samples and applies one common time dilation for
@@ -1821,9 +1753,7 @@ constexpr double kPoseGoalRefineAngularRad = 1e-4;
   if (!valid_pose(goal) || !finite_positive(timeout_s) ||
       !contains_frame(binding.permitted_frames, base_frame) ||
       !contains_frame(binding.permitted_frames, tcp_frame)) {
-    return fail<std::vector<double>>(ErrorCode::kInvalidRequest,
-                                     "RoboPlan IK input is malformed",
-                                     "native_ik_request_invalid");
+    return fail<std::vector<double>>(core::MakeError("invalid_request", core::ErrorReason::native_ik_request_invalid));
   }
   const auto state_validation = core::validate_controlled_state(seed_state);
   if (!state_validation.ok() ||
@@ -1832,10 +1762,8 @@ constexpr double kPoseGoalRefineAngularRad = 1e-4;
       seed_state.command_target_id != binding.command_target_id ||
       seed_state.resources != binding.resources ||
       seed_state.joint_names != binding.compiled_joint_names) {
-    return fail<std::vector<double>>(
-        ErrorCode::kStartStateMismatch,
-        "RoboPlan IK seed does not match the exact participant binding",
-        "native_ik_seed_binding_mismatch");
+    return fail<std::vector<double>>(core::MakeError(
+        "start_state_mismatch", core::ErrorReason::native_ik_seed_binding_mismatch));
   }
   auto positions = core::angular_position_projection(seed_state);
   if (!positions.ok()) {
@@ -1866,9 +1794,7 @@ constexpr double kPoseGoalRefineAngularRad = 1e-4;
   roboplan::JointConfiguration solution;
   const auto ik_started = std::chrono::steady_clock::now();
   if (!solver.solveIk(native_goal, native_seed, solution)) {
-    return fail<std::vector<double>>(ErrorCode::kIkFailed,
-                                     "RoboPlan could not resolve the pose goal",
-                                     "native_ik_no_solution");
+    return fail<std::vector<double>>(core::MakeError("ik_failed", core::ErrorReason::native_ik_no_solution));
   }
   if (tolerances != nullptr) {
     // The request tolerances stay the acceptance check above. The first
@@ -1909,10 +1835,8 @@ constexpr double kPoseGoalRefineAngularRad = 1e-4;
       solution.positions.size() !=
           static_cast<Eigen::Index>(binding.resources.size()) ||
       !solution.positions.allFinite()) {
-    return fail<std::vector<double>>(
-        ErrorCode::kInvariantViolation,
-        "RoboPlan IK returned a non-canonical result",
-        "native_ik_result_invalid");
+    return fail<std::vector<double>>(core::MakeError(
+        "invariant_violation", core::ErrorReason::native_ik_result_invalid));
   }
   return core::Result<std::vector<double>>::Ok(
       standard_vector(solution.positions));
@@ -1929,15 +1853,11 @@ moving_suffix_request(const RoboPlanCandidateBindingDTO &binding,
   // caller's stop-first fallback. A linear pose goal is joined below and its
   // connector is proven against its line (finalize_moving_candidate).
   if (std::holds_alternative<core::CartesianPathDTO>(input.motion))
-    return fail<RoboPlanCandidateRequestDTO>(
-        ErrorCode::kUnsupportedCapability,
-        "A Cartesian path cannot join a moving robot",
-        "native_moving_cartesian_blend_proof_unavailable");
+    return fail<RoboPlanCandidateRequestDTO>(core::MakeError(
+        "unsupported_capability", core::ErrorReason::native_moving_cartesian_blend_proof_unavailable));
   const auto invalid = [] {
-    return fail<RoboPlanCandidateRequestDTO>(
-        ErrorCode::kInvalidRequest,
-        "Moving replacement source differs from its captured planning context",
-        "native_moving_source_invalid");
+    return fail<RoboPlanCandidateRequestDTO>(core::MakeError(
+        "invalid_request", core::ErrorReason::native_moving_source_invalid));
   };
   const auto &moving = *input.moving_replacement;
   const auto &prefix = moving.source_prefix_trajectory;
@@ -2017,10 +1937,8 @@ moving_suffix_request(const RoboPlanCandidateBindingDTO &binding,
          std::abs(seam.accelerations_rad_s2[index]) >
              *cap.limit.max_acceleration_rad_s2 *
                  input.speed_profile.acceleration_scale))
-      return fail<RoboPlanCandidateRequestDTO>(
-          ErrorCode::kValidationLimitsViolation,
-          "Moving connector incoming derivatives exceed the successor limits",
-          "native_moving_incoming_limits_violated");
+      return fail<RoboPlanCandidateRequestDTO>(core::MakeError(
+          "validation_limits_violation", core::ErrorReason::native_moving_incoming_limits_violated));
   }
   auto suffix = input;
   suffix.moving_replacement.reset();
@@ -2189,19 +2107,15 @@ prove_line_connector(const detail::CartesianTrajectoryContractInput &contract,
   if (!source.ok())
     return core::Result<core::TrajectoryDTO>::Err(source.error());
   if (source.value().correction_ratio > 1.0)
-    return fail<core::TrajectoryDTO>(
-        ErrorCode::kValidationLimitsViolation,
-        "The retained source prefix violates its resolved motion limits",
-        "native_moving_source_limits_violated");
+    return fail<core::TrajectoryDTO>(core::MakeError(
+        "validation_limits_violation", core::ErrorReason::native_moving_source_limits_violated));
   // Final-time-law suffix evidence certifies retained intervals, never the
   // connector. Splice verifies literal PVA and the explicitly approved <=1ns
   // AND relative-span equivalence for every translated interval.
   if (!suffix.runtime_scale_bounds ||
       !valid_scale_evidence(*suffix.runtime_scale_bounds))
-    return fail<core::TrajectoryDTO>(
-        ErrorCode::kValidationLimitsViolation,
-        "Moving suffix lacks final time-law evidence",
-        "execution_host_scale_preparation_invalid");
+    return fail<core::TrajectoryDTO>(core::MakeError(
+        "validation_limits_violation", core::ErrorReason::execution_host_scale_preparation_invalid));
   const auto suffix_bounds = *suffix.runtime_scale_bounds;
   suffix.runtime_scale_bounds.reset();
   const auto velocity_limits =
@@ -2209,10 +2123,8 @@ prove_line_connector(const detail::CartesianTrajectoryContractInput &contract,
   const auto acceleration_limits =
       scene->getAccelerationLimitVectors(binding.compiled_group_name);
   if (!velocity_limits || !acceleration_limits)
-    return fail<core::TrajectoryDTO>(
-        ErrorCode::kUnsupportedCapability,
-        "Moving duration limits are unavailable",
-        "native_model_dynamics_limits_unavailable");
+    return fail<core::TrajectoryDTO>(core::MakeError(
+        "unsupported_capability", core::ErrorReason::native_model_dynamics_limits_unavailable));
   const auto endpoint_limits = resolved_runtime_joint_limits(
       future_contract, suffix.joint_names, velocity_limits->second,
       acceleration_limits->second);
@@ -2242,10 +2154,7 @@ prove_line_connector(const detail::CartesianTrajectoryContractInput &contract,
   if (!sample_shape.ok())
     return core::Result<core::TrajectoryDTO>::Err(sample_shape.error());
   core::TrajectorySampleResult entry_state;
-  ErrorDTO last = make_error(
-      ErrorCode::kPlanningFailed,
-      "No qualified moving entry exists before the first successor target",
-      "native_moving_connector_unqualified");
+  ErrorDTO last = core::MakeError("planning_failed", core::ErrorReason::native_moving_connector_unqualified);
   // A linear connector within its limits that leaves the line: the caller's
   // existing stop-first fallback then starts the line from rest.
   std::optional<ErrorDTO> line_refusal;
@@ -2323,10 +2232,8 @@ prove_line_connector(const detail::CartesianTrajectoryContractInput &contract,
         break;
       }
       if (composite.value().waypoints.size() > maximum_samples) {
-        last = make_error(
-            ErrorCode::kPlanningFailed,
-            "Moving candidate exceeds the existing trajectory sample bound",
-            "native_trajectory_shape_invalid");
+        last = core::MakeError(
+            "planning_failed", core::ErrorReason::native_trajectory_shape_invalid);
         break;
       }
       core::TrajectoryDTO future;
@@ -2388,15 +2295,15 @@ prove_line_connector(const detail::CartesianTrajectoryContractInput &contract,
           break;
         }
         if (!proof.value().within) {
-          line_refusal = make_error(
-              ErrorCode::kUnsupportedCapability,
-              "Moving linear connector cannot be proven to stay on its line "
-              "within the move's tolerances",
-              "native_moving_cartesian_blend_proof_unavailable",
-              {{"max_translation_error_m",
-                std::to_string(proof.value().max_translation_error_m)},
-               {"max_rotation_error_rad",
-                std::to_string(proof.value().max_rotation_error_rad)}});
+          link::ErrorDetailsCartesianPathT details;
+          details.max_translation_error_m =
+              proof.value().max_translation_error_m;
+          details.max_rotation_error_rad =
+              proof.value().max_rotation_error_rad;
+          line_refusal = core::MakeError(
+              "unsupported_capability",
+              core::ErrorReason::native_moving_cartesian_blend_proof_unavailable,
+              std::move(details));
           break;
         }
       }
@@ -2452,11 +2359,11 @@ RoboPlanCandidateComputer::RoboPlanCandidateComputer(
     : scene_(std::move(scene)), binding_(std::move(binding)),
       config_(std::move(config)) {
   if (!scene_) {
-    throw std::invalid_argument("RoboPlan candidate scene must not be null");
+    throw core::ProblemError("scene", core::ProblemKind::missing);
   }
-  const auto validation = validate_binding(*scene_, binding_, config_);
+  auto validation = validate_binding(*scene_, binding_, config_);
   if (!validation.ok()) {
-    throw std::invalid_argument(validation.error().message);
+    throw core::TypedError(std::move(validation.error()));
   }
 }
 
@@ -2477,13 +2384,13 @@ core::Result<std::vector<double>> RoboPlanCandidateComputer::solve_ik(
     const Eigen::VectorXd q = eigen_vector(result.value());
     const auto limits = scene_->getPositionLimitVectors(binding_.compiled_group_name, false);
     if (!limits || limits->first.size() != q.size() || limits->second.size() != q.size())
-      return fail<std::vector<double>>(ErrorCode::kIkFailed,
-          "Diagnostic IK limits unavailable", "native_diagnostic_ik_unqualified");
+      return fail<std::vector<double>>(core::MakeError(
+          "ik_failed", core::ErrorReason::native_diagnostic_ik_unqualified));
     for (Eigen::Index i = 0; i < q.size(); ++i) {
       if (std::isnan(limits->first[i]) || std::isnan(limits->second[i]) ||
           q[i] < limits->first[i] || q[i] > limits->second[i])
-        return fail<std::vector<double>>(ErrorCode::kIkFailed,
-            "Diagnostic IK violates model limits", "native_diagnostic_ik_unqualified");
+        return fail<std::vector<double>>(core::MakeError(
+            "ik_failed", core::ErrorReason::native_diagnostic_ik_unqualified));
     }
     const auto full = scene_->toFullJointPositions(binding_.compiled_group_name, q);
     const auto actual = scene_->forwardKinematics(full, core::compiled_frame_name(tcp_frame),
@@ -2497,16 +2404,20 @@ core::Result<std::vector<double>> RoboPlanCandidateComputer::solve_ik(
     if (!actual.allFinite() ||
         (actual.block<3, 1>(0, 3) - expected.block<3, 1>(0, 3)).norm() > options.max_linear_error_norm ||
         rotation_distance(actual.block<3, 3>(0, 0), expected.block<3, 3>(0, 0)) > options.max_angular_error_norm)
-      return fail<std::vector<double>>(ErrorCode::kIkFailed,
-          "Diagnostic IK does not reach its target", "native_diagnostic_ik_unqualified");
+      return fail<std::vector<double>>(core::MakeError(
+          "ik_failed", core::ErrorReason::native_diagnostic_ik_unqualified));
     if (auto expired = control_error(control, "diagnostic_ik_qualification"))
       return core::Result<std::vector<double>>::Err(std::move(*expired));
     return result;
   } catch (const std::exception &error) {
-    return fail<std::vector<double>>(ErrorCode::kPlanningFailed,
-                                     "RoboPlan IK adapter failed: " +
-                                         std::string(error.what()),
-                                     "native_ik_adapter_failure");
+    auto failure = core::MakeError("planning_failed", core::ErrorReason::native_ik_adapter_failure);
+    if (dynamic_cast<const core::TypedError *>(&error) != nullptr ||
+        dynamic_cast<const core::ProblemError *>(&error) != nullptr) {
+      core::SetCause(failure, core::CauseOf(error, failure.code, "kernel"));
+    } else {
+      core::SetExternalText(failure, error.what());
+    }
+    return fail<std::vector<double>>(std::move(failure));
   }
 }
 
@@ -2526,16 +2437,14 @@ core::Result<core::TrajectoryDTO> RoboPlanCandidateComputer::compute(
     if (!finite_positive(remaining) ||
         remaining >
             std::chrono::duration<double>(std::chrono::hours(24)).count())
-      return fail<core::TrajectoryDTO>(ErrorCode::kInvalidRequest,
-                                       "Moving preparation budget is invalid",
-                                       "native_moving_source_invalid");
+      return fail<core::TrajectoryDTO>(core::MakeError(
+          "invalid_request", core::ErrorReason::native_moving_source_invalid));
     const auto planning = input.moving_replacement->remaining_planning_budget_s;
     if (planning &&
         (!finite_positive(*planning) ||
          *planning > std::chrono::duration<double>(std::chrono::hours(24)).count()))
-      return fail<core::TrajectoryDTO>(ErrorCode::kInvalidRequest,
-                                       "Moving planning budget is invalid",
-                                       "native_moving_source_invalid");
+      return fail<core::TrajectoryDTO>(core::MakeError(
+          "invalid_request", core::ErrorReason::native_moving_source_invalid));
     const auto deadline =
         whole_started +
         std::chrono::duration_cast<std::chrono::steady_clock::duration>(
@@ -2576,9 +2485,7 @@ core::Result<core::TrajectoryDTO> RoboPlanCandidateComputer::compute(
                                         whole_started)
               .count();
       if (!finite_positive(remaining))
-        return fail<core::TrajectoryDTO>(ErrorCode::kPlanningTimeout,
-                                         "Moving preparation budget expired",
-                                         "planning_timeout");
+        return fail<core::TrajectoryDTO>(core::MakeError("planning_timeout", core::ErrorReason::planning_timeout));
       suffix_request->planning_timeout_s =
           std::min(input.planning_timeout_s, remaining);
       suffix_deadline =
@@ -2639,14 +2546,11 @@ core::Result<core::TrajectoryDTO> RoboPlanCandidateComputer::compute(
     const Eigen::VectorXd full_start = planning_scene->toFullJointPositions(
         binding_.compiled_group_name, native_start_positions);
     if (planning_scene->hasCollisions(full_start)) {
-      auto details = collision_failure_details(*planning_scene, full_start,
-                                               "start_state", "state_source",
-                                               "observed");
-      auto message = collision_failure_message(
-          "Planning start state is in collision", details);
-      return fail<core::TrajectoryDTO>(
-          ErrorCode::kPlanningFailed, std::move(message),
-          "native_start_state_collision", std::move(details));
+      auto details = collision_failure_details(*planning_scene, full_start, "start_state");
+      details.state_source = "observed";
+      return fail<core::TrajectoryDTO>(core::MakeError(
+          "planning_failed", core::ErrorReason::native_start_state_collision,
+          std::move(details)));
     }
     if (auto error = control_error(control, "start_collision_check");
         error.has_value()) {
@@ -2706,8 +2610,8 @@ core::Result<core::TrajectoryDTO> RoboPlanCandidateComputer::compute(
     bool resolved_from_pose = false;
     if (request.collision_mode == core::PlannerCollisionMode::kDiagnosticDisabled) {
       if (!request.diagnostic_qualified_target) {
-        return fail<core::TrajectoryDTO>(ErrorCode::kInvalidRequest,
-            "Diagnostic planning requires a qualified target", "native_diagnostic_target_missing");
+        return fail<core::TrajectoryDTO>(core::MakeError(
+            "invalid_request", core::ErrorReason::native_diagnostic_target_missing));
       }
       auto expected = request.start_state;
       expected.positions = request.diagnostic_qualified_target->positions;
@@ -2715,8 +2619,8 @@ core::Result<core::TrajectoryDTO> RoboPlanCandidateComputer::compute(
       auto projected = core::angular_position_projection(*request.diagnostic_qualified_target);
       if (expected != *request.diagnostic_qualified_target || !projected.ok() ||
           request.diagnostic_qualified_target->velocities.has_value()) {
-        return fail<core::TrajectoryDTO>(ErrorCode::kInvalidRequest,
-            "Diagnostic target differs from the retained binding", "native_diagnostic_target_invalid");
+        return fail<core::TrajectoryDTO>(core::MakeError(
+            "invalid_request", core::ErrorReason::native_diagnostic_target_invalid));
       }
       native_goal.positions = eigen_vector(projected.value());
       resolved_from_pose = std::holds_alternative<core::PoseGoalDTO>(request.motion);
@@ -2726,10 +2630,8 @@ core::Result<core::TrajectoryDTO> RoboPlanCandidateComputer::compute(
           joint->resources.size() != joint->joint_names.size() ||
           joint->resources.size() != joint->positions_rad.size() ||
           joint->resources.size() > binding_.resources.size()) {
-        return fail<core::TrajectoryDTO>(
-            ErrorCode::kInvalidRequest,
-            "Resolved joint goal differs from the exact participant binding",
-            "native_joint_goal_binding_mismatch");
+        return fail<core::TrajectoryDTO>(core::MakeError(
+            "invalid_request", core::ErrorReason::native_joint_goal_binding_mismatch));
       }
       native_goal.positions = native_start.positions;
       std::set<std::size_t> selected_indices;
@@ -2739,20 +2641,16 @@ core::Result<core::TrajectoryDTO> RoboPlanCandidateComputer::compute(
                       joint->resources[index]);
         if (selected == binding_.resources.end() ||
             !finite(joint->positions_rad[index])) {
-          return fail<core::TrajectoryDTO>(
-              ErrorCode::kInvalidRequest,
-              "Resolved joint goal differs from the exact participant binding",
-              "native_joint_goal_binding_mismatch");
+          return fail<core::TrajectoryDTO>(core::MakeError(
+              "invalid_request", core::ErrorReason::native_joint_goal_binding_mismatch));
         }
         const auto selected_index = static_cast<std::size_t>(
             std::distance(binding_.resources.begin(), selected));
         if (binding_.compiled_joint_names[selected_index] !=
                 joint->joint_names[index] ||
             !selected_indices.insert(selected_index).second) {
-          return fail<core::TrajectoryDTO>(
-              ErrorCode::kInvalidRequest,
-              "Resolved joint goal differs from the exact participant binding",
-              "native_joint_goal_binding_mismatch");
+          return fail<core::TrajectoryDTO>(core::MakeError(
+              "invalid_request", core::ErrorReason::native_joint_goal_binding_mismatch));
         }
         native_goal.positions[static_cast<Eigen::Index>(selected_index)] =
             joint->positions_rad[index];
@@ -2761,9 +2659,7 @@ core::Result<core::TrajectoryDTO> RoboPlanCandidateComputer::compute(
                    std::get_if<core::PoseGoalDTO>(&request.motion)) {
       const double ik_timeout = remaining_planning_timeout();
       if (suffix_deadline && !finite_positive(ik_timeout))
-        return fail<core::TrajectoryDTO>(
-            ErrorCode::kPlanningTimeout,
-            "Moving suffix planning timeout expired", "planning_timeout");
+        return fail<core::TrajectoryDTO>(core::MakeError("planning_timeout", core::ErrorReason::planning_timeout));
       auto solution = solve_ik_locked(
           planning_scene, binding_, pose->goal, request.base_frame,
           request.tcp_frame, request.start_state, ik_timeout, control,
@@ -2777,23 +2673,16 @@ core::Result<core::TrajectoryDTO> RoboPlanCandidateComputer::compute(
                                    native_goal.positions);
       resolved_from_pose = true;
     } else if (std::holds_alternative<core::NamedTargetDTO>(request.motion)) {
-      return fail<core::TrajectoryDTO>(
-          ErrorCode::kInvalidRequest,
-          "Named targets must be resolved before candidate computation",
-          "unresolved_named_target");
+      return fail<core::TrajectoryDTO>(core::MakeError("invalid_request", core::ErrorReason::unresolved_named_target));
     } else {
-      return fail<core::TrajectoryDTO>(
-          ErrorCode::kUnsupportedCapability,
-          "RoboPlan candidate motion type is unsupported",
-          "native_motion_type_unsupported");
+      return fail<core::TrajectoryDTO>(core::MakeError(
+          "unsupported_capability", core::ErrorReason::native_motion_type_unsupported));
     }
 
     if (native_goal.positions.size() != native_start.positions.size() ||
         !native_goal.positions.allFinite()) {
-      return fail<core::TrajectoryDTO>(
-          ErrorCode::kInvalidRequest,
-          "Resolved goal configuration has an invalid shape",
-          "native_goal_shape_invalid");
+      return fail<core::TrajectoryDTO>(core::MakeError(
+          "invalid_request", core::ErrorReason::native_goal_shape_invalid));
     }
     // This evidence does not change ordinary planning or its errors. Only a
     // finite target within the retained limits may qualify for preview replan.
@@ -2811,8 +2700,8 @@ core::Result<core::TrajectoryDTO> RoboPlanCandidateComputer::compute(
       }
     }
     if (!within_limits && request.collision_mode == core::PlannerCollisionMode::kDiagnosticDisabled)
-      return fail<core::TrajectoryDTO>(ErrorCode::kInvalidRequest,
-          "Diagnostic target is outside retained model limits", "native_diagnostic_target_invalid");
+      return fail<core::TrajectoryDTO>(core::MakeError(
+          "invalid_request", core::ErrorReason::native_diagnostic_target_invalid));
     if (within_limits && qualified_target) {
       auto target = request.start_state;
       target.positions.clear();
@@ -2824,14 +2713,11 @@ core::Result<core::TrajectoryDTO> RoboPlanCandidateComputer::compute(
     const Eigen::VectorXd full_goal = planning_scene->toFullJointPositions(
         binding_.compiled_group_name, native_goal.positions);
     if (planning_scene->hasCollisions(full_goal)) {
-      auto details = collision_failure_details(*planning_scene, full_goal,
-                                               "goal_state", "goal_source",
-                                               resolved_from_pose ? "pose" : "joint");
-      auto message = collision_failure_message(
-          "Planning goal state is in collision", details);
-      return fail<core::TrajectoryDTO>(
-          ErrorCode::kPlanningFailed, std::move(message),
-          "native_goal_state_collision", std::move(details));
+      auto details = collision_failure_details(*planning_scene, full_goal, "goal_state");
+      details.goal_source = resolved_from_pose ? "pose" : "joint";
+      return fail<core::TrajectoryDTO>(core::MakeError(
+          "planning_failed", core::ErrorReason::native_goal_state_collision,
+          std::move(details)));
     }
     if (auto error = control_error(control, "goal_collision_check");
         error.has_value()) {
@@ -2840,9 +2726,7 @@ core::Result<core::TrajectoryDTO> RoboPlanCandidateComputer::compute(
 
     const double rrt_timeout = remaining_planning_timeout();
     if (suffix_deadline && !finite_positive(rrt_timeout))
-      return fail<core::TrajectoryDTO>(ErrorCode::kPlanningTimeout,
-                                       "Moving suffix planning timeout expired",
-                                       "planning_timeout");
+      return fail<core::TrajectoryDTO>(core::MakeError("planning_timeout", core::ErrorReason::planning_timeout));
     const auto planner_settings = core::resolve_planner_settings(
         config_.planner_defaults(), request.planner);
     roboplan::RRT planner(
@@ -2910,10 +2794,9 @@ core::Result<core::TrajectoryDTO> RoboPlanCandidateComputer::compute(
       }
     }
     if (!candidate_path.has_value()) {
-      return fail<core::TrajectoryDTO>(
-          ErrorCode::kPlanningFailed,
-          "RoboPlan could not find a collision-free joint path",
-          "native_rrt_failed", {{"planner_error", planner_error}});
+      auto failure = core::MakeError("planning_failed", core::ErrorReason::native_rrt_failed);
+      core::SetExternalText(failure, planner_error);
+      return fail<core::TrajectoryDTO>(std::move(failure));
     }
     const auto contract =
         cartesian_contract_input(binding_, request, caps.value());
@@ -2932,10 +2815,8 @@ core::Result<core::TrajectoryDTO> RoboPlanCandidateComputer::compute(
     const auto model_acceleration = planning_scene->getAccelerationLimitVectors(
         binding_.compiled_group_name);
     if (!model_velocity || !model_acceleration) {
-      return fail<core::TrajectoryDTO>(
-          ErrorCode::kUnsupportedCapability,
-          "Runtime scaling requires retained model dynamics limits",
-          "native_model_dynamics_limits_unavailable");
+      return fail<core::TrajectoryDTO>(core::MakeError(
+          "unsupported_capability", core::ErrorReason::native_model_dynamics_limits_unavailable));
     }
     auto prepared = prepare_candidate_time_law(
         contract, nullptr,
@@ -2958,10 +2839,14 @@ core::Result<core::TrajectoryDTO> RoboPlanCandidateComputer::compute(
     }
     return portable;
   } catch (const std::exception &error) {
-    return fail<core::TrajectoryDTO>(ErrorCode::kPlanningFailed,
-                                     "RoboPlan candidate adapter failed: " +
-                                         std::string(error.what()),
-                                     "native_candidate_adapter_failure");
+    auto failure = core::MakeError("planning_failed", core::ErrorReason::native_candidate_adapter_failure);
+    if (dynamic_cast<const core::TypedError *>(&error) != nullptr ||
+        dynamic_cast<const core::ProblemError *>(&error) != nullptr) {
+      core::SetCause(failure, core::CauseOf(error, failure.code, "kernel"));
+    } else {
+      core::SetExternalText(failure, error.what());
+    }
+    return fail<core::TrajectoryDTO>(std::move(failure));
   }
 }
 

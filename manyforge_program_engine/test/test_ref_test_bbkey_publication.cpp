@@ -194,11 +194,9 @@ struct OwnerSource {
     Deliver(engine.loop, ResultFrame(LinkId::kExecutionHost, request, sent->arm, PublicationReply(*sent)));
     engine.Settle();
   }
-  void Refuse(const std::uint64_t request, const std::string &code, const std::string &reason = {}) {
-    Object details;
-    if (!reason.empty())
-      details.emplace_back("reason", Text(reason));
-    Deliver(engine.loop, RefusalFrame(LinkId::kExecutionHost, request, code, std::move(details)));
+  void Refuse(const std::uint64_t request, const std::string &code,
+              const std::optional<ErrorReason> reason = std::nullopt) {
+    Deliver(engine.loop, RefusalFrame(LinkId::kExecutionHost, request, code, {}, reason));
     engine.Settle();
   }
   void Install() {
@@ -238,13 +236,14 @@ struct OwnerSource {
   return fault.has_value() && link::EnumNameP3RunnerFaultCode(fault->code) == kPublicationFaultCode;
 }
 
-/// The fault's reference: sha256 of the canonical `{code, details: {}, message}`
-/// (engine_liveness.hpp RunnerFault; the details are always `{}`).
+/// The fault's reference: sha256 of the canonical `{code, details}` and its
+/// `reason` when it names one (engine_liveness.cpp Reference).
 [[nodiscard]] std::string ExpectedReference(const RunnerFault &fault) {
-  return content_identity::sha256_digest(content_identity::canonical_json(CanonicalValue(
-      Object{{"code", Text(link::EnumNameP3RunnerFaultCode(fault.code))},
-             {"details", CanonicalValue(Object{})},
-             {"message", Text(fault.message)}})));
+  Object members{{"code", Text(link::EnumNameP3RunnerFaultCode(fault.code))},
+                 {"details", CanonicalValue(PresentedDetails(fault.error))}};
+  if (const auto reason = fault.error.reason(); reason.has_value())
+    members.emplace_back("reason", Text(std::string(link::EnumNameErrorReason(*reason))));
+  return content_identity::sha256_digest(content_identity::canonical_json(CanonicalValue(std::move(members))));
 }
 
 // ---------------------------------------------------------------------------
@@ -346,16 +345,20 @@ TEST(BbkeyPublicationReference, UnknownOrStaleReplyForTheCurrentSourceStillLatch
   source.Subscribe({"count"});
   std::vector<PublicationFrame> next;
   EXPECT_EQ(source.publisher.OnResult(source.frames.frames.at(0),
-                                      Refused("stale_generation", "program_bb_scope_stale"), next),
+                                      Refused("stale_generation", ErrorReason::program_bb_scope_stale), next),
             FrameOutcome::kLost);
   ASSERT_EQ(source.faults.faults.size(), 1U);
   EXPECT_EQ(source.faults.faults[0].second.code(), codes::kProgramBbkeyPublicationFailed);
-  EXPECT_NE(source.faults.faults[0].second.message().find("code=stale_generation reason=program_bb_scope_stale"),
-            std::string::npos);
+  // The host's typed code and reason are the fault's one-level cause.
+  ASSERT_NE(source.faults.faults[0].second.cause(), nullptr);
+  EXPECT_EQ(source.faults.faults[0].second.cause()->code()->string_view(), "stale_generation");
+  ASSERT_TRUE(source.faults.faults[0].second.cause()->reason().has_value());
+  EXPECT_EQ(*source.faults.faults[0].second.cause()->reason(), ErrorReason::program_bb_scope_stale);
   // An unknown answer of the current source latches the same way.
   Source other;
   other.Subscribe({"count"});
-  EXPECT_EQ(other.publisher.OnUnknown(other.frames.frames.at(0), "execution_engine_connection_lost", next),
+  const TypedError lost = TypedError::Make("execution_engine_connection_lost");
+  EXPECT_EQ(other.publisher.OnUnknown(other.frames.frames.at(0), lost.error(), next),
             FrameOutcome::kLost);
   EXPECT_EQ(other.faults.faults.size(), 1U);
 }
@@ -425,7 +428,8 @@ TEST(BbkeyPublicationReference, KernelClientSendsTheFrameAndChecksTheAckSequence
                                       Refused(std::string(codes::kBbSourceNotReady)), next),
               FrameOutcome::kLost);
     ASSERT_EQ(each.faults.faults.size(), 1U);
-    EXPECT_NE(each.faults.faults[0].second.message().find("code=bb_source_not_ready"), std::string::npos);
+    ASSERT_NE(each.faults.faults[0].second.cause(), nullptr);
+    EXPECT_EQ(each.faults.faults[0].second.cause()->code()->string_view(), codes::kBbSourceNotReady);
   }
   // Superseded with no sequence: the replacement is installed, no fault.
   {
@@ -511,7 +515,7 @@ TEST(BbkeyPublicationReference, AFailedForwardIsSourceLossSentNextOnTheSameDrain
   source.Install();
   source.Write(1U, "count", Int(1));
   ASSERT_EQ(source.Frames().size(), 2U);
-  source.Refuse(source.Frames()[1]->request_id, "execution_owner_unavailable", "limit_expired");
+  source.Refuse(source.Frames()[1]->request_id, "execution_owner_unavailable", ErrorReason::limit_expired);
   std::vector<std::pair<std::string, std::string>> frames;
   for (const auto *frame : source.Frames())
     frames.emplace_back(Member(RequestMembers(*frame), "kind").as_string(),
@@ -554,12 +558,14 @@ TEST(BbkeyPublicationReference, AnOperatorWriteMovesTheRunStatusValuesRevision) 
 // with the publication fault, naming the host's reason.
 TEST(BbkeyPublicationReference, RefusedRunPublicationStillStopsTheRunAndFences) {
   OwnerSource source;
-  source.Refuse(source.Frames().at(0)->request_id, "stale_generation", "program_bb_scope_stale");
+  source.Refuse(source.Frames().at(0)->request_id, "stale_generation", ErrorReason::program_bb_scope_stale);
   EXPECT_EQ(source.Sent("stop_program_run").size(), 1U);
   EXPECT_TRUE(source.publisher->fault().has_value());
   const LivenessStatus status = source.Status();
   ASSERT_TRUE(IsPublicationFault(status.fault));
-  EXPECT_NE(status.fault->message.find("program_bb_scope_stale"), std::string::npos);
+  ASSERT_NE(status.fault->error.cause(), nullptr);
+  ASSERT_TRUE(status.fault->error.cause()->reason().has_value());
+  EXPECT_EQ(*status.fault->error.cause()->reason(), ErrorReason::program_bb_scope_stale);
   EXPECT_TRUE(status.command_fenced);
   ASSERT_TRUE(source.liveness.Refusal().has_value());
   EXPECT_EQ(source.liveness.Refusal()->code(), codes::kProgramBbkeyPublicationFailed);
@@ -574,14 +580,14 @@ TEST(BbkeyPublicationReference, ARunSourceFaultEndsOnceTheKernelConfirmsItsLoss)
   source.Install();
   EXPECT_TRUE(source.publisher->baseline_accepted());
   source.Write(1U, "count", Int(3));
-  source.Refuse(source.Frames().at(1)->request_id, "stale_generation", std::string(kSourceLostReason));
+  source.Refuse(source.Frames().at(1)->request_id, "stale_generation", ErrorReason::program_bb_source_lost);
   ASSERT_EQ(source.Frames().size(), 3U);
   EXPECT_EQ(Member(RequestMembers(*source.Frames()[1]), "kind"), Text("update"));
   EXPECT_EQ(source.Sequences(), (std::vector<std::string>{"1", "2", "3"}));
   EXPECT_EQ(Member(RequestMembers(*source.Frames()[2]), "kind"), Text("lost"));
   EXPECT_EQ(source.Sent("stop_program_run").size(), 1U);
   EXPECT_TRUE(source.liveness.Refusal().has_value());  // fenced until the loss is confirmed
-  source.Refuse(source.Frames()[2]->request_id, "stale_generation", std::string(kSourceLostReason));
+  source.Refuse(source.Frames()[2]->request_id, "stale_generation", ErrorReason::program_bb_source_lost);
   EXPECT_TRUE(source.publisher->fault().has_value());
   EXPECT_TRUE(source.publisher->loss_confirmed());
   EXPECT_FALSE(source.Status().fault.has_value());
@@ -660,7 +666,7 @@ TEST(BbkeyPublicationReference, ARefusedWriteIsAnsweredAfterTheLossAndItsContain
   ASSERT_EQ(source.Frames().size(), 3U);
   EXPECT_TRUE(source.progress.ended.empty());
   const std::uint64_t later = source.Frames()[2]->request_id;
-  source.Refuse(source.Frames()[1]->request_id, "stale_generation", "program_bb_scope_stale");
+  source.Refuse(source.Frames()[1]->request_id, "stale_generation", ErrorReason::program_bb_scope_stale);
   // The loss and the containment went out with the refused write's answer.
   EXPECT_EQ(source.Sequences().back(), "4");
   EXPECT_EQ(source.Sent("stop_program_run").size(), 1U);
@@ -785,7 +791,9 @@ TEST(BbkeyPublicationReference, ReconciliationAndLaterHeartbeatsNeverClearTheLat
   const link::P3HeartbeatAck *healthy = Heartbeat(receiver.liveness, 2U, reply);
   ASSERT_NE(healthy, nullptr);
   EXPECT_EQ(healthy->runner_fault(), nullptr);
-  const auto reference = receiver.liveness.LatchPublicationFault("lost");
+  const TypedError latched =
+      TypedError::Make(codes::kProgramBbkeyPublicationFailed, std::nullopt, {.producer = "program_engine"});
+  const auto reference = receiver.liveness.LatchPublicationFault(latched);
   ASSERT_TRUE(reference.has_value());
   for (std::uint64_t sequence = 3U; sequence < 6U; ++sequence) {
     const link::P3HeartbeatAck *ack = Heartbeat(receiver.liveness, sequence, reply);
@@ -793,14 +801,15 @@ TEST(BbkeyPublicationReference, ReconciliationAndLaterHeartbeatsNeverClearTheLat
     const link::P3RunnerFault *fault = ack->runner_fault();
     ASSERT_NE(fault, nullptr);
     EXPECT_EQ(link::EnumNameP3RunnerFaultCode(fault->code()), kPublicationFaultCode);
-    EXPECT_EQ(fault->message()->string_view(), "lost");
+    ASSERT_NE(fault->cause(), nullptr);
+    EXPECT_EQ(fault->cause()->code()->string_view(), codes::kProgramBbkeyPublicationFailed);
     EXPECT_NE(fault->details(), nullptr);  // always `{}` (P3FaultDetails has no members)
     EXPECT_TRUE(ack->command_fenced());
     ASSERT_NE(ack->fault_reference(), nullptr);
     EXPECT_EQ(ack->fault_reference()->str(), *reference);
   }
   EXPECT_TRUE(receiver.liveness.Refusal().has_value());
-  EXPECT_FALSE(receiver.liveness.LatchPublicationFault("other").has_value());
+  EXPECT_FALSE(receiver.liveness.LatchPublicationFault(latched).has_value());
   EXPECT_TRUE(receiver.liveness.Refusal().has_value());
 }
 

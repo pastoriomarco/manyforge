@@ -170,6 +170,23 @@ std::span<const std::uint8_t> EncodeFrame(link::Encoder &encoder, typename R::Ki
   return EncodeRoot<R>(encoder, typename R::RootIn{link::UnionIn<typename R::Kind>{type, value}});
 }
 
+/// One frame of a Hello-framed root whose `frame.error` is the typed refusal
+/// `error` (engine_link::CodeError: its code's own arm, no members), encoded
+/// first into the same message (engine_link::EncodeError).
+template <class R, class Frame>
+std::span<const std::uint8_t> EncodeRefusalFrame(link::Encoder &encoder, typename R::Kind type, Frame &frame,
+                                                 const link::LinkErrorIn &error) {
+  encoder.Begin();
+  link::LinkErrorIn built{};
+  built.built = engine_link::EncodeError(encoder, error);
+  frame.error = &built;
+  const auto root =
+      link::Encode(encoder, typename R::RootIn{link::UnionIn<typename R::Kind>{type, &frame}});
+  frame.error = nullptr;  // `built` ends here: the frame keeps no pointer to it
+  if (encoder.failed()) return {};
+  return encoder.Finish(root, R::kIdentifier);
+}
+
 /// Stands in for the receiver of an engine link (the execution host, the
 /// Manager or the model receiver), facing the real engine or an EngineStandIn.
 template <class Link>
@@ -235,18 +252,17 @@ class ReceiverStandIn {
     return socket_.Send(EncodeFrame<Link>(encoder_, Link::kResult, &frame));
   }
 
-  /// The request's one end: a typed refusal.
-  bool Refuse(std::uint64_t request_id, std::string_view code, std::string_view message,
+  /// The request's one end: a typed refusal of `code` (its own arm, no
+  /// members) with `reason` when given.
+  bool Refuse(std::uint64_t request_id, std::string_view code, std::optional<link::ErrorReason> reason,
               std::string_view producer) {
     const auto open = outstanding_.find(request_id);
     if (open == outstanding_.end()) return false;
     outstanding_.erase(open);
-    // A code without a details shape of its own: the fallback arm (decision 8).
-    const engine_link::PlainError error(code, message, producer);
     typename Link::ResultFrameIn frame{};
     frame.request_id = request_id;
-    frame.error = &error.in();
-    return socket_.Send(EncodeFrame<Link>(encoder_, Link::kResult, &frame));
+    return socket_.Send(EncodeRefusalFrame<Link>(encoder_, Link::kResult, frame,
+                                                 engine_link::CodeError(code, reason, producer)));
   }
 
   /// A pushed fact (L1, L2).
@@ -431,10 +447,13 @@ void CheckVersion(const typename R::Root &message, std::vector<std::string> &vio
 }
 
 /// Whether `reply` is a reply kind the schema gives a `request` kind: its
-/// row's, any kind when it has no row, or none (a refusal).
+/// row's, any kind when it has no row, or none or the root's `error` arm (a
+/// refusal, as P3's ErrorFrame).
 template <class Pair>
 [[nodiscard]] bool ReplyFits(typename Pair::Request::Kind request, typename Pair::Reply::Kind reply) {
   if (reply == Pair::Reply::Kind::NONE) return true;
+  if constexpr (requires { Pair::Reply::Kind::error; })
+    if (reply == Pair::Reply::Kind::error) return true;
   for (const auto &row : Pair::kRows)
     if (row.request == request) return row.reply == reply;
   return true;
@@ -467,6 +486,12 @@ class StreamStandIn {
   template <class Value>
   bool Send(typename R::Kind type, const Value &value) {
     return socket_.Send(EncodeFrame<R>(encoder_, type, &value));
+  }
+
+  /// An error frame (`type`): `error` (engine_link::CodeError) whole.
+  bool SendError(typename R::Kind type, const link::LinkErrorIn &error) {
+    link::ErrorFrameIn frame{};
+    return socket_.Send(EncodeRefusalFrame<R>(encoder_, type, frame, error));
   }
 
   /// The peer's next message after its Hello (valid until the next call), or
@@ -743,27 +768,29 @@ class P1Server {
     return Send(frame, status_sequence);
   }
 
-  /// The oldest open request's reply: a typed refusal.
-  bool Refuse(std::string_view code, std::string_view message, std::string_view producer,
+  /// The oldest open request's reply: a typed refusal of `code` (its own
+  /// arm, no members) with `reason` when given.
+  bool Refuse(std::string_view code, std::optional<link::ErrorReason> reason, std::string_view producer,
               std::uint64_t status_sequence) {
     if (open_.empty()) return false;
-    // A code without a details shape of its own: the fallback arm (decision 8).
-    const engine_link::PlainError error(code, message, producer);
     link::P1ReplyFrameIn frame{};
     frame.ok = false;
-    frame.error = &error.in();
-    return Send(frame, status_sequence);
+    const auto error = engine_link::CodeError(code, reason, producer);
+    return Send(frame, status_sequence, &error);
   }
 
   [[nodiscard]] const std::vector<std::string> &violations() const noexcept { return violations_; }
 
  private:
-  bool Send(link::P1ReplyFrameIn &frame, std::uint64_t status_sequence) {
+  bool Send(link::P1ReplyFrameIn &frame, std::uint64_t status_sequence,
+            const link::LinkErrorIn *error = nullptr) {
     const p1_detail::Open request = open_.front();
     open_.pop_front();
     const link::P1RequestIdIn id{request.slot, request.generation};
     frame.request_id = request.has_id ? &id : nullptr;
     frame.status_sequence = status_sequence;
+    if (error != nullptr)
+      return socket_.Send(EncodeRefusalFrame<P>(encoder_, link::P1ReplyMessage::reply, frame, *error));
     return socket_.Send(EncodeFrame<P>(encoder_, link::P1ReplyMessage::reply, &frame));
   }
 

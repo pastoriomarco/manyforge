@@ -7,9 +7,8 @@ namespace manyforge::core {
 namespace {
 
 template <typename T>
-Result<T> Invalid(const char* reason) {
-  return Result<T>::Err(
-      ErrorDTO{"invalid_request", "Manager-liveness value is invalid", {{"reason", reason}}});
+Result<T> Invalid(const ErrorReason reason) {
+  return Result<T>::Err(MakeError("invalid_request", reason));
 }
 
 bool Identity(const auto& value) {
@@ -36,7 +35,7 @@ std::string_view to_string(ManagerLivenessStateDTO value) noexcept {
 Result<void> ValidateManagerLivenessPolicy(const ManagerLivenessPolicyDTO& policy) {
   if (!Identity(policy.runtime_policy_id) || !Identity(policy.runtime_policy_revision) ||
       policy.heartbeat_period_ns <= 0) {
-    return Invalid<void>("policy_fields");
+    return Invalid<void>(ErrorReason::policy_fields);
   }
   return Result<void>::Ok();
 }
@@ -47,7 +46,7 @@ Result<void> ValidateManagerHeartbeat(const ManagerHeartbeatDTO& heartbeat) {
       heartbeat.heartbeat_sequence > kMaximumManagerLivenessCounter ||
       !Identity(heartbeat.runtime_policy_id) ||
       !Identity(heartbeat.runtime_policy_revision)) {
-    return Invalid<void>("heartbeat_fields");
+    return Invalid<void>(ErrorReason::heartbeat_fields);
   }
   return Result<void>::Ok();
 }
@@ -68,7 +67,7 @@ Result<void> ValidateManagerLivenessStatus(const ManagerLivenessStatusDTO& statu
            status.fault_or_effect_reference->value())) ||
       (status.state != ManagerLivenessStateDTO::kCurrent &&
        !status.command_fenced)) {
-    return Invalid<void>("status_fields");
+    return Invalid<void>(ErrorReason::status_fields);
   }
   return Result<void>::Ok();
 }
@@ -79,7 +78,7 @@ Result<void> ValidateManagerLivenessObservation(
       !Identity(observation.active_bundle_id) ||
       !content_identity::is_sha256_digest(
           observation.required_runtime_set_digest.value())) {
-    return Invalid<void>("observation_fields");
+    return Invalid<void>(ErrorReason::observation_fields);
   }
   return Result<void>::Ok();
 }
@@ -119,7 +118,7 @@ Result<void> ValidateManagerLivenessRequiredSet(
                            !Identity(receiver.runtime_policy_id) ||
                            !Identity(receiver.runtime_policy_revision);
                   })) {
-    return Invalid<void>("required_set_fields");
+    return Invalid<void>(ErrorReason::required_set_fields);
   }
   return Result<void>::Ok();
 }

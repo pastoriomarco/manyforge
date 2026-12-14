@@ -1,3 +1,4 @@
+import { typedErrorText } from '../state/componentPresentation';
 import type {
   BlackboardKeyDeclaration,
   JsonValue,
@@ -365,7 +366,7 @@ export function candidateStopStages(
   if (routes.length !== 1) return { stages: null, routes, reason: routes.length === 0
     ? 'No qualified Stop route exists for this capability.' : 'Multiple Stop routes match this capability.' };
   const route = routes[0];
-  if (!route.available) return { stages: null, routes, reason: route.reason?.message ?? 'The Stop route is unavailable.' };
+  if (!route.available) return { stages: null, routes, reason: route.reason === null ? 'The Stop route is unavailable.' : typedErrorText(route.reason) };
   return { stages: route.stages.map((stage, index) => ({ id: stage.stage_id,
     label: `${index + 1}. ${STOP_STAGE_KIND_LABELS[stage.stage_kind] ?? readable(stage.stage_kind)}`
       + ` (${stage.command_kind.replaceAll('_', ' ')})` })), reason: null, routes };

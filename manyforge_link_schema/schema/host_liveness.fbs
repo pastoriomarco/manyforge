@@ -230,7 +230,7 @@ enum HostLivenessAdmissionCommand : ubyte {
 /// ros_managed_runtime_host.cpp:9661-9666).
 table HostLivenessAdmissionRefusal {
   command:HostLivenessAdmissionCommand;
-  error:ExecutionError (required);
+  error:LinkError (required);
 }
 
 /// The first frame each way is a Hello (OD-470 (j); role manager from the

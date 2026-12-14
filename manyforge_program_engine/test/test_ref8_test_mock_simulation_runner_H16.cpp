@@ -131,7 +131,9 @@ TEST(MockSimulationRunnerH16, ARefusedResumeIsNotResentAndTheRunFailsWithTheHost
   rig.Refuse(before.back()->request_id, "stale_generation");
   rig.Scope({}, {}, 3U, "none");  // The same snapshot again: nothing is resent.
   EXPECT_EQ(Pauses(rig), (std::vector<Pause>{{"1", false, {}}, {"2", true, {}}, {"3", false, {}}}));
-  EXPECT_EQ(Member(rig.owner->StatusObject(), "reason_code").as_string(), "stale_generation");
+  // OD-520 (4): `reason_code` is set only when the outcome has no error;
+  // the refusal is the status's `error`.
+  EXPECT_EQ(Member(Member(rig.owner->StatusObject(), "error").as_object(), "code"), Text("stale_generation"));
   EXPECT_NE(rig.owner->state(), RunState::kRunning);
 }
 

@@ -1,6 +1,3 @@
-#include <manyforge_core/motion_interrupt/soft_on_path_stop_planner.hpp>
-#include <manyforge_core/trajectory/trajectory_sampler.hpp>
-
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -10,6 +7,9 @@
 #include <iomanip>
 #include <iostream>
 #include <limits>
+#include <manyforge_core/motion_interrupt/soft_on_path_stop_planner.hpp>
+#include <manyforge_core/trajectory/trajectory_sampler.hpp>
+#include <manyforge_core/types/typed_error.hpp>
 #include <memory>
 #include <mutex>
 #include <new>
@@ -468,8 +468,8 @@ int main() {
         trajectory, profile, initial, config);
     const auto end = std::chrono::steady_clock::now();
     if (!result.ok()) {
-      std::cerr << "soft_on_path planner rejected sample " << i << ": "
-                << result.error().message << "\n";
+      std::cerr << "soft_on_path planner rejected sample " << i << ": " << manyforge::core::ErrorJson(result.error())
+                << "\n";
       return 2;
     }
     plan_samples_us.push_back(

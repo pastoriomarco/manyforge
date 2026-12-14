@@ -3,7 +3,7 @@
   Regenerate with:
     cd <repository-root>
     python3 scripts/regen-public-contracts.py headless-rest
-  Last regenerated: 2026-12-09 08:49:21 UTC
+  Last regenerated: 2026-12-13 12:48:36 UTC
   Generator source: scripts/regen-public-contracts.py:gen_headless_rest_api
 -->
 
@@ -59,6 +59,7 @@ OpenAPI version: `3.1.0`. Title: `ManyForge Headless Runtime API`.
 | `POST` | `/api/execution/history/apply-outcomes` |  | History Apply Outcome |
 | `GET` | `/api/execution/history/captures` |  | History Captures |
 | `GET` | `/api/execution/history/discovery` |  | History Discovery |
+| `GET` | `/api/execution/history/events/{event_id}` |  | History Event |
 | `GET` | `/api/execution/history/export` |  | History Export |
 | `GET` | `/api/execution/history/health` |  | Historian Health |
 | `POST` | `/api/execution/history/program-reset-outcomes` |  | History Program Reset Outcome |

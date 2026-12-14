@@ -190,7 +190,7 @@ class Run {
   void Arrive(RunEvent event);
   /// OD-510 (2): a frame for one of the run's requests, before it arrives:
   /// the link rule it breaks (its observer's RunObserver::Admit), else nullopt.
-  [[nodiscard]] std::optional<std::string> Admit(const LinkFrame &frame);
+  [[nodiscard]] std::optional<LinkBreach> Admit(const LinkFrame &frame);
   /// An engine-wide fact the run's observer watches: the observer sees it.
   void Observe(const RunEvent &event);
   /// An engine-wide fact the leaf `leaf` waits for: the leaf judges it.

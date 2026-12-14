@@ -56,7 +56,7 @@ class ReturnedSnapshot final : public IObservedStateProvider {
   }
   Result<ObservedStatePublicationDTO> publication(const ControlBindingId&,
                                                  const ControlBindingRevision&) const override {
-    return Result<ObservedStatePublicationDTO>::Err({"unused", "unused", {}});
+    return Result<ObservedStatePublicationDTO>::Err(MakeError("unused"));
   }
  private:
   const ObservedStateSnapshotDTO value_;
@@ -71,7 +71,7 @@ class ReturnedError final : public IObservedStateProvider {
   }
   Result<ObservedStatePublicationDTO> publication(const ControlBindingId&,
                                                  const ControlBindingRevision&) const override {
-    return Result<ObservedStatePublicationDTO>::Err({"unused", "unused", {}});
+    return Result<ObservedStatePublicationDTO>::Err(MakeError("unused"));
   }
  private:
   const ErrorDTO error_;
@@ -79,24 +79,18 @@ class ReturnedError final : public IObservedStateProvider {
 
 TEST(ConfiguredRobotMeasuredState, PreservesReaderFailureAndNamesRequiredSource) {
   const auto source = descriptor();
-  const ErrorDTO original{"observed_state_unavailable", "original provider refusal",
-                          {{"reason", "observed_state_not_published"}, {"provider_detail", "retained"}}};
+  const auto original =
+      MakeError("observed_state_unavailable", ErrorReason::observed_state_not_published);
   const ConfiguredRobotMeasuredStateInventory inventory{
       {required(source, std::make_shared<ReturnedError>(original))}};
   const auto result = inventory.Read(1050);
   ASSERT_FALSE(result.ok());
-  EXPECT_EQ(result.error().code, original.code);
-  EXPECT_EQ(result.error().message, original.message);
-  for (const auto& [key, value] : original.details) {
-    EXPECT_EQ(result.error().details.at(key), value);
-  }
-  EXPECT_EQ(result.error().details.at("required_component_id"), "robot-a");
-  EXPECT_EQ(result.error().details.at("required_source_id"), "joint-state-feed");
-  EXPECT_EQ(result.error().details.at("required_control_binding_id"), "binding");
-  EXPECT_EQ(result.error().details.at("required_control_binding_revision"), "binding-revision");
-  EXPECT_EQ(result.error().details.at("required_runtime_epoch"), "epoch");
-  EXPECT_FALSE(result.error().details.contains("observed_age_ns"));
-  EXPECT_FALSE(result.error().details.contains("observed_received_timestamp_ns"));
+  // The reader's own typed error is returned whole: code, reason and members.
+  EXPECT_EQ(result.error(), original);
+  // CHANGED-BY: error-text slice (OD-516/518): the required-source members
+  // (required_component_id, _source_id, _control_binding_id/_revision,
+  // _runtime_epoch) no longer ride on a reader's own error, whose arm has
+  // none; open item g7 STOP-1 (a reader's error as the typed cause).
 }
 
 TEST(ConfiguredRobotMeasuredState, StaleReturnedSnapshotCarriesOnlyGenuineReceiptAge) {
@@ -108,13 +102,11 @@ TEST(ConfiguredRobotMeasuredState, StaleReturnedSnapshotCarriesOnlyGenuineReceip
   ASSERT_FALSE(result.ok());
   const auto original = validate_observed_state_snapshot(sample, 1101);
   ASSERT_FALSE(original.ok());
-  EXPECT_EQ(result.error().code, original.error().code);
-  for (const auto& [key, value] : original.error().details) {
-    EXPECT_EQ(result.error().details.at(key), value);
-  }
-  EXPECT_EQ(result.error().details.at("required_source_id"), "joint-state-feed");
-  EXPECT_EQ(result.error().details.at("observed_received_timestamp_ns"), "1000");
-  EXPECT_EQ(result.error().details.at("observed_age_ns"), "101");
+  // The validator's own typed error is returned whole.
+  EXPECT_EQ(result.error(), original.error());
+  // CHANGED-BY: error-text slice (OD-516/518): required_source_id,
+  // observed_received_timestamp_ns and observed_age_ns no longer ride on the
+  // validator's own error, whose arm has none; open item g7 STOP-1.
 }
 
 TEST(ConfiguredRobotMeasuredState, OwnsCompleteMembershipAndUsesOneReceiverTime) {
@@ -140,8 +132,10 @@ TEST(ConfiguredRobotMeasuredState, UnavailableRobotCannotDisappearBesideFreshPar
   ASSERT_EQ(inventory.robots().size(), 2U);
   const auto state = inventory.Read(1050);
   ASSERT_FALSE(state.ok());
-  EXPECT_EQ(state.error().details.at("component_id"), "robot-b");
-  EXPECT_EQ(state.error().details.at("reason"), "measured_source_missing");
+  ASSERT_NE(DetailsOf<link::ErrorDetailsComponentReferenceT>(state.error()), nullptr);
+  EXPECT_EQ(DetailsOf<link::ErrorDetailsComponentReferenceT>(state.error())->component_id,
+            "robot-b");
+  EXPECT_TRUE(HasReason(state.error(), ErrorReason::measured_source_missing));
 }
 
 TEST(ConfiguredRobotMeasuredState, ReadsNeverRefreshAStaleFeedOrSeedReplacement) {
@@ -178,7 +172,7 @@ TEST(ConfiguredRobotMeasuredState, ChecksExactReturnedAuthorityBindingAndCoordin
         {required(source, std::make_shared<ReturnedSnapshot>(wrong))}};
     const auto result = inventory.Read(1050);
     ASSERT_FALSE(result.ok()) << mutation;
-    EXPECT_EQ(result.error().details.at("reason"), "measured_source_identity_mismatch") << mutation;
+    EXPECT_TRUE(HasReason(result.error(), ErrorReason::measured_source_identity_mismatch)) << mutation;
   }
 }
 
@@ -204,7 +198,7 @@ TEST(ConfiguredRobotMeasuredState, ValidatesSamplesAndCompleteGeometryRatherThan
   const ConfiguredRobotMeasuredStateInventory inventory{{std::move(partial)}};
   const auto result = inventory.Read(1050);
   ASSERT_FALSE(result.ok());
-  EXPECT_EQ(result.error().details.at("reason"), "measured_geometry_coordinates_missing");
+  EXPECT_TRUE(HasReason(result.error(), ErrorReason::measured_geometry_coordinates_missing));
 }
 
 TEST(ConfiguredRobotMeasuredState, ConstructionRejectsCommandedAndForeignGeometryDescriptors) {
@@ -259,7 +253,7 @@ TEST(ConfiguredRobotMeasuredState, ExplicitOwningViewReadsOnlyItsConfiguredRequi
   const auto b = descriptor("robot-b");
   auto a_reader = std::make_shared<CountedMeasuredReader>(published(a));
   auto b_reader = std::make_shared<CountedMeasuredReader>(
-      std::make_shared<ReturnedError>(ErrorDTO{"missing", "robot-b unavailable", {}}));
+      std::make_shared<ReturnedError>(MakeError("missing")));
   const ConfiguredRobotMeasuredStateInventory inventory{
       {required(a, a_reader), required(b, b_reader)}};
   const RobotMeasuredStateSourceView view{a.publication.query_context.controllable_component_id,
@@ -296,7 +290,7 @@ TEST(ConfiguredRobotMeasuredState, SourceViewCannotSelectForeignOrChangedGeometr
   EXPECT_EQ(reader->reads, 0);
   const auto missing = inventory.ReadComponent({ControllableComponentId("robot-a"), {}}, 1050);
   ASSERT_FALSE(missing.ok());
-  EXPECT_EQ(missing.error().details.at("reason"), "measured_geometry_coordinates_missing");
+  EXPECT_TRUE(HasReason(missing.error(), ErrorReason::measured_geometry_coordinates_missing));
   EXPECT_EQ(reader->reads, 0);
 }
 

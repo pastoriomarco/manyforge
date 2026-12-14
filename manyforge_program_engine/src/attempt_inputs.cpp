@@ -5,7 +5,6 @@
 
 #include <algorithm>
 #include <array>
-#include <cstdio>
 #include <set>
 #include <tuple>
 #include <utility>
@@ -23,24 +22,29 @@ using Reader = std::tuple<std::optional<std::string>, std::string, std::optional
 /// their ceiling (decision Q1.2-b).
 constexpr std::array<std::string_view, 2> kMotionCeilings{"acceleration_scale", "velocity_scale"};
 
-[[nodiscard]] std::string Quoted(const std::string_view text) { return "'" + std::string(text) + "'"; }
-
-[[nodiscard]] std::string Number(const double value) {
-  char text[64];
-  std::snprintf(text, sizeof(text), "%g", value);
-  return text;
+[[nodiscard]] NodeFailure Missing(const std::optional<std::string> &path, const std::string_view kind,
+                                  const std::optional<std::string> &reference = std::nullopt) {
+  return InputFailure(ProblemKind::missing, true, path, kind, reference);
 }
 
-[[nodiscard]] NodeFailure Missing(const std::string_view cause, const std::optional<std::string> &path,
+[[nodiscard]] NodeFailure Invalid(const ProblemKind problem, const std::optional<std::string> &path,
                                   const std::string_view kind,
                                   const std::optional<std::string> &reference = std::nullopt) {
-  return InputFailure(cause, true, path, kind, reference);
+  return InputFailure(problem, false, path, kind, reference);
 }
 
-[[nodiscard]] NodeFailure Invalid(const std::string_view cause, const std::optional<std::string> &path,
-                                  const std::string_view kind,
-                                  const std::optional<std::string> &reference = std::nullopt) {
-  return InputFailure(cause, false, path, kind, reference);
+[[nodiscard]] ProblemKind ReadProblemKind(const ReadProblem problem) noexcept {
+  switch (problem) {
+    case ReadProblem::kUndeclared:
+      return ProblemKind::unknown_reference;
+    case ReadProblem::kNotReadable:
+      return ProblemKind::not_allowed;
+    case ReadProblem::kNoValue:
+      return ProblemKind::missing;
+    case ReadProblem::kExpression:
+      return ProblemKind::invalid_value;
+  }
+  return ProblemKind::invalid_value;
 }
 
 [[nodiscard]] bool StartsWithPath(const std::string &path, const std::string &prefix) {
@@ -128,12 +132,38 @@ constexpr std::array<std::string_view, 2> kMotionCeilings{"acceleration_scale", 
   return "is invalid";
 }
 
-[[nodiscard]] TypedError Unresolved(const std::string &path, const std::string &problem) {
-  link::HistErrorDetailsProgramCaptureResolutionFailedIn details;
-  details.path = path;
-  details.problem = problem;
-  return TypedError::Encode(codes::kProgramCaptureResolutionFailed,
-                            "the captured Program cannot be read: " + path + ": " + problem, details);
+[[nodiscard]] ProblemKind ProblemKindOf(const params::ValueProblem problem) noexcept {
+  switch (problem) {
+    case params::ValueProblem::kWrongType:
+      return ProblemKind::wrong_type;
+    case params::ValueProblem::kUnknownMember:
+      return ProblemKind::unknown_member;
+    case params::ValueProblem::kMissingMember:
+      return ProblemKind::missing;
+    case params::ValueProblem::kUnknownChoice:
+      return ProblemKind::invalid_value;
+    case params::ValueProblem::kNotIntegral:
+      return ProblemKind::wrong_type;
+    case params::ValueProblem::kOutOfRange:
+      return ProblemKind::out_of_range;
+    case params::ValueProblem::kCapacityExceeded:
+      return ProblemKind::too_large;
+    case params::ValueProblem::kExclusiveMembers:
+      return ProblemKind::not_allowed;
+    case params::ValueProblem::kNoValueAtPath:
+      return ProblemKind::missing;
+  }
+  return ProblemKind::invalid_value;
+}
+
+[[nodiscard]] TypedError Unresolved(const std::string &path, const ProblemKind kind) {
+  link::ValidationProblemIn problem;
+  problem.path = path;
+  problem.problem = kind;
+  link::ErrorDetailsProgramNodeIn details;
+  details.problem = &problem;
+  return TypedError::Encode(codes::kProgramCaptureResolutionFailed, ErrorReason::captured_program_unreadable,
+                            details);
 }
 
 [[nodiscard]] std::string Text(const flatbuffers::String *text) {
@@ -265,8 +295,7 @@ std::variant<AttemptInputRequest, TypedError> CaptureAttemptInputs(const link::P
   // node that breaks one is not captured (it would send one member and drop
   // the other).
   if (const auto problem = params::CheckGroups(request.parameters))
-    return Unresolved(request.node_instance_id + ".parameters",
-                      "member " + Quoted(problem->member) + " " + std::string(ProblemText(problem->code)));
+    return Unresolved(request.node_instance_id + ".parameters", ProblemKindOf(problem->code));
   if (const auto *sources = node.value_sources()) {
     request.value_sources.reserve(sources->size());
     for (const auto *entry : *sources) {
@@ -277,11 +306,11 @@ std::variant<AttemptInputRequest, TypedError> CaptureAttemptInputs(const link::P
       try {
         segments = deployment::parse_value_path(sourced.path);
       } catch (const deployment::ValuePathError &error) {
-        return Unresolved(where, error.what());
+        return Unresolved(where, ProblemKind::invalid_value);
       }
       auto compiled = CompileValuePath(request.kind, segments);
       if (!compiled.has_value())
-        return Unresolved(where, "the path names no parameter member of node " + std::string(request.node_id()));
+        return Unresolved(where, ProblemKind::unknown_reference);
       sourced.target = std::move(*compiled);
       sourced.parameter = *ParameterIndex(request.kind, std::get<std::string>(segments.front()));
       switch (entry->source_type()) {
@@ -303,7 +332,7 @@ std::variant<AttemptInputRequest, TypedError> CaptureAttemptInputs(const link::P
           sourced.reference = Text(entry->source_as_expression()->expression());
           break;
         default:
-          return Unresolved(where, "the value source kind is unsupported");
+          return Unresolved(where, ProblemKind::unsupported);
       }
       sourced.value_type = DeclaredType(program, sourced.kind, sourced.reference, sourced.field);
       request.value_sources.push_back(std::move(sourced));
@@ -319,7 +348,7 @@ std::variant<AttemptInputs, NodeFailure> ResolveAttemptInputs(const ValueStore &
   const ProgramValues &program = store.program();
   const NodeKindRules *kind_rules = rules.Kind(request.kind);
   if (kind_rules == nullptr)
-    return Invalid("node " + Quoted(request.node_id()) + " is not in the node catalog", std::nullopt, "parameter");
+    return Invalid(ProblemKind::unknown_reference, request.node_instance_id, "parameter");
   const auto declared = params::ParametersOf(request.kind);
 
   std::map<std::string, const expr::CheckedExpression *> expressions;
@@ -342,9 +371,7 @@ std::variant<AttemptInputs, NodeFailure> ResolveAttemptInputs(const ValueStore &
     if (source.kind == SourceKind::kExpression) {
       const auto *checked = program.ValueSource(request.node_instance_id, source.path);
       if (checked == nullptr)
-        return Invalid("expression source " + Quoted(source.path) + " of node " +
-                           Quoted(request.node_instance_id) + " is not part of the validated Program",
-                       source.path, "expression");
+        return Invalid(ProblemKind::unknown_reference, source.path, "expression");
       expressions[source.path] = checked;
       const std::string text(checked->text());
       origins[source.path] = Origin{"expression", text};
@@ -355,7 +382,7 @@ std::variant<AttemptInputs, NodeFailure> ResolveAttemptInputs(const ValueStore &
       continue;
     }
     if (source.reference.empty())
-      return Invalid("value source reference is invalid", source.path, kind);
+      return Invalid(ProblemKind::empty, source.path, kind);
     origins[source.path] = source.kind == SourceKind::kBlackboardField
                                ? Origin{kind, source.reference + "." + source.field}
                                : Origin{kind, source.reference};
@@ -375,10 +402,10 @@ std::variant<AttemptInputs, NodeFailure> ResolveAttemptInputs(const ValueStore &
   for (const std::size_t parameter : kind_rules->read_parameters) {
     const std::string id(declared[parameter].id);
     if (!params::Present(request.parameters, parameter))
-      return Missing("blackboard key parameter " + Quoted(id) + " is absent", id, "parameter");
+      return Missing(id, "parameter");
     const std::string *key = params::MemberText(request.parameters, parameter);
     if (key == nullptr || key->empty())
-      return Invalid("blackboard key parameter " + Quoted(id) + " is invalid", id, "parameter");
+      return Invalid(ProblemKind::invalid_identifier, id, "parameter");
     if (std::find(kind_rules->waiting_read_parameters.begin(), kind_rules->waiting_read_parameters.end(),
                   parameter) != kind_rules->waiting_read_parameters.end())
       waiting_keys.insert(*key);
@@ -418,8 +445,7 @@ std::variant<AttemptInputs, NodeFailure> ResolveAttemptInputs(const ValueStore &
                 const std::string path = "collision_rules[" + std::to_string(row) + "]." + (side == 0U ? "a" : "b") +
                                          "[" + std::to_string(i) + "].blackboard_key";
                 if (object->blackboard_key->empty()) {
-                  rule_failure = Invalid("collision rule blackboard key at " + Quoted(path) + " is invalid", path,
-                                         "parameter");
+                  rule_failure = Invalid(ProblemKind::invalid_identifier, path, "parameter");
                   return;
                 }
                 rule_objects.push_back(RuleObject{row, side, i, *object->blackboard_key, object->field});
@@ -436,7 +462,7 @@ std::variant<AttemptInputs, NodeFailure> ResolveAttemptInputs(const ValueStore &
   // The active TCP's key is fixed by the bound target role.
   if (request.derived_active_tcp_key.has_value()) {
     if (!IsActiveTcpKey(*request.derived_active_tcp_key))
-      return Invalid("derived Active TCP key is invalid", std::nullopt, "blackboard_key",
+      return Invalid(ProblemKind::invalid_identifier, std::nullopt, "blackboard_key",
                      *request.derived_active_tcp_key);
     blackboard_keys.insert(*request.derived_active_tcp_key);
   }
@@ -454,7 +480,7 @@ std::variant<AttemptInputs, NodeFailure> ResolveAttemptInputs(const ValueStore &
   for (const auto &key : all_keys) {
     if (const auto failure = store.CheckReadable(key)) {
       const auto [path, kind, reference] = key_reader(key);
-      return Invalid(failure->message, path, kind, reference);
+      return Invalid(ReadProblemKind(failure->problem), path, kind, reference);
     }
   }
   // One snapshot serves every source, expression and read: a key an
@@ -477,7 +503,7 @@ std::variant<AttemptInputs, NodeFailure> ResolveAttemptInputs(const ValueStore &
                                     std::get<2>(reader));
     }
     const auto [path, kind, reference] = key_reader(failure->key);
-    return Missing("blackboard key " + Quoted(failure->key) + " has no value", path, kind, reference);
+    return Missing(path, kind, reference);
   }
   const ValueSnapshot &snapshot = std::get<ValueSnapshot>(taken);
 
@@ -490,8 +516,7 @@ std::variant<AttemptInputs, NodeFailure> ResolveAttemptInputs(const ValueStore &
     if (named == nullptr || !named->is_string() || named->as_string().empty()) {
       const std::string path = "collision_rules[" + std::to_string(object.row) + "]." + (object.side == 0U ? "a" : "b") +
                                "[" + std::to_string(object.selection) + "].blackboard_key";
-      return Invalid("blackboard key " + Quoted(object.key) + " names no Scene object", path, "blackboard_key",
-                     object.key);
+      return Invalid(ProblemKind::unknown_reference, path, "blackboard_key", object.key);
     }
     std::visit(
         [&](auto &p) {
@@ -511,11 +536,10 @@ std::variant<AttemptInputs, NodeFailure> ResolveAttemptInputs(const ValueStore &
     std::optional<link::ProgramValueType> value_type = source.value_type;
     const Origin &origin = origins[source.path];
     if (const auto expression = expressions.find(source.path); expression != expressions.end()) {
-      const std::string label = "node " + Quoted(request.node_instance_id) + " value_sources." + source.path;
-      auto evaluated = program.Evaluate(*expression->second, snapshot.values, label);
+      auto evaluated = program.Evaluate(*expression->second, snapshot.values);
       if (auto *failure = std::get_if<ExpressionFailure>(&evaluated)) {
         const std::string text(expression->second->text());
-        return ExpressionInputFailure(WithDependency(std::move(*failure), label, text, snapshot.failures),
+        return ExpressionInputFailure(WithDependency(std::move(*failure), snapshot.failures),
                                       source.path, "expression", text);
       }
       value = std::get<CanonicalValue>(std::move(evaluated));
@@ -523,35 +547,27 @@ std::variant<AttemptInputs, NodeFailure> ResolveAttemptInputs(const ValueStore &
     } else if (source.kind == SourceKind::kProgramParameter) {
       const auto found = program.parameters().find(source.reference);
       if (found == program.parameters().end())
-        return Missing("Program parameter " + Quoted(source.reference) + " has no run value", source.path,
-                       origin.first, source.reference);
+        return Missing(source.path, origin.first, source.reference);
       value = found->second;
     } else {
       value = snapshot.values.at(source.reference);
       if (source.kind == SourceKind::kBlackboardField) {
         if (source.field.empty() || !value.is_object())
-          return Invalid("blackboard field " + Quoted(source.reference) + "." +
-                             (source.field.empty() ? std::string("None") : source.field) +
-                             " is unavailable: blackboard key " + Quoted(source.reference) + " holds no such field",
-                         source.path, origin.first, origin.second);
+          return Invalid(ProblemKind::unknown_member, source.path, origin.first, origin.second);
         const auto *field = value.find_object_member(source.field);
         if (field == nullptr)
-          return Missing("blackboard field " + Quoted(source.reference) + "." + source.field +
-                             " is unavailable: the stored value has no such field",
-                         source.path, origin.first, origin.second);
+          return Missing(source.path, origin.first, origin.second);
         value = *field;
       }
     }
     if (const auto problem = SetParameterValue(rules, inputs.parameters, source.target, source.parameter,
                                                deployment::parse_value_path(source.path), value, value_type)) {
       if (problem->schema.has_value())
-        return InputFailure(problem->schema->message, false, problem->schema->path, origin.first, origin.second,
+        return InputFailure(problem->schema->problem, false, problem->schema->path, origin.first, origin.second,
                             problem->schema->frame.has_value() ? &*problem->schema->frame : nullptr);
       if (problem->code == params::ValueProblem::kNoValueAtPath)
-        return Invalid("value source " + Quoted(source.path) + " names no value of node " + Quoted(request.node_id()),
-                       source.path, origin.first, origin.second);
-      return Invalid("value source " + Quoted(source.path) + " " + std::string(ProblemText(problem->code)),
-                     source.path, origin.first, origin.second);
+        return Invalid(ProblemKind::missing, source.path, origin.first, origin.second);
+      return Invalid(ProblemKindOf(problem->code), source.path, origin.first, origin.second);
     }
     if (std::find(sourced_parameters.begin(), sourced_parameters.end(), source.parameter) == sourced_parameters.end())
       sourced_parameters.push_back(source.parameter);
@@ -589,7 +605,7 @@ std::variant<AttemptInputs, NodeFailure> ResolveAttemptInputs(const ValueStore &
       const auto [kind, reference] = origin_of(problem->path);
       // details.update(frame_error.details): the frame's members beside the
       // input's (no name in common).
-      return InputFailure(problem->message, false, problem->path, kind, reference,
+      return InputFailure(problem->problem, false, problem->path, kind, reference,
                           problem->frame.has_value() ? &*problem->frame : nullptr);
     }
 
@@ -609,9 +625,7 @@ std::variant<AttemptInputs, NodeFailure> ResolveAttemptInputs(const ValueStore &
       continue;
     if (value->as_number() > ceiling->second.as_number()) {
       const auto [kind, reference] = origin_of(id);
-      return LimitFailure(id + "=" + Number(value->as_number()) + " exceeds Program " + id + "=" +
-                              Number(ceiling->second.as_number()),
-                          id, kind, reference);
+      return LimitFailure(value->as_number(), ceiling->second.as_number(), id, kind, reference);
     }
   }
   for (const auto &[parameter, key] : read_keys)
@@ -638,8 +652,7 @@ std::variant<ResolvedParameter, NodeFailure> StoreParameterResolver::Resolve(con
                                                                             const std::string_view parameter) {
   const auto found = composites_.find(node.node_instance_id);
   if (found == composites_.end())
-    return Missing("the node's parameter " + Quoted(parameter) + " has no source", std::string(parameter),
-                   "parameter");
+    return Missing(std::string(parameter), "parameter");
   auto resolved = ResolveAttemptInputs(store_, rules_, found->second);
   if (auto *failure = std::get_if<NodeFailure>(&resolved))
     return std::move(*failure);
@@ -648,7 +661,7 @@ std::variant<ResolvedParameter, NodeFailure> StoreParameterResolver::Resolve(con
   std::optional<CanonicalValue> value =
       index.has_value() ? params::MemberValue(inputs.parameters, *index) : std::nullopt;
   if (!value.has_value())
-    return Missing("the node's parameter " + Quoted(parameter) + " has no value", std::string(parameter), "parameter");
+    return Missing(std::string(parameter), "parameter");
   ResolvedParameter result{std::move(*value), "parameter", std::nullopt};
   const auto origin = inputs.origins.find(std::string(parameter));
   if (origin != inputs.origins.end()) {

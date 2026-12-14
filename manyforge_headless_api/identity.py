@@ -19,6 +19,9 @@ from typing import Any
 
 _APPLICATION_START_ID = re.compile(r"[0-9a-f]{16}")
 _REQUEST_KEY = re.compile(r"[0-9A-Fa-f]{32}")
+# A History record's id (history_record.hpp HistoryEventId, event_historian.cpp
+# MakeEvent): read by id (OD-547 (1)).
+HISTORY_EVENT_ID_PATTERN = r"^event-[0-9a-f]{32}$"
 
 MAXIMUM_ORIGIN = (1 << 56) - 1
 MAXIMUM_SEQUENCE = (1 << 64) - 1

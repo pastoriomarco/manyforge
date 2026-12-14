@@ -55,39 +55,39 @@ class RecordingKernel final : public core::IKernelCellAdmissionPort {
   core::Result<core::CellAdmissionClaimDTO> AcquireCellAdmissionClaim(
       const core::CellAdmissionClaimIntentDTO&) override {
     return core::Result<core::CellAdmissionClaimDTO>::Err(
-        core::ErrorDTO{"unused", "unused", {}});
+        core::MakeError("unused"));
   }
   core::Result<core::CellAdmissionClaimDTO> AcquireProgramResetClaim(
       const core::CellAdmissionClaimIntentDTO& intent,
       const core::ProgramCycleStatusDTO& status) override {
     reset_acquired = std::pair{intent, status};
     return core::Result<core::CellAdmissionClaimDTO>::Err(
-        core::ErrorDTO{"seen", "seen", {}});
+        core::MakeError("seen"));
   }
   core::Result<core::CellAdmissionClaimDTO> AcquireManagerApplyClaim(
       const core::CellAdmissionClaimIntentDTO& intent,
       const core::RetainedBundleId& candidate) override {
     manager_apply_acquired = std::pair{intent, candidate};
     return core::Result<core::CellAdmissionClaimDTO>::Err(
-        core::ErrorDTO{"seen", "seen", {}});
+        core::MakeError("seen"));
   }
   core::Result<core::AuthoringAdmissionDTO> ReleaseCellAdmissionClaim(
       const core::CellAdmissionClaimReleaseDTO&) override {
     return core::Result<core::AuthoringAdmissionDTO>::Err(
-        core::ErrorDTO{"unused", "unused", {}});
+        core::MakeError("unused"));
   }
   core::Result<core::AuthoringAdmissionDTO> ReleaseManagerApplyClaim(
       const core::CellAdmissionClaimReleaseDTO& release,
       const core::ManagerApplyReleaseOutcomeDTO& outcome) override {
     manager_apply_released = std::pair{release, outcome};
     return core::Result<core::AuthoringAdmissionDTO>::Err(
-        core::ErrorDTO{"seen", "seen", {}});
+        core::MakeError("seen"));
   }
   core::Result<core::CellAdmissionRecoveryReceiptDTO>
   GetCellAdmissionRecoveryReceipt(
       const core::CellAdmissionRecoveryReceiptQueryDTO&) const override {
     return core::Result<core::CellAdmissionRecoveryReceiptDTO>::Err(
-        core::ErrorDTO{"unused", "unused", {}});
+        core::MakeError("unused"));
   }
   core::Result<void> ValidateProgramResetSceneAuthorization(
       const core::ProgramResetSceneAuthorizationDTO& authorization)
@@ -183,7 +183,7 @@ TEST(KernelCellAdmissionRpcInternal,
 TEST(KernelCellAdmissionRpcInternal, LivenessPublicationFailureIsPreserved) {
   RecordingKernel kernel;
   kernel.failure =
-      core::ErrorDTO{"stale_liveness", "Runner observation is stale", {}};
+      core::MakeError("stale_liveness");
   const auto response = component_manager::detail::DispatchKernelCellAdmissionRpc(
       kernel, {"cell_admission_publish_liveness", Observation()});
   ASSERT_TRUE(std::holds_alternative<core::ErrorDTO>(response));
@@ -193,7 +193,7 @@ TEST(KernelCellAdmissionRpcInternal, LivenessPublicationFailureIsPreserved) {
 TEST(KernelCellAdmissionRpcInternal,
      ProgramResetSceneAuthorizationRoundTripsAndDispatches) {
   const auto digest = core::ContentDigest("sha256:" + std::string(64U, 'b'));
-  // MFCA3 carries the runner's current cycle status last (OD-139).
+  // MFCA4 carries the runner's current cycle status last (OD-139).
   const core::ProgramResetSceneAuthorizationDTO authorization{
       core::ProgramRunNumber(2U),
       core::CellAdmissionClaimGeneration(9U),
@@ -462,7 +462,7 @@ TEST(KernelCellAdmissionRpcInternal, TransactionIdOnRoleWithoutNumberIsRefused) 
   // Layout: magic, command string (u64 length + bytes), then the DTO; an
   // intent starts with kind and role (u64 each), a release with role.
   const auto id_offset = [](const std::string &command, const std::size_t leading_u64s) {
-    return std::string_view("MFCA3").size() + sizeof(std::uint64_t) + command.size() +
+    return std::string_view("MFCA4").size() + sizeof(std::uint64_t) + command.size() +
            leading_u64s * sizeof(std::uint64_t);
   };
   // Splices the present id (presence byte + u64) of `with_id` into `without_id`.
@@ -510,8 +510,8 @@ core::CellAdmissionReadinessSnapshotDTO ReadinessWithRunnerLoss() {
       core::ProgramCycleStatusDTO{
           7U, core::ProgramCycleStateDTO::kRunning, core::ProgramRunNumber(1U),
           core::CellAdmissionClaimGeneration(3U), std::nullopt, std::nullopt},
-      "program_runner_liveness_probe", "Program Runner contact was lost.",
-      "program_runner_contact_lost"};
+      "program_runner_liveness_probe",
+      core::MakeError("program_runner_contact_lost")};
   return readiness;
 }
 
@@ -535,7 +535,7 @@ TEST(KernelCellAdmissionRpcInternal,
     auto readiness = ReadinessWithRunnerLoss();
     readiness.program_runner_loss->failure_predicate = predicate;
     if (std::string_view(predicate) == "program_runner_fault")
-      readiness.program_runner_loss->fault_code = "program_tick_worker_failed";
+      readiness.program_runner_loss->error = core::MakeError("program_runner_fault");
     const component_manager::detail::KernelCellAdmissionRpcPacket decoded{
         "cell_admission_update_readiness", ReadinessRoundTrip(readiness)};
     EXPECT_EQ(
@@ -552,24 +552,25 @@ TEST(KernelCellAdmissionRpcInternal,
 
 TEST(KernelCellAdmissionRpcInternal,
      RunnerContactLossReadinessRejectsInvalidDtoAndExtension) {
-  for (const int malformed : {2, 3, 4, 5, 6, 7, 8}) {
+  // CHANGED-BY: error-text slice (OD-516/518): ProgramRunnerContactLoss carries
+  // one typed error instead of `message`/`fault_code`, so the message-text
+  // malformations (3, 6) no longer exist; 8 is now a mismatched typed error.
+  for (const int malformed : {2, 4, 5, 7, 8}) {
     auto readiness = ReadinessWithRunnerLoss();
     auto &loss = *readiness.program_runner_loss;
     if (malformed == 2)
       loss.failure_predicate = "unknown_contact_failure";
-    if (malformed == 3)
-      loss.message = std::string(1025U, 'x');
     if (malformed == 4)
       loss.established_cycle.program_run_id.reset();
     if (malformed == 5)
       loss.established_cycle.cycle_claim_generation.reset();
-    if (malformed == 6)
-      loss.message = "e\xCC\x81";
     if (malformed == 7)
       loss.established_cycle.state =
           core::ProgramCycleStateDTO::kTerminalAwaitingReset;
-    if (malformed == 8)
-      loss.fault_code = "program_tick_worker_failed";
+    if (malformed == 8) {
+      loss.failure_predicate = "program_runner_fault";
+      loss.error = core::ErrorDTO{};
+    }
     EXPECT_THROW(static_cast<void>(
                      component_manager::detail::EncodeCellAdmissionReadinessUpdate(
                          readiness)),
@@ -588,9 +589,13 @@ TEST(KernelCellAdmissionRpcInternal,
 TEST(KernelCellAdmissionRpcInternal,
      AffectedServicePinSurvivesUpdateErrorAndIsNeverPartOfTheWire) {
   core::FakeClock clock;
-  auto created = core::IoSignalSubsystem::Create(
-      {1U, {}},
-      {1U, 1U, 4U, 4U, 256U, 256U}, clock);
+  core::IoSignalLimitsDTO limits{};
+  limits.maximum_sources = 1U;
+  limits.maximum_signals = 1U;
+  limits.records_per_source = 4U;
+  limits.maximum_watches = 4U;
+  limits.maximum_identity_bytes = 256U;
+  auto created = core::IoSignalSubsystem::Create({1U, {}}, limits, clock);
   ASSERT_TRUE(created.ok());
   std::shared_ptr<core::IIoSignalService> service(std::move(created.value()));
   RecordingKernel kernel;
@@ -601,7 +606,7 @@ TEST(KernelCellAdmissionRpcInternal,
       std::get<core::CellAdmissionReadinessSnapshotDTO>(request.request));
   for (const bool fails_after_mutation : {false, true}) {
     if (fails_after_mutation)
-      kernel.failure = core::ErrorDTO{"journal_failed", "retained failure", {}};
+      kernel.failure = core::MakeError("journal_failed");
     std::shared_ptr<core::IIoSignalService> affected;
     const auto response = component_manager::detail::DispatchKernelCellAdmissionRpc(
         kernel, request, &affected);
@@ -621,6 +626,34 @@ TEST(KernelCellAdmissionRpcInternal,
       kernel, heartbeat, &affected);
   EXPECT_FALSE(affected);
   EXPECT_TRUE(std::holds_alternative<core::AuthoringAdmissionDTO>(response));
+}
+
+TEST(KernelCellAdmissionRpcInternal,
+     TypedFailureCarriesItsExternalTextByteForByte) {
+  auto failure_error = core::MakeError("cell_admission_request_failed");
+  failure_error.producer = "kernel";
+  // A controller's text is not NFC: the blob carries the exact bytes together
+  // with its cut flag and history event id (C19).
+  // Set directly: SetExternalText would NFC-normalize it at entry (OD-552);
+  // the wire itself keeps whatever bytes it is given.
+  failure_error.external_text = std::make_unique<core::ExternalText>();
+  failure_error.external_text->text = "e\xCC\x81";
+  ASSERT_NE(failure_error.external_text, nullptr);
+  failure_error.external_text->cut = true;
+  failure_error.external_text->history_event_id = "history-event-9";
+  const auto encoded =
+      component_manager::detail::EncodeKernelCellAdmissionRpcResponse(
+          "cell_admission_get", failure_error);
+  const auto decoded =
+      component_manager::detail::DecodeKernelCellAdmissionRpcResponse(encoded);
+  EXPECT_EQ(decoded.command, "cell_admission_get");
+  const auto *decoded_error = std::get_if<core::ErrorDTO>(&decoded.response);
+  ASSERT_NE(decoded_error, nullptr);
+  ASSERT_NE(decoded_error->external_text, nullptr);
+  EXPECT_EQ(decoded_error->external_text->text, "e\xCC\x81");
+  EXPECT_TRUE(decoded_error->external_text->cut);
+  EXPECT_EQ(decoded_error->external_text->history_event_id, "history-event-9");
+  EXPECT_EQ(*decoded_error, failure_error);
 }
 
 } // namespace

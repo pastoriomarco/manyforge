@@ -1,4 +1,5 @@
 #include <gtest/gtest.h>
+#include <manyforge_core/types/typed_error.hpp>
 
 #include <algorithm>
 #include <optional>

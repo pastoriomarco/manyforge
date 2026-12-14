@@ -411,10 +411,15 @@ TEST(ProgramBindingTest, InitialSceneProjectionRejectsMissingComponentFrame) {
                                                                       CanonicalValue(0.0), CanonicalValue(1.0)})}})}})},
                     })})},
   });
-  EXPECT_THROW(static_cast<void>(
-                   manyforge::deployment::detail::project_bound_initial_scene_value(
-                       scene, binding, context.bundle->value().cell_graph.cell_id)),
-               ProgramBindingError);
+  try {
+    static_cast<void>(manyforge::deployment::detail::project_bound_initial_scene_value(
+        scene, binding, context.bundle->value().cell_graph.cell_id));
+    ADD_FAILURE() << "an unresolved component frame was projected";
+  } catch (const manyforge::core::ProblemError &error) {
+    // The row is named by its Scene object; the unresolved frame is the item.
+    EXPECT_EQ(error.problem().path, "scene[object].pose.frame_ref.frame");
+    EXPECT_EQ(error.problem().problem, manyforge::core::ProblemKind::unknown_reference);
+  }
 }
 
 TEST(ProgramBindingTest, InitialSceneProjectionParsesOptionalMetadataMass) {
@@ -466,10 +471,19 @@ TEST(ProgramBindingTest, InitialSceneProjectionParsesOptionalMetadataMass) {
   EXPECT_DOUBLE_EQ(project(scene_with(mass(CanonicalValue(0.0)))).front().mass_kg,
                    0.0);
 
-  for (auto invalid : {CanonicalValue(-1.0), CanonicalValue(1000.5),
-                       CanonicalValue("2.5"), CanonicalValue(nullptr)}) {
-    EXPECT_THROW(static_cast<void>(project(scene_with(mass(std::move(invalid))))),
-                 ProgramBindingError);
+  using Kind = manyforge::core::ProblemKind;
+  for (auto [invalid, kind] :
+       {std::pair{CanonicalValue(-1.0), Kind::out_of_range},
+        std::pair{CanonicalValue(1000.5), Kind::out_of_range},
+        std::pair{CanonicalValue("2.5"), Kind::wrong_type},
+        std::pair{CanonicalValue(nullptr), Kind::wrong_type}}) {
+    try {
+      static_cast<void>(project(scene_with(mass(std::move(invalid)))));
+      ADD_FAILURE() << "invalid mass accepted";
+    } catch (const manyforge::core::ProblemError &error) {
+      EXPECT_EQ(error.problem().path, "scene[object].metadata.mass_kg");
+      EXPECT_EQ(error.problem().problem, kind);
+    }
   }
 }
 
@@ -551,11 +565,11 @@ TEST(ProgramBindingTest, CollisionRuleBodiesRoundTripAndKeepTheirExactScope) {
   auto wrong_id = value;
   wrong_id.collision_rule_bodies.front().collision_body_ids.front() += "x";
   EXPECT_THROW(static_cast<void>(ProgramBindingConstructionAuthority::seal(wrong_id)),
-               ProgramBindingError);
+               manyforge::core::ProblemError);
   auto no_ids = value;
   no_ids.collision_rule_bodies.front().collision_body_ids.clear();
   EXPECT_THROW(static_cast<void>(ProgramBindingConstructionAuthority::seal(no_ids)),
-               ProgramBindingError);
+               manyforge::core::ProblemError);
   auto unbound = value;
   unbound.collision_rule_bodies.front().body.collision_body_id =
       CollisionBodyRoleId("no_such_body");
@@ -564,11 +578,11 @@ TEST(ProgramBindingTest, CollisionRuleBodiesRoundTripAndKeepTheirExactScope) {
           body.reference.component_id, body.model_instance_id,
           CollisionBodyRoleId("no_such_body"), 0U)};
   EXPECT_THROW(static_cast<void>(ProgramBindingConstructionAuthority::seal(unbound)),
-               ProgramBindingError);
+               manyforge::core::ProblemError);
   auto repeated = value;
   repeated.collision_rule_bodies.push_back(repeated.collision_rule_bodies.front());
   EXPECT_THROW(static_cast<void>(ProgramBindingConstructionAuthority::seal(repeated)),
-               ProgramBindingError);
+               manyforge::core::ProblemError);
 }
 
 // OD-371: the spring sliders a Program's rules switch on are an optional
@@ -602,24 +616,24 @@ TEST(ProgramBindingTest, SpringSlidersAreOptionalRuleBodiesVerifiedInContext) {
   EXPECT_THROW(static_cast<void>(reload_verified_program_binding(
                    sealed->canonical_bytes(), *context.bundle, context.model_map,
                    context.catalog_source())),
-               ProgramBindingError);
+               manyforge::core::ProblemError);
 
   auto not_a_rule_body = value;
   not_a_rule_body.collision_rule_bodies.clear();
   EXPECT_THROW(static_cast<void>(ProgramBindingConstructionAuthority::seal(not_a_rule_body)),
-               ProgramBindingError);
+               manyforge::core::ProblemError);
   auto bent_axis = value;
   bent_axis.collision_rule_spring_sliders.front().axis = {0.0, 0.5, 0.5};
   EXPECT_THROW(static_cast<void>(ProgramBindingConstructionAuthority::seal(bent_axis)),
-               ProgramBindingError);
+               manyforge::core::ProblemError);
   auto no_step = value;
   no_step.collision_rule_spring_sliders.front().max_compression_step_m = 0.0;
   EXPECT_THROW(static_cast<void>(ProgramBindingConstructionAuthority::seal(no_step)),
-               ProgramBindingError);
+               manyforge::core::ProblemError);
   auto repeated = value;
   repeated.collision_rule_spring_sliders.push_back(repeated.collision_rule_spring_sliders.front());
   EXPECT_THROW(static_cast<void>(ProgramBindingConstructionAuthority::seal(repeated)),
-               ProgramBindingError);
+               manyforge::core::ProblemError);
 }
 
 TEST(ProgramBindingTest,
@@ -667,7 +681,7 @@ TEST(ProgramBindingTest,
       manyforge::core::ModelRevision(std::string(kZeroDigest));
   EXPECT_THROW(
       static_cast<void>(ProgramBindingConstructionAuthority::seal(value)),
-      ProgramBindingError);
+      manyforge::core::ProblemError);
 }
 
 TEST(ProgramBindingTest, NodePoliciesAreRequiredSparseAndIdentitySensitive) {
@@ -706,7 +720,7 @@ TEST(ProgramBindingTest, NodePolicyWireAndCrossFieldNegativesFailClosed) {
   EXPECT_THROW(
       static_cast<void>(
           ProgramBindingConstructionAuthority::seal(std::move(default_row))),
-      ProgramBindingError);
+      manyforge::core::ProblemError);
 
   // Zero is Unlimited: an intervention-allowing row with a zero budget is a
   // real non-default policy, never a default to omit.
@@ -733,7 +747,7 @@ TEST(ProgramBindingTest, NodePolicyWireAndCrossFieldNegativesFailClosed) {
   EXPECT_THROW(
       static_cast<void>(reload_verified_program_binding(
           missing_node_policies, *context.bundle, context.model_map, context.catalog_source())),
-      ProgramBindingError);
+      manyforge::core::ProblemError);
 }
 
 TEST(ProgramBindingTest, RawNodePolicyReloadRejectsEveryBoundedNegativeFamily) {
@@ -747,7 +761,7 @@ TEST(ProgramBindingTest, RawNodePolicyReloadRejectsEveryBoundedNegativeFamily) {
     EXPECT_THROW(
         static_cast<void>(reload_verified_program_binding(
             bytes, *context.bundle, context.model_map, context.catalog_source())),
-        ProgramBindingError);
+        manyforge::core::ProblemError);
   };
 
   expect_rejected(replace_policy_table(
@@ -839,13 +853,13 @@ TEST(ProgramBindingTest, InterventionStopScopeIsClosedAndSurvivesReload) {
             replace_once(valid, "\"intervention_stop_scope\":\"own_groups\"",
                          "\"intervention_stop_scope\":" + std::string(invalid)),
             *context.bundle, context.model_map, context.catalog_source())),
-        ProgramBindingError);
+        manyforge::core::ProblemError);
   }
   value.node_policies.front().recovery_policy.intervention_stop_scope =
       static_cast<Scope>(255U);
   EXPECT_THROW(
       static_cast<void>(ProgramBindingConstructionAuthority::seal(value)),
-      ProgramBindingError);
+      manyforge::core::ProblemError);
 }
 
 TEST(ProgramBindingTest, ContextRejectsAResealedGeneratedFrameSubstitution) {
@@ -859,7 +873,7 @@ TEST(ProgramBindingTest, ContextRejectsAResealedGeneratedFrameSubstitution) {
   EXPECT_THROW(
       static_cast<void>(reload_verified_program_binding(
           sealed->canonical_bytes(), *context.bundle, context.model_map, context.catalog_source())),
-      ProgramBindingError);
+      manyforge::core::ProblemError);
 }
 
 TEST(ProgramBindingTest, ReloadRejectsCanonicalBytesWithAStaleContentIdentity) {
@@ -879,7 +893,7 @@ TEST(ProgramBindingTest, ReloadRejectsCanonicalBytesWithAStaleContentIdentity) {
   EXPECT_THROW(
       static_cast<void>(reload_verified_program_binding(
           tampered, *context.bundle, context.model_map, context.catalog_source())),
-      ProgramBindingError);
+      manyforge::core::ProblemError);
 }
 
 TEST(ProgramBindingTest, ConstructionCanonicalizesRoleTablesAndRejectsDuplicates) {
@@ -891,7 +905,7 @@ TEST(ProgramBindingTest, ConstructionCanonicalizesRoleTablesAndRejectsDuplicates
   EXPECT_THROW(
       static_cast<void>(
           ProgramBindingConstructionAuthority::seal(std::move(duplicate))),
-      ProgramBindingError);
+      manyforge::core::ProblemError);
 }
 
 TEST(ProgramBindingTest, DirectReferencesAreBoundToExactOwnerAndTarget) {
@@ -907,29 +921,29 @@ TEST(ProgramBindingTest, DirectReferencesAreBoundToExactOwnerAndTarget) {
                    replace_once(std::string(sealed->canonical_bytes()),
                                 "\"frame_bindings\":[{",
                                 "\"frame_bindings\":[{\"contact_body_role_ids\":[],"))),
-               ProgramBindingError);
+               manyforge::core::ProblemError);
   EXPECT_THROW(static_cast<void>(ProgramBindingConstructionAuthority::reload_intrinsic(
                    replace_once(std::string(sealed->canonical_bytes()),
                                 "manyforge.program_binding.v4",
                                 "manyforge.program_binding.v3"))),
-               ProgramBindingError);
+               manyforge::core::ProblemError);
   EXPECT_THROW(static_cast<void>(ProgramBindingConstructionAuthority::reload_intrinsic(
                    replace_once(std::string(sealed->canonical_bytes()),
                                 "\"signal_bindings\":[]",
                                 "\"signal_bindings\":[],\"role_assignment_digest\":null"))),
-               ProgramBindingError);
+               manyforge::core::ProblemError);
 
   auto duplicate = original;
   duplicate.target_bindings.front().frame_references.push_back(
       duplicate.target_bindings.front().frame_references.front());
   EXPECT_THROW(static_cast<void>(ProgramBindingConstructionAuthority::seal(duplicate)),
-               ProgramBindingError);
+               manyforge::core::ProblemError);
 
   auto wrong_owner = original;
   wrong_owner.target_bindings.front().frame_references.front().component_id =
       manyforge::core::ControllableComponentId("other_component");
   EXPECT_THROW(static_cast<void>(ProgramBindingConstructionAuthority::seal(wrong_owner)),
-               ProgramBindingError);
+               manyforge::core::ProblemError);
 
   auto substituted = original;
   substituted.frame_bindings.front().reference.component_id =
@@ -941,7 +955,7 @@ TEST(ProgramBindingTest, DirectReferencesAreBoundToExactOwnerAndTarget) {
   const auto resealed = ProgramBindingConstructionAuthority::seal(substituted);
   EXPECT_THROW(static_cast<void>(reload_verified_program_binding(
                    resealed->canonical_bytes(), *context.bundle, context.model_map, context.catalog_source())),
-               ProgramBindingError);
+               manyforge::core::ProblemError);
 }
 
 TEST(ProgramBindingTest, ContextRejectsMissingOrForgedDefaultTcp) {
@@ -955,12 +969,12 @@ TEST(ProgramBindingTest, ContextRejectsMissingOrForgedDefaultTcp) {
   auto missing = original;
   missing.target_bindings.front().default_tcp.reset();
   const auto sealed_missing = ProgramBindingConstructionAuthority::seal(std::move(missing));
-  EXPECT_THROW(static_cast<void>(reload_verified_program_binding(sealed_missing->canonical_bytes(), *context.bundle, context.model_map, context.catalog_source())), ProgramBindingError);
+  EXPECT_THROW(static_cast<void>(reload_verified_program_binding(sealed_missing->canonical_bytes(), *context.bundle, context.model_map, context.catalog_source())), manyforge::core::ProblemError);
 
   auto forged = original;
   forged.target_bindings.front().default_tcp->frame.frame_id = FrameRoleId("forged_tcp");
   const auto sealed_forged = ProgramBindingConstructionAuthority::seal(std::move(forged));
-  EXPECT_THROW(static_cast<void>(reload_verified_program_binding(sealed_forged->canonical_bytes(), *context.bundle, context.model_map, context.catalog_source())), ProgramBindingError);
+  EXPECT_THROW(static_cast<void>(reload_verified_program_binding(sealed_forged->canonical_bytes(), *context.bundle, context.model_map, context.catalog_source())), manyforge::core::ProblemError);
 }
 
 TEST(ProgramBindingTest, SharedFrameKeepsDistinctTargetContactSets) {
@@ -996,12 +1010,12 @@ TEST(ProgramBindingTest, SharedFrameKeepsDistinctTargetContactSets) {
   auto missing = value;
   missing.target_bindings.front().frame_associations.clear();
   EXPECT_THROW(static_cast<void>(ProgramBindingConstructionAuthority::seal(missing)),
-               ProgramBindingError);
+               manyforge::core::ProblemError);
   auto duplicate = value;
   duplicate.target_bindings.front().frame_associations.push_back(
       duplicate.target_bindings.front().frame_associations.front());
   EXPECT_THROW(static_cast<void>(ProgramBindingConstructionAuthority::seal(duplicate)),
-               ProgramBindingError);
+               manyforge::core::ProblemError);
 }
 
 TEST(ProgramBindingTest, SharedTcpFrameKeepsInventoryContactSets) {
@@ -1047,7 +1061,7 @@ TEST(ProgramBindingTest, ContextRequiresExactTcpOwnerTarget) {
       manyforge::core::CommandTargetId("unrelated_target");
   const auto forged = ProgramBindingConstructionAuthority::seal(value);
   EXPECT_THROW(static_cast<void>(reload_verified_program_binding(
-      forged->canonical_bytes(), *context.bundle, context.model_map, context.catalog_source())), ProgramBindingError);
+      forged->canonical_bytes(), *context.bundle, context.model_map, context.catalog_source())), manyforge::core::ProblemError);
 }
 
 TEST(ProgramBindingTest,
@@ -1147,6 +1161,7 @@ TEST(ProgramBindingTest,
   EXPECT_THROW(
       static_cast<void>(unsafe_source.get_verified(
           sealed->program_binding_id(), *context.bundle, context.model_map, context.catalog_source())),
+      // The POSIX durability layer keeps its own error class (not converted).
       manyforge::deployment::RetainedBundleError);
   EXPECT_TRUE(std::filesystem::is_empty(outside));
   std::filesystem::remove_all(outside);
@@ -1169,7 +1184,7 @@ TEST(ProgramBindingTest,
   EXPECT_THROW(
       static_cast<void>(repository.get_verified(
           sealed->program_binding_id(), *other.bundle, other.model_map, other.catalog_source())),
-      ProgramBindingError);
+      manyforge::core::ProblemError);
 }
 
 TEST(ProgramBindingTest, DirectSignalBindingsAreClosedAndContextVerified) {
@@ -1192,11 +1207,11 @@ TEST(ProgramBindingTest, DirectSignalBindingsAreClosedAndContextVerified) {
                    replace_once(std::string(invented->canonical_bytes()),
                                 "\"direction\":\"input\"",
                                 "\"direction\":\"unknown\""))),
-               ProgramBindingError);
+               manyforge::core::ProblemError);
   EXPECT_THROW(static_cast<void>(reload_verified_program_binding(invented->canonical_bytes(),
-      *context.bundle, context.model_map, context.catalog_source())), ProgramBindingError);
+      *context.bundle, context.model_map, context.catalog_source())), manyforge::core::ProblemError);
   value.signal_bindings.push_back(value.signal_bindings.front());
-  EXPECT_THROW(static_cast<void>(ProgramBindingConstructionAuthority::seal(value)), ProgramBindingError);
+  EXPECT_THROW(static_cast<void>(ProgramBindingConstructionAuthority::seal(value)), manyforge::core::ProblemError);
 }
 
 TEST(ProgramBindingTest, DirectSignalBindingRejectsInvalidEnumsAndDigest) {
@@ -1212,13 +1227,13 @@ TEST(ProgramBindingTest, DirectSignalBindingRejectsInvalidEnumsAndDigest) {
       ContentDigest(std::string(kZeroDigest))});
   const auto valid = value.signal_bindings.front();
   value.signal_bindings.front().direction = static_cast<manyforge::core::IoSignalDirection>(255);
-  EXPECT_THROW(static_cast<void>(ProgramBindingConstructionAuthority::seal(value)), ProgramBindingError);
+  EXPECT_THROW(static_cast<void>(ProgramBindingConstructionAuthority::seal(value)), manyforge::core::ProblemError);
   value.signal_bindings.front() = valid;
   value.signal_bindings.front().transition_capability = static_cast<manyforge::core::IoTransitionCapability>(255);
-  EXPECT_THROW(static_cast<void>(ProgramBindingConstructionAuthority::seal(value)), ProgramBindingError);
+  EXPECT_THROW(static_cast<void>(ProgramBindingConstructionAuthority::seal(value)), manyforge::core::ProblemError);
   value.signal_bindings.front() = valid;
   value.signal_bindings.front().signal_descriptor_digest = ContentDigest("not_a_digest");
-  EXPECT_THROW(static_cast<void>(ProgramBindingConstructionAuthority::seal(value)), ProgramBindingError);
+  EXPECT_THROW(static_cast<void>(ProgramBindingConstructionAuthority::seal(value)), manyforge::core::ProblemError);
 }
 
 TEST(ProgramBindingTest, DirectSignalNamesUseBoundedUtf8BytesWithoutNul) {
@@ -1246,7 +1261,7 @@ TEST(ProgramBindingTest, DirectSignalNamesUseBoundedUtf8BytesWithoutNul) {
   for (const auto &name : {std::string{}, std::string(513U, 'x'),
                            std::string(511U, 'x') + "\xc3\xa9", std::string("a\0b", 3U)})
     EXPECT_THROW(static_cast<void>(ProgramBindingConstructionAuthority::seal(check(name))),
-                 ProgramBindingError);
+                 manyforge::core::ProblemError);
 }
 
 

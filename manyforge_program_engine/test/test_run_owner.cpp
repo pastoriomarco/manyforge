@@ -637,7 +637,6 @@ TEST(FailurePause, ContinueOnOneOfTwoHeldFailuresNamesItAsTheParallelsCause) {
     for (const auto &node : kNodes) {
       rig.Arrive(rig.Submit(node), {{"outcome", Text("failed")},
                                     {"terminal_error", Obj({{"code", Text("planning_failed")},
-                                                            {"message", Text("no path for " + node)},
                                                             {"details", Obj({})}})}});
     }
     rig.engine.Settle();
@@ -666,8 +665,10 @@ TEST(FailurePause, ContinueOnOneOfTwoHeldFailuresNamesItAsTheParallelsCause) {
 
     ASSERT_EQ(rig.owner->state(), RunState::kFailed) << continued;
     const Object status = rig.owner->StatusObject();
-    EXPECT_EQ(Member(status, "reason_code"), Text("planning_failed")) << continued;
-    EXPECT_EQ(Member(status, "message"), Text("no path for " + continued)) << continued;
+    EXPECT_TRUE(Member(status, "reason_code").is_null()) << continued;  // OD-520 (4): the failure is `error`
+    const Object &error = Member(status, "error").as_object();
+    EXPECT_EQ(Member(error, "code"), Text("planning_failed")) << continued;
+    EXPECT_EQ(Member(error, "details"), CanonicalValue(Object{})) << continued;  // planning_failure: no members
     const Object &end = Member(status, "run_end").as_object();
     EXPECT_EQ(Member(end, "end_reason"), Text("failed")) << continued;
     EXPECT_EQ(Member(Member(end, "details").as_object(), "node_instance_id"), Text(continued)) << continued;
@@ -727,7 +728,6 @@ void FailInOneTurn(OwnerRig &rig, const std::vector<std::string> &nodes) {
   for (const auto &node : nodes) {
     rig.Arrive(rig.Submit(node), {{"outcome", Text("failed")},
                                   {"terminal_error", Obj({{"code", Text("planning_failed")},
-                                                          {"message", Text("no path for " + node)},
                                                           {"details", Obj({})}})}});
   }
   rig.engine.Settle();
@@ -888,8 +888,8 @@ TEST(FailurePause, AFailedManualResultNamesItsNodeAsTheRunsCause) {
   options.tool_stop_scope = std::vector<std::string>{"tools"};
   OwnerRig rig(RecoveryPolicy::kPauseForOperator, false, {}, false, options);
   for (const auto &node : kNodes) {
-    Deliver(rig.engine.loop, RefusalFrame(LinkId::kExecutionHost, rig.Submit(node), "planning_no_feasible_plan", {},
-                                          "no path for " + node));
+    Deliver(rig.engine.loop,
+            RefusalFrame(LinkId::kExecutionHost, rig.Submit(node), "planning_no_feasible_plan", {}));
   }
   rig.engine.Settle();
   for (const auto *stop : rig.Sent("stop_program_selection"))
@@ -914,7 +914,12 @@ TEST(FailurePause, AFailedManualResultNamesItsNodeAsTheRunsCause) {
   rig.engine.Settle();
   ASSERT_EQ(rig.owner->state(), RunState::kFailed);
   const Object status = rig.owner->StatusObject();
-  EXPECT_EQ(Member(status, "message"), Text("no path for arm_move"));
+  EXPECT_TRUE(Member(status, "reason_code").is_null());
+  const Object &error = Member(status, "error").as_object();
+  EXPECT_EQ(Member(error, "code"), Text("owner_request_failed"));  // the submit's refusal, recoded
+  EXPECT_EQ(Member(error, "reason"), Text("owner_refused"));
+  EXPECT_EQ(Member(error, "details"), CanonicalValue(Object{}));  // owner_state: no members
+  EXPECT_EQ(Member(Member(error, "cause").as_object(), "code"), Text("planning_no_feasible_plan"));
   EXPECT_EQ(Member(Member(Member(status, "run_end").as_object(), "details").as_object(), "node_instance_id"),
             Text("arm_move"));
 }
@@ -1732,10 +1737,10 @@ TEST(ProgramEnd, AnOperatorStopHeldNodeEndedByAProgramStopReportsInterrupted) {
   return names;
 }
 
-// runtime_controls.py `recovery_offer`: `manyforge.cycle_recovery_offer.v6`
+// runtime_controls.py `recovery_offer`: `manyforge.cycle_recovery_offer.v7`
 // member for member (Composer parseCycleRecoveryOffer); its id is the
 // digest of its semantic material and stays while the material does.
-TEST(Offers, AFailureHoldsOfferIsCycleRecoveryOfferV6MemberForMember) {
+TEST(Offers, AFailureHoldsOfferIsCycleRecoveryOfferV7MemberForMember) {
   OwnerRig rig(RecoveryPolicy::kPauseForOperator);
   rig.Refuse(rig.Submit("tool_move"), "planning_no_feasible_plan");
   ASSERT_EQ(rig.owner->Offers().size(), 1U);
@@ -1747,13 +1752,14 @@ TEST(Offers, AFailureHoldsOfferIsCycleRecoveryOfferV6MemberForMember) {
                                    "node_attempt_id", "participants", "graph_revision", "retained_bundle_id",
                                    "cycle_generation", "program_generation", "deployment_generation",
                                    "scene_admission_epoch", "pose_source_apply_generation", "status",
-                                   "recovery_class", "actions", "reason_code", "message", "details", "origin",
+                                   "recovery_class", "actions", "reason_code", "reason", "details", "origin",
                                    "evidence_refs", "manual_result", "policy", "retries_used"}));
-  EXPECT_EQ(Member(offer.wire, "schema_version"), Text("manyforge.cycle_recovery_offer.v6"));
+  EXPECT_EQ(Member(offer.wire, "schema_version"), Text("manyforge.cycle_recovery_offer.v7"));
   EXPECT_TRUE(content_identity::is_sha256_digest(offer.offer_id));
   // A refused submit is the runner's `owner_request_failed` with the host's
   // details (none here): v2_owner.py 1729-1730, 299-306.
   EXPECT_EQ(Member(offer.wire, "reason_code"), Text("owner_request_failed"));
+  EXPECT_EQ(Member(offer.wire, "reason"), Text("owner_refused"));
   EXPECT_TRUE(Member(offer.wire, "details").is_null());
   EXPECT_EQ(Member(Member(offer.wire, "origin").as_object(), "node_instance_id"), Text("tool_move"));
   EXPECT_EQ(Member(offer.wire, "recovery_class"), Text("unknown_fault"));
@@ -1920,7 +1926,7 @@ void HoldAnOwnedFailure(OwnerRig &rig) {
                                            Text("retry_after_scene_repair")}));
   rig.engine.Settle();
   rig.Result(submit, {{"outcome", Text("failed")},
-                      {"terminal_error", Obj({{"code", Text("planning_failed")}, {"message", Text("no path")},
+                      {"terminal_error", Obj({{"code", Text("planning_failed")},
                                               {"details", Obj({})}})}});
   for (const auto *stop : rig.Sent("stop_program_selection"))
     rig.engine.Answer(stop->request_id);
@@ -1976,9 +1982,8 @@ TEST(OwnerRecovery, AcknowledgeAsksTheOwnerKeepsTheHoldAndARefusalRefusesTheActi
   ASSERT_EQ(rig.Sent("apply_operation_recovery").size(), 2U);
   rig.Result(SentAt(rig, "apply_operation_recovery", 1)->request_id,
              {{"result",
-               Obj({{"accepted", CanonicalValue(false)},
-                    {"error", Obj({{"code", Text("operation_recovery_stale")}, {"message", Text("stale")},
-                                   {"details", Obj({})}})}})}});
+              Obj({{"accepted", CanonicalValue(false)},
+                   {"error", Obj({{"code", Text("operation_recovery_stale")}, {"details", Obj({})}})}})}});
   ASSERT_TRUE(rig.progress.ended[2U].has_value());
   EXPECT_EQ(rig.progress.ended[2U]->code(), "operation_recovery_stale");
   EXPECT_EQ(rig.owner->Offers().size(), 1U);

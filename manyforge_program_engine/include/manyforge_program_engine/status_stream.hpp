@@ -10,11 +10,12 @@
 // - Prepare + Encode: at each publication point (at idle, and before a reply
 //   that needs its row), one delta with only the sections that differ from
 //   the previous publication point; the sequence goes up by one per message.
-//   Prepare says whether anything differs and its class (`node_progress`
-//   when only wait values moved, else `critical`: OD-467 (f)); Encode
-//   writes it. A Prepare that is not encoded (progress held back by
-//   the rate window) changes nothing: the next Prepare finds the same
-//   differences and more.
+//   Prepare says whether anything differs and when it is sent
+//   (StatusChange); Encode writes it with its `event_class` (0.4.2's
+//   presentation class: `critical` for a lifecycle change, `node_progress`
+//   for routine node progress). A Prepare that is not encoded (progress
+//   held back by the rate window) changes nothing: the next Prepare finds
+//   the same differences and more.
 //
 // One per P2 connection, on the loop. OD-470 (bn) 140: its buffers (one
 // encoder, every compared section's previous and next bytes in one store,
@@ -60,6 +61,9 @@ struct StatusStreamCounts {
   std::size_t selection_bytes{0U};
   std::size_t hold_group_bytes{0U};
   std::size_t look_ahead_bytes{0U};
+  /// One typed error copied whole (catalog::kLinkErrorMaxWireBytes, a
+  /// constant, OD-547).
+  std::size_t error_bytes{0U};
 };
 
 /// The stream's reservation (bytes): the encoder's buffer (one message;
@@ -86,12 +90,18 @@ struct StatusStreamReservation {
 /// asks what differs; a transition is published at once, progress alone
 /// within its rate window (StatusRate). A Prepare not published changes
 /// nothing: the next one finds the same differences and more.
+/// When a publication point's change is sent (OD-467 (f), I-088; 0.4.2's
+/// cycle_owner.hpp StatusChange): a transition at once; progress (only wait
+/// values, the run's values revision or audit appends moved) within NM-7's
+/// rate window.
+enum class StatusChange : std::uint8_t { kTransition, kProgress };
+
 class StatusPublisher {
  public:
   virtual ~StatusPublisher() = default;
-  /// What differs from the last message sent, and its class; nullopt when
-  /// nothing does (or no Manager is subscribed).
-  [[nodiscard]] virtual std::optional<link::P2EventClass> Prepare() = 0;
+  /// What differs from the last message sent, and when it is sent; nullopt
+  /// when nothing does (or no Manager is subscribed).
+  [[nodiscard]] virtual std::optional<StatusChange> Prepare() = 0;
   /// Sends the delta the last Prepare found (the owners unchanged since).
   virtual void Publish() = 0;
 };
@@ -106,7 +116,7 @@ class StatusStream {
   /// The snapshot on connect (sequence 1); every later delta is against it.
   [[nodiscard]] std::span<const std::uint8_t> Snapshot(const CycleOwner &cycle);
   /// What differs from the previous message: nullopt when nothing does.
-  [[nodiscard]] std::optional<link::P2EventClass> Prepare(const CycleOwner &cycle);
+  [[nodiscard]] std::optional<StatusChange> Prepare(const CycleOwner &cycle);
   /// The delta Prepare found (the owners unchanged since): the next
   /// sequence.
   [[nodiscard]] std::span<const std::uint8_t> Encode();

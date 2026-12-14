@@ -1,8 +1,10 @@
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <iomanip>
 #include <manyforge_core/execution_collision_support.hpp>
 #include <manyforge_core/types/reason_codes.hpp>
+#include <manyforge_core/types/typed_error.hpp>
 #include <sstream>
 
 namespace manyforge::core {
@@ -16,62 +18,79 @@ CollisionPairId canonical_collision_pair(CollisionPairId pair) {
   return pair;
 }
 
-std::string collision_engine_status_name(CollisionEngineStatus status) {
-  switch (status) {
-    case CollisionEngineStatus::kOk:
-      return "ok";
-    case CollisionEngineStatus::kTimeout:
-      return "timeout";
-    case CollisionEngineStatus::kUnsupportedGeometry:
-      return "unsupported_geometry";
-    case CollisionEngineStatus::kDiagnosticIncomplete:
-      return "diagnostic_incomplete";
-    case CollisionEngineStatus::kCancelled:
-      return "cancelled";
-    case CollisionEngineStatus::kEngineError:
-      return "engine_error";
-  }
-  return "unknown";
-}
+using EngineStatus = CollisionEngineStatusMember;
+using Decision = CollisionDecisionMember;
+using Classification = CollisionPairClassificationMember;
 
-std::string collision_decision_result_name(CollisionDecisionResult decision) {
+Decision collision_decision_member(CollisionDecisionResult decision) noexcept {
   switch (decision) {
     case CollisionDecisionResult::kPass:
-      return "pass";
+      return Decision::pass;
     case CollisionDecisionResult::kFail:
-      return "fail";
+      return Decision::fail;
     case CollisionDecisionResult::kWarn:
-      return "warn";
+      return Decision::warn;
     case CollisionDecisionResult::kStopRequested:
-      return "stop_requested";
+      return Decision::stop_requested;
     case CollisionDecisionResult::kInconclusiveFail:
-      return "inconclusive_fail";
+      return Decision::inconclusive_fail;
   }
-  return "unknown";
+  return Decision::inconclusive_fail;
 }
 
-std::string collision_pair_classification_name(CollisionPairClassification classification) {
-  switch (classification) {
-    case CollisionPairClassification::kBlockingCollision:
-      return "blocking_collision";
-    case CollisionPairClassification::kAllowedStaticStatic:
-      return "allowed_static_static";
-    case CollisionPairClassification::kSupportContactStart:
-      return "support_contact_start";
-    case CollisionPairClassification::kSupportContactContinued:
-      return "support_contact_continued";
-    case CollisionPairClassification::kSupportContactSeparated:
-      return "support_contact_separated";
-    case CollisionPairClassification::kSupportContactRecontactViolation:
-      return "support_contact_recontact_violation";
-    case CollisionPairClassification::kAllowedTouchLink:
-      return "allowed_touch_link";
-    case CollisionPairClassification::kAllowedContactRule:
-      return "allowed_contact_rule";
-    case CollisionPairClassification::kDiagnosticIncomplete:
-      return "diagnostic_incomplete";
+/// The pair as its two body ids (the `first_pair`-style members).
+std::vector<std::string> pair_member(const CollisionPairId& pair) {
+  return {pair.body_a, pair.body_b};
+}
+
+/// The pair named "a <-> b" (collision_pair_name, the raw diagnostics' form)
+/// as its two body ids.
+std::vector<std::string> pair_member_of_name(std::string_view name) {
+  constexpr std::string_view kSeparator = " <-> ";
+  const auto at = name.find(kSeparator);
+  if (at == std::string_view::npos) {
+    return {std::string(name)};
   }
-  return "unknown";
+  return {std::string(name.substr(0, at)), std::string(name.substr(at + kSeparator.size()))};
+}
+
+/// The ManyForge tokens a contact or release rule writes into a record's
+/// raw diagnostics (`contact_rule_violation`, `contact_release_violation`;
+/// collision_validation_coordinator.cpp, ordered_contact_validation.cpp).
+std::optional<ErrorReason> contact_violation_reason(std::string_view token) noexcept {
+  static constexpr ErrorReason kTokens[] = {
+      ErrorReason::missing_grasp_contact_clearance,
+      ErrorReason::initial_sample_in_contact,
+      ErrorReason::grasp_contact_before_terminal_window,
+      ErrorReason::missing_signed_clearance,
+      ErrorReason::contact_before_terminal_window,
+      ErrorReason::contact_penetration_exceeded,
+      ErrorReason::contact_compression_step_exceeded,
+      ErrorReason::final_sample_not_separated,
+      ErrorReason::initial_penetration_exceeds_policy,
+      ErrorReason::missing_contact_release_clearance,
+      ErrorReason::penetration_increased,
+      ErrorReason::insufficient_release_progress,
+      ErrorReason::new_active_contact_after_clear_start,
+      ErrorReason::recontact_after_release,
+      ErrorReason::recontact_penetration_exceeds_policy,
+  };
+  for (const auto reason : kTokens) {
+    if (token == link::EnumNameErrorReason(reason)) {
+      return reason;
+    }
+  }
+  return std::nullopt;
+}
+
+std::optional<double> number_of(std::string_view text) noexcept {
+  const std::string value(text);
+  char* end = nullptr;
+  const double parsed = std::strtod(value.c_str(), &end);
+  if (end == value.c_str() || *end != '\0') {
+    return std::nullopt;
+  }
+  return parsed;
 }
 
 bool collision_pair_classification_blocks_dispatch(CollisionPairClassification classification) {
@@ -187,24 +206,24 @@ Result<RuntimeCollisionStateProjection> build_runtime_collision_state_projection
     const CellModelStateSources* cell_sources) {
   if (collision_trajectory.joint_names.empty()) {
     return Result<RuntimeCollisionStateProjection>::Err(
-        ErrorDTO{kErrorValidationCollision,
-                 "Runtime collision state projection cannot be built without collision joint names",
-                 {{"reason", "runtime_collision_projection_missing_query_joint_names"}}});
+        MakeError(kErrorValidationCollision,
+                  ErrorReason::runtime_collision_projection_missing_query_joint_names));
   }
   if (collision_trajectory.waypoints.empty()) {
     return Result<RuntimeCollisionStateProjection>::Err(
-        ErrorDTO{kErrorValidationCollision,
-                 "Runtime collision state projection cannot be built without a template waypoint",
-                 {{"reason", "runtime_collision_projection_missing_template_waypoint"}}});
+        MakeError(kErrorValidationCollision,
+                  ErrorReason::runtime_collision_projection_missing_template_waypoint));
   }
   const auto& template_positions = collision_trajectory.waypoints.front().positions_rad;
   if (template_positions.size() != collision_trajectory.joint_names.size()) {
     return Result<RuntimeCollisionStateProjection>::Err(
-        ErrorDTO{kErrorValidationCollision,
-                 "Runtime collision state projection template shape is invalid",
-                 {{"reason", "runtime_collision_projection_template_shape_mismatch"},
-                  {"query_joint_count", std::to_string(collision_trajectory.joint_names.size())},
-                  {"template_position_count", std::to_string(template_positions.size())}}});
+        MakeError(kErrorValidationCollision,
+                  ErrorReason::runtime_collision_projection_template_shape_mismatch, [&] {
+                    ValidationCollisionDetails details;
+                    details.query_joint_count = collision_trajectory.joint_names.size();
+                    details.template_position_count = template_positions.size();
+                    return details;
+                  }()));
   }
 
   RuntimeCollisionStateProjection projection;
@@ -219,21 +238,21 @@ Result<RuntimeCollisionStateProjection> build_runtime_collision_state_projection
       projection.source_joint_names = projection.query_joint_names;
     } else {
       return Result<RuntimeCollisionStateProjection>::Err(
-          ErrorDTO{kErrorValidationCollision,
-                   "Runtime collision state projection cannot map unnamed observed positions",
-                   {{"reason", "runtime_collision_projection_missing_source_joint_names"}}});
+          MakeError(kErrorValidationCollision,
+                    ErrorReason::runtime_collision_projection_missing_source_joint_names));
     }
   }
   if (!source_trajectory.waypoints.empty() &&
       source_trajectory.waypoints.front().positions_rad.size() !=
           projection.source_joint_names.size()) {
-    return Result<RuntimeCollisionStateProjection>::Err(
-        ErrorDTO{kErrorValidationCollision,
-                 "Runtime collision state projection source shape is invalid",
-                 {{"reason", "runtime_collision_projection_source_shape_mismatch"},
-                  {"source_joint_count", std::to_string(projection.source_joint_names.size())},
-                  {"source_position_count",
-                   std::to_string(source_trajectory.waypoints.front().positions_rad.size())}}});
+    return Result<RuntimeCollisionStateProjection>::Err(MakeError(
+        kErrorValidationCollision, ErrorReason::runtime_collision_projection_source_shape_mismatch,
+        [&] {
+          ValidationCollisionDetails details;
+          details.source_joint_count = projection.source_joint_names.size();
+          details.source_position_count = source_trajectory.waypoints.front().positions_rad.size();
+          return details;
+        }()));
   }
 
   projection.source_to_query_indices.reserve(projection.source_joint_names.size());
@@ -242,10 +261,12 @@ Result<RuntimeCollisionStateProjection> build_runtime_collision_state_projection
                               projection.query_joint_names.end(), source_joint);
     if (it == projection.query_joint_names.end()) {
       return Result<RuntimeCollisionStateProjection>::Err(
-          ErrorDTO{kErrorValidationCollision,
-                   "Runtime collision state projection source joint is absent from collision query",
-                   {{"reason", "runtime_collision_projection_joint_not_in_query"},
-                    {"joint", source_joint}}});
+          MakeError(kErrorValidationCollision,
+                    ErrorReason::runtime_collision_projection_joint_not_in_query, [&] {
+                      ValidationCollisionDetails details;
+                      details.joint = source_joint;
+                      return details;
+                    }()));
     }
     projection.source_to_query_indices.push_back(
         static_cast<std::size_t>(std::distance(projection.query_joint_names.begin(), it)));
@@ -433,16 +454,14 @@ Result<RuntimeCollisionQueryBundlePtr> load_published_runtime_collision_query_bu
   try {
     bundle = publisher.published_runtime_collision_query_bundle();
   } catch (const std::exception& e) {
-    return Result<RuntimeCollisionQueryBundlePtr>::Err(ErrorDTO{
-        kErrorValidationCollision,
-        "Published runtime collision snapshot unavailable",
-        {{"reason", "published_runtime_collision_snapshot_exception"}, {"exception", e.what()}}});
+    auto error = MakeError(kErrorValidationCollision,
+                           ErrorReason::published_runtime_collision_snapshot_exception);
+    SetCause(error, CauseOf(e, kErrorValidationCollision, {},
+                            ErrorReason::published_runtime_collision_snapshot_exception));
+    return Result<RuntimeCollisionQueryBundlePtr>::Err(std::move(error));
   } catch (...) {
-    return Result<RuntimeCollisionQueryBundlePtr>::Err(
-        ErrorDTO{kErrorValidationCollision,
-                 "Published runtime collision snapshot unavailable",
-                 {{"reason", "published_runtime_collision_snapshot_exception"},
-                  {"exception", reason_codes::kUnknownNonStdException}}});
+    return Result<RuntimeCollisionQueryBundlePtr>::Err(MakeError(
+        kErrorValidationCollision, ErrorReason::published_runtime_collision_snapshot_exception));
   }
   return Result<RuntimeCollisionQueryBundlePtr>::Ok(std::move(bundle));
 }
@@ -487,48 +506,81 @@ bool runtime_collision_lookup_order_is_valid(const CollisionWorldSnapshot& world
                             }) == world.bodies.end();
 }
 
-void append_collision_failure_diagnostics(std::map<std::string, std::string>& details,
-                                          const CollisionValidationDecisionBundle& bundle,
-                                          const CollisionClearanceMargins* clearance_margins) {
-  const CollisionValidationWaypointRecord* selected = nullptr;
-  if (bundle.decision.first_failing_waypoint) {
-    for (const auto& record : bundle.waypoint_records) {
-      if (record.waypoint_index == *bundle.decision.first_failing_waypoint) {
-        selected = &record;
-        break;
-      }
-    }
+CollisionEngineStatusMember collision_engine_status_member(CollisionEngineStatus status) noexcept {
+  switch (status) {
+    case CollisionEngineStatus::kOk:
+      return EngineStatus::ok;
+    case CollisionEngineStatus::kTimeout:
+      return EngineStatus::timeout;
+    case CollisionEngineStatus::kUnsupportedGeometry:
+      return EngineStatus::unsupported_geometry;
+    case CollisionEngineStatus::kDiagnosticIncomplete:
+      return EngineStatus::diagnostic_incomplete;
+    case CollisionEngineStatus::kCancelled:
+      return EngineStatus::cancelled;
+    case CollisionEngineStatus::kEngineError:
+      return EngineStatus::engine_error;
   }
-  if (selected == nullptr) {
-    for (const auto& record : bundle.waypoint_records) {
-      if (record.result.decision != CollisionDecisionResult::kPass ||
-          record.result.engine_status != CollisionEngineStatus::kOk) {
-        selected = &record;
-        break;
-      }
-    }
+  return EngineStatus::engine_error;
+}
+
+CollisionPairClassificationMember collision_pair_classification_member(
+    CollisionPairClassification classification) noexcept {
+  switch (classification) {
+    case CollisionPairClassification::kBlockingCollision:
+      return Classification::blocking_collision;
+    case CollisionPairClassification::kAllowedStaticStatic:
+      return Classification::allowed_static_static;
+    case CollisionPairClassification::kSupportContactStart:
+      return Classification::support_contact_start;
+    case CollisionPairClassification::kSupportContactContinued:
+      return Classification::support_contact_continued;
+    case CollisionPairClassification::kSupportContactSeparated:
+      return Classification::support_contact_separated;
+    case CollisionPairClassification::kSupportContactRecontactViolation:
+      return Classification::support_contact_recontact_violation;
+    case CollisionPairClassification::kAllowedTouchLink:
+      return Classification::allowed_touch_link;
+    case CollisionPairClassification::kAllowedContactRule:
+      return Classification::allowed_contact_rule;
+    case CollisionPairClassification::kDiagnosticIncomplete:
+      return Classification::diagnostic_incomplete;
   }
+  return Classification::diagnostic_incomplete;
+}
+
+namespace {
+
+/// At most this many of the engine's raw diagnostics are kept in an error;
+/// `raw_diagnostics_total` counts them all.
+constexpr std::size_t kRawDiagnosticsInError = 8;
+constexpr std::size_t kRawDiagnosticValueBytes = 256;
+
+template <class CollisionResultMember>
+void fill_collision_failure_diagnostics(std::unique_ptr<CollisionResultMember>& member,
+                                        const CollisionValidationDecisionBundle& bundle,
+                                        const CollisionClearanceMargins* clearance_margins) {
+  const auto* selected = select_collision_failure_record(bundle);
   if (selected == nullptr) {
     return;
   }
 
   const auto& result = selected->result;
-  details["collision_result_waypoint_index"] = std::to_string(selected->waypoint_index);
+  auto out = std::make_unique<CollisionResultMember>();
+  out->waypoint_index = selected->waypoint_index;
   if (result.query_id) {
-    details["collision_result_query_id"] = *result.query_id;
+    out->query_id = *result.query_id;
   }
-  details["collision_result_engine_id"] = result.engine_id;
-  details["collision_result_engine_version"] = result.engine_version;
-  details["collision_result_engine_status"] = collision_engine_status_name(result.engine_status);
-  details["collision_result_decision"] = collision_decision_result_name(result.decision);
-  details["collision_result_in_collision"] = result.in_collision ? "true" : "false";
-  details["collision_result_normalized_pair_count"] =
-      std::to_string(result.normalized_pairs.size());
+  out->engine_id = result.engine_id;
+  out->engine_version = result.engine_version;
+  out->engine_status = collision_engine_status_member(result.engine_status);
+  out->decision = collision_decision_member(result.decision);
+  out->in_collision = result.in_collision;
+  out->normalized_pair_count = result.normalized_pairs.size();
   if (!result.normalized_pairs.empty()) {
-    details["collision_result_first_pair"] = collision_pair_name(result.normalized_pairs.front());
+    out->first_pair = pair_member(result.normalized_pairs.front());
   }
-  details["collision_result_classified_pair_count"] =
-      std::to_string(result.normalized_pairs_classified.size());
+  out->classified_pair_count = result.normalized_pairs_classified.size();
   const CollisionPairResult* first_failure_pair = nullptr;
   for (const auto& classified : result.normalized_pairs_classified) {
     if (classified.is_first_failure) {
@@ -545,54 +597,76 @@ void append_collision_failure_diagnostics(std::map<std::string, std::string>& de
     }
   }
   if (first_failure_pair != nullptr) {
-    details["collision_result_first_failure_pair"] = collision_pair_name(first_failure_pair->pair);
-    details["collision_result_first_failure_classification"] =
-        collision_pair_classification_name(first_failure_pair->classification);
+    out->first_failure_pair = pair_member(first_failure_pair->pair);
+    out->first_failure_classification =
+        collision_pair_classification_member(first_failure_pair->classification);
     // A pair that collides only through its clearance margin keeps the
-    // validation_collision code; the classification tells it apart.
+    // validation_collision code; `signed_clearance_m` tells it apart.
     const auto clearance = std::find_if(
         result.clearance_violations.begin(), result.clearance_violations.end(),
         [&](const CollisionPairClearance& violation) {
           return violation.pair == first_failure_pair->pair;
         });
     if (clearance != result.clearance_violations.end()) {
-      details["classification"] = "clearance";
-      details["signed_clearance_m"] = format_double(clearance->signed_clearance_m);
+      out->signed_clearance_m = clearance->signed_clearance_m;
       // The clearance rule that holds the pair, and its value.
       if (clearance_margins != nullptr) {
         const auto pair = canonical_collision_pair(first_failure_pair->pair);
         if (const auto* margin = clearance_margins->find(pair)) {
-          details["collision_rule_id"] = std::string(clearance_margins->rule_id_for(pair));
-          details["clearance_m"] = format_double(margin->margin_m);
+          out->clearance_rule_id = std::string(clearance_margins->rule_id_for(pair));
+          out->clearance_m = margin->margin_m;
         }
       }
     }
   }
   if (const auto violation = result.raw_diagnostics.find("contact_release_violation");
       violation != result.raw_diagnostics.end()) {
-    details["collision_result_contact_release_violation"] = violation->second;
+    out->contact_release_violation = contact_violation_reason(violation->second);
   }
   if (const auto pair = result.raw_diagnostics.find("contact_release_pair");
       pair != result.raw_diagnostics.end()) {
-    details["collision_result_contact_release_pair"] = pair->second;
+    out->contact_release_pair = pair_member_of_name(pair->second);
   }
-  std::size_t emitted = 0;
+  using RawItem = typename decltype(out->raw_diagnostics)::value_type::element_type;
+  out->raw_diagnostics_total = result.raw_diagnostics.size();
   for (const auto& [key, value] : result.raw_diagnostics) {
-    if (emitted >= 8) {
-      details["collision_result_raw_diagnostics_truncated"] = "true";
+    if (out->raw_diagnostics.size() >= kRawDiagnosticsInError) {
       break;
     }
-    details["collision_result_raw_" + key] = value;
-    ++emitted;
+    auto item = std::make_unique<RawItem>();
+    item->key = key;
+    item->value = std::string(link::CutToCeiling(value, kRawDiagnosticValueBytes).text);
+    out->raw_diagnostics.push_back(std::move(item));
   }
+  member = std::move(out);
 }
 
-std::optional<std::map<std::string, std::string>> contact_rule_violation_details(
-    const CollisionValidationDecisionBundle& bundle, const CollisionPolicySnapshot& policy,
-    std::string_view response, std::optional<std::size_t> initial_contact_pair_count) {
+template <class ContactRuleMember>
+bool fill_contact_rule_violation(std::unique_ptr<ContactRuleMember>& member,
+                                 const CollisionValidationDecisionBundle& bundle,
+                                 const CollisionPolicySnapshot& policy,
+                                 const ContactRuleResponse response,
+                                 std::optional<std::size_t> initial_contact_pair_count) {
+  using PolicyMode = typename decltype(ContactRuleMember::policy_mode)::value_type;
+  using ReleaseMode = typename decltype(ContactRuleMember::release_evidence_mode)::value_type;
+  using DistanceMode = typename decltype(ContactRuleMember::distance_request_mode)::value_type;
+  const auto distance_mode = [](CollisionDistanceRequestMode mode) {
+    switch (mode) {
+      case CollisionDistanceRequestMode::kNone:
+        return DistanceMode::none;
+      case CollisionDistanceRequestMode::kSelectedCollidingPairs:
+        return DistanceMode::selected_colliding_pairs;
+      case CollisionDistanceRequestMode::kAllCollidingPairs:
+        return DistanceMode::all_colliding_pairs;
+      case CollisionDistanceRequestMode::kAllActivePairs:
+        return DistanceMode::all_active_pairs;
+    }
+    return DistanceMode::none;
+  };
+
   const auto* selected = select_collision_failure_record(bundle);
   if (selected == nullptr) {
-    return std::nullopt;
+    return false;
   }
   const auto violation = selected->result.raw_diagnostics.find("contact_release_violation");
   if (violation == selected->result.raw_diagnostics.end()) {
@@ -601,7 +675,7 @@ std::optional<std::map<std::string, std::string>> contact_rule_violation_details
     const auto rule_pair = selected->result.raw_diagnostics.find("contact_rule_pair");
     if (rule_violation == selected->result.raw_diagnostics.end() ||
         rule_pair == selected->result.raw_diagnostics.end()) {
-      return std::nullopt;
+      return false;
     }
 
     const CollisionPairContactRule* matched_rule = nullptr;
@@ -619,55 +693,57 @@ std::optional<std::map<std::string, std::string>> contact_rule_violation_details
       break;
     }
     if (matched_rule == nullptr) {
-      return std::nullopt;
+      return false;
     }
     const auto& contact = *matched_rule->contact();
 
-    std::string classification =
-        selected->result.decision == CollisionDecisionResult::kInconclusiveFail
-            ? "diagnostic_incomplete"
-            : "blocking_collision";
+    auto out = std::make_unique<ContactRuleMember>();
+    out->classification = selected->result.decision == CollisionDecisionResult::kInconclusiveFail
+                              ? Classification::diagnostic_incomplete
+                              : Classification::blocking_collision;
     for (const auto& classified : selected->result.normalized_pairs_classified) {
       if (canonical_collision_pair(classified.pair) == *matched_pair) {
-        classification = collision_pair_classification_name(classified.classification);
+        out->classification = collision_pair_classification_member(classified.classification);
         break;
       }
     }
-
-    std::map<std::string, std::string> details{
-        {"contact_rule_violation",
-         std::string(native_windowed_contact_violation_reason(rule_violation->second))},
-        {"collision_rule_id", matched_rule->rule_id},
-        {"policy_mode", "contact"},
-        {"contact_body_a", matched_pair->body_a},
-        {"contact_body_b", matched_pair->body_b},
-        {"contact_present", "true"},
-        {"end_from_fraction", format_double(contact.end_from_fraction)},
-        {"distance_request_mode",
-         collision_distance_request_mode_name(selected->result.distance_request_mode)},
-        {"evaluated_distance_pair_count",
-         std::to_string(selected->result.evaluated_distance_pair_count)},
-        {"response", std::string(response)},
-        {"classification", std::move(classification)}};
+    out->contact_rule_violation =
+        contact_violation_reason(native_windowed_contact_violation_reason(rule_violation->second));
+    out->collision_rule_id = matched_rule->rule_id;
+    out->policy_mode = PolicyMode::contact;
+    out->contact_body_a = matched_pair->body_a;
+    out->contact_body_b = matched_pair->body_b;
+    out->contact_present = true;
+    out->end_from_fraction = contact.end_from_fraction;
+    out->distance_request_mode = distance_mode(selected->result.distance_request_mode);
+    out->evaluated_distance_pair_count = selected->result.evaluated_distance_pair_count;
+    out->response = response;
     if (contact.max_penetration_m) {
-      details["max_penetration_m"] = format_double(*contact.max_penetration_m);
+      out->max_penetration_m = *contact.max_penetration_m;
     }
-    if (rule_violation->second == "contact_penetration_exceeded") {
-      details["within_penetration_bound"] = "false";
+    if (rule_violation->second == reason_codes::kContactPenetrationExceeded) {
+      out->within_penetration_bound = false;
     }
     if (contact.max_compression_step_m) {
-      details["max_compression_step_m"] = format_double(*contact.max_compression_step_m);
+      out->max_compression_step_m = *contact.max_compression_step_m;
     }
 
-    const auto copy_diagnostic = [&](const char* source, const char* destination) {
-      const auto it = selected->result.raw_diagnostics.find(source);
-      if (it != selected->result.raw_diagnostics.end()) {
-        details[destination] = it->second;
+    const auto raw = [&](const char* key) -> std::optional<std::string_view> {
+      const auto it = selected->result.raw_diagnostics.find(key);
+      if (it == selected->result.raw_diagnostics.end()) {
+        return std::nullopt;
       }
+      return std::string_view(it->second);
     };
-    copy_diagnostic("contact_rule_sample_fraction", "sample_fraction");
-    copy_diagnostic("contact_rule_inside_window", "inside_window");
-    copy_diagnostic("contact_rule_previous_penetration_m", "previous_penetration_m");
+    if (const auto fraction = raw("contact_rule_sample_fraction")) {
+      if (const auto value = number_of(*fraction)) out->sample_fraction = *value;
+    }
+    if (const auto inside = raw("contact_rule_inside_window")) {
+      out->inside_window = *inside == "true";
+    }
+    if (const auto previous = raw("contact_rule_previous_penetration_m")) {
+      if (const auto value = number_of(*previous)) out->previous_penetration_m = *value;
+    }
 
     std::optional<double> signed_clearance;
     for (const auto& clearance : selected->result.pair_clearances) {
@@ -685,11 +761,11 @@ std::optional<std::map<std::string, std::string>> contact_rule_violation_details
       signed_clearance = *selected->result.min_clearance_m;
     }
     if (signed_clearance.has_value()) {
-      const auto penetration = format_double(-*signed_clearance);
-      details["penetration_depth_m"] = penetration;
-      details["current_penetration_m"] = penetration;
+      out->penetration_depth_m = -*signed_clearance;
+      out->current_penetration_m = -*signed_clearance;
     }
-    return details;
+    member = std::move(out);
+    return true;
   }
 
   // A tracked pair: a release rule, or a whole-move contact rule with a
@@ -706,7 +782,7 @@ std::optional<std::map<std::string, std::string>> contact_rule_violation_details
     }
   }
   if (matched == nullptr) {
-    return std::nullopt;
+    return false;
   }
   const auto* release = matched->release();
 
@@ -735,50 +811,45 @@ std::optional<std::map<std::string, std::string>> contact_rule_violation_details
   }
   const bool contact_present = pair_is_present(*selected);
 
-  std::string classification =
-      selected->result.decision == CollisionDecisionResult::kInconclusiveFail
-          ? "diagnostic_incomplete"
-          : "blocking_collision";
+  auto out = std::make_unique<ContactRuleMember>();
+  out->classification = selected->result.decision == CollisionDecisionResult::kInconclusiveFail
+                            ? Classification::diagnostic_incomplete
+                            : Classification::blocking_collision;
   for (const auto& classified : selected->result.normalized_pairs_classified) {
     if (canonical_collision_pair(classified.pair) == pair) {
-      classification = collision_pair_classification_name(classified.classification);
+      out->classification = collision_pair_classification_member(classified.classification);
       break;
     }
   }
-
-  std::map<std::string, std::string> details{
-      {"contact_rule_violation", violation->second},
-      {"collision_rule_id", matched->rule_id},
-      {"policy_mode", release == nullptr ? "contact" : "release"},
-      {"contact_body_a", pair.body_a},
-      {"contact_body_b", pair.body_b},
-      {"contact_present", contact_present ? "true" : "false"},
-      {"initial_contact_pair_count", std::to_string(*initial_contact_pair_count)},
-      {"current_contact_pair_count", std::to_string(contact_pair_count(*selected))},
-      {"distance_request_mode",
-       collision_distance_request_mode_name(selected->result.distance_request_mode)},
-      {"evaluated_distance_pair_count",
-       std::to_string(selected->result.evaluated_distance_pair_count)},
-      {"response", std::string(response)},
-      {"classification", std::move(classification)}};
+  out->contact_rule_violation = contact_violation_reason(violation->second);
+  out->collision_rule_id = matched->rule_id;
+  out->policy_mode = release == nullptr ? PolicyMode::contact : PolicyMode::release;
+  out->contact_body_a = pair.body_a;
+  out->contact_body_b = pair.body_b;
+  out->contact_present = contact_present;
+  out->initial_contact_pair_count = *initial_contact_pair_count;
+  out->current_contact_pair_count = contact_pair_count(*selected);
+  out->distance_request_mode = distance_mode(selected->result.distance_request_mode);
+  out->evaluated_distance_pair_count = selected->result.evaluated_distance_pair_count;
+  out->response = response;
 
   if (release != nullptr) {
-    details["release_evidence_mode"] =
+    out->release_evidence_mode =
         release->release_evidence_mode == ContactReleaseEvidenceMode::kBinaryContact
-            ? "binary_contact"
-            : "signed_penetration";
+            ? ReleaseMode::binary_contact
+            : ReleaseMode::signed_penetration;
     if (violation->second == "initial_penetration_exceeds_policy" &&
         release->release_evidence_mode == ContactReleaseEvidenceMode::kSignedPenetration &&
         release->enforce_max_start_penetration) {
-      details["max_penetration_m"] = format_double(release->max_start_penetration_m);
+      out->max_penetration_m = release->max_start_penetration_m;
     }
   } else {
-    details["max_penetration_m"] = format_double(*matched->contact()->max_penetration_m);
-    if (violation->second == "contact_penetration_exceeded") {
-      details["within_penetration_bound"] = "false";
+    out->max_penetration_m = *matched->contact()->max_penetration_m;
+    if (violation->second == reason_codes::kContactPenetrationExceeded) {
+      out->within_penetration_bound = false;
     }
     if (const auto& step = matched->contact()->max_compression_step_m) {
-      details["max_compression_step_m"] = format_double(*step);
+      out->max_compression_step_m = *step;
     }
   }
 
@@ -790,101 +861,54 @@ std::optional<std::map<std::string, std::string>> contact_rule_violation_details
     for (const auto& clearance : selected->result.pair_clearances) {
       if (canonical_collision_pair(clearance.pair) == pair &&
           std::isfinite(clearance.signed_clearance_m) && clearance.signed_clearance_m <= 0.0) {
-        details["penetration_depth_m"] = format_double(-clearance.signed_clearance_m);
+        out->penetration_depth_m = -clearance.signed_clearance_m;
         break;
       }
     }
   }
-  return details;
+  member = std::move(out);
+  return true;
 }
 
-std::string pre_dispatch_collision_validation_message(
-    const std::map<std::string, std::string>& details, CollisionDecisionAction action) {
-  const auto value = [&details](const char* key) -> std::string_view {
-    const auto it = details.find(key);
-    return it == details.end() ? std::string_view{} : it->second;
-  };
+}  // namespace
 
-  const auto reason = value("reason");
-  if (reason == "collision_validation_cancelled") {
-    return "Pre-dispatch collision validation cancelled";
-  }
-  if (reason == "validation_deferred_runtime_monitor_active") {
-    return "Pre-dispatch collision validation deferred";
-  }
-
-  const auto contact_release_violation = value("collision_result_contact_release_violation");
-  const auto contact_release_pair = value("collision_result_contact_release_pair");
-  const auto with_contact_pair = [&](std::string message) {
-    if (!contact_release_pair.empty()) {
-      message += ": " + std::string(contact_release_pair);
-    }
-    return message;
-  };
-  if (contact_release_violation == "final_sample_not_separated") {
-    return with_contact_pair("Release pair did not separate by the final waypoint");
-  }
-  if (contact_release_violation == "initial_penetration_exceeds_policy") {
-    return with_contact_pair("Release pair starts deeper than its rule allows");
-  }
-  if (contact_release_violation == "missing_contact_release_clearance") {
-    return with_contact_pair("Contact depth of the pair is unavailable");
-  }
-  if (contact_release_violation == "penetration_increased") {
-    return with_contact_pair("Penetration increased during the release");
-  }
-  if (contact_release_violation == "contact_penetration_exceeded") {
-    return with_contact_pair("Contact is deeper than its rule allows");
-  }
-  if (contact_release_violation == "contact_compression_step_exceeded") {
-    return with_contact_pair("Spring compressed in a jump (a step or an obstacle on the path)");
-  }
-  if (contact_release_violation == "insufficient_release_progress") {
-    return with_contact_pair("Release made too little progress");
-  }
-  if (contact_release_violation == "new_active_contact_after_clear_start") {
-    return with_contact_pair("Release pair came into contact after the trajectory started clear");
-  }
-  if (contact_release_violation == "recontact_after_release" ||
-      contact_release_violation == "recontact_penetration_exceeds_policy") {
-    return with_contact_pair("Release pair touched again after release");
-  }
-
-  if (value("classification") == "clearance") {
-    return "Trajectory comes closer than the collision clearance: " +
-           std::string(value("collision_result_first_failure_pair"));
-  }
-
-  const auto status = value("collision_result_engine_status");
-  if (status == "timeout") {
-    return "Pre-dispatch collision validation timed out";
-  }
-  if (status == "unsupported_geometry") {
-    return "Pre-dispatch collision validation unsupported geometry";
-  }
-  if (status == "diagnostic_incomplete") {
-    return "Pre-dispatch collision validation diagnostics incomplete";
-  }
-  if (status == "engine_error") {
-    return "Pre-dispatch collision validation engine error";
-  }
-  if (status == "cancelled") {
-    return "Pre-dispatch collision validation cancelled";
-  }
-  if (action == CollisionDecisionAction::kInconclusive) {
-    return "Collision validation inconclusive";
-  }
-  const auto pair = value("collision_result_first_failure_pair");
-  return pair.empty() ? std::string("Collision validation rejected trajectory")
-                      : "Collision validation rejected trajectory: " + std::string(pair);
+void append_collision_failure_diagnostics(ValidationCollisionDetails& details,
+                                          const CollisionValidationDecisionBundle& bundle,
+                                          const CollisionClearanceMargins* clearance_margins) {
+  fill_collision_failure_diagnostics(details.collision_result, bundle, clearance_margins);
 }
 
-void append_collision_compare_diagnostics(std::map<std::string, std::string>& details,
+void append_collision_failure_diagnostics(ExecutionAbortedDetails& details,
+                                          const CollisionValidationDecisionBundle& bundle,
+                                          const CollisionClearanceMargins* clearance_margins) {
+  fill_collision_failure_diagnostics(details.collision_result, bundle, clearance_margins);
+}
+
+bool append_contact_rule_violation(ValidationCollisionDetails& details,
+                                   const CollisionValidationDecisionBundle& bundle,
+                                   const CollisionPolicySnapshot& policy,
+                                   const ContactRuleResponse response,
+                                   std::optional<std::size_t> initial_contact_pair_count) {
+  return fill_contact_rule_violation(details.contact_rule, bundle, policy, response,
+                                     initial_contact_pair_count);
+}
+
+bool append_contact_rule_violation(ExecutionAbortedDetails& details,
+                                   const CollisionValidationDecisionBundle& bundle,
+                                   const CollisionPolicySnapshot& policy,
+                                   const ContactRuleResponse response,
+                                   std::optional<std::size_t> initial_contact_pair_count) {
+  return fill_contact_rule_violation(details.contact_rule, bundle, policy, response,
+                                     initial_contact_pair_count);
+}
+
+void append_collision_compare_diagnostics(ErrorDTO& error,
                                           const CollisionValidationDecisionBundle& bundle,
                                           const TrajectoryDTO& trajectory,
                                           const ICollisionDiagnosticComparator& comparator) {
+  auto* details = DetailsOf<ValidationCollisionDetails>(error);
   const auto* selected = select_collision_failure_record(bundle);
-  if (selected == nullptr || selected->waypoint_index < 0) {
+  if (details == nullptr || selected == nullptr || selected->waypoint_index < 0) {
     return;
   }
   const auto waypoint_index = static_cast<std::size_t>(selected->waypoint_index);
@@ -909,29 +933,21 @@ void append_collision_compare_diagnostics(std::map<std::string, std::string>& de
 
   try {
     const auto compared = comparator.compare(query);
-    details["collision_diagnostic_compare_engine_id"] = compared.engine_id;
-    details["collision_diagnostic_compare_engine_status"] =
-        collision_engine_status_name(compared.engine_status);
-    details["collision_diagnostic_compare_decision"] =
-        collision_decision_result_name(compared.decision);
-    details["collision_diagnostic_compare_in_collision"] = compared.in_collision ? "true" : "false";
-    details["collision_diagnostic_compare_normalized_pair_count"] =
-        std::to_string(compared.normalized_pairs.size());
-    details["collision_diagnostic_compare_in_collision_match"] =
-        compared.in_collision == selected->result.in_collision ? "true" : "false";
-    details["collision_diagnostic_compare_decision_match"] =
-        compared.decision == selected->result.decision ? "true" : "false";
-    details["collision_diagnostic_compare_normalized_pairs_match"] =
-        compared.normalized_pairs == selected->result.normalized_pairs ? "true" : "false";
+    auto out = std::make_unique<link::ErrorDetailsCollisionCollisionCompareT>();
+    out->engine_id = compared.engine_id;
+    out->engine_status = collision_engine_status_member(compared.engine_status);
+    out->decision = collision_decision_member(compared.decision);
+    out->in_collision = compared.in_collision;
+    out->normalized_pair_count = compared.normalized_pairs.size();
+    out->in_collision_match = compared.in_collision == selected->result.in_collision;
+    out->decision_match = compared.decision == selected->result.decision;
+    out->normalized_pairs_match = compared.normalized_pairs == selected->result.normalized_pairs;
     if (compared.collision_world_revision.has_value()) {
-      details["collision_diagnostic_compare_world_revision_id"] =
-          std::to_string(compared.collision_world_revision->revision_id);
-      details["collision_diagnostic_compare_world_content_hash"] =
-          compared.collision_world_revision->content_hash;
+      out->world_revision_id = compared.collision_world_revision->revision_id;
+      out->world_content_hash = compared.collision_world_revision->content_hash;
     }
     if (!compared.normalized_pairs.empty()) {
-      details["collision_diagnostic_compare_first_pair"] =
-          collision_pair_name(compared.normalized_pairs.front());
+      out->first_pair = pair_member(compared.normalized_pairs.front());
     }
     const CollisionPairResult* compared_failure = nullptr;
     for (const auto& classified : compared.normalized_pairs_classified) {
@@ -949,15 +965,17 @@ void append_collision_compare_diagnostics(std::map<std::string, std::string>& de
       }
     }
     if (compared_failure != nullptr) {
-      details["collision_diagnostic_compare_first_failure_pair"] =
-          collision_pair_name(compared_failure->pair);
-      details["collision_diagnostic_compare_first_failure_classification"] =
-          collision_pair_classification_name(compared_failure->classification);
+      out->first_failure_pair = pair_member(compared_failure->pair);
+      out->first_failure_classification =
+          collision_pair_classification_member(compared_failure->classification);
     }
+    details->collision_compare = std::move(out);
   } catch (const std::exception& e) {
-    details["collision_diagnostic_compare_error"] = e.what();
+    SetCause(error, CauseOf(e, kErrorValidationCollision, {},
+                            ErrorReason::collision_diagnostic_compare_failed));
   } catch (...) {
-    details["collision_diagnostic_compare_error"] = reason_codes::kUnknownNonStdException;
+    SetCause(error, MakeError(kErrorValidationCollision,
+                              ErrorReason::collision_diagnostic_compare_failed));
   }
 }
 
@@ -973,12 +991,6 @@ Result<TrajectoryDTO> densify_for_spring_contact(
     const TrajectoryDTO& trajectory,
     const std::function<Result<Vector3DTO>(const RobotStateDTO&)>& tcp_position,
     const double max_travel_m, const std::size_t max_samples) {
-  const auto failed = [](std::string reason, std::string detail) {
-    return Result<TrajectoryDTO>::Err(ErrorDTO{
-        kErrorValidationCollision,
-        "The move's samples for its spring contact rule cannot be prepared",
-        {{"reason", std::move(reason)}, {"detail", std::move(detail)}}});
-  };
   if (trajectory.waypoints.size() < 2U || !(max_travel_m > 0.0)) {
     return Result<TrajectoryDTO>::Ok(trajectory);
   }
@@ -990,7 +1002,10 @@ Result<TrajectoryDTO> densify_for_spring_contact(
     state.positions_rad = waypoint.positions_rad;
     auto position = tcp_position(state);
     if (!position.ok()) {
-      return failed("spring_sample_densification_failed", position.error().message);
+      auto error =
+          MakeError(kErrorValidationCollision, ErrorReason::spring_sample_densification_failed);
+      SetCause(error, position.error());
+      return Result<TrajectoryDTO>::Err(std::move(error));
     }
     positions.push_back(position.value());
   }
@@ -1006,8 +1021,11 @@ Result<TrajectoryDTO> densify_for_spring_contact(
     if (!std::isfinite(needed) ||
         needed * static_cast<double>(trajectory.waypoints.size() - 1U) >
             static_cast<double>(max_samples)) {
-      return failed("spring_sample_budget_exceeded",
-                    "more than " + std::to_string(max_samples) + " samples");
+      ValidationCollisionDetails details;
+      details.max_samples = max_samples;
+      return Result<TrajectoryDTO>::Err(MakeError(kErrorValidationCollision,
+                                                  ErrorReason::spring_sample_budget_exceeded,
+                                                  std::move(details)));
     }
     steps = std::max(steps, static_cast<std::size_t>(needed));
   }

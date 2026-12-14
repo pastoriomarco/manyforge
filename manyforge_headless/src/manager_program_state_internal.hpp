@@ -52,12 +52,11 @@ inline constexpr std::size_t kMaximumRetainedRunStatuses = 4096U;
 /// Manager now gives in its place (wire equivalence).
 inline constexpr std::string_view kRunnerProducer = "program_runner";
 
-/// A refusal of `producer` (default: the runner's): a code with no details
-/// shape of its own, its one text member `transport_error` when given.
-[[nodiscard]] LinkError ProgramError(
-    std::string_view code, std::string message,
-    std::string_view transport_error = {},
-    std::string_view producer = kRunnerProducer);
+/// A refusal of `producer` (default: the runner's): `code` with `reason` when
+/// the condition has one, its details arm the code's own (OD-520 (1)).
+[[nodiscard]] LinkError ProgramError(std::string_view code,
+                                     std::optional<link::ErrorReason> reason = std::nullopt,
+                                     std::string_view producer = kRunnerProducer);
 
 // --- Frames the Manager writes (cold path; one builder per call) ----------
 
@@ -98,6 +97,13 @@ inline constexpr std::string_view kRunnerProducer = "program_runner";
 [[nodiscard]] const link::P1Request *VerifiedP1Request(std::string_view bytes);
 [[nodiscard]] const link::P1Reply *VerifiedP1Reply(std::string_view bytes);
 [[nodiscard]] const link::P2Frame *VerifiedP2Frame(std::string_view bytes);
+
+/// The p2.fbs P2CycleScalars members the P2 stream carries for the Manager
+/// only (KernelCycleStatus reads them): every `program_cycle` view leaves
+/// them out, the M1 `cycle_status` answer and the M2 frames given to Python
+/// alike (OD-515 (A3)).
+inline constexpr std::string_view kManagerOnlyCycleMembers[] = {"accepted_reset",
+                                                                "claimed_program_run_id"};
 
 /// One of the four status reads the Manager answers (p1.fbs "Manager").
 [[nodiscard]] bool IsStatusRead(link::P1Command command) noexcept;

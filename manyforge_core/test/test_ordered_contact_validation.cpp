@@ -127,11 +127,11 @@ TEST(OrderedContactValidationTest, SupportTransitionCompositionMatchesOneWholeSu
     ASSERT_EQ(whole_state.size(), 1u);
     whole_state.begin()->second = entry_state;
     auto partitioned_state = whole_state;
-    std::string error;
-    ASSERT_TRUE(advance_support_contact_state(whole, whole_state, &error)) << error;
-    ASSERT_TRUE(advance_support_contact_state(first, partitioned_state, &error)) << error;
-    ASSERT_TRUE(advance_support_contact_state(middle, partitioned_state, &error)) << error;
-    ASSERT_TRUE(advance_support_contact_state(last, partitioned_state, &error)) << error;
+    std::optional<ErrorReason> error;
+    ASSERT_TRUE(advance_support_contact_state(whole, whole_state, &error)) << (error ? link::EnumNameErrorReason(*error) : "");
+    ASSERT_TRUE(advance_support_contact_state(first, partitioned_state, &error)) << (error ? link::EnumNameErrorReason(*error) : "");
+    ASSERT_TRUE(advance_support_contact_state(middle, partitioned_state, &error)) << (error ? link::EnumNameErrorReason(*error) : "");
+    ASSERT_TRUE(advance_support_contact_state(last, partitioned_state, &error)) << (error ? link::EnumNameErrorReason(*error) : "");
     EXPECT_EQ(partitioned_state, whole_state);
   }
 }
@@ -142,25 +142,25 @@ TEST(OrderedContactValidationTest, ReleaseMergeRejectsPolicyRevisionOrRangeSeque
   auto first = summarize_ordered_contact_chunk(policy, records_for(clearances, 0, 2), 0, 2);
   auto second = summarize_ordered_contact_chunk(policy, records_for(clearances, 2, 4), 2, 4);
 
-  std::string error;
+  std::optional<ErrorReason> error;
   second.policy_revision.revision_id += 1;
   EXPECT_TRUE(
       merge_contact_release_summaries(policy, {first, second}, clearances.size(), &error).empty());
-  EXPECT_EQ(error, "ordered_contact_summary_sequence_mismatch");
+  EXPECT_EQ(error, ErrorReason::ordered_contact_summary_sequence_mismatch);
 
   second = summarize_ordered_contact_chunk(policy, records_for(clearances, 2, 4), 2, 4);
   second.range_begin = 3;
-  error.clear();
+  error.reset();
   EXPECT_TRUE(
       merge_contact_release_summaries(policy, {first, second}, clearances.size(), &error).empty());
-  EXPECT_EQ(error, "ordered_contact_summary_sequence_mismatch");
+  EXPECT_EQ(error, ErrorReason::ordered_contact_summary_sequence_mismatch);
 
   second.range_begin = 2;
   second.range_end = 3;
-  error.clear();
+  error.reset();
   EXPECT_TRUE(
       merge_contact_release_summaries(policy, {first, second}, clearances.size(), &error).empty());
-  EXPECT_EQ(error, "ordered_contact_summary_coverage_mismatch");
+  EXPECT_EQ(error, ErrorReason::ordered_contact_summary_coverage_mismatch);
 }
 
 TEST(OrderedContactValidationTest,
@@ -169,7 +169,7 @@ TEST(OrderedContactValidationTest,
   testing::add_contact_rule(duplicate_policy, duplicate_policy.contact_rules.front());
   auto summary = summarize_ordered_contact_chunk(duplicate_policy, {record_at(0, -0.01)}, 0, 1);
   EXPECT_FALSE(summary.valid);
-  EXPECT_EQ(summary.invalid_reason, "duplicate_contact_rule_pair");
+  EXPECT_EQ(summary.invalid_reason, ErrorReason::duplicate_contact_rule_pair);
 
   auto over_bound_policy = release_policy();
   over_bound_policy.contact_rules.clear();
@@ -179,16 +179,16 @@ TEST(OrderedContactValidationTest,
   }
   summary = summarize_ordered_contact_chunk(over_bound_policy, {record_at(0, -0.01)}, 0, 1);
   EXPECT_FALSE(summary.valid);
-  EXPECT_EQ(summary.invalid_reason, "contact_rule_pair_bound_exceeded");
+  EXPECT_EQ(summary.invalid_reason, ErrorReason::contact_rule_pair_bound_exceeded);
 }
 
 TEST(OrderedContactValidationTest, SummaryStateRejectsMissingOrUnexpectedContactIdentity) {
   const auto policy = release_policy();
   const auto summary = summarize_ordered_contact_chunk(policy, {record_at(0, -0.01)}, 0, 1);
   SupportContactEvaluationStateMap state;
-  std::string error;
+  std::optional<ErrorReason> error;
   EXPECT_FALSE(advance_support_contact_state(summary, state, &error));
-  EXPECT_EQ(error, "contact_rule_summary_identity_mismatch");
+  EXPECT_EQ(error, ErrorReason::contact_rule_summary_identity_mismatch);
 }
 
 TEST(OrderedContactValidationTest,
@@ -203,18 +203,18 @@ TEST(OrderedContactValidationTest,
   const auto second = summarize_ordered_contact_chunk(
       policy, binary_records_for(contacts, 2, 4), 2, 4);
 
-  std::string error;
+  std::optional<ErrorReason> error;
   ContactReleaseEvaluationStateMap whole_exit;
   const auto whole_violations = merge_contact_release_summaries(
       policy, {whole}, contacts.size(), &error, nullptr, true, &whole_exit);
-  EXPECT_TRUE(error.empty());
+  EXPECT_FALSE(error.has_value());
   EXPECT_TRUE(whole_violations.empty());
 
   ContactReleaseEvaluationStateMap partitioned_exit;
   const auto partitioned_violations = merge_contact_release_summaries(
       policy, {first, second}, contacts.size(), &error, nullptr, true,
       &partitioned_exit);
-  EXPECT_TRUE(error.empty());
+  EXPECT_FALSE(error.has_value());
   EXPECT_TRUE(partitioned_violations.empty());
   EXPECT_EQ(partitioned_exit.size(), 1u);
   EXPECT_EQ(partitioned_exit, whole_exit);
@@ -240,10 +240,10 @@ TEST(OrderedContactValidationTest,
   const auto summary =
       summarize_ordered_contact_chunk(policy, records, 0, records.size());
 
-  std::string error;
+  std::optional<ErrorReason> error;
   const auto violations = merge_contact_release_summaries(
       policy, {summary}, records.size(), &error);
-  ASSERT_TRUE(error.empty());
+  ASSERT_FALSE(error.has_value());
   ASSERT_EQ(violations.size(), 1u);
   // contact_rules is sorted by pair: scene/other sorts before scene/part.
   EXPECT_EQ(violations.front().policy_entry_index, 0u);
@@ -259,10 +259,10 @@ TEST(OrderedContactValidationTest, BinaryContactRejectsRecontact) {
       policy, binary_records_for(contacts, 0, contacts.size()), 0,
       contacts.size());
 
-  std::string error;
+  std::optional<ErrorReason> error;
   const auto violations = merge_contact_release_summaries(
       policy, {summary}, contacts.size(), &error);
-  ASSERT_TRUE(error.empty());
+  ASSERT_FALSE(error.has_value());
   ASSERT_EQ(violations.size(), 1u);
   EXPECT_EQ(violations.front().waypoint_index, 2);
   EXPECT_EQ(violations.front().reason, "recontact_after_release");
@@ -276,10 +276,10 @@ TEST(OrderedContactValidationTest,
       policy, binary_records_for(contacts, 0, contacts.size()), 0,
       contacts.size());
 
-  std::string error;
+  std::optional<ErrorReason> error;
   const auto violations = merge_contact_release_summaries(
       policy, {summary}, contacts.size(), &error);
-  ASSERT_TRUE(error.empty());
+  ASSERT_FALSE(error.has_value());
   ASSERT_EQ(violations.size(), 1u);
   EXPECT_EQ(violations.front().waypoint_index, 1);
   EXPECT_EQ(violations.front().reason, "final_sample_not_separated");
@@ -296,10 +296,10 @@ TEST(OrderedContactValidationTest,
   const auto summary =
       summarize_ordered_contact_chunk(policy, records, 0, records.size());
 
-  std::string error;
+  std::optional<ErrorReason> error;
   const auto violations = merge_contact_release_summaries(
       policy, {summary}, records.size(), &error);
-  EXPECT_TRUE(error.empty());
+  EXPECT_FALSE(error.has_value());
   EXPECT_TRUE(violations.empty());
 }
 
@@ -312,10 +312,10 @@ TEST(OrderedContactValidationTest,
   const auto summary =
       summarize_ordered_contact_chunk(policy, records, 0, records.size());
 
-  std::string error;
+  std::optional<ErrorReason> error;
   const auto violations = merge_contact_release_summaries(
       policy, {summary}, records.size(), &error);
-  ASSERT_TRUE(error.empty());
+  ASSERT_FALSE(error.has_value());
   ASSERT_EQ(violations.size(), 1u);
   EXPECT_EQ(violations.front().waypoint_index, 1);
   EXPECT_EQ(violations.front().decision,
@@ -350,18 +350,18 @@ TEST(OrderedContactValidationTest,
   const auto second = summarize_ordered_contact_chunk(
       policy, second_records, 2, records.size());
 
-  std::string error;
+  std::optional<ErrorReason> error;
   ContactReleaseEvaluationStateMap whole_exit;
   const auto whole_violations = merge_contact_release_summaries(
       policy, {whole}, records.size(), &error, nullptr, true, &whole_exit);
-  EXPECT_TRUE(error.empty());
+  EXPECT_FALSE(error.has_value());
   EXPECT_TRUE(whole_violations.empty());
 
   ContactReleaseEvaluationStateMap partitioned_exit;
   const auto partitioned_violations = merge_contact_release_summaries(
       policy, {first, second}, records.size(), &error, nullptr, true,
       &partitioned_exit);
-  EXPECT_TRUE(error.empty());
+  EXPECT_FALSE(error.has_value());
   EXPECT_TRUE(partitioned_violations.empty());
   EXPECT_EQ(partitioned_exit, whole_exit);
   ASSERT_EQ(partitioned_exit.size(), 1u);
@@ -388,10 +388,10 @@ TEST(OrderedContactValidationTest, SpringStepIsRefusedInsideAChunkAndAcrossChunk
       summaries.push_back(
           summarize_ordered_contact_chunk(policy, second, split, depths.size(), &spacing));
     }
-    std::string error;
+    std::optional<ErrorReason> error;
     auto violations = merge_contact_release_summaries(policy, summaries, depths.size(), &error,
                                                       nullptr, true, nullptr);
-    EXPECT_TRUE(error.empty()) << error;
+    EXPECT_FALSE(error.has_value()) << (error ? link::EnumNameErrorReason(*error) : "");
     return violations;
   };
 
@@ -424,10 +424,10 @@ TEST(OrderedContactValidationTest,
   const auto summary = summarize_ordered_contact_chunk(
       policy, records, 0, records.size());
 
-  std::string error;
+  std::optional<ErrorReason> error;
   const auto violations = merge_contact_release_summaries(
       policy, {summary}, records.size(), &error);
-  ASSERT_TRUE(error.empty());
+  ASSERT_FALSE(error.has_value());
   ASSERT_EQ(violations.size(), 1u);
   EXPECT_EQ(violations.front().waypoint_index, 2);
   EXPECT_EQ(violations.front().decision, CollisionDecisionResult::kFail);
@@ -446,10 +446,10 @@ TEST(OrderedContactValidationTest,
   const auto summary = summarize_ordered_contact_chunk(
       policy, records, 0, records.size());
 
-  std::string error;
+  std::optional<ErrorReason> error;
   const auto violations = merge_contact_release_summaries(
       policy, {summary}, records.size(), &error);
-  ASSERT_TRUE(error.empty());
+  ASSERT_FALSE(error.has_value());
   ASSERT_EQ(violations.size(), 1u);
   EXPECT_EQ(violations.front().waypoint_index, 1);
   EXPECT_EQ(violations.front().decision,
@@ -482,10 +482,10 @@ TEST(OrderedContactValidationTest,
   EXPECT_EQ(summary.support_contact_transitions.size(), 1u);
   EXPECT_EQ(summary.contact_release_summaries.size(), 1u);
 
-  std::string error;
+  std::optional<ErrorReason> error;
   const auto violations = merge_contact_release_summaries(
       policy, {summary}, records.size(), &error);
-  ASSERT_TRUE(error.empty());
+  ASSERT_FALSE(error.has_value());
   ASSERT_EQ(violations.size(), 1u);
   EXPECT_EQ(violations.front().policy_entry_index, 2u);
   EXPECT_EQ(violations.front().reason, "recontact_after_release");
@@ -546,11 +546,11 @@ std::vector<ContactReleaseViolation> spring_slider_violations(
                                        depths[i].second));
   }
   const CollisionValidationPassConfig spacing;  // one step per sample
-  std::string error;
+  std::optional<ErrorReason> error;
   auto violations = merge_contact_release_summaries(
       policy, {summarize_ordered_contact_chunk(policy, records, 0, records.size(), &spacing)},
       records.size(), &error, nullptr, true, nullptr);
-  EXPECT_TRUE(error.empty()) << error;
+  EXPECT_FALSE(error.has_value()) << (error ? link::EnumNameErrorReason(*error) : "");
   for (auto& violation : spring_group_release_violations(policy, records, spacing)) {
     violations.push_back(std::move(violation));
   }

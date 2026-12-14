@@ -57,10 +57,7 @@ constexpr std::uint32_t kRouteCapacity = 5U;
 
 [[nodiscard]] std::string Str(const flatbuffers::String *text) { return text != nullptr ? text->str() : std::string{}; }
 
-[[nodiscard]] core::ErrorDTO Error(std::string code, std::string message = "today",
-                                   std::map<std::string, std::string> details = {}) {
-  return core::ErrorDTO{std::move(code), std::move(message), std::move(details)};
-}
+[[nodiscard]] core::ErrorDTO Error(const std::string_view code) { return core::MakeError(code); }
 
 // ---------------------------------------------------------------------------
 // Request frames (the engine's side)
@@ -600,7 +597,7 @@ class FakeHost final : public EngineHost {
   bool servo_grasp_confirmed{true};
   /// The logical position's end: by default succeeded.
   LogicalPositionEnd logical_end{link::MotionOutcome::succeeded, std::nullopt};
-  std::variant<SimulationEnd, core::ErrorDTO> simulation{Error("simulation_unavailable", "no simulator")};
+  std::variant<SimulationEnd, core::ErrorDTO> simulation{Error("simulation_unavailable")};
 
   // Records (guarded: lines and the pool call from their workers).
   std::vector<Call> Calls() {
@@ -809,7 +806,7 @@ class FakeHost final : public EngineHost {
   std::variant<OpenRunRead, core::ErrorDTO> OpenRun(std::uint64_t, const link::OpenRunMembers &members,
                                                     er::RunCapacities &capacities) noexcept override {
     route_capacities.push_back(members.route_capacity());
-    if (open_run_busy) return Error("apply_in_progress", "busy");
+    if (open_run_busy) return Error("apply_in_progress");
     capacities.any_node = 64U;
     capacities.run_scope = 64U;
     for (const auto *robot : {"r1", "g1"}) {
@@ -824,7 +821,7 @@ class FakeHost final : public EngineHost {
   }
   void RunAnswered(std::uint64_t program_run_id) noexcept override { answered_runs.push_back(program_run_id); }
   std::optional<core::ErrorDTO> CloseRunGate() noexcept override {
-    if (close_run_busy) return Error("apply_in_progress", "busy");
+    if (close_run_busy) return Error("apply_in_progress");
     return std::nullopt;
   }
   std::optional<core::ErrorDTO> RetireRunOperations(std::uint64_t, std::stop_token) noexcept override {
@@ -1348,7 +1345,8 @@ TEST_F(Bench, AFailedMotionCarriesItsTypedTerminalError) {
   {
     MotionEndRead end;
     end.state = OperationState(100U, core::OperationStateKind::kFailed,
-                               Error("participant_execution_failed", "controller refused", {{"reason", "limit"}}));
+                               core::MakeError("execution_aborted", core::ErrorReason::tracking_error_exceeded,
+                                               link::ErrorDetailsExecutionAbortT{}));
     host.ended[100U] = std::move(end);
   }
   EXPECT_TRUE(PumpUntilEnded());
@@ -1358,13 +1356,10 @@ TEST_F(Bench, AFailedMotionCarriesItsTypedTerminalError) {
   EXPECT_EQ(value->outcome(), link::MotionOutcome::failed);
   EXPECT_FALSE(value->ended_by().has_value());
   ASSERT_NE(value->terminal_error(), nullptr);
-  EXPECT_EQ(Str(value->terminal_error()->code()), "participant_execution_failed");
-  // The typed details (shared.fbs ExecutionError.details): the one
-  // `reason`, nothing else.
-  const auto *details = value->terminal_error()->details_as_fallback();
-  ASSERT_NE(details, nullptr);
-  EXPECT_EQ(Str(details->reason()), "limit");
-  EXPECT_TRUE(details->rest_members() == nullptr || details->rest_members()->size() == 0U);
+  EXPECT_EQ(Str(value->terminal_error()->code()), "execution_aborted");
+  // The typed error round-trips: its reason and its details arm.
+  EXPECT_EQ(value->terminal_error()->reason(), link::ErrorReason::tracking_error_exceeded);
+  EXPECT_NE(value->terminal_error()->details_as_execution_abort(), nullptr);
 }
 
 TEST_F(Bench, AnUnreadableMotionEndIsUnknownWithItsTypedError) {
@@ -1374,7 +1369,7 @@ TEST_F(Bench, AnUnreadableMotionEndIsUnknownWithItsTypedError) {
   Expect(12U, Frame::kAccepted);
   {
     MotionEndRead end;
-    end.error = Error("operation_state_unavailable", "read failed");
+    end.error = Error("operation_state_unavailable");
     host.ended[100U] = std::move(end);
   }
   EXPECT_TRUE(PumpUntilEnded());
@@ -1392,16 +1387,21 @@ TEST_F(Bench, RobotTodaysRefusalsPassThroughTyped) {
   // Stopping after a Cancel | Start B: today's Kernel answers, unchanged,
   // as the result frame's typed LinkError (producer the host's).
   std::uint64_t id = 20U;
-  for (const auto *code : {"program_node_stop_fence_active", "participant_engine_busy", "resource_scope_busy",
-                           "refused_by_priority"}) {
-    host.refusals[link::Command::submit] = Error(code);
+  const std::vector<core::ErrorDTO> answers{
+      core::MakeError("program_node_stop_fence_active", core::ErrorReason::held_before_admission),
+      core::MakeError("execution_rejected", core::ErrorReason::participant_engine_busy),
+      core::MakeError("execution_rejected", core::ErrorReason::resource_scope_busy),
+      core::MakeError("refused_by_priority")};
+  for (const auto &answer : answers) {
+    host.refusals[link::Command::submit] = answer;
     ++id;
     Route(id, Row::robot_submit, Robot(), Submit(id));
     const auto refused = Expect(id, Frame::kRefusal);
-    EXPECT_EQ(refused.code, code);
+    EXPECT_EQ(refused.code, answer.code);
     ASSERT_NE(refused.error(), nullptr);
     EXPECT_EQ(Str(refused.error()->producer()), "kernel");
-    EXPECT_EQ(Str(refused.error()->message()), "today");
+    EXPECT_EQ(refused.error()->reason(), answer.reason);
+    EXPECT_EQ(refused.error()->details_type(), answer.details.type);
   }
 }
 
@@ -1481,7 +1481,7 @@ TEST_F(Bench, AStopWhoseEndReadFailsIsUnknownWithItsTypedError) {
   Expect(52U, Frame::kAccepted);
   {
     StopEndRead end;
-    end.error = Error("stop_status_unavailable", "the Stop record could not be read");
+    end.error = Error("stop_status_unavailable");
     host.stops_complete[9U] = std::move(end);
   }
   EXPECT_TRUE(PumpUntilEnded());
@@ -1521,7 +1521,7 @@ TEST_F(Bench, TargetedResetIsAcceptedThenAnsweredWhenItsControlEnds) {
   Route(72U, Row::robot_cancel, Robot(), Cancel(71U));
   EXPECT_EQ(CancelOutcome(72U), link::CancelOutcome::cancelling);
   host.controls_ended[7U] =
-      ControlEndRead{link::ControlOutcome::failed, true, Error("operation_reset_failed", "still resident")};
+      ControlEndRead{link::ControlOutcome::failed, true, Error("operation_reset_failed")};
   EXPECT_TRUE(PumpUntilEnded());
   const auto failed = Expect(71U, Frame::kResult);
   const auto *end = failed.Result<link::ResetResult>(link::L1Result::robot_reset);
@@ -1745,7 +1745,7 @@ TEST_F(Bench, ServoGripperIsARobotWithoutPrepareAndArm) {
   EXPECT_NE(accepted.Accepted<link::SubmitAccepted>(link::L1Accepted::gripper_submit), nullptr);
   End(100U, core::OperationStateKind::kCompleted);
   EXPECT_EQ(MotionOutcome(90U, link::L1Result::gripper_submit), link::MotionOutcome::succeeded);
-  host.refusals[link::Command::submit] = Error("participant_engine_busy", "moving");
+  host.refusals[link::Command::submit] = Error("participant_engine_busy");
   Route(91U, Row::gripper_submit, Gripper(), Submit(91U));
   EXPECT_EQ(Refused(91U), "participant_engine_busy");
   // A read of the gripper: today's query, at once on the composition.
@@ -1820,11 +1820,13 @@ TEST_F(Bench, AFailedRuleRowCarriesCodeAndReasonTheMotionTheWholeError) {
                                           core::ContentDigest("prepared.digest"),
                                           core::MotionInterruptScopeId("scope.move")}},
         core::IoRuleEvidenceDTO{core::IoRuleRegistrationState::kRetired, std::nullopt, {},
-                                core::ErrorDTO{"invalid_request", "I/O condition is invalid",
-                                               {{"reason", "io_condition_input_unknown"}}}}};
+                                core::MakeError(core::kErrorRequestInvalidCode,
+                                                core::ErrorReason::io_condition_input_unknown)}};
     rule.terminal_cause = core::MotionExecutionTerminalCause::kFailed;
-    rule.error = core::ErrorDTO{"interrupt_fault", "Configured operation fault rule matched",
-                                {{"reason", "io_rule_fault_terminal"}, {"policy_id", "rule"}, {"source_id", "s"}}};
+    rule.error = core::MakeError("interrupt_fault", core::ErrorReason::io_rule_fault_terminal,
+                                 link::ErrorDetailsInterruptT{});
+    core::DetailsOf<link::ErrorDetailsInterruptT>(*rule.error)->policy_id = "rule";
+    core::DetailsOf<link::ErrorDetailsInterruptT>(*rule.error)->source_id = "s";
     state.participants.front().io_rule_outcomes.push_back(std::move(rule));
     MotionEndRead end;
     end.state = std::move(state);
@@ -1836,7 +1838,10 @@ TEST_F(Bench, AFailedRuleRowCarriesCodeAndReasonTheMotionTheWholeError) {
   ASSERT_NE(value, nullptr);
   ASSERT_NE(value->terminal_error(), nullptr);
   EXPECT_EQ(Str(value->terminal_error()->code()), "interrupt_fault");
-  EXPECT_EQ(Str(value->terminal_error()->message()), "Configured operation fault rule matched");
+  EXPECT_EQ(value->terminal_error()->reason(), link::ErrorReason::io_rule_fault_terminal);
+  ASSERT_NE(value->terminal_error()->details_as_interrupt(), nullptr);
+  EXPECT_EQ(Str(value->terminal_error()->details_as_interrupt()->policy_id()), "rule");
+  EXPECT_EQ(Str(value->terminal_error()->details_as_interrupt()->source_id()), "s");
   ASSERT_NE(value->operation(), nullptr);
   const auto *rows = value->operation()->participants()->Get(0)->io_rule_outcomes();
   ASSERT_NE(rows, nullptr);
@@ -1844,12 +1849,12 @@ TEST_F(Bench, AFailedRuleRowCarriesCodeAndReasonTheMotionTheWholeError) {
   const link::ErrorCodeReason *row_error = rows->Get(0)->error();
   ASSERT_NE(row_error, nullptr);
   EXPECT_EQ(Str(row_error->code()), "interrupt_fault");
-  ASSERT_NE(row_error->reason(), nullptr);
-  EXPECT_EQ(Str(row_error->reason()), "io_rule_fault_terminal");
+  ASSERT_TRUE(row_error->reason().has_value());
+  EXPECT_EQ(row_error->reason(), link::ErrorReason::io_rule_fault_terminal);
   const link::ErrorCodeReason *evaluation = rows->Get(0)->evidence()->evaluation_error();
   ASSERT_NE(evaluation, nullptr);
   EXPECT_EQ(Str(evaluation->code()), "invalid_request");
-  EXPECT_EQ(Str(evaluation->reason()), "io_condition_input_unknown");
+  EXPECT_EQ(evaluation->reason(), link::ErrorReason::io_condition_input_unknown);
 }
 
 TEST_F(Bench, ServoGraspConfirmationIsPartOfItsOneRequest) {
@@ -2090,7 +2095,7 @@ TEST_F(Bench, PneumaticLogicalFailureKeepsItsTypedCause) {
   host.plan = TwoValvesOneInput(false);
   host.logical_end = LogicalPositionEnd{
       link::MotionOutcome::failed,
-      Error("command_failed", "pneumatic output was not confirmed as sent", {{"reason", "delivery_reply_lost"}})};
+      core::MakeError("execution_aborted", core::ErrorReason::pneumatic_delivery_not_confirmed)};
   Route(170U, Row::gripper_gripper_command, Gripper(), GripperCommand(link::PneumaticPosition::open, 0.0));
   Expect(170U, Frame::kAccepted);
   const auto failed = Expect(170U, Frame::kResult);
@@ -2098,11 +2103,9 @@ TEST_F(Bench, PneumaticLogicalFailureKeepsItsTypedCause) {
   ASSERT_NE(value, nullptr);
   EXPECT_EQ(value->outcome(), link::GripperCommandOutcome::failed);
   ASSERT_NE(value->error(), nullptr);
-  EXPECT_EQ(Str(value->error()->code()), "command_failed");
-  const auto *details = value->error()->details_as_fallback();
-  ASSERT_NE(details, nullptr);
-  EXPECT_EQ(Str(details->reason()), "delivery_reply_lost");
-  EXPECT_TRUE(details->rest_members() == nullptr || details->rest_members()->size() == 0U);
+  EXPECT_EQ(Str(value->error()->code()), "execution_aborted");
+  EXPECT_EQ(value->error()->reason(), link::ErrorReason::pneumatic_delivery_not_confirmed);
+  EXPECT_NE(value->error()->details_as_execution_abort(), nullptr);
 
   host.logical_end = LogicalPositionEnd{link::MotionOutcome::interrupted, std::nullopt};
   Route(171U, Row::gripper_gripper_command, Gripper(), GripperCommand(link::PneumaticPosition::open, 0.0));
@@ -2113,7 +2116,7 @@ TEST_F(Bench, PneumaticLogicalFailureKeepsItsTypedCause) {
   EXPECT_EQ(stopped->outcome(), link::GripperCommandOutcome::interrupted);
   EXPECT_EQ(stopped->error(), nullptr);
 
-  host.logical_end = LogicalPositionEnd{link::MotionOutcome::failed, Error("", "")};
+  host.logical_end = LogicalPositionEnd{link::MotionOutcome::failed, Error("")};
   Route(172U, Row::gripper_gripper_command, Gripper(), GripperCommand(link::PneumaticPosition::open, 0.0));
   Expect(172U, Frame::kAccepted);
   const auto uncoded = Expect(172U, Frame::kResult);
@@ -2137,7 +2140,7 @@ TEST_F(Bench, AnotherNodesCommandFollowsInSendOrderAndALatchedCellRefuses) {
   EXPECT_LT(std::find(order.begin(), order.end(), 130U), std::find(order.begin(), order.end(), 131U));
   // A latch arriving mid-command: the next valve write's typed refusal is
   // the command's typed result.
-  host.valve_refusal = Error("cell_latched", "latched");
+  host.valve_refusal = Error("cell_latched");
   Route(132U, Row::gripper_gripper_command, Gripper(), GripperCommand(link::PneumaticPosition::open, 0.0));
   Expect(132U, Frame::kAccepted);
   const auto result = Expect(132U, Frame::kResult);
@@ -2148,7 +2151,7 @@ TEST_F(Bench, AnotherNodesCommandFollowsInSendOrderAndALatchedCellRefuses) {
   EXPECT_EQ(Str(value->error()->code()), "cell_latched");
   // Latched before: refused at admission, as io.set_output, nothing written.
   const auto written = host.Valves().size();
-  host.admission_refusal = Error("cell_latched", "latched");
+  host.admission_refusal = Error("cell_latched");
   Route(133U, Row::gripper_gripper_command, Gripper(), GripperCommand(link::PneumaticPosition::open, 0.0));
   EXPECT_EQ(Refused(133U), "cell_latched");
   EXPECT_EQ(host.Valves().size(), written);
@@ -2176,7 +2179,7 @@ TEST_F(Bench, IoWritesOnTheDeviceLineReadsAtOnceWatchesKeptUntilReleased) {
   EXPECT_EQ(signal->value()->value(), true);
   EXPECT_EQ(Str(signal->signal()->signal_name()), "part_present");
   // Cell latched | Write: today's typed refusal.
-  host.refusals[link::Command::set_io_output] = Error("cell_latched", "latched");
+  host.refusals[link::Command::set_io_output] = Error("cell_latched");
   Route(142U, Row::io_set_io_output, Io());
   EXPECT_EQ(Refused(142U), "cell_latched");
   host.refusals.erase(link::Command::set_io_output);
@@ -2263,14 +2266,18 @@ TEST_F(Bench, AWatchsInputScriptStartsBeforeItAndEndsWithIt) {
   EXPECT_EQ(CancelOutcome(147U, link::L1Result::io_cancel), link::CancelOutcome::cancelling);
   EXPECT_EQ(host.CallsOf(link::Command::end_mock_io_node_simulation).size(), 1U);
   // A refused START refuses the request `mock_simulation_refused`, the
-  // start's code named in the message, its details kept; nothing registered.
-  host.refusals[link::Command::start_mock_io_node_simulation] =
-      Error("mock_io_signal_unknown", "no such signal", {{"signal_name", "part_present"}});
+  // start's refusal its cause (no details, OD-547 (3)); nothing registered.
+  auto start_refusal = core::MakeError("io_mock_input_invalid", core::ErrorReason::tool_unknown);
+  core::DetailsOf<link::ErrorDetailsIoSignalT>(start_refusal)->signal_name = "part_present";
+  host.refusals[link::Command::start_mock_io_node_simulation] = start_refusal;
   Route(148U, Row::io_register_io_watch, Io(), RegisterWatch(link::WatchTrigger::level, true));
   const auto refused = Expect(148U, Frame::kRefusal);
   EXPECT_EQ(refused.code, "mock_simulation_refused");
   ASSERT_NE(refused.error(), nullptr);
-  EXPECT_EQ(Str(refused.error()->message()), "mock_io_signal_unknown: no such signal");
+  const auto *cause = refused.error()->cause();
+  ASSERT_NE(cause, nullptr);
+  EXPECT_EQ(Str(cause->code()), "io_mock_input_invalid");
+  EXPECT_EQ(cause->reason(), link::ErrorReason::tool_unknown);
   EXPECT_EQ(host.CallsOf(link::Command::register_io_watch).size(), 1U);
   // A refused registration ends the started script at once.
   host.refusals.erase(link::Command::start_mock_io_node_simulation);
@@ -2395,7 +2402,7 @@ TEST_F(Bench, ValuesInSequenceOrderAndASourceNotReadyWaitsForItsFact) {
   EXPECT_EQ(calls[1].at("message_sequence"), "2");
   // Source not ready | baseline frame: refused; the source stays pending
   // (O20), noted before the refusal.
-  host.refusals[link::Command::publish_program_bbkeys] = Error("bb_source_not_ready", "not yet");
+  host.refusals[link::Command::publish_program_bbkeys] = Error("bb_source_not_ready");
   Route(172U, Row::values_publish_program_bbkeys, Kind(), Publish("3"));
   EXPECT_EQ(Refused(172U), "bb_source_not_ready");
   const std::lock_guard lock(facts.mutex);
@@ -2405,7 +2412,7 @@ TEST_F(Bench, ValuesInSequenceOrderAndASourceNotReadyWaitsForItsFact) {
 // O20: the run-less source between runs (no run in the request) is noted
 // pending too, as run 0.
 TEST_F(Bench, ARunLessSourceNotReadyIsNotedAsRunZero) {
-  host.refusals[link::Command::publish_program_bbkeys] = Error("bb_source_not_ready", "not yet");
+  host.refusals[link::Command::publish_program_bbkeys] = Error("bb_source_not_ready");
   Route(173U, Row::values_publish_program_bbkeys, Kind(), Publish("1"), std::nullopt, std::nullopt);
   EXPECT_EQ(Refused(173U), "bb_source_not_ready");
   const std::lock_guard lock(facts.mutex);
@@ -2457,7 +2464,7 @@ TEST_F(Bench, RunScopeOpenCloseAndTodaysRunCommands) {
   Expect(190U, Frame::kResult);
   EXPECT_EQ(host.Calls().back().lane, Lane::kComposition);
   host.refusals[link::Command::release_program_selection] =
-      Error("program_selection_revision_stale", "stale");  // revision moved
+      Error("program_selection_revision_stale");  // revision moved
   Route(191U, Row::run_release_program_selection, Kind(), {}, std::nullopt);
   EXPECT_EQ(Refused(191U), "program_selection_revision_stale");
   // Any | stop_program_run: applied on arrival, the Stop path.
@@ -2536,7 +2543,7 @@ TEST_F(Bench, CloseRunWaitsForKernelRetirementOnItsOwnLine) {
 }
 
 TEST_F(Bench, ARefusedRetirementLeavesTheRunOpenForReset) {
-  host.retirement_refusal = Error("operation_reset_failed", "retirement refused");
+  host.retirement_refusal = Error("operation_reset_failed");
   Route(410U, Row::io_register_io_watch, Io(), RegisterWatch());
   Expect(410U, Frame::kAccepted);
   Route(411U, Row::run_close_run, Kind(), CloseRun(), std::nullopt);
@@ -2560,7 +2567,7 @@ TEST_F(Bench, SimulatorRequestsAreServedOnTheirLineAndCellStopIsAStop) {
   // row's SimulationResult.
   Route(200U, Row::simulator_simulation_reset, Kind());
   EXPECT_EQ(Refused(200U), "simulation_unavailable");
-  host.simulation = SimulationEnd{link::SimulationOutcome::failed, Error("simulation_step_failed", "stalled")};
+  host.simulation = SimulationEnd{link::SimulationOutcome::failed, Error("simulation_step_failed")};
   Route(202U, Row::simulator_simulation_step, Kind(), [](Fbb &b) {
     return link::CreateSimulationStepMembers(b, 10U).Union();
   });
@@ -2630,13 +2637,14 @@ TEST_F(Bench, ARoutedRequestsAnswersAreVerifiedL1FramesOfItsRow) {
   EXPECT_TRUE(cancel.verified);
   EXPECT_EQ(cancel.result_arm(), link::L1Result::robot_cancel);
   // A refusal: the result frame's typed LinkError, no value.
-  host.refusals[link::Command::submit] = Error("participant_engine_busy", "busy", {{"component_id", "r1"}});
+  host.refusals[link::Command::submit] = core::MakeError("execution_rejected", core::ErrorReason::participant_engine_busy);
   Route(303U, Row::robot_submit, Robot(), Submit(303U));
   const auto refused = Expect(303U, Frame::kRefusal);
   EXPECT_TRUE(refused.verified);
   EXPECT_EQ(refused.result_arm(), link::L1Result::NONE);
   ASSERT_NE(refused.error(), nullptr);
-  EXPECT_EQ(Str(refused.error()->code()), "participant_engine_busy");
+  EXPECT_EQ(Str(refused.error()->code()), "execution_rejected");
+  EXPECT_EQ(refused.error()->reason(), link::ErrorReason::participant_engine_busy);
   // The run's close: the router's accepted, then the element's result.
   Route(304U, Row::run_close_run, Kind(), CloseRun(), std::nullopt);
   const auto announced = Expect(304U, Frame::kAccepted);

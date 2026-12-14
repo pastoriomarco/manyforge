@@ -10,6 +10,7 @@
 #include <string_view>
 #include <vector>
 
+#include <manyforge_component_manager/manager_problem.hpp>
 #include <manyforge_core/types/projection_common.hpp>
 
 namespace manyforge::persistence {
@@ -33,9 +34,9 @@ inline constexpr std::int64_t
     kMaximumBootstrapJournalDatabasePageImageBytes =
         64LL * 1024LL * 1024LL;
 
-class ManagerBootstrapJournalError : public std::runtime_error {
+class ManagerBootstrapJournalError : public ManagerProblemError {
  public:
-  using std::runtime_error::runtime_error;
+  using ManagerProblemError::ManagerProblemError;
 };
 
 class ManagerBootstrapJournalConflictError final

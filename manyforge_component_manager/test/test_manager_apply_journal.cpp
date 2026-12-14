@@ -32,6 +32,7 @@
 #include <manyforge_deployment/apply_affected_scope.hpp>
 #include <manyforge_deployment/apply_component_delta.hpp>
 #include <manyforge_deployment/build_manifest.hpp>
+#include <manyforge_core/types/typed_error.hpp>
 #include <manyforge_deployment/ros2_control_execution_runtime_contract.hpp>
 #include <manyforge_deployment/retained_bundle.hpp>
 #include <manyforge_core/runtime_contract_manifest_codec.hpp>
@@ -123,6 +124,37 @@ RequestKey Key(const std::uint64_t sequence) {
   return RequestKey::Make(
       core::RequestKeyClass::kInternal, 0U,
       static_cast<std::uint64_t>(core::RequestKeyMinter::kManager), sequence);
+}
+
+// The retained failure's one typed error: `code` names the failed Apply
+// phase, its typed cause the producer's own code (and producer).
+core::ErrorDTO FailureError(
+    const std::string_view code, const std::string_view cause_code = {},
+    const std::string_view producer = "component_manager",
+    const std::optional<core::ErrorReason> cause_reason = std::nullopt) {
+  auto error = core::MakeError(code);
+  error.producer = std::string(producer);
+  if (!cause_code.empty()) {
+    auto cause = core::MakeError(cause_code);
+    cause.reason = cause_reason;
+    cause.producer = std::string(producer);
+    core::SetCause(error, std::move(cause));
+  }
+  return error;
+}
+
+ManagerApplyFailureEvidenceDTO Failure(
+    const ContentDigest &intent_digest, const ManagerApplyPhase phase,
+    const std::string_view code,
+    const ManagerApplyEffectDisposition disposition,
+    const std::string_view cause_code = {},
+    const std::string_view producer = "component_manager",
+    const std::optional<core::ErrorReason> cause_reason = std::nullopt,
+    const ManagerApplyEffectBoundary boundary =
+        ManagerApplyEffectBoundary::kUnknown) {
+  return {intent_digest, phase,
+          FailureError(code, cause_code, producer, cause_reason), disposition,
+          boundary};
 }
 
 ManagerApplyIntentDTO Intent(const std::uint64_t apply_id = 1U,
@@ -974,17 +1006,14 @@ TEST(ManagerApplyTerminalOutcome, RequiresExactlyOneCompleteDisposition) {
           ContentDigest(std::string(kDigestOne)),
       },
   };
-  const auto failure = ManagerApplyFailureEvidenceDTO{
-      ContentDigest(std::string(kDigestThree)),
-      ManagerApplyPhase::kRuntimeConverged,
-      "runtime_initialization_failed",
-      "replacement initialization failed after teardown",
-      ManagerApplyEffectDisposition::kKnown,
-      "typed_cause_code",
-      {},
-      "component_manager",
-      ManagerApplyEffectBoundary::kUnknown,
-  };
+  const auto failure = Failure(ContentDigest(std::string(kDigestThree)),
+                               ManagerApplyPhase::kRuntimeConverged,
+                               "runtime_initialization_failed",
+                               ManagerApplyEffectDisposition::kKnown,
+                               "typed_cause_code",
+                               "component_manager",
+                               std::nullopt,
+                               ManagerApplyEffectBoundary::kUnknown);
   EXPECT_TRUE(failure.valid());
 
   const ManagerApplyTerminalOutcomeDTO full_success{
@@ -1071,19 +1100,22 @@ TEST(ManagerApplyTerminalOutcome, RequiresExactlyOneCompleteDisposition) {
   unbound.failure->intent_digest = ContentDigest(std::string());
   EXPECT_FALSE(unbound.valid());
   auto empty_code = failed;
-  empty_code.failure->failure_code.clear();
+  empty_code.failure->error.code.clear();
   EXPECT_FALSE(empty_code.valid());
-  auto empty_message = failed;
-  empty_message.failure->failure_message.clear();
-  EXPECT_FALSE(empty_message.valid());
+  auto empty_producer = failed;
+  empty_producer.failure->error.producer.clear();
+  EXPECT_FALSE(empty_producer.valid());
   auto oversized_code = failed;
-  oversized_code.failure->failure_code =
+  oversized_code.failure->error.code =
       std::string(kMaximumManagerApplyFailureCodeBytes + 1U, 'c');
   EXPECT_FALSE(oversized_code.valid());
-  auto oversized_message = failed;
-  oversized_message.failure->failure_message =
-      std::string(kMaximumManagerApplyFailureMessageBytes + 1U, 'm');
-  EXPECT_FALSE(oversized_message.valid());
+  // CHANGED-BY: error-text slice (OD-516/518): the failure's free message is
+  // replaced by the one typed error, whose cause keeps the inner code; a
+  // cause code over the identity capacity is refused.
+  auto oversized_cause_code = failed;
+  oversized_cause_code.failure->error.cause->code =
+      std::string(kMaximumManagerApplyFailureCodeBytes + 1U, 'c');
+  EXPECT_FALSE(oversized_cause_code.valid());
 
   // The persisted vocabulary never spells an unknown-effect failure as a
   // success or as clean absence.
@@ -1105,8 +1137,8 @@ TEST(ManagerApplyJournal, RetainsTheTypedCauseOfATerminalFailure) {
   {
     SqliteManagerApplyJournal journal(path, CellId("cell-1"));
     const auto intent = journal.EnsureIntent(Intent()).record;
-    // The phase code names the failed Apply step; the cause keeps the Kernel's
-    // own code, details (separator bytes included) and producer.
+    // The phase code names the failed Apply step; the typed cause keeps the
+    // Kernel's own code, reason and producer.
     const ManagerApplyTerminalOutcomeDTO outcome{
         ApplyId(1U),
         ApplyGeneration(1U),
@@ -1115,22 +1147,16 @@ TEST(ManagerApplyJournal, RetainsTheTypedCauseOfATerminalFailure) {
         std::nullopt,
         std::nullopt,
         ManagerApplyTerminalOutcomeState::kFailed,
-        ManagerApplyFailureEvidenceDTO{
-            intent.intent_digest,
-            ManagerApplyPhase::kAccepted,
-            "apply_admission_failed",
-            "Kernel rejected Manager Apply admission: stale_generation: moved",
-            ManagerApplyEffectDisposition::kKnown,
-            "stale_generation",
-            {{"reason", "expected_generation_stale"},
-             {"odd=key:", "value\nwith=separators:9"}},
-            "kernel",
-            ManagerApplyEffectBoundary::kBeforeEffect},
+        Failure(intent.intent_digest, ManagerApplyPhase::kAccepted,
+                "apply_admission_failed", ManagerApplyEffectDisposition::kKnown,
+                "stale_generation", "kernel",
+                core::ErrorReason::io_rule_generation_stale,
+                ManagerApplyEffectBoundary::kBeforeEffect),
     };
     EXPECT_TRUE(journal.EnsureTerminalOutcome(outcome).inserted);
     expected = outcome;
     auto other_cause = outcome;
-    other_cause.failure->cause_details.erase("reason");
+    other_cause.failure->error.cause->reason.reset();
     EXPECT_THROW(static_cast<void>(journal.EnsureTerminalOutcome(other_cause)),
                  ManagerApplyJournalConflictError);
   }
@@ -1139,46 +1165,115 @@ TEST(ManagerApplyJournal, RetainsTheTypedCauseOfATerminalFailure) {
       reopened.ReadTerminalOutcome(ApplyId(1U), ApplyGeneration(1U));
   ASSERT_TRUE(stored.has_value() && expected.has_value());
   EXPECT_EQ(stored->terminal_outcome, *expected);
-  EXPECT_EQ(stored->terminal_outcome.failure->cause_code, "stale_generation");
-  EXPECT_EQ(stored->terminal_outcome.failure->producer, "kernel");
+  EXPECT_EQ(stored->terminal_outcome.failure->error.code,
+            "apply_admission_failed");
+  ASSERT_NE(stored->terminal_outcome.failure->error.cause, nullptr);
+  EXPECT_EQ(stored->terminal_outcome.failure->error.cause->code,
+            "stale_generation");
+  EXPECT_TRUE(core::HasReason(
+      core::ErrorOf(*stored->terminal_outcome.failure->error.cause),
+      core::ErrorReason::io_rule_generation_stale));
+  EXPECT_EQ(stored->terminal_outcome.failure->error.producer, "kernel");
   EXPECT_EQ(stored->terminal_outcome.failure->effect_boundary,
             ManagerApplyEffectBoundary::kBeforeEffect);
-  EXPECT_EQ(stored->terminal_outcome.failure->cause_details.at("odd=key:"),
-            "value\nwith=separators:9");
+}
+
+// R9-6: an outside text comes back exactly as it went in: its bytes, its cut
+// mark and its History id; an empty text stays distinct from no text.
+TEST(ManagerApplyJournal, KeepsOutsideTextExactlyAcrossReopen) {
+  TemporaryDirectory directory;
+  const auto path = directory.path() / "terminal-outside-text.sqlite3";
+  std::optional<ManagerApplyTerminalOutcomeDTO> with_text;
+  std::optional<ManagerApplyTerminalOutcomeDTO> without_text;
+  {
+    SqliteManagerApplyJournal journal(path, CellId("cell-1"));
+    const auto first = journal.EnsureIntent(Intent(1U, 1U, 1U)).record;
+    const auto second = journal.EnsureIntent(Intent(2U, 1U, 2U)).record;
+    auto failure = Failure(first.intent_digest, ManagerApplyPhase::kAccepted,
+                           "apply_admission_failed",
+                           ManagerApplyEffectDisposition::kKnown,
+                           "stale_generation", "kernel", std::nullopt,
+                           ManagerApplyEffectBoundary::kBeforeEffect);
+    // Present but empty on the error; cut, with a History id and bytes that
+    // are not NFC, on the cause.
+    failure.error.external_text = std::make_unique<core::ExternalText>();
+    ASSERT_NE(failure.error.cause, nullptr);
+    auto cause = core::ErrorOf(*failure.error.cause);
+    core::SetExternalText(cause, "A\xcc\x8a controller " + std::string(4096U, 'x'));
+    cause.external_text->history_event_id = "history-event-7";
+    failure.error.cause =
+        std::make_unique<core::ErrorCause>(core::AsCause(std::move(cause)));
+    ASSERT_TRUE(failure.error.cause->external_text->cut);
+    with_text = ManagerApplyTerminalOutcomeDTO{
+        ApplyId(1U), ApplyGeneration(1U), std::nullopt, std::nullopt,
+        std::nullopt, std::nullopt, ManagerApplyTerminalOutcomeState::kFailed,
+        std::move(failure)};
+    EXPECT_TRUE(journal.EnsureTerminalOutcome(*with_text).inserted);
+    without_text = ManagerApplyTerminalOutcomeDTO{
+        ApplyId(2U), ApplyGeneration(1U), std::nullopt, std::nullopt,
+        std::nullopt, std::nullopt, ManagerApplyTerminalOutcomeState::kFailed,
+        Failure(second.intent_digest, ManagerApplyPhase::kAccepted,
+                "apply_admission_failed", ManagerApplyEffectDisposition::kKnown,
+                "stale_generation", "kernel", std::nullopt,
+                ManagerApplyEffectBoundary::kBeforeEffect)};
+    EXPECT_TRUE(journal.EnsureTerminalOutcome(*without_text).inserted);
+  }
+  EXPECT_EQ(QueryInteger(path,
+                         "SELECT COUNT(*) FROM manager_apply_terminal_outcomes "
+                         "WHERE failure_external_text = ''"),
+            1);
+  EXPECT_EQ(QueryInteger(path,
+                         "SELECT COUNT(*) FROM manager_apply_terminal_outcomes "
+                         "WHERE failure_external_text IS NULL"),
+            1);
+  SqliteManagerApplyJournal reopened(path, CellId("cell-1"));
+  const auto stored =
+      reopened.ReadTerminalOutcome(ApplyId(1U), ApplyGeneration(1U));
+  ASSERT_TRUE(stored.has_value());
+  EXPECT_EQ(stored->terminal_outcome, *with_text);
+  const auto &error = stored->terminal_outcome.failure->error;
+  ASSERT_NE(error.external_text, nullptr);
+  EXPECT_TRUE(error.external_text->text.empty());
+  ASSERT_NE(error.cause, nullptr);
+  ASSERT_NE(error.cause->external_text, nullptr);
+  EXPECT_TRUE(error.cause->external_text->cut);
+  EXPECT_EQ(error.cause->external_text->history_event_id, "history-event-7");
+  EXPECT_EQ(error.cause->external_text->text,
+            with_text->failure->error.cause->external_text->text);
+  const auto plain =
+      reopened.ReadTerminalOutcome(ApplyId(2U), ApplyGeneration(1U));
+  ASSERT_TRUE(plain.has_value());
+  EXPECT_EQ(plain->terminal_outcome, *without_text);
+  EXPECT_EQ(plain->terminal_outcome.failure->error.external_text, nullptr);
+  EXPECT_EQ(reopened.VerifyIntegrity().terminal_outcome_count, 2);
 }
 
 TEST(ManagerApplyTerminalOutcome, TypedCauseIsBounded) {
-  const auto valid = ManagerApplyFailureEvidenceDTO{
-      ContentDigest(std::string(kDigestThree)),
-      ManagerApplyPhase::kAccepted,
-      "apply_admission_failed",
-      "refused",
-      ManagerApplyEffectDisposition::kKnown,
-      "stale_generation",
-      {{"reason", "expected_generation_stale"}},
-      "kernel",
-      ManagerApplyEffectBoundary::kUnknown,
-  };
+  const auto valid =
+      Failure(ContentDigest(std::string(kDigestThree)),
+              ManagerApplyPhase::kAccepted, "apply_admission_failed",
+              ManagerApplyEffectDisposition::kKnown, "stale_generation",
+              "kernel", core::ErrorReason::io_rule_generation_stale);
   EXPECT_TRUE(valid.valid());
   auto invalid = valid;
-  invalid.cause_code.clear();
+  invalid.error.cause->code.clear();
   EXPECT_FALSE(invalid.valid());
   invalid = valid;
-  invalid.producer.clear();
+  invalid.error.producer.clear();
   EXPECT_FALSE(invalid.valid());
   invalid = valid;
-  invalid.producer = std::string(kMaximumManagerApplyFailureProducerBytes + 1U, 'p');
+  invalid.error.producer =
+      std::string(kMaximumManagerApplyFailureProducerBytes + 1U, 'p');
+  EXPECT_FALSE(invalid.valid());
+  // CHANGED-BY: error-text slice (OD-516/518): the cause's open string map is
+  // replaced by the schema's typed details, bounded by their own capacities;
+  // the failure now bounds its one typed error's code instead.
+  invalid = valid;
+  invalid.error.code.clear();
   EXPECT_FALSE(invalid.valid());
   invalid = valid;
-  invalid.cause_details.emplace("", "empty key");
-  EXPECT_FALSE(invalid.valid());
-  invalid = valid;
-  invalid.cause_details["long"] =
-      std::string(kMaximumManagerApplyFailureCauseDetailValueBytes + 1U, 'v');
-  EXPECT_FALSE(invalid.valid());
-  invalid = valid;
-  for (std::size_t index = 0; index < kMaximumManagerApplyFailureCauseDetails; ++index)
-    invalid.cause_details["key" + std::to_string(index)] = "value";
+  invalid.error.code =
+      std::string(kMaximumManagerApplyFailureCodeBytes + 1U, 'c');
   EXPECT_FALSE(invalid.valid());
   // A failure before any effect is a known one; an unknown effect cannot be.
   invalid = valid;
@@ -1198,17 +1293,14 @@ TEST(ManagerApplyJournal, RetainsOneImmutableTerminalFailurePerOperation) {
 
   // Initialization failed after destructive teardown, so the effects are not
   // established and the operation must not claim clean absence.
-  const auto failure = ManagerApplyFailureEvidenceDTO{
-      intent.intent_digest,
-      ManagerApplyPhase::kRuntimeConverged,
-      "runtime_initialization_failed",
-      "replacement initialization failed after teardown",
-      ManagerApplyEffectDisposition::kUnknown,
-      "typed_cause_code",
-      {},
-      "component_manager",
-      ManagerApplyEffectBoundary::kUnknown,
-  };
+  const auto failure = Failure(intent.intent_digest,
+                               ManagerApplyPhase::kRuntimeConverged,
+                               "runtime_initialization_failed",
+                               ManagerApplyEffectDisposition::kUnknown,
+                               "typed_cause_code",
+                               "component_manager",
+                               std::nullopt,
+                               ManagerApplyEffectBoundary::kUnknown);
   const auto retained = journal.EnsureTerminalOutcome({
       ApplyId(1U),
       ApplyGeneration(1U),
@@ -1238,7 +1330,7 @@ TEST(ManagerApplyJournal, RetainsOneImmutableTerminalFailurePerOperation) {
   // A different failure for the same operation identity is rejected: the
   // terminal result is retained exactly once and is never rewritten.
   auto conflicting = failure;
-  conflicting.failure_message = "another failure";
+  conflicting.error.cause->code = "another_cause";
   EXPECT_THROW(journal.EnsureTerminalOutcome({
                    ApplyId(1U),
                    ApplyGeneration(1U),
@@ -1259,7 +1351,7 @@ TEST(ManagerApplyJournal, RetainsOneImmutableTerminalFailurePerOperation) {
   EXPECT_FALSE(terminal.succeeded());
   EXPECT_EQ(terminal.state, ManagerApplyTerminalOutcomeState::kUnknownEffect);
   ASSERT_TRUE(terminal.failure.has_value());
-  EXPECT_EQ(terminal.failure->failure_code, "runtime_initialization_failed");
+  EXPECT_EQ(terminal.failure->error.code, "runtime_initialization_failed");
   EXPECT_EQ(terminal.failure->effect_disposition,
             ManagerApplyEffectDisposition::kUnknown);
   EXPECT_EQ(terminal.failure->intent_digest, intent.intent_digest);
@@ -1298,17 +1390,14 @@ TEST(ManagerApplyJournal, RejectsATerminalFailureThatIsNotBoundToItsIntent) {
                    std::nullopt,
                    std::nullopt,
                    ManagerApplyTerminalOutcomeState::kFailed,
-                   ManagerApplyFailureEvidenceDTO{
-                       intent.intent_digest,
-                       ManagerApplyPhase::kAccepted,
-                       "preflight_refused",
-                       "candidate validation failed before any effect",
-                       ManagerApplyEffectDisposition::kKnown,
-                       "typed_cause_code",
-                       {},
-                       "component_manager",
-                       ManagerApplyEffectBoundary::kUnknown,
-                   },
+                   Failure(intent.intent_digest,
+                           ManagerApplyPhase::kAccepted,
+                           "preflight_refused",
+                           ManagerApplyEffectDisposition::kKnown,
+                           "typed_cause_code",
+                           "component_manager",
+                           std::nullopt,
+                           ManagerApplyEffectBoundary::kUnknown),
                }),
                ManagerApplyJournalConflictError);
 
@@ -1321,17 +1410,14 @@ TEST(ManagerApplyJournal, RejectsATerminalFailureThatIsNotBoundToItsIntent) {
                    std::nullopt,
                    std::nullopt,
                    ManagerApplyTerminalOutcomeState::kFailed,
-                   ManagerApplyFailureEvidenceDTO{
-                       ContentDigest(std::string(kDigestThree)),
-                       ManagerApplyPhase::kAccepted,
-                       "preflight_refused",
-                       "candidate validation failed before any effect",
-                       ManagerApplyEffectDisposition::kKnown,
-                       "typed_cause_code",
-                       {},
-                       "component_manager",
-                       ManagerApplyEffectBoundary::kUnknown,
-                   },
+                   Failure(ContentDigest(std::string(kDigestThree)),
+                           ManagerApplyPhase::kAccepted,
+                           "preflight_refused",
+                           ManagerApplyEffectDisposition::kKnown,
+                           "typed_cause_code",
+                           "component_manager",
+                           std::nullopt,
+                           ManagerApplyEffectBoundary::kUnknown),
                }),
                ManagerApplyJournalConflictError);
 
@@ -1344,17 +1430,14 @@ TEST(ManagerApplyJournal, RejectsATerminalFailureThatIsNotBoundToItsIntent) {
                    std::nullopt,
                    std::nullopt,
                    ManagerApplyTerminalOutcomeState::kFailed,
-                   ManagerApplyFailureEvidenceDTO{
-                       intent.intent_digest,
-                       ManagerApplyPhase::kAccepted,
-                       "preflight_refused",
-                       "candidate validation failed before any effect",
-                       ManagerApplyEffectDisposition::kUnknown,
-                       "typed_cause_code",
-                       {},
-                       "component_manager",
-                       ManagerApplyEffectBoundary::kUnknown,
-                   },
+                   Failure(intent.intent_digest,
+                           ManagerApplyPhase::kAccepted,
+                           "preflight_refused",
+                           ManagerApplyEffectDisposition::kUnknown,
+                           "typed_cause_code",
+                           "component_manager",
+                           std::nullopt,
+                           ManagerApplyEffectBoundary::kUnknown),
                }),
                std::invalid_argument);
 
@@ -1367,17 +1450,14 @@ TEST(ManagerApplyJournal, RejectsATerminalFailureThatIsNotBoundToItsIntent) {
                    std::nullopt,
                    std::nullopt,
                    ManagerApplyTerminalOutcomeState::kFailed,
-                   ManagerApplyFailureEvidenceDTO{
-                       intent.intent_digest,
-                       ManagerApplyPhase::kAccepted,
-                       "",
-                       "candidate validation failed before any effect",
-                       ManagerApplyEffectDisposition::kKnown,
-                       "typed_cause_code",
-                       {},
-                       "component_manager",
-                       ManagerApplyEffectBoundary::kUnknown,
-                   },
+                   Failure(intent.intent_digest,
+                           ManagerApplyPhase::kAccepted,
+                           "",
+                           ManagerApplyEffectDisposition::kKnown,
+                           "typed_cause_code",
+                           "component_manager",
+                           std::nullopt,
+                           ManagerApplyEffectBoundary::kUnknown),
                }),
                std::invalid_argument);
   EXPECT_THROW(journal.EnsureTerminalOutcome({
@@ -1388,17 +1468,14 @@ TEST(ManagerApplyJournal, RejectsATerminalFailureThatIsNotBoundToItsIntent) {
                    std::nullopt,
                    std::nullopt,
                    ManagerApplyTerminalOutcomeState::kFailed,
-                   ManagerApplyFailureEvidenceDTO{
-                       intent.intent_digest,
-                       ManagerApplyPhase::kAccepted,
-                       std::string(kMaximumManagerApplyFailureCodeBytes + 1U, 'c'),
-                       "candidate validation failed before any effect",
-                       ManagerApplyEffectDisposition::kKnown,
-                       "typed_cause_code",
-                       {},
-                       "component_manager",
-                       ManagerApplyEffectBoundary::kUnknown,
-                   },
+                   Failure(intent.intent_digest,
+                           ManagerApplyPhase::kAccepted,
+                           std::string(kMaximumManagerApplyFailureCodeBytes + 1U, 'c'),
+                           ManagerApplyEffectDisposition::kKnown,
+                           "typed_cause_code",
+                           "component_manager",
+                           std::nullopt,
+                           ManagerApplyEffectBoundary::kUnknown),
                }),
                std::invalid_argument);
 
@@ -2259,11 +2336,14 @@ void EnsureRefusedApply(SqliteManagerApplyJournal &journal,
   static_cast<void>(journal.EnsureTerminalOutcome({
       ApplyId(apply_id), ApplyGeneration(1U), std::nullopt, std::nullopt,
       std::nullopt, std::nullopt, ManagerApplyTerminalOutcomeState::kFailed,
-      ManagerApplyFailureEvidenceDTO{
-          intent.intent_digest, ManagerApplyPhase::kAccepted,
-          "apply_admission_failed", "Kernel refused admission",
-          ManagerApplyEffectDisposition::kKnown, "admission_refused", {},
-          "component_manager", ManagerApplyEffectBoundary::kBeforeEffect},
+      Failure(intent.intent_digest,
+              ManagerApplyPhase::kAccepted,
+              "apply_admission_failed",
+              ManagerApplyEffectDisposition::kKnown,
+              "admission_refused",
+              "component_manager",
+              std::nullopt,
+              ManagerApplyEffectBoundary::kBeforeEffect),
   }));
 }
 
@@ -2292,11 +2372,14 @@ TEST(ManagerApplyJournal, FullInventoryEvictsOnlyAppliesNoOwnerStillNeeds) {
   static_cast<void>(journal.EnsureTerminalOutcome({
       held, ApplyGeneration(1U), std::nullopt, std::nullopt, std::nullopt,
       std::nullopt, ManagerApplyTerminalOutcomeState::kUnknownEffect,
-      ManagerApplyFailureEvidenceDTO{
-          held_intent.intent_digest, ManagerApplyPhase::kFenceAccepted,
-          "runtime_initialization_failed", "effects unknown",
-          ManagerApplyEffectDisposition::kUnknown, "typed_cause_code", {},
-          "component_manager", ManagerApplyEffectBoundary::kUnknown},
+      Failure(held_intent.intent_digest,
+              ManagerApplyPhase::kFenceAccepted,
+              "runtime_initialization_failed",
+              ManagerApplyEffectDisposition::kUnknown,
+              "typed_cause_code",
+              "component_manager",
+              std::nullopt,
+              ManagerApplyEffectBoundary::kUnknown),
   }));
   ASSERT_TRUE(FailedApplyNewReleaseEligible(
       *journal.ReadStatus(held, ApplyGeneration(1U))));
@@ -2402,11 +2485,14 @@ void EnsureKnownFailure(SqliteManagerApplyJournal &journal,
   static_cast<void>(journal.EnsureTerminalOutcome({
       intent.intent.apply_id, ApplyGeneration(1U), std::nullopt, std::nullopt,
       std::nullopt, std::nullopt, ManagerApplyTerminalOutcomeState::kFailed,
-      ManagerApplyFailureEvidenceDTO{
-          intent.intent_digest, ManagerApplyPhase::kAccepted,
-          "apply_admission_failed", "Kernel refused admission",
-          ManagerApplyEffectDisposition::kKnown, "admission_refused", {},
-          "component_manager", ManagerApplyEffectBoundary::kBeforeEffect},
+      Failure(intent.intent_digest,
+              ManagerApplyPhase::kAccepted,
+              "apply_admission_failed",
+              ManagerApplyEffectDisposition::kKnown,
+              "admission_refused",
+              "component_manager",
+              std::nullopt,
+              ManagerApplyEffectBoundary::kBeforeEffect),
   }));
 }
 
@@ -2414,7 +2500,8 @@ void EnsureLargeRefusedApply(SqliteManagerApplyJournal &journal,
                              const std::uint64_t apply_id) {
   const auto intent = journal.EnsureIntent(LargeIntent(apply_id)).record;
   EnsureLargeAttempt(journal, intent);
-  EnsureKnownFailure(journal, intent);
+  EnsureKnownFailure(journal,
+                     intent);
 }
 
 TEST(ManagerApplyJournal, FileByteLimitDeletesWhatTheCountRuleWouldDelete) {
@@ -2478,16 +2565,19 @@ TEST(ManagerApplyJournal, AnApplyGrowingPastTheFileByteLimitDeletesOlderApplies)
   auto before = journal.record_file_bytes();
   const auto small = journal.EnsureIntent(Intent(1U, 1U, 1U)).record;
   const auto small_intent = journal.record_file_bytes() - before;
-  EnsureKnownFailure(journal, small);
+  EnsureKnownFailure(journal,
+                     small);
   before = journal.record_file_bytes();
   const auto large = journal.EnsureIntent(LargeIntent(2U)).record;
   const auto attempt_before = journal.record_file_bytes();
   EnsureLargeAttempt(journal, large);
   const auto growth = journal.record_file_bytes() - attempt_before;
-  EnsureKnownFailure(journal, large);
+  EnsureKnownFailure(journal,
+                     large);
   const auto large_apply = journal.record_file_bytes() - before;
   before = journal.record_file_bytes();
-  EnsureKnownFailure(journal, journal.EnsureIntent(LargeIntent(3U)).record);
+  EnsureKnownFailure(journal,
+                     journal.EnsureIntent(LargeIntent(3U)).record);
   const auto medium_apply = journal.record_file_bytes() - before;
   constexpr std::uint64_t kMargin = 4096U;
   ASSERT_GT(growth, medium_apply + 2U * kMargin);
@@ -2498,7 +2588,8 @@ TEST(ManagerApplyJournal, AnApplyGrowingPastTheFileByteLimitDeletesOlderApplies)
     EnsureLargeRefusedApply(journal, next++);
   }
   while (room() >= small_intent + growth - kMargin) {
-    EnsureKnownFailure(journal, journal.EnsureIntent(LargeIntent(next++)).record);
+    EnsureKnownFailure(journal,
+                       journal.EnsureIntent(LargeIntent(next++)).record);
   }
   const auto retained = journal.VerifyIntegrity().apply_intent_count;
   ASSERT_LT(retained, static_cast<std::int64_t>(kMaximumManagerApplyIntents) - 1);
@@ -2869,17 +2960,15 @@ TEST(ManagerApplyFenceJournal,
                    ApplyId(2U), ApplyGeneration(1U),
                    second_attempt.fence_attempt_digest, AcceptedFence()),
                ManagerApplyJournalConflictError);
-  // The refusal carries the text SQLite's UNIQUE constraint gave.
+  // The refusal names the duplicate fence acceptance before the write.
   try {
     static_cast<void>(journal.EnsureFenceAcceptance(
         ApplyId(2U), ApplyGeneration(1U), second_attempt.fence_attempt_digest,
         AcceptedFence()));
     FAIL() << "a second Apply cannot bind an accepted fence identity";
   } catch (const ManagerApplyJournalConflictError &error) {
-    EXPECT_EQ(std::string(error.what()),
-              "step SQLite statement: UNIQUE constraint failed: "
-              "manager_apply_fence_acceptances.configuration_fence_id, "
-              "manager_apply_fence_acceptances.configuration_fence_generation");
+    EXPECT_EQ(error.problem().path, "fence_acceptance");
+    EXPECT_EQ(error.problem().problem, core::ProblemKind::duplicate);
   }
   EXPECT_FALSE(
       journal.ReadFenceAcceptance(ApplyId(2U), ApplyGeneration(1U))
@@ -3398,11 +3487,14 @@ TEST(ManagerApplyJournalWriter, EveryWriteAnswersWhileTheWriterIsBlocked) {
               failed, ApplyGeneration(1U), std::nullopt, std::nullopt,
               std::nullopt, std::nullopt,
               ManagerApplyTerminalOutcomeState::kFailed,
-              ManagerApplyFailureEvidenceDTO{
-                  failed_intent.intent_digest, ManagerApplyPhase::kFenceAccepted,
-                  "runtime_staging_refused", "refused before any effect",
-                  ManagerApplyEffectDisposition::kKnown, "typed_cause_code", {},
-                  "component_manager", ManagerApplyEffectBoundary::kBeforeEffect},
+              Failure(failed_intent.intent_digest,
+                      ManagerApplyPhase::kFenceAccepted,
+                      "runtime_staging_refused",
+                      ManagerApplyEffectDisposition::kKnown,
+                      "typed_cause_code",
+                      "component_manager",
+                      std::nullopt,
+                      ManagerApplyEffectBoundary::kBeforeEffect),
           })
           .record;
   ASSERT_TRUE(FailedApplyAcknowledgementEligible(
@@ -3629,14 +3721,9 @@ TEST(ManagerApplyJournal, RefusesAnAdmissionGenerationTheFileCannotHold) {
     static_cast<void>(journal.EnsureIntent(intent));
     FAIL() << "the file's CHECK bounds the admission generation";
   } catch (const ManagerApplyJournalConflictError &error) {
-    EXPECT_EQ(std::string(error.what()),
-              "step SQLite statement: CHECK constraint failed: "
-              "expected_admission_generation IS NULL\n"
-              "            OR (\n"
-              "                expected_admission_generation > 0\n"
-              "                AND expected_admission_generation <= "
-              "9007199254740991\n"
-              "            )");
+    // Refused before the write, at the bound the file's CHECK holds.
+    EXPECT_EQ(error.problem().path, "admission_generation");
+    EXPECT_EQ(error.problem().problem, core::ProblemKind::mismatch);
   }
   EXPECT_FALSE(
       journal.ReadIntent(ApplyId(1U), ApplyGeneration(1U)).has_value());
@@ -3644,7 +3731,7 @@ TEST(ManagerApplyJournal, RefusesAnAdmissionGenerationTheFileCannotHold) {
 
 } // namespace
 TEST(ManagerApplyJournalIntegrity,
-     RefusesV20InterruptedIntentWithActionablePreservationMessage) {
+     RefusesV20InterruptedIntentByTypedVersionProblem) {
   TemporaryDirectory directory;
   const auto path = directory.path() / "interrupted-v20.sqlite3";
   {
@@ -3657,13 +3744,9 @@ TEST(ManagerApplyJournalIntegrity,
     SqliteManagerApplyJournal refused(path, CellId("cell-1"));
     FAIL() << "older interrupted journal must be refused";
   } catch (const ManagerApplyJournalIntegrityError &error) {
-    const std::string message(error.what());
-    EXPECT_NE(message.find(path.string()), std::string::npos);
-    EXPECT_NE(message.find("version 20"), std::string::npos);
-    EXPECT_NE(message.find("v26"), std::string::npos);
-    EXPECT_NE(message.find("Preserve"), std::string::npos);
-    EXPECT_NE(message.find("interrupted"), std::string::npos);
-    EXPECT_NE(message.find("reconcile"), std::string::npos);
+    EXPECT_EQ(error.problem().path, "sqlite.user_version");
+    EXPECT_EQ(error.problem().problem,
+              core::ProblemKind::version_unsupported);
   }
   EXPECT_EQ(ReadFileBytes(path), before);
   ExpectNoSqliteSidecars(path);
@@ -3731,6 +3814,183 @@ TEST(ManagerApplyJournal,
   EXPECT_EQ(attempt->fence_intent.scope, fence.scope);
   EXPECT_TRUE(
       attempt->fence_intent.expected_active_control_configurations.empty());
+}
+
+
+// A v25 store written by 0.4.2 itself (test/data/manager_apply_journal_v25_store.sql:
+// v0.4.2 built in the build container, the store written through the 0.4.2
+// journal API and verified by 0.4.2 on reopen, then dumped). Every digest in it
+// was computed by 0.4.2.
+std::string V25StoreSql() {
+  return ReadFileBytes(MANYFORGE_MANAGER_APPLY_JOURNAL_V25_STORE);
+}
+
+/// `sql` with `from` (which occurs exactly once) replaced by `to`.
+std::string ReplacedOnce(std::string sql, const std::string_view from,
+                         const std::string_view to) {
+  const auto at = sql.find(from);
+  EXPECT_NE(at, std::string::npos);
+  EXPECT_EQ(sql.find(from, at + 1U), std::string::npos);
+  sql.replace(at, from.size(), to);
+  return sql;
+}
+
+/// The typed problem path a v25 store's open was refused with.
+std::string RefusedOpenPath(const std::filesystem::path &path) {
+  try {
+    SqliteManagerApplyJournal journal(path, CellId("cell-1"));
+  } catch (const ManagerApplyJournalIntegrityError &error) {
+    return error.problem().path;
+  }
+  return "opened";
+}
+
+TEST(ManagerApplyJournalIntegrity, MigratesAStoreWrittenBy042ToV27) {
+  TemporaryDirectory directory;
+  const auto path = directory.path() / "migrated-v25.sqlite3";
+  ExecSql(path, V25StoreSql());
+  ASSERT_EQ(QueryInteger(path, "PRAGMA user_version"), 25);
+
+  SqliteManagerApplyJournal journal(path, CellId("cell-1"));
+  EXPECT_EQ(QueryInteger(path, "PRAGMA user_version"), 27);
+  EXPECT_EQ(
+      QueryInteger(path, "SELECT schema_version FROM apply_journal_metadata"),
+      27);
+  EXPECT_EQ(QueryInteger(path, "SELECT COUNT(*) FROM pragma_foreign_key_check"),
+            0);
+  EXPECT_EQ(QueryInteger(path,
+                         "SELECT COUNT(*) FROM "
+                         "pragma_table_info('manager_apply_terminal_outcomes') "
+                         "WHERE name IN ('failure_code','failure_message',"
+                         "'cause_code','cause_details','producer')"),
+            0);
+
+  // Apply 1: every record kind, succeeded.
+  const auto succeeded =
+      journal.ReadTerminalOutcome(ApplyId(1U), ApplyGeneration(1U));
+  ASSERT_TRUE(succeeded.has_value());
+  EXPECT_EQ(succeeded->terminal_outcome.state,
+            ManagerApplyTerminalOutcomeState::kSucceeded);
+  ASSERT_TRUE(journal.ReadFenceReleased(ApplyId(1U), ApplyGeneration(1U)));
+  EXPECT_EQ(succeeded->terminal_outcome.fence_released_digest,
+            journal.ReadFenceReleased(ApplyId(1U), ApplyGeneration(1U))
+                ->fence_released_digest);
+  // The v25 terminal row's digests are read from their own columns (a key
+  // column read as a digest refused the migration): the migrated outcome
+  // names the migrated publication receipt.
+  const auto receipt = journal.ReadPublicationReceipt(ApplyId(1U), ApplyGeneration(1U));
+  ASSERT_TRUE(receipt.has_value());
+  EXPECT_EQ(succeeded->terminal_outcome.publication_receipt_digest, receipt->publication_receipt_digest);
+  EXPECT_EQ(succeeded->terminal_outcome.scene_completion_digest, receipt->publication_receipt_digest);
+
+  // Apply 2: the 0.4.2 failure becomes one typed error: Manager's phase
+  // failure, its typed cause the old cause with its own code and producer;
+  // the message and details (stored order) become the cause's marked outside
+  // text.
+  const auto intent = journal.ReadIntent(ApplyId(2U), ApplyGeneration(1U));
+  ASSERT_TRUE(intent.has_value());
+  const auto failed =
+      journal.ReadTerminalOutcome(ApplyId(2U), ApplyGeneration(1U));
+  ASSERT_TRUE(failed.has_value());
+  ASSERT_TRUE(failed->terminal_outcome.failure.has_value());
+  const auto &failure = *failed->terminal_outcome.failure;
+  EXPECT_EQ(failed->terminal_outcome.state,
+            ManagerApplyTerminalOutcomeState::kFailed);
+  EXPECT_EQ(failure.error.code, "apply_admission_failed");
+  EXPECT_EQ(failure.error.producer, "component_manager");
+  EXPECT_EQ(failure.error.external_text, nullptr);
+  ASSERT_NE(failure.error.cause, nullptr);
+  EXPECT_EQ(failure.error.cause->code, "stale_generation");
+  EXPECT_EQ(failure.error.cause->producer, "kernel");
+  ASSERT_NE(failure.error.cause->external_text, nullptr);
+  EXPECT_EQ(failure.error.cause->external_text->text,
+            "Kernel rejected Manager Apply admission: stale_generation: moved\n"
+            "odd=key:=value\nwith=separators:9\n"
+            "reason=expected_generation_stale");
+  EXPECT_FALSE(failure.error.cause->external_text->cut);
+  EXPECT_EQ(failure.effect_boundary,
+            ManagerApplyEffectBoundary::kBeforeEffect);
+  EXPECT_EQ(failure.intent_digest, intent->intent_digest);
+
+  // Apply 4: the cause's code is the phase failure code, so the cause is the
+  // failure itself and is used as it is, with its own producer.
+  const auto own =
+      journal.ReadTerminalOutcome(ApplyId(4U), ApplyGeneration(1U));
+  ASSERT_TRUE(own.has_value());
+  ASSERT_TRUE(own->terminal_outcome.failure.has_value());
+  const auto &own_error = own->terminal_outcome.failure->error;
+  EXPECT_EQ(own_error.code, "apply_fence_acquire_failed");
+  EXPECT_EQ(own_error.producer, "kernel");
+  EXPECT_EQ(own_error.cause, nullptr);
+  ASSERT_NE(own_error.external_text, nullptr);
+  EXPECT_EQ(own_error.external_text->text,
+            "Kernel refused the configuration fence");
+
+  // Apply 3: accepted with a parent authoring claim, stopped after its fence
+  // acceptance.
+  const auto claimed = journal.ReadIntent(ApplyId(3U), ApplyGeneration(1U));
+  ASSERT_TRUE(claimed.has_value());
+  EXPECT_TRUE(claimed->intent.parent_authoring_claim.has_value());
+  EXPECT_TRUE(
+      journal.ReadFenceAcceptance(ApplyId(3U), ApplyGeneration(1U)).has_value());
+  EXPECT_FALSE(
+      journal.ReadTerminalOutcome(ApplyId(3U), ApplyGeneration(1U)).has_value());
+  EXPECT_EQ(journal.VerifyIntegrity().terminal_outcome_count, 3);
+
+  // The rewritten store is an ordinary v27 store from then on.
+  journal.Close();
+  ExpectNoSqliteSidecars(path);
+  SqliteManagerApplyJournal reopened(path, CellId("cell-1"));
+  const auto reloaded =
+      reopened.ReadTerminalOutcome(ApplyId(2U), ApplyGeneration(1U));
+  ASSERT_TRUE(reloaded.has_value());
+  EXPECT_EQ(reloaded->terminal_outcome, failed->terminal_outcome);
+  const auto own_reloaded =
+      reopened.ReadTerminalOutcome(ApplyId(4U), ApplyGeneration(1U));
+  ASSERT_TRUE(own_reloaded.has_value());
+  EXPECT_EQ(own_reloaded->terminal_outcome, own->terminal_outcome);
+  EXPECT_EQ(reopened.VerifyIntegrity().terminal_outcome_count, 3);
+}
+
+// A v25 row whose digest no longer matches it under the 0.4.2 rules refuses
+// the open, as 0.4.2 did, and the store is left as it was.
+TEST(ManagerApplyJournalIntegrity, RefusesAV25StoreWithACorruptRecord) {
+  struct Case final {
+    std::string_view from;
+    std::string_view to;
+    std::string_view path;
+  };
+  const std::array<Case, 2> cases{{
+      {"stale_generation: moved'", "stale_generation: moveD'",
+       "migration.v25.manager_apply_terminal_outcomes.terminal_outcome_digest"},
+      {"'apply configuration transition','sha256:5269ca1f",
+       "'apply configuration transitioN','sha256:5269ca1f",
+       "migration.v25.manager_apply_fence_attempts.fence_attempt_digest"},
+  }};
+  for (const auto &corruption : cases) {
+    TemporaryDirectory directory;
+    const auto path = directory.path() / "corrupt-v25.sqlite3";
+    ExecSql(path, ReplacedOnce(V25StoreSql(), corruption.from, corruption.to));
+    EXPECT_EQ(RefusedOpenPath(path), corruption.path);
+    EXPECT_EQ(QueryInteger(path, "PRAGMA user_version"), 25);
+    EXPECT_EQ(QueryInteger(path,
+                           "SELECT schema_version FROM apply_journal_metadata"),
+              25);
+    EXPECT_EQ(QueryInteger(path, "SELECT COUNT(*) FROM "
+                                 "pragma_table_info('manager_apply_terminal_"
+                                 "outcomes') WHERE name = 'failure_message'"),
+              1);
+  }
+}
+
+// The SQLite identity is checked before anything of a v25 store is read.
+TEST(ManagerApplyJournalIntegrity, RefusesAV25StoreOfAnotherApplication) {
+  TemporaryDirectory directory;
+  const auto path = directory.path() / "foreign-v25.sqlite3";
+  ExecSql(path, ReplacedOnce(V25StoreSql(), "PRAGMA application_id = 1296450128;",
+                             "PRAGMA application_id = 1;"));
+  EXPECT_EQ(RefusedOpenPath(path), "sqlite.application_id");
+  EXPECT_EQ(QueryInteger(path, "PRAGMA user_version"), 25);
 }
 
 } // namespace manyforge::component_manager

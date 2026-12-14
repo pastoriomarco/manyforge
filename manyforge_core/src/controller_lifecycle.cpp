@@ -276,9 +276,7 @@ Result<ControllerLifecycleExpectedDomain> verify_controller_lifecycle_expected_d
     ControllerLifecycleExpectedDomainDTO value) {
   if (!value.locally_valid()) {
     return Result<ControllerLifecycleExpectedDomain>::Err(
-        ErrorDTO{std::string(to_string(ErrorCode::kInvariantViolation)),
-                 "controller lifecycle expected-domain closure is invalid",
-                 {{"reason", "controller_lifecycle_expected_domain_invalid"}}});
+        MakeError(ErrorCode::kInvariantViolation, ErrorReason::controller_lifecycle_expected_domain_invalid));
   }
   return Result<ControllerLifecycleExpectedDomain>::Ok(
       ControllerLifecycleExpectedDomain(std::move(value)));

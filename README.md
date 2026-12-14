@@ -84,7 +84,7 @@ Other robots are added as components with a vendor adapter; see
 ## Quick start
 
 You need a Linux host (amd64 or arm64, Jetson AGX Thor and Orin included)
-with Docker and Python 3; see the
+with Docker and bash (no host Python needed); see the
 [prerequisites](docs/operations/DEVELOPMENT_WORKBENCH.md#prerequisites).
 The prebuilt ManyForge image, published with each release as
 `ghcr.io/pastoriomarco/manyforge:<VERSION>`, holds the complete application:
@@ -94,9 +94,7 @@ folder and run it:
 ```bash
 mkdir -p ~/manyforge && cd ~/manyforge
 docker run --rm --entrypoint tar ghcr.io/pastoriomarco/manyforge:<VERSION> \
-  -c -C /workspace VERSION manyforge scripts/compose-dev.sh scripts/lib \
-  manyforge_operator/run_session.py manyforge_headless_api/history_export.py \
-  | tar -x
+  -c -C /workspace VERSION manyforge scripts/compose-dev.sh | tar -x
 ./manyforge run --project examples/mock_lite6_pick_and_place.scenario
 ```
 

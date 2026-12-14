@@ -19,12 +19,9 @@ if str(ROOT) not in sys.path:  # run from the source tree without a colcon build
 from manyforge_ros_bringup.sim_plc import (  # noqa: E402
     BankCommand,
     BankCore,
-    OUTPUT_KEEP,
     bank_command,
+    parse_external_set,
     parse_refused,
-    RESULT_ACCEPTED,
-    RESULT_REFUSED,
-    RESULT_UNSET,
     bank_topics,
     ConfigError,
     EXIT_CONFIG,
@@ -945,44 +942,79 @@ def _started_bank(**settings):
     return bank
 
 
-def test_bank_applies_a_new_command_value_first_and_sequence_last():
+def test_bank_applies_the_expected_command_values_first_and_sequence_last():
     bank = _started_bank()
     bank.receive(bank_command(1, Q3=True))
     state = bank.step()
-    assert (state.cycle, state.applied_seq, state.applied_result, state.device_code) == (
-        2, 1, RESULT_ACCEPTED, 0)
+    assert (state.cycle, state.applied_seq, state.seq_errors) == (2, 1, 0)
+    assert not any(state.device_code)
     assert state.outputs[3] is True
-    # The same seq again is not applied again.
-    bank.outputs[3] = False
+    # The same seq again is not a new command.
+    bank.q[3] = False
     assert bank.step().outputs[3] is False
 
 
-def test_bank_applies_on_and_off_and_keeps_every_other_value():
+def test_bank_mask_sets_on_and_off_and_leaves_every_other_output():
     bank = _started_bank()
     bank.receive(bank_command(1, Q0=True, Q1=True))
     assert bank.step().outputs[:3] == (True, True, False)
-    values = [OUTPUT_KEEP] * 64
-    values[0], values[2], values[3] = 0, 1, 7  # 7: not 0/1, unchanged
-    bank.receive(BankCommand(2, tuple(values)))
+    bank.receive(bank_command(2, Q0=False, Q2=True))
     state = bank.step()
     assert state.outputs[:4] == (False, True, True, False)
-    assert (state.applied_seq, state.applied_result, not any(state.refused)) == (
-        2, RESULT_ACCEPTED, True)
+    assert (state.applied_seq, not any(state.refused)) == (2, True)
 
 
-def test_bank_refuses_per_output():
+def test_bank_rejects_an_out_of_sequence_command_once_and_keeps_expecting():
+    bank = _started_bank()
+    bank.receive(bank_command(2, Q0=True))  # 1 was lost
+    for _ in range(3):  # counted once, however long the DB holds it
+        state = bank.step()
+    assert (state.applied_seq, state.seq_errors) == (0, 1)
+    assert (state.seq_error_expected, state.seq_error_received) == (1, 2)
+    assert state.outputs[0] is False
+    bank.receive(bank_command(3, Q0=True))  # still not the expected one
+    state = bank.step()
+    assert (state.seq_errors, state.seq_error_received) == (2, 3)
+    bank.receive(bank_command(1, Q0=True))  # ManyForge resynchronised
+    state = bank.step()
+    assert (state.applied_seq, state.seq_errors, state.outputs[0]) == (1, 2, True)
+    # The same wrong number again after a good command is counted again.
+    bank.receive(bank_command(3, Q1=True))
+    assert bank.step().seq_errors == 3
+
+
+def test_bank_sequence_wraps_from_65535_to_0():
+    bank = _started_bank()
+    bank.applied_seq = 65535
+    bank.receive(bank_command(0, Q4=True))
+    state = bank.step()
+    assert (state.applied_seq, state.seq_errors, state.outputs[4]) == (0, 0, True)
+    bank.applied_seq = 65535
+    bank.receive(bank_command(1, Q4=False))
+    assert (bank.step().seq_error_expected) == 0
+
+
+def test_bank_refuses_per_output_and_only_a_later_write_clears_the_bit():
     bank = _started_bank()
     bank.refuse, bank.device_code = parse_refused("2, 5"), 42
-    bank.receive(bank_command(8, Q1=True, Q2=True))
+    bank.receive(bank_command(1, Q1=True, Q2=True))
     state = bank.step()
-    assert (state.applied_seq, state.applied_result, state.device_code) == (8, RESULT_REFUSED, 42)
+    assert state.applied_seq == 1
     assert [index for index, bit in enumerate(state.refused) if bit] == [2]
+    assert (state.device_code[1], state.device_code[2]) == (0, 42)
     assert state.outputs[1] is True and state.outputs[2] is False
-    # A new command clears the refusals.
-    bank.receive(bank_command(9, Q1=False))
+    # OD-486/OD-494: a command that does not write output 2 leaves its bit and
+    # its reason; a refusal of output 5 by the next command has its own code.
+    bank.device_code = 7
+    bank.receive(bank_command(2, Q1=False, Q5=True))
     state = bank.step()
-    assert (state.applied_result, state.device_code, any(state.refused)) == (
-        RESULT_ACCEPTED, 0, False)
+    assert (state.refused[2], state.device_code[2]) == (True, 42)
+    assert (state.refused[5], state.device_code[5]) == (True, 7)
+    bank.refuse = frozenset()
+    bank.receive(bank_command(3, Q2=True))
+    state = bank.step()
+    assert (state.refused[2], state.device_code[2], state.outputs[2]) == (False, 0, True)
+    assert (state.refused[5], state.device_code[5]) == (True, 7)
     with pytest.raises(ConfigError):
         parse_refused("64")
 
@@ -1011,15 +1043,56 @@ def test_bank_frozen_cycle_repeats_and_applies_nothing():
 
 def test_bank_restart_adopts_the_last_command_instead_of_replaying_it():
     bank = _started_bank()
-    bank.receive(bank_command(5, Q2=True))
+    bank.receive(bank_command(5, Q2=True))  # rejected: expects 1
+    bank.receive(bank_command(1, Q2=True))
     assert bank.step().outputs[2] is True
     bank.restart()
     state = bank.step()
     # The cycle starts over; the stale command's seq is adopted, not applied.
-    assert (state.cycle, state.applied_seq, state.applied_result) == (1, 5, RESULT_UNSET)
+    assert (state.cycle, state.applied_seq, state.seq_errors) == (1, 1, 0)
     assert not any(state.outputs)
-    bank.receive(bank_command(6, Q2=True))
+    bank.receive(bank_command(2, Q2=True))
     assert bank.step().outputs[2] is True
+
+
+def test_bank_drop_commands_makes_the_following_ones_rejected():
+    bank = _started_bank()
+    bank.drop_commands = 1
+    bank.receive(bank_command(1, Q0=True))  # dropped
+    bank.receive(bank_command(2, Q1=True))
+    state = bank.step()
+    assert (state.applied_seq, state.seq_errors, state.seq_error_expected) == (0, 1, 1)
+    assert bank.drop_commands == 0
+
+
+def test_bank_reorder_swaps_the_next_two_commands():
+    bank = _started_bank()
+    bank.reorder()
+    bank.receive(bank_command(1, Q0=True))  # held back
+    bank.receive(bank_command(2, Q1=True))  # arrives first: rejected
+    state = bank.step()
+    assert (state.applied_seq, state.seq_errors, state.seq_error_received) == (0, 1, 2)
+    state = bank.step()  # then 1 arrives and is applied
+    assert (state.applied_seq, state.outputs[0], state.outputs[1]) == (1, True, False)
+    bank.receive(bank_command(2, Q1=True))  # resent; no longer reordered
+    assert bank.step().applied_seq == 2
+
+
+def test_bank_external_set_forces_the_physical_output():
+    bank = _started_bank()
+    bank.external_set = parse_external_set("3=1")
+    state = bank.step()
+    assert state.outputs[3] is True and bank.q[3] is False
+    bank.receive(bank_command(1, Q3=False))
+    state = bank.step()
+    # Applied (the image holds the value), the read-back shows the forcing.
+    assert (state.applied_seq, state.outputs[3], any(state.refused)) == (1, True, False)
+    bank.external_set = {}
+    assert bank.step().outputs[3] is False
+    assert parse_external_set(" 4=0 , 5=1") == {4: False, 5: True}
+    for bad in ("64=1", "3=2", "3", "x=1"):
+        with pytest.raises(ConfigError):
+            parse_external_set(bad)
 
 
 def test_bank_mirror_loops_outputs_back_to_inputs():
@@ -1038,6 +1111,13 @@ class LatestBank:
         self.sub = node.create_subscription(IoBankState, topic, self.states.append, 10)
 
 
+def _command(seq, **outputs):
+    from manyforge_io_interfaces.msg import IoBankCommand
+
+    command = bank_command(seq, **outputs)
+    return IoBankCommand(seq=command.seq, value=list(command.value), mask=list(command.mask))
+
+
 def test_bank_process_applies_commands_and_follows_test_switches(ros, tmp_path):
     pytest.importorskip("manyforge_io_interfaces")
     from manyforge_io_interfaces.msg import IoBankCommand
@@ -1048,30 +1128,47 @@ def test_bank_process_applies_commands_and_follows_test_switches(ros, tmp_path):
     states = LatestBank(node, state_topic)
     publisher = node.create_publisher(IoBankCommand, command_topic, 1)
     proc = _start(tmp_path, device, "mode: bank\nrate_hz: 100\n")
+    last = lambda: states.states[-1]  # noqa: E731
     try:
         assert _wait(rclpy, node, lambda: len(states.states) >= 5), proc.stdout.read()
         cycles = [state.cycle for state in states.states]
         assert cycles == sorted(cycles)
-        seq = states.states[-1].applied_seq + 1
-        publisher.publish(IoBankCommand(seq=seq, values=list(bank_command(seq, Q5=True).values)))
-        assert _wait(rclpy, node, lambda: states.states[-1].applied_seq == seq)
-        assert states.states[-1].applied_result == RESULT_ACCEPTED
-        assert states.states[-1].outputs[5] is True
+        seq = (last().applied_seq + 1) % 65536
+        publisher.publish(_command(seq, Q5=True))
+        assert _wait(rclpy, node, lambda: last().applied_seq == seq)
+        assert last().outputs[5] is True and last().seq_errors == 0
 
         assert _set_param(rclpy, node, device, "bank.refused", "6")
         assert _set_param(rclpy, node, device, "bank.device_code", 9)
-        publisher.publish(IoBankCommand(
-            seq=seq + 1, values=list(bank_command(seq + 1, Q6=True, Q7=True).values)))
-        assert _wait(rclpy, node, lambda: states.states[-1].applied_seq == seq + 1)
-        assert (states.states[-1].applied_result, states.states[-1].device_code) == (
-            RESULT_REFUSED, 9)
-        assert list(states.states[-1].refused[6:8]) == [True, False]
-        assert states.states[-1].outputs[7]
+        seq = (seq + 1) % 65536
+        publisher.publish(_command(seq, Q6=True, Q7=True))
+        assert _wait(rclpy, node, lambda: last().applied_seq == seq)
+        assert list(last().device_code[6:8]) == [9, 0]
+        assert list(last().refused[6:8]) == [True, False]
+        assert last().outputs[7]
+        assert _set_param(rclpy, node, device, "bank.refused", "")
+
+        # A dropped command: the next one is rejected; the missing number
+        # is still expected.
+        assert _set_param(rclpy, node, device, "bank.drop_commands", 1)
+        publisher.publish(_command((seq + 1) % 65536, Q8=True))
+        time.sleep(0.1)
+        publisher.publish(_command((seq + 2) % 65536, Q9=True))
+        assert _wait(rclpy, node, lambda: last().seq_errors == 1)
+        assert (last().seq_error_expected, last().seq_error_received) == (
+            (seq + 1) % 65536, (seq + 2) % 65536)
+        seq = (seq + 1) % 65536
+        publisher.publish(_command(seq, Q8=True))
+        assert _wait(rclpy, node, lambda: last().applied_seq == seq and last().outputs[8])
+
+        # The site logic forces an output.
+        assert _set_param(rclpy, node, device, "bank.external_set", "8=0")
+        assert _wait(rclpy, node, lambda: not last().outputs[8])
+        assert not _set_param(rclpy, node, device, "bank.external_set", "8=2")
 
         assert _set_param(rclpy, node, device, "bank.restart", True)
-        assert _wait(rclpy, node, lambda: states.states[-1].cycle < 20 and
-                     states.states[-1].applied_seq == seq + 1 and
-                     not states.states[-1].outputs[5])
+        assert _wait(rclpy, node, lambda: last().cycle < 20 and
+                     last().applied_seq == seq and not last().outputs[5])
 
         assert _set_param(rclpy, node, device, "bank.publishing", False)
         rclpy.spin_once(node, timeout_sec=0.2)

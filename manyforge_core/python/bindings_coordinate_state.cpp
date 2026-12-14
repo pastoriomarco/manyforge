@@ -2,6 +2,7 @@
 #include <pybind11/stl.h>
 
 #include <manyforge_core/types/coordinate_state.hpp>
+#include <manyforge_core/types/typed_error.hpp>
 
 #include "binding_registrations.hpp"
 
@@ -13,9 +14,7 @@ namespace {
 template <typename ResultType>
 void require_ok(const ResultType& result) {
   if (!result.ok()) {
-    const auto& error = result.error();
-    const auto reason = error.details.find("reason");
-    throw py::value_error(reason == error.details.end() ? error.message : reason->second);
+    throw py::value_error(ErrorJson(result.error()));
   }
 }
 

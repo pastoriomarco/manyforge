@@ -142,6 +142,10 @@ struct StopStageWaiter final {
 /// none was sent). Idempotent.
 using StopSpeedFactorFreeze = std::function<std::optional<double>(std::chrono::steady_clock::time_point)>;
 
+/// A replacement Stop's mode as its error member names it.
+using StopReplacementMode =
+    decltype(link::ErrorDetailsStopFailureT::mode)::value_type;
+
 class ParticipantStopStageHelper final : public IControlDomainExecutionPort {
  public:
   ParticipantStopStageHelper(IExecutionPort& port, const IClock& clock, StopStageWaiter waiter,
@@ -238,13 +242,14 @@ class ParticipantStopStageHelper final : public IControlDomainExecutionPort {
   /// the stage (cancelled or stale state), nullopt sends.
   [[nodiscard]] std::optional<ParticipantStopStageResultDTO> HoldForRelease(
       Run& run, StopReplacementStartDTO& start, TimePoint dispatched_at, TimePoint stop_deadline,
-      const std::string& mode);
+      StopReplacementMode mode);
   /// One dispatched Stop replacement, from its send result to its settlement.
   [[nodiscard]] ParticipantStopStageResultDTO FinishReplacement(
       Run& run, const ExecutionPortCommandResultDTO& sent, const ControllerGoalId& next,
       TrajectoryDTO sent_trajectory, std::optional<StopReplacementCursorMapDTO> cursor_map,
       const std::optional<ExecutionControllerSampleDTO>& baseline, TimePoint dispatched_at,
-      const ExecutionControllerSampleDTO& trip, const std::string& mode,
+      const ExecutionControllerSampleDTO& trip,
+      StopReplacementMode mode,
       double initial_path_deviation_rad, TimePoint stop_deadline, double controller_offset_s,
       double frozen_factor, std::shared_ptr<GoalCancelAttempt> cancel_slot);
   [[nodiscard]] ParticipantStopStageResultDTO RunNaturalCompletion(Run& run,

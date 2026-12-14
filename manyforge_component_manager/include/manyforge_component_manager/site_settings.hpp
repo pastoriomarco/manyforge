@@ -4,19 +4,28 @@
 #include <functional>
 #include <map>
 #include <optional>
-#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <vector>
 
 #include <manyforge_core/types/error_code.hpp>
+#include <manyforge_core/types/typed_error.hpp>
 #include <manyforge_deployment/component_spec.hpp>
 
 namespace manyforge::component_manager {
 
-class SiteSettingsError final : public std::invalid_argument {
+/// A `manyforge.site.v2` document or site resolution that breaks its rules: the
+/// typed problem (path, kind) and, where a library/OS text entered, that text.
+class SiteSettingsError : public core::ProblemError {
 public:
-  using std::invalid_argument::invalid_argument;
+  using core::ProblemError::ProblemError;
+};
+
+/// The `ros_discovery` entry of a site document that breaks its rules
+/// (`site_settings_ros_discovery_invalid`); the typed problem names the member.
+class SiteRosDiscoverySettingsError final : public SiteSettingsError {
+public:
+  using SiteSettingsError::SiteSettingsError;
 };
 
 /// No site settings file is configured for this machine.
@@ -27,7 +36,7 @@ inline constexpr std::string_view kSiteDeviceAddressRefUnknown =
     "site_device_address_ref_unknown";
 
 /// One structurally decoded generic machine-level site document
-/// (`manyforge.site.v2`). It holds machine facts only, such as a device's
+/// (`manyforge.site.v3`). It holds machine facts only, such as a device's
 /// host name or IP keyed by a portable reference name. No file access or
 /// defaults.
 class SiteSettings final {
@@ -63,15 +72,16 @@ private:
 /// `disk_machine_minimum_bytes` (integers 0 to 2^53-1), validated and not
 /// carried (the launchers read them), and the optional `core_dumps`
 /// (`{"enabled": bool, "max_bytes": integer 1 to 2^53-1}`, both members
-/// required). Schema `manyforge.site.v2`, or `manyforge.site.v1` without the
-/// disk limits and `core_dumps`.
+/// required). Schema v3 also accepts the optional `ros_discovery` object.
+/// The launcher resolves its hosts and interface before ROS starts. Schema
+/// v2 omits `ros_discovery`; v1 also omits disk limits and `core_dumps`.
 /// References are portable ids; addresses are non-empty host names or IPs of
 /// at most 253 characters from [A-Za-z0-9.:-]. Throws SiteSettingsError.
 [[nodiscard]] SiteSettings ParseSiteSettings(std::string_view bytes);
 
 /// The configured address for `device_address_ref`; never a fallback.
-/// Errors: kSiteSettingsUnavailable, kSiteDeviceAddressRefUnknown (details
-/// carry `device_address_ref`).
+/// Errors: kSiteSettingsUnavailable, kSiteDeviceAddressRefUnknown, each with
+/// the typed problem at path `device_address_ref`.
 [[nodiscard]] core::Result<std::string>
 ResolveSiteDeviceAddress(const std::optional<SiteSettings> &settings,
                          std::string_view device_address_ref);

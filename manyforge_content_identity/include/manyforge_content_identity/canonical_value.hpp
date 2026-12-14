@@ -99,6 +99,16 @@ struct CanonicalJsonParseLimits final {
 /// shared source-symbol grammar used by portable URDF/SRDF-keyed maps.
 [[nodiscard]] bool is_source_symbol(std::string_view text, std::size_t max_code_points = 1024U);
 
+/// Outside text as valid NFC UTF-8, never dropped (OD-552): each byte that
+/// does not start a valid UTF-8 sequence (a stray continuation byte, a
+/// truncated sequence, an overlong or surrogate encoding, a byte above F4)
+/// becomes the four characters `\xNN` (uppercase hex); valid text is kept
+/// and NFC-normalized. The caller applies its own entry bound to the result
+/// (counting the escaped bytes) and marks the cut. The escape form is not
+/// reversible-unique: a literal `\x41` already in valid input is kept as is,
+/// which is acceptable for diagnostic text. Allocates: cold paths only.
+[[nodiscard]] std::string utf8_nfc_escaping_invalid(std::string_view bytes);
+
 /// Rejects invalid UTF-8 and valid-but-non-NFC text without modifying it.
 void require_utf8_nfc(std::string_view text, std::string_view context);
 

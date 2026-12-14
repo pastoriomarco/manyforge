@@ -135,7 +135,6 @@ def test_record_names_the_file_and_its_cause() -> None:
         "outcome": "succeeded",
         "error": None,
         "components": [],
-        "message": f"Motion trace of arm_1 saved: {_FILE} · operation 7 failed",
         "motion_trace": {"cause": "operation_failed", "operation_id": 7,
                          "operation_state": "failed", "file": _FILE, "bytes": 1234,
                          "status": "complete", "request_count": 1},
@@ -144,15 +143,13 @@ def test_record_names_the_file_and_its_cause() -> None:
 
 def test_failed_record_carries_the_typed_error() -> None:
     record = motion_trace_record(
-        "arm_1", "failed", {"code": "motion_trace_store_full", "message": "store is full"},
+        "arm_1", "failed",
+        {"code": "motion_trace_store_full", "details": {"store": "motion_traces"}},
         {"cause": "stop_escalated", "stop_event_id": 9, "request_count": 3},
     )
     assert record["outcome"] == "failed"
-    assert record["error"] == {"code": "motion_trace_store_full", "message": "store is full"}
-    assert record["message"] == (
-        "Motion trace of arm_1 failed: motion_trace_store_full: store is full"
-        " · Stop 9 escalated · 3 requests"
-    )
+    assert record["error"] == {
+        "code": "motion_trace_store_full", "details": {"store": "motion_traces"}}
     assert 1 <= len(record["motion_trace"]) <= 16
 
 
@@ -318,3 +315,21 @@ def test_event_pump_without_a_trace_store_never_captures(monkeypatch) -> None:
         pump.shutdown()
     assert execution.calls == []
     assert core.records == []
+
+
+def test_a_carrier_keeps_its_details_cause_and_external_text_in_the_record() -> None:
+    from manyforge_headless_api.activity_history import typed_members
+
+    failure = HeadlessApiError.from_typed({
+        "code": "motion_trace_store_full", "details": {"store": "motion_traces"},
+        "producer": "kernel",
+        "cause": {"code": "execution_command_invalid", "details": {}, "producer": "kernel"},
+        "external_text": {"text": "disk says no", "cut": False},
+    })
+    record = motion_trace_record("arm_1", "failed", typed_members(failure), {
+        "cause": "stop_escalated", "stop_event_id": 9, "request_count": 3})
+    assert record["error"] == {
+        "code": "motion_trace_store_full", "details": {"store": "motion_traces"},
+        "cause": {"code": "execution_command_invalid", "details": {}, "producer": "kernel"},
+        "external_text": {"text": "disk says no", "cut": False},
+    }

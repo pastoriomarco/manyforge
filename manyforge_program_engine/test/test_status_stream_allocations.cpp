@@ -323,6 +323,12 @@ TEST(StatusStreamAllocations, ARunningRunsPublicationPointsAllocateNothingAfterT
   ASSERT_NE(owner, nullptr);
   for (int j = 0; j < 20; ++j)
     observe();
+  // A command refused while the run runs: its ended row carries the refusal
+  // whole (P2CommandEnd.error), copied into the frame without allocating.
+  for (std::uint64_t reply = 4U; reply < 4U + kMaximumEndedCommandRows + 2U; ++reply) {
+    rig.Post(reply, "start_run", CycleRig::StartMembers(), "k-start-refused-" + std::to_string(reply));
+    points.Point();
+  }
   EXPECT_GE(points.sent, 200U) << "the counted points sent too few deltas to cover the sections";
   EXPECT_GE(points.covered.opened, 2) << "both runs' openings";
   EXPECT_GE(points.covered.closed, 1);

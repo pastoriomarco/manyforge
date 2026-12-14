@@ -12,12 +12,8 @@ Result<ResolvedMotionSpecDTO> resolve_motion_target(
     const ExecuteRequestDTO &request,
     const ProgramFrameResolutionContextDTO *resolution_context,
     const IReferencePoseResolver &reference_resolver) {
-  const auto invalid_target_shape = [](std::string message,
-                                       std::string reason) {
-    return Result<ResolvedMotionSpecDTO>::Err(
-        ErrorDTO{kErrorInvalidRequest,
-                 std::move(message),
-                 {{"reason", std::move(reason)}}});
+  const auto invalid_target_shape = [](const ErrorReason reason) {
+    return Result<ResolvedMotionSpecDTO>::Err(MakeError(kErrorInvalidRequest, reason));
   };
 
   const auto *joint_goal = std::get_if<ResolvedJointGoalDTO>(&request.motion);
@@ -39,74 +35,55 @@ Result<ResolvedMotionSpecDTO> resolve_motion_target(
     if (binding.runtime_object_id.empty() ||
         binding.scene_resource_id.empty() ||
         !bound_runtime_objects.insert(binding.runtime_object_id).second) {
-      return invalid_target_shape(
-          "Runtime-object bindings must be complete and unique",
-          "runtime_object_binding_invalid");
+      return invalid_target_shape(ErrorReason::runtime_object_binding_invalid);
     }
   }
   if (bound_runtime_objects != referenced_runtime_objects) {
-    return invalid_target_shape(
-        "Runtime-object bindings must exactly cover the referenced keys",
-        "runtime_object_binding_coverage_mismatch");
+    return invalid_target_shape(ErrorReason::runtime_object_binding_coverage_mismatch);
   }
   if (joint_goal != nullptr) {
     if (joint_goal->joint_names.empty()) {
-      return invalid_target_shape(
-          "Joint target must contain at least one joint", "joint_target_empty");
+      return invalid_target_shape(ErrorReason::joint_target_empty);
     }
     if (joint_goal->joint_names.size() != joint_goal->positions_rad.size()) {
-      return invalid_target_shape(
-          "Joint names and positions must have the same length",
-          "joint_target_shape_mismatch");
+      return invalid_target_shape(ErrorReason::joint_target_shape_mismatch);
     }
     std::unordered_set<std::string> target_joint_names;
     target_joint_names.reserve(joint_goal->joint_names.size());
     for (const auto &joint_name : joint_goal->joint_names) {
       if (joint_name.empty()) {
-        return invalid_target_shape("Joint target names must be non-empty",
-                                    "joint_target_empty_joint");
+        return invalid_target_shape(ErrorReason::joint_target_empty_joint);
       }
       if (!target_joint_names.insert(joint_name).second) {
-        return invalid_target_shape(
-            "Joint target names must not contain duplicates",
-            "joint_target_duplicate_joint");
+        return invalid_target_shape(ErrorReason::joint_target_duplicate_joint);
       }
     }
     if (!std::all_of(joint_goal->positions_rad.begin(),
                      joint_goal->positions_rad.end(),
                      [](double value) { return std::isfinite(value); })) {
-      return invalid_target_shape("Joint target positions must be finite",
-                                  "joint_target_value_not_finite");
+      return invalid_target_shape(ErrorReason::joint_target_value_not_finite);
     }
   }
 
   if (request.target_mode == MotionTargetModeDTO::kAbsolute) {
     if (request.target_reference.has_value() ||
         request.offset_reference.has_value()) {
-      return invalid_target_shape(
-          "Absolute motion must not carry target references",
-          "absolute_target_has_reference");
+      return invalid_target_shape(ErrorReason::absolute_target_has_reference);
     }
     if (!request.goal_frame_reference.has_value()) {
       return Result<ResolvedMotionSpecDTO>::Ok(request.motion);
     }
     if (request.goal_frame_reference->type == ReferenceDTO::Type::kPose) {
-      return invalid_target_shape(
-          "A goal frame must name a frame, not an inline pose",
-          "goal_frame_inline_pose_unsupported");
+      return invalid_target_shape(ErrorReason::goal_frame_inline_pose_unsupported);
     }
     const auto *pose_goal = std::get_if<PoseGoalDTO>(&request.motion);
     const auto *path = std::get_if<CartesianPathDTO>(&request.motion);
     if (pose_goal == nullptr && path == nullptr) {
-      return invalid_target_shape(
-          "A goal frame requires a pose or Cartesian goal",
-          "goal_frame_motion_type_unsupported");
+      return invalid_target_shape(ErrorReason::goal_frame_motion_type_unsupported);
     }
     if (resolution_context == nullptr || !resolution_context->valid()) {
-      return Result<ResolvedMotionSpecDTO>::Err(ErrorDTO{
-          kErrorStartStateMismatch,
-          "A framed absolute goal requires one exact Program start context",
-          {{"reason", "goal_frame_reference_context_unavailable"}}});
+      return Result<ResolvedMotionSpecDTO>::Err(MakeError(
+          kErrorStartStateMismatch, ErrorReason::goal_frame_reference_context_unavailable));
     }
     // The resolver returns the frame expressed in the moving target's base
     // frame, so the authored goal composes directly into the planner frame.
@@ -129,31 +106,21 @@ Result<ResolvedMotionSpecDTO> resolve_motion_target(
   }
 
   if (request.goal_frame_reference.has_value()) {
-    return invalid_target_shape(
-        "A goal frame is only valid for absolute motion",
-        "goal_frame_requires_absolute_target");
+    return invalid_target_shape(ErrorReason::goal_frame_requires_absolute_target);
   }
 
   if (joint_goal != nullptr) {
     if (request.target_reference.has_value() ||
         request.offset_reference.has_value()) {
-      return invalid_target_shape(
-          "Relative joint motion uses named joint deltas and cannot carry a "
-          "spatial reference",
-          "relative_joint_has_reference");
+      return invalid_target_shape(ErrorReason::relative_joint_has_reference);
     }
     if (resolution_context == nullptr || !resolution_context->valid()) {
       return Result<ResolvedMotionSpecDTO>::Err(
-          ErrorDTO{kErrorStartStateMismatch,
-                   "Relative joint motion requires a fresh authority-selected "
-                   "start state",
-                   {{"reason", "relative_joint_start_state_unavailable"}}});
+          MakeError(kErrorStartStateMismatch, ErrorReason::relative_joint_start_state_unavailable));
     }
     const auto &start_state = resolution_context->start_state;
     if (start_state.joint_names.size() != start_state.positions.size()) {
-      return invalid_target_shape(
-          "Observed start state is incomplete for relative joint resolution",
-          "relative_joint_start_state_incomplete");
+      return invalid_target_shape(ErrorReason::relative_joint_start_state_incomplete);
     }
 
     std::unordered_map<std::string, double> start_by_name;
@@ -163,16 +130,12 @@ Result<ResolvedMotionSpecDTO> resolve_motion_target(
       const auto *angular =
           std::get_if<AngularPositionDTO>(&start_state.positions[index]);
       if (angular == nullptr) {
-        return invalid_target_shape(
-            "Relative joint start state contains a non-angular coordinate",
-            "relative_joint_start_state_unit_mismatch");
+        return invalid_target_shape(ErrorReason::relative_joint_start_state_unit_mismatch);
       }
       if (!start_by_name
                .emplace(start_state.joint_names[index], angular->value_rad)
                .second) {
-        return invalid_target_shape(
-            "Observed start state has duplicate joint names",
-            "relative_joint_start_state_duplicate_joint");
+        return invalid_target_shape(ErrorReason::relative_joint_start_state_duplicate_joint);
       }
     }
 
@@ -180,17 +143,14 @@ Result<ResolvedMotionSpecDTO> resolve_motion_target(
     for (std::size_t index = 0; index < resolved.joint_names.size(); ++index) {
       const auto start = start_by_name.find(resolved.joint_names[index]);
       if (start == start_by_name.end()) {
-        return Result<ResolvedMotionSpecDTO>::Err(ErrorDTO{
-            kErrorInvalidRequest,
-            "Relative joint target names a joint absent from the start state",
-            {{"reason", "relative_joint_unknown_joint"},
-             {"joint", resolved.joint_names[index]}}});
+        link::ErrorDetailsInvalidRequestT details;
+        details.joint = resolved.joint_names[index];
+        return Result<ResolvedMotionSpecDTO>::Err(MakeError(
+            kErrorInvalidRequest, ErrorReason::relative_joint_unknown_joint, std::move(details)));
       }
       resolved.positions_rad[index] += start->second;
       if (!std::isfinite(resolved.positions_rad[index])) {
-        return invalid_target_shape(
-            "Relative joint resolution produced a non-finite target",
-            "relative_joint_result_not_finite");
+        return invalid_target_shape(ErrorReason::relative_joint_result_not_finite);
       }
     }
     return Result<ResolvedMotionSpecDTO>::Ok(
@@ -198,19 +158,14 @@ Result<ResolvedMotionSpecDTO> resolve_motion_target(
   }
 
   if (std::holds_alternative<NamedTargetDTO>(request.motion)) {
-    return invalid_target_shape("Named targets are absolute-only",
-                                "relative_named_target_unsupported");
+    return invalid_target_shape(ErrorReason::relative_named_target_unsupported);
   }
   if (!request.target_reference.has_value()) {
-    return invalid_target_shape(
-        "Relative pose and Cartesian motion require target_reference",
-        "relative_target_reference_missing");
+    return invalid_target_shape(ErrorReason::relative_target_reference_missing);
   }
   if (resolution_context == nullptr || !resolution_context->valid()) {
-    return Result<ResolvedMotionSpecDTO>::Err(ErrorDTO{
-        kErrorStartStateMismatch,
-        "Relative spatial motion requires one exact Program start context",
-        {{"reason", "relative_reference_context_unavailable"}}});
+    return Result<ResolvedMotionSpecDTO>::Err(
+        MakeError(kErrorStartStateMismatch, ErrorReason::relative_reference_context_unavailable));
   }
 
   auto target_pose = reference_resolver.resolve_reference_pose(
@@ -248,9 +203,7 @@ Result<ResolvedMotionSpecDTO> resolve_motion_target(
     return Result<ResolvedMotionSpecDTO>::Ok(
         ResolvedMotionSpecDTO{std::move(resolved)});
   }
-  return invalid_target_shape(
-      "Relative target mode is unsupported for this motion payload",
-      "relative_motion_type_unsupported");
+  return invalid_target_shape(ErrorReason::relative_motion_type_unsupported);
 }
 
 } // namespace manyforge::core

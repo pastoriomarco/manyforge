@@ -51,6 +51,7 @@ import {
   stringArrayAt,
   stringAt,
 } from './shared';
+import { parseTypedError } from './components';
 import { parseApiErrorDto, runtimeScaleControlStatusAt } from './programRuntime';
 
 /** `StopKind` tokens (contract §5.1): the requested and the applied level of a Stop event. */
@@ -982,10 +983,7 @@ export function parseExecutionControlStatus(
           // owner's error when it cannot read the target's Stop metadata.
           // That is a fact about this target, never a malformed snapshot.
           if (command.stop_response === null) {
-            const error = objectAt(command.stop_response_error, `${targetPath}.command.stop_response_error`);
-            allowedKeysAt(error, ['code', 'message'], ['details'], `${targetPath}.command.stop_response_error`);
-            stringAt(error.code, `${targetPath}.command.stop_response_error.code`);
-            stringAt(error.message, `${targetPath}.command.stop_response_error.message`);
+            parseTypedError(command.stop_response_error, `${targetPath}.command.stop_response_error`);
           } else if (command.stop_response_error !== undefined) {
             return fail(`${targetPath}.command.stop_response_error`, 'present only without a Stop response');
           } else if (command.stop_response !== undefined) {
@@ -2077,11 +2075,8 @@ export function parseProgramNodeCorrectionPreview(
   let unavailableReason: ProgramNodeCorrectionPreview['unavailableReason'] = null;
   if (record.unavailable_reason !== null) {
     const reason = objectAt(record.unavailable_reason, `${path}.unavailable_reason`);
-    exactKeysAt(reason, ['code', 'message'], `${path}.unavailable_reason`);
-    unavailableReason = {
-      code: nonEmptyStringAt(reason.code, `${path}.unavailable_reason.code`),
-      message: stringAt(reason.message, `${path}.unavailable_reason.message`),
-    };
+    exactKeysAt(reason, ['error'], `${path}.unavailable_reason`);
+    unavailableReason = parseTypedError(reason.error, `${path}.unavailable_reason.error`);
   }
   const previewCheck = nullableStringAt(record.preview_check, `${path}.preview_check`);
   if (previewCheck !== null && previewCheck !== 'trajectory_planned_and_collision_validated') {
@@ -2688,17 +2683,11 @@ export function parseOperationObservation(value: unknown): OperationObservation 
       'within [0, 1]',
     );
   }
-  let terminalError: string | null = null;
-  if (participant.terminal_error !== null) {
-    const error = objectAt(
-      participant.terminal_error,
-      'operationObservation.operation.participants[0].terminal_error',
-    );
-    terminalError = stringAt(
-      error.message,
-      'operationObservation.operation.participants[0].terminal_error.message',
-    );
-  }
+  // shared.fbs OperationState participant `terminal_error`: a LinkError (no text).
+  const terminalError = participant.terminal_error === null ? null : parseTypedError(
+    participant.terminal_error,
+    'operationObservation.operation.participants[0].terminal_error',
+  );
   const revision = integerAt(
     operation.operation_revision,
     'operationObservation.operation.operation_revision',

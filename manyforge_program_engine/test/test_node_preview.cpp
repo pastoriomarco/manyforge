@@ -86,7 +86,7 @@ class NodePreviewTest : public ::testing::Test {
   [[nodiscard]] NodePreviewOutcome Previewed(std::vector<ProposedInput> proposed = {}) {
     auto previewed = Preview(std::move(proposed));
     EXPECT_TRUE(std::holds_alternative<NodePreviewOutcome>(previewed))
-        << std::get<TypedError>(previewed).code() << ": " << std::get<TypedError>(previewed).message();
+        << ErrorJson(std::get<TypedError>(previewed));
     return std::holds_alternative<NodePreviewOutcome>(previewed) ? std::get<NodePreviewOutcome>(previewed)
                                                                  : NodePreviewOutcome{};
   }
@@ -227,7 +227,7 @@ TEST_F(NodePreviewTest, AnUnresolvableSourcedInputMakesThePreviewUnavailable) {
   leaf_.inputs.value_sources = {KeySource(leaf_.inputs.kind, "velocity_scale", "unset", link::ProgramValueType::float64)};
   const NodePreviewOutcome result = Previewed();
   ASSERT_TRUE(result.unavailable.has_value());
-  EXPECT_EQ(result.unavailable->first, codes::kNodeInputUnavailable);
+  EXPECT_EQ(result.unavailable->code(), codes::kNodeInputUnavailable);
   EXPECT_TRUE(result.node_id.empty());
   EXPECT_TRUE(OperationOf(result.operation).is_null());
   // Proposing the sourced value shadows the source: the preview is made.
@@ -246,7 +246,7 @@ TEST_F(NodePreviewTest, ANonMotionNodeARelativeTargetAndAGoalFrameAreUnavailable
                                  {"target_mode", Text("relative")}});
   auto result = Previewed();
   ASSERT_TRUE(result.unavailable.has_value());
-  EXPECT_EQ(result.unavailable->first, "relative_motion_preview_unsupported");
+  EXPECT_EQ(result.unavailable->code(), "relative_motion_preview_unsupported");
   EXPECT_EQ(result.node_id, "motion.move_to_pose");  // the inputs resolved
   EXPECT_TRUE(OperationOf(result.operation).is_null());
   // An absolute goal in another frame (the cell's).
@@ -256,11 +256,11 @@ TEST_F(NodePreviewTest, ANonMotionNodeARelativeTargetAndAGoalFrameAreUnavailable
                                  {"target_mode", Text("absolute")}});
   result = Previewed();
   ASSERT_TRUE(result.unavailable.has_value());
-  EXPECT_EQ(result.unavailable->first, "goal_frame_motion_preview_unsupported");
+  EXPECT_EQ(result.unavailable->code(), "goal_frame_motion_preview_unsupported");
   Author("logic.set_value", {{"key", Text("speed")}, {"value", Num(0.7)}});
   result = Previewed();
   ASSERT_TRUE(result.unavailable.has_value());
-  EXPECT_EQ(result.unavailable->first, codes::kNodeMotionPreviewUnsupported);
+  EXPECT_EQ(result.unavailable->code(), codes::kNodeMotionPreviewUnsupported);
   // The key parameter keeps the captured meaning.
   EXPECT_EQ(Refusal({ProposedInput{"key", Text("other")}}), codes::kProgramNodePreviewInputInvalid);
 }

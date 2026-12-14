@@ -1,6 +1,7 @@
 #include <algorithm>
 #include <limits>
 #include <manyforge_core/resource_slot_table.hpp>
+#include <manyforge_core/types/typed_error.hpp>
 #include <set>
 #include <stdexcept>
 #include <string>
@@ -11,10 +12,9 @@
 namespace manyforge::core {
 namespace {
 
-[[nodiscard]] Result<void> reject(std::string message, std::string reason,
-                                  ErrorCode code = ErrorCode::kExecutionRejected) {
-  return Result<void>::Err(
-      ErrorDTO{std::string(to_string(code)), std::move(message), {{"reason", std::move(reason)}}});
+[[nodiscard]] Result<void> reject(const ErrorReason reason,
+                                  const ErrorCode code = ErrorCode::kExecutionRejected) {
+  return Result<void>::Err(MakeError(code, reason));
 }
 
 [[nodiscard]] bool legal_transition(ResourceSlotState current, ResourceSlotState next) noexcept {
@@ -60,10 +60,9 @@ namespace {
 }
 
 template <typename Value>
-[[nodiscard]] Result<Value> reject_value(std::string message, std::string reason,
-                                         ErrorCode code = ErrorCode::kExecutionRejected) {
-  return Result<Value>::Err(
-      ErrorDTO{std::string(to_string(code)), std::move(message), {{"reason", std::move(reason)}}});
+[[nodiscard]] Result<Value> reject_value(const ErrorReason reason,
+                                         const ErrorCode code = ErrorCode::kExecutionRejected) {
+  return Result<Value>::Err(MakeError(code, reason));
 }
 
 }  // namespace
@@ -86,17 +85,18 @@ ResourceSlotTable::ResourceSlotTable(
       active_control_configurations_(std::move(active_control_configurations)),
       route_published_active_control_configurations_(active_control_configurations_) {
   if (resources.size() > kMaxKernelResourceSlots) {
-    throw std::invalid_argument("Kernel resource inventory exceeds its fixed bound");
+    throw ProblemError("resources", ProblemKind::too_large);
   }
   std::sort(resources.begin(), resources.end());
   if (std::any_of(resources.begin(), resources.end(),
-                  [](const ResourceId& id) { return id.empty(); }) ||
-      std::adjacent_find(resources.begin(), resources.end()) != resources.end()) {
-    throw std::invalid_argument(
-        "Kernel resource inventory contains an empty or duplicate identity");
+                  [](const ResourceId& id) { return id.empty(); })) {
+    throw ProblemError("resources", ProblemKind::empty);
+  }
+  if (std::adjacent_find(resources.begin(), resources.end()) != resources.end()) {
+    throw ProblemError("resources", ProblemKind::duplicate);
   }
   if (!canonical_active_configurations(active_control_configurations_)) {
-    throw std::invalid_argument("Kernel active-control-configuration inventory is noncanonical");
+    throw ProblemError("active_control_configurations", ProblemKind::not_canonical);
   }
   slots_.reserve(resources.size());
   for (auto& resource : resources) {
@@ -108,16 +108,14 @@ ResourceSlotTable::ResourceSlotTable(
 Result<void> ResourceSlotTable::validate_resource_set_locked(
     const std::vector<ResourceId>& resources, std::vector<std::size_t>& indices) const {
   if (resources.empty() || resources.size() > slots_.size()) {
-    return reject("resource scope is empty or exceeds the inventory",
-                  "resource_scope_count_invalid", ErrorCode::kInvalidRequest);
+    return reject(ErrorReason::resource_scope_count_invalid, ErrorCode::kInvalidRequest);
   }
   std::set<ResourceId> unique;
   indices.clear();
   indices.reserve(resources.size());
   for (const auto& resource : resources) {
     if (resource.empty() || !unique.insert(resource).second) {
-      return reject("resource scope contains an empty or duplicate identity",
-                    "resource_scope_identity_invalid", ErrorCode::kInvalidRequest);
+      return reject(ErrorReason::resource_scope_identity_invalid, ErrorCode::kInvalidRequest);
     }
     const auto iterator =
         std::lower_bound(slots_.begin(), slots_.end(), resource,
@@ -125,7 +123,7 @@ Result<void> ResourceSlotTable::validate_resource_set_locked(
                            return slot.resource_id < id;
                          });
     if (iterator == slots_.end() || iterator->resource_id != resource) {
-      return reject("resource scope names an unknown resource", "resource_scope_unknown",
+      return reject(ErrorReason::resource_scope_unknown,
                     ErrorCode::kInvalidRequest);
     }
     indices.push_back(static_cast<std::size_t>(std::distance(slots_.begin(), iterator)));
@@ -135,8 +133,7 @@ Result<void> ResourceSlotTable::validate_resource_set_locked(
 
 Result<void> ResourceSlotTable::require_generation_available_locked() const {
   if (operation_resource_generation_ == std::numeric_limits<std::uint64_t>::max()) {
-    return reject("operation-resource generation is exhausted",
-                  "operation_resource_generation_exhausted", ErrorCode::kInternalError);
+    return reject(ErrorReason::operation_resource_generation_exhausted, ErrorCode::kInternalError);
   }
   return Result<void>::Ok();
 }
@@ -148,7 +145,7 @@ void ResourceSlotTable::advance_generation_locked() noexcept {
 Result<void> ResourceSlotTable::reserve(const ResourceSlotOwnerDTO& owner,
                                         const std::vector<ResourceId>& resources) {
   if (!owner.valid()) {
-    return reject("resource reservation owner is invalid", "resource_owner_invalid",
+    return reject(ErrorReason::resource_owner_invalid,
                   ErrorCode::kInvalidRequest);
   }
   std::lock_guard lock(data_mutex_);
@@ -159,7 +156,7 @@ Result<void> ResourceSlotTable::reserve(const ResourceSlotOwnerDTO& owner,
   }
   for (const auto index : indices) {
     if (slots_[index].state != ResourceSlotState::kFree) {
-      return reject("one or more resources are not free", "resource_scope_busy");
+      return reject(ErrorReason::resource_scope_busy);
     }
   }
   auto generation = require_generation_available_locked();
@@ -177,8 +174,7 @@ Result<void> ResourceSlotTable::reserve(const ResourceSlotOwnerDTO& owner,
 Result<void> ResourceSlotTable::reserve_batch(
     const std::vector<ResourceSlotReservationOwnerDTO>& owners) {
   if (owners.empty() || owners.size() > slots_.size()) {
-    return reject("batch resource reservation owner count is invalid",
-                  "resource_reservation_owner_count_invalid", ErrorCode::kInvalidRequest);
+    return reject(ErrorReason::resource_reservation_owner_count_invalid, ErrorCode::kInvalidRequest);
   }
   if (!std::is_sorted(owners.begin(), owners.end(),
                       [](const auto& left, const auto& right) {
@@ -187,8 +183,7 @@ Result<void> ResourceSlotTable::reserve_batch(
       std::adjacent_find(owners.begin(), owners.end(), [](const auto& left, const auto& right) {
         return reservation_owner_key(left) == reservation_owner_key(right);
       }) != owners.end()) {
-    return reject("batch resource reservation owners are not canonical",
-                  "resource_reservation_not_canonical", ErrorCode::kInvalidRequest);
+    return reject(ErrorReason::resource_reservation_not_canonical, ErrorCode::kInvalidRequest);
   }
 
   std::lock_guard lock(data_mutex_);
@@ -201,14 +196,12 @@ Result<void> ResourceSlotTable::reserve_batch(
     if (!row.owner.valid() || row.resources.empty() ||
         !std::is_sorted(row.resources.begin(), row.resources.end()) ||
         std::adjacent_find(row.resources.begin(), row.resources.end()) != row.resources.end()) {
-      return reject("batch resource reservation row is invalid",
-                    "resource_reservation_row_invalid", ErrorCode::kInvalidRequest);
+      return reject(ErrorReason::resource_reservation_row_invalid, ErrorCode::kInvalidRequest);
     }
     if (!operation_revision.has_value() || operation_revision->first != row.owner.operation_id) {
       operation_revision = std::pair(row.owner.operation_id, row.owner.operation_revision);
     } else if (operation_revision->second != row.owner.operation_revision) {
-      return reject("participant owners disagree on their operation revision",
-                    "resource_reservation_operation_revision_inconsistent",
+      return reject(ErrorReason::resource_reservation_operation_revision_inconsistent,
                     ErrorCode::kInvalidRequest);
     }
     auto validation = validate_resource_set_locked(row.resources, indices);
@@ -217,12 +210,11 @@ Result<void> ResourceSlotTable::reserve_batch(
     }
     for (std::size_t offset = 0U; offset < row.resources.size(); ++offset) {
       if (!complete_resources.insert(row.resources[offset]).second) {
-        return reject("batch resource reservation scopes overlap",
-                      "resource_reservation_scope_overlap", ErrorCode::kInvalidRequest);
+        return reject(ErrorReason::resource_reservation_scope_overlap, ErrorCode::kInvalidRequest);
       }
       const auto index = indices[offset];
       if (slots_[index].state != ResourceSlotState::kFree) {
-        return reject("one or more resources are not free", "resource_scope_busy");
+        return reject(ErrorReason::resource_scope_busy);
       }
       assignments.emplace_back(index, &row.owner);
     }
@@ -243,7 +235,7 @@ Result<void> ResourceSlotTable::transition(const ResourceSlotOwnerDTO& owner,
                                            const std::vector<ResourceId>& resources,
                                            ResourceSlotState next_state) {
   if (!owner.valid()) {
-    return reject("resource transition owner is invalid", "resource_owner_invalid",
+    return reject(ErrorReason::resource_owner_invalid,
                   ErrorCode::kInvalidRequest);
   }
   std::lock_guard lock(data_mutex_);
@@ -255,10 +247,10 @@ Result<void> ResourceSlotTable::transition(const ResourceSlotOwnerDTO& owner,
   for (const auto index : indices) {
     const auto& slot = slots_[index];
     if (!slot.owner.has_value() || *slot.owner != owner) {
-      return reject("resource transition owner does not match the slot", "resource_owner_mismatch");
+      return reject(ErrorReason::resource_owner_mismatch);
     }
     if (!legal_transition(slot.state, next_state)) {
-      return reject("resource transition is illegal", "resource_transition_illegal",
+      return reject(ErrorReason::resource_transition_illegal,
                     ErrorCode::kInvalidStateTransition);
     }
   }
@@ -284,13 +276,13 @@ Result<std::uint64_t> ResourceSlotTable::transfer_owners(
     const std::vector<ResourceSlotOwnerTransferDTO>& transfers,
     const ResourceSlotOwnerTransferMode mode) {
   using TransferResult = Result<std::uint64_t>;
-  const auto refuse = [](std::string message, std::string reason,
-                         ErrorCode code = ErrorCode::kExecutionRejected) {
-    return reject_value<std::uint64_t>(std::move(message), std::move(reason), code);
+  const auto refuse = [](const ErrorReason reason,
+                         const ErrorCode code = ErrorCode::kExecutionRejected) {
+    return reject_value<std::uint64_t>(reason, code);
   };
   if (mode != ResourceSlotOwnerTransferMode::kMoving &&
       mode != ResourceSlotOwnerTransferMode::kSettled)
-    return refuse("resource transfer mode is unsupported", "resource_transfer_mode_invalid",
+    return refuse(ErrorReason::resource_transfer_mode_invalid,
                   ErrorCode::kInvalidRequest);
   const auto required_state = mode == ResourceSlotOwnerTransferMode::kMoving
                                   ? ResourceSlotState::kDispatched
@@ -307,28 +299,24 @@ Result<std::uint64_t> ResourceSlotTable::transfer_owners(
                          [](const auto& left, const auto& right) {
                            return transfer_owner_key(left) == transfer_owner_key(right);
                          }) != transfers.end())
-    return refuse("resource transfer owners are not a bounded canonical set",
-                  "resource_transfer_not_canonical", ErrorCode::kInvalidRequest);
+    return refuse(ErrorReason::resource_transfer_not_canonical, ErrorCode::kInvalidRequest);
 
   std::lock_guard lock(data_mutex_);
   if (expected.operation_resource_generation != operation_resource_generation_)
-    return refuse("resource transfer names a stale operation-resource generation",
-                  "operation_resource_generation_stale");
+    return refuse(ErrorReason::operation_resource_generation_stale);
   if (expected.slots != slots_)
-    return refuse("resource transfer differs from its exact captured slots",
-                  "resource_transfer_snapshot_mismatch");
+    return refuse(ErrorReason::resource_transfer_snapshot_mismatch);
   auto generation = require_generation_available_locked();
   if (!generation.ok()) return TransferResult::Err(generation.error());
 
   const auto& target = transfers.front().next_owner;
   if (!target.valid())
-    return refuse("resource transfer target is invalid", "resource_transfer_target_invalid",
+    return refuse(ErrorReason::resource_transfer_target_invalid,
                   ErrorCode::kInvalidRequest);
   if (std::any_of(slots_.begin(), slots_.end(), [&](const auto& slot) {
         return slot.owner && slot.owner->operation_id == target.operation_id;
       }))
-    return refuse("resource transfer reuses a resident operation identity",
-                  "resource_transfer_identity_reused", ErrorCode::kInvalidRequest);
+    return refuse(ErrorReason::resource_transfer_identity_reused, ErrorCode::kInvalidRequest);
 
   std::set<ResourceId> selected_resources;
   std::set<OperationParticipantId> target_participants;
@@ -341,31 +329,27 @@ Result<std::uint64_t> ResourceSlotTable::transfer_owners(
         row.resources.size() > slots_.size() - resource_count ||
         !std::is_sorted(row.resources.begin(), row.resources.end()) ||
         std::adjacent_find(row.resources.begin(), row.resources.end()) != row.resources.end())
-      return refuse("resource transfer row or scope is invalid", "resource_transfer_row_invalid",
+      return refuse(ErrorReason::resource_transfer_row_invalid,
                     ErrorCode::kInvalidRequest);
     resource_count += row.resources.size();
     if (row.next_owner.operation_id != target.operation_id ||
         row.next_owner.operation_revision != target.operation_revision ||
         !target_participants.insert(row.next_owner.participant_id).second)
-      return refuse("resource transfer targets disagree or repeat a participant",
-                    "resource_transfer_target_invalid", ErrorCode::kInvalidRequest);
+      return refuse(ErrorReason::resource_transfer_target_invalid, ErrorCode::kInvalidRequest);
     if (physical_owner_key(row.expected_owner) != physical_owner_key(row.next_owner))
-      return refuse("resource transfer changes its physical binding or configuration",
-                    "resource_transfer_binding_mismatch", ErrorCode::kInvalidRequest);
+      return refuse(ErrorReason::resource_transfer_binding_mismatch, ErrorCode::kInvalidRequest);
     auto validation = validate_resource_set_locked(row.resources, indices);
     if (!validation.ok()) return TransferResult::Err(validation.error());
     for (const auto index : indices) {
       const auto& slot = slots_[index];
       if (!selected_resources.insert(slot.resource_id).second)
-        return refuse("resource transfer scopes overlap", "resource_transfer_scope_overlap",
+        return refuse(ErrorReason::resource_transfer_scope_overlap,
                       ErrorCode::kInvalidRequest);
       if (!slot.owner || *slot.owner != row.expected_owner)
-        return refuse("resource transfer owner does not match the slot", "resource_owner_mismatch");
+        return refuse(ErrorReason::resource_owner_mismatch);
       if (slot.state != required_state)
-        return refuse(mode == ResourceSlotOwnerTransferMode::kMoving
-                          ? "only dispatched resources can transfer ownership"
-                          : "only terminal resources can transfer settled ownership",
-                      "resource_transfer_state_invalid", ErrorCode::kInvalidStateTransition);
+        return refuse(ErrorReason::resource_transfer_state_invalid,
+                      ErrorCode::kInvalidStateTransition);
       // Copy every replacement before touching the live table. The commit
       // below uses only noexcept swaps and one scalar generation advance.
       assignments.emplace_back(index, std::optional<ResourceSlotOwnerDTO>(row.next_owner));
@@ -376,8 +360,7 @@ Result<std::uint64_t> ResourceSlotTable::transfer_owners(
                  slot.owner->participant_id == row.expected_owner.participant_id;
         }));
     if (owned_count != indices.size())
-      return refuse("resource transfer omits part of an incumbent participant scope",
-                    "resource_transfer_scope_incomplete", ErrorCode::kInvalidRequest);
+      return refuse(ErrorReason::resource_transfer_scope_incomplete, ErrorCode::kInvalidRequest);
   }
 
   static_assert(std::is_nothrow_swappable_v<std::optional<ResourceSlotOwnerDTO>>);
@@ -396,9 +379,7 @@ Result<ResourceSlotOwnerDTO> ResourceSlotTable::revise_owner(
   if (!owner.valid() || !next_operation_revision.nonzero() ||
       next_operation_revision <= owner.operation_revision) {
     return Result<ResourceSlotOwnerDTO>::Err(
-        ErrorDTO{std::string(to_string(ErrorCode::kInvalidRequest)),
-                 "resource owner revision must advance monotonically",
-                 {{"reason", "resource_owner_revision_invalid"}}});
+        MakeError(ErrorCode::kInvalidRequest, ErrorReason::resource_owner_revision_invalid));
   }
   std::lock_guard lock(data_mutex_);
   std::vector<std::size_t> indices;
@@ -410,9 +391,7 @@ Result<ResourceSlotOwnerDTO> ResourceSlotTable::revise_owner(
     const auto& slot = slots_[index];
     if (!slot.owner.has_value() || *slot.owner != owner) {
       return Result<ResourceSlotOwnerDTO>::Err(
-          ErrorDTO{std::string(to_string(ErrorCode::kExecutionRejected)),
-                   "resource owner revision names a stale or mismatched slot",
-                   {{"reason", "resource_owner_mismatch"}}});
+          MakeError(ErrorCode::kExecutionRejected, ErrorReason::resource_owner_mismatch));
     }
   }
   auto generation = require_generation_available_locked();
@@ -440,15 +419,11 @@ Result<std::vector<ResourceSlotOwnerDTO>> ResourceSlotTable::revise_owner_batch(
       std::adjacent_find(owners.begin(), owners.end(), [](const auto& left, const auto& right) {
         return reservation_owner_key(left) == reservation_owner_key(right);
       }) != owners.end()) {
-    return reject_value<std::vector<ResourceSlotOwnerDTO>>(
-        "batch resource revision owners are not canonical",
-        "resource_revision_batch_not_canonical", ErrorCode::kInvalidRequest);
+    return reject_value<std::vector<ResourceSlotOwnerDTO>>(ErrorReason::resource_revision_batch_not_canonical, ErrorCode::kInvalidRequest);
   }
   const auto& first_owner = owners.front().owner;
   if (!first_owner.valid() || next_operation_revision <= first_owner.operation_revision) {
-    return reject_value<std::vector<ResourceSlotOwnerDTO>>(
-        "batch resource revision does not advance one valid operation",
-        "resource_revision_batch_operation_invalid", ErrorCode::kInvalidRequest);
+    return reject_value<std::vector<ResourceSlotOwnerDTO>>(ErrorReason::resource_revision_batch_operation_invalid, ErrorCode::kInvalidRequest);
   }
 
   std::vector<std::vector<std::size_t>> assignments;
@@ -463,9 +438,7 @@ Result<std::vector<ResourceSlotOwnerDTO>> ResourceSlotTable::revise_owner_batch(
         next_operation_revision <= row.owner.operation_revision || row.resources.empty() ||
         !std::is_sorted(row.resources.begin(), row.resources.end()) ||
         std::adjacent_find(row.resources.begin(), row.resources.end()) != row.resources.end()) {
-      return reject_value<std::vector<ResourceSlotOwnerDTO>>(
-          "batch resource revision row is invalid or names another operation revision",
-          "resource_revision_batch_row_invalid", ErrorCode::kInvalidRequest);
+      return reject_value<std::vector<ResourceSlotOwnerDTO>>(ErrorReason::resource_revision_batch_row_invalid, ErrorCode::kInvalidRequest);
     }
     auto validation = validate_resource_set_locked(row.resources, indices);
     if (!validation.ok()) {
@@ -473,15 +446,12 @@ Result<std::vector<ResourceSlotOwnerDTO>> ResourceSlotTable::revise_owner_batch(
     }
     for (std::size_t offset = 0U; offset < row.resources.size(); ++offset) {
       if (!complete_resources.insert(row.resources[offset]).second) {
-        return reject_value<std::vector<ResourceSlotOwnerDTO>>(
-            "batch resource revision scopes overlap", "resource_revision_batch_scope_overlap",
+        return reject_value<std::vector<ResourceSlotOwnerDTO>>(ErrorReason::resource_revision_batch_scope_overlap,
             ErrorCode::kInvalidRequest);
       }
       const auto& slot = slots_[indices[offset]];
       if (!slot.owner.has_value() || *slot.owner != row.owner) {
-        return reject_value<std::vector<ResourceSlotOwnerDTO>>(
-            "batch resource revision owner does not match the slot",
-            "resource_owner_mismatch");
+        return reject_value<std::vector<ResourceSlotOwnerDTO>>(ErrorReason::resource_owner_mismatch);
       }
     }
     assignments.push_back(indices);
@@ -611,11 +581,10 @@ Result<void> ResourceSlotTable::release(const ResourceSlotOwnerDTO& owner,
   for (const auto index : indices) {
     const auto& slot = slots_[index];
     if (!slot.owner.has_value() || *slot.owner != owner) {
-      return reject("resource release owner does not match the slot", "resource_owner_mismatch");
+      return reject(ErrorReason::resource_owner_mismatch);
     }
     if (slot.state != ResourceSlotState::kReserved && slot.state != ResourceSlotState::kTerminal) {
-      return reject("only a reservation or terminal slot can be released",
-                    "resource_release_state_invalid", ErrorCode::kInvalidStateTransition);
+      return reject(ErrorReason::resource_release_state_invalid, ErrorCode::kInvalidStateTransition);
     }
   }
   auto generation = require_generation_available_locked();
@@ -640,8 +609,7 @@ Result<void> ResourceSlotTable::release_batch(
       std::adjacent_find(owners.begin(), owners.end(), [](const auto& left, const auto& right) {
         return reservation_owner_key(left) == reservation_owner_key(right);
       }) != owners.end()) {
-    return reject("batch resource release owners are not canonical",
-                  "resource_release_batch_not_canonical", ErrorCode::kInvalidRequest);
+    return reject(ErrorReason::resource_release_batch_not_canonical, ErrorCode::kInvalidRequest);
   }
   std::lock_guard lock(data_mutex_);
   std::vector<std::size_t> assignments;
@@ -652,8 +620,7 @@ Result<void> ResourceSlotTable::release_batch(
     if (!row.owner.valid() || row.resources.empty() ||
         !std::is_sorted(row.resources.begin(), row.resources.end()) ||
         std::adjacent_find(row.resources.begin(), row.resources.end()) != row.resources.end()) {
-      return reject("batch resource release row is invalid",
-                    "resource_release_batch_row_invalid", ErrorCode::kInvalidRequest);
+      return reject(ErrorReason::resource_release_batch_row_invalid, ErrorCode::kInvalidRequest);
     }
     auto validation = validate_resource_set_locked(row.resources, indices);
     if (!validation.ok()) {
@@ -661,18 +628,16 @@ Result<void> ResourceSlotTable::release_batch(
     }
     for (std::size_t offset = 0U; offset < row.resources.size(); ++offset) {
       if (!complete_resources.insert(row.resources[offset]).second) {
-        return reject("batch resource release scopes overlap",
-                      "resource_release_batch_scope_overlap", ErrorCode::kInvalidRequest);
+        return reject(ErrorReason::resource_release_batch_scope_overlap, ErrorCode::kInvalidRequest);
       }
       const auto index = indices[offset];
       const auto& slot = slots_[index];
       if (!slot.owner.has_value() || *slot.owner != row.owner) {
-        return reject("resource release owner does not match the slot", "resource_owner_mismatch");
+        return reject(ErrorReason::resource_owner_mismatch);
       }
       if (slot.state != ResourceSlotState::kReserved &&
           slot.state != ResourceSlotState::kTerminal) {
-        return reject("resource release requires reserved or terminal state",
-                      "resource_release_state_invalid", ErrorCode::kInvalidStateTransition);
+        return reject(ErrorReason::resource_release_state_invalid, ErrorCode::kInvalidStateTransition);
       }
       assignments.push_back(index);
     }
@@ -695,8 +660,7 @@ Result<void> ResourceSlotTable::reconfigure_runtime_inventory(
     std::vector<DomainActiveControlConfigurationDTO>
         route_published_active_control_configurations) {
   if (resources.size() > kMaxKernelResourceSlots) {
-    return reject("candidate Kernel resource inventory is oversized",
-                  "runtime_resource_inventory_count_invalid", ErrorCode::kInvalidRequest);
+    return reject(ErrorReason::runtime_resource_inventory_count_invalid, ErrorCode::kInvalidRequest);
   }
   std::sort(resources.begin(), resources.end());
   if (std::any_of(resources.begin(), resources.end(),
@@ -704,16 +668,14 @@ Result<void> ResourceSlotTable::reconfigure_runtime_inventory(
       std::adjacent_find(resources.begin(), resources.end()) != resources.end() ||
       !canonical_active_configurations(active_control_configurations) ||
       !canonical_active_configurations(route_published_active_control_configurations)) {
-    return reject("candidate Kernel runtime inventory is noncanonical",
-                  "runtime_resource_inventory_noncanonical", ErrorCode::kInvalidRequest);
+    return reject(ErrorReason::runtime_resource_inventory_noncanonical, ErrorCode::kInvalidRequest);
   }
 
   std::lock_guard lock(data_mutex_);
   for (const auto& slot : slots_) {
     if (!std::binary_search(resources.begin(), resources.end(), slot.resource_id) &&
         (slot.state != ResourceSlotState::kFree || slot.owner.has_value())) {
-      return reject("candidate runtime removes an occupied resource",
-                    "runtime_resource_inventory_removes_occupied_resource");
+      return reject(ErrorReason::runtime_resource_inventory_removes_occupied_resource);
     }
     if (!slot.owner.has_value()) {
       continue;
@@ -728,8 +690,7 @@ Result<void> ResourceSlotTable::reconfigure_runtime_inventory(
             slot.owner->controller().active_control_configuration_id ||
         configuration->active_control_configuration_generation !=
             slot.owner->controller().active_control_configuration_generation) {
-      return reject("candidate runtime changes an occupied control configuration",
-                    "runtime_active_control_configuration_changed");
+      return reject(ErrorReason::runtime_active_control_configuration_changed);
     }
   }
   auto generation = require_generation_available_locked();
@@ -764,8 +725,7 @@ Result<void> ResourceSlotTable::replace_route_publication_inventory(
     std::vector<DomainActiveControlConfigurationDTO>
         route_published_active_control_configurations) {
   if (!canonical_active_configurations(route_published_active_control_configurations)) {
-    return reject("route-publication inventory is noncanonical",
-                  "runtime_route_publication_inventory_noncanonical", ErrorCode::kInvalidRequest);
+    return reject(ErrorReason::runtime_route_publication_inventory_noncanonical, ErrorCode::kInvalidRequest);
   }
   std::lock_guard lock(data_mutex_);
   auto generation = require_generation_available_locked();
@@ -794,7 +754,7 @@ ResourceSlotAdmissionSnapshotDTO ResourceSlotTable::admission_snapshot(
   std::set<ResourceId> affected;
   for (const auto& resource : affected_resources) {
     if (resource.empty() || !affected.insert(resource).second) {
-      throw std::invalid_argument("affected resource admission scope is noncanonical");
+      throw ProblemError("affected_resources", ProblemKind::not_canonical);
     }
   }
   std::set<OperationNumber> queued;

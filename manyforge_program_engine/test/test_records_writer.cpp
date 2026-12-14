@@ -149,13 +149,14 @@ std::vector<CanonicalValue> Attempts() {
       Attempt(1, "succeeded", CanonicalValue(), CanonicalValue(), S("target")),
       Attempt(2, "failed",
               CanonicalValue(Object{{"code", S("program_node_stop_fence_active")},
-                                    {"message", S("held")},
-                                    {"details", CanonicalValue(Object{{"hold_revision", N(2)}})},
-                                    {"producer", S("")}})),
+                                    {"details", CanonicalValue(Object{{"by", CanonicalValue()}, {"hold_revision", N(2)}})},
+                                    {"producer", S("")},
+                                    {"reason", S("held_before_admission")}})),
       Attempt(3, "stopped_by_earlier_failure", CanonicalValue(),
               CanonicalValue(Object{{"node_instance_id", S("pick/approach")}, {"node_attempt_id", N(2)}})),
       Attempt(4, "not_started",
-              CanonicalValue(Object{{"code", S("run_stopped")}, {"message", S("")}, {"details", CanonicalValue(Object{})},
+              CanonicalValue(Object{{"code", S("run_stopped")},
+                                    {"details", CanonicalValue(Object{})},
                                     {"producer", S("")}})),
   };
 }
@@ -181,13 +182,14 @@ std::vector<AttemptRecordFacts> AttemptsFacts() {
   out.push_back(AttemptFacts(1U));
   out.back().ended_by = link::P4AttemptEndedBy::target;
   out.push_back(AttemptFacts(2U, Outcome::failed));
-  link::HistErrorDetailsProgramNodeStopFenceActiveIn fence;
+  link::ErrorDetailsPreemptionIn fence;
   fence.hold_revision = 2;
-  out.back().error = TypedError::Encode("program_node_stop_fence_active", "held", fence);
+  out.back().error =
+      TypedError::Encode("program_node_stop_fence_active", ErrorReason::held_before_admission, fence);
   out.push_back(AttemptFacts(3U, Outcome::stopped_by_earlier_failure));
   out.back().caused_by = NodeAttempt{7U, "pick/approach", 2U};
   out.push_back(AttemptFacts(4U, Outcome::not_started));
-  out.back().error = TypedError::Plain("run_stopped", "");
+  out.back().error = TypedError::Make("run_stopped");
   return out;
 }
 
@@ -213,7 +215,6 @@ std::vector<CanonicalValue> RunEvents() {
                       {"request_key", S("key-1")}, {"source_label", S("operator")}}),
       RunEvent("program_run_finished", "failed",
                CanonicalValue(Object{{"code", S("program_tree_failed")},
-                                     {"message", S("the Program tree failed")},
                                      {"details", CanonicalValue(Object{})},  // a LinkError (OD-511)
                                      {"producer", S("")}}),
                Object{{"run_revision", N(12)}, {"end_reason", S("failed")}, {"node_instance_id", S("pick/approach")}}),
@@ -296,7 +297,8 @@ CanonicalValue ResetOutcome(const bool failed, const std::string &outcome = {}) 
   };
   if (failed)
     out.emplace_back("error", CanonicalValue(Object{{"code", S("scene_reload_failed")},
-                                                    {"message", S("the scene did not load")}}));
+                                                    {"details", CanonicalValue(Object{})},
+                                                    {"producer", S("")}}));
   return CanonicalValue(std::move(out));
 }
 
@@ -315,7 +317,7 @@ std::vector<RunEventFacts> RunEventsFacts() {
   out.push_back(event(O::started));
   out.back().facts = RunStartedFacts{"bin-pick", "rev-1", "sha256:00", "binding-1", "key-1", "operator"};
   out.push_back(event(O::failed));
-  out.back().error = TypedError::Plain("program_tree_failed", "the Program tree failed");
+  out.back().error = TypedError::Make("program_tree_failed");
   RunFinishedFacts failed;
   failed.run_revision = 12U;
   failed.end_reason = link::P4RunEndReason::failed;
@@ -372,7 +374,7 @@ ResetOutcomeFacts ResetOutcomeFactsOf(const bool failed) {
   facts.outcome = failed ? "failed" : "succeeded";
   facts.reload_initial_scene = true;
   if (failed) {
-    facts.error = TypedError::Plain("scene_reload_failed", "the scene did not load");
+    facts.error = TypedError::Make("scene_reload_failed");
     facts.cause_code = "scene_reload_failed";
   } else {
     facts.program_run_id = 7U;
@@ -478,6 +480,7 @@ TEST(RecordsWriter, ARecordTheSchemaHasNoFormForIsLostAndCountedAsAnUnencodableO
     ASSERT_EQ(channel.frames.size(), 1U);
     EXPECT_EQ(Json(Record(channel.frames[0]).find_object_member("attempts")->as_array().at(0)), Json(Attempt(1)));
   }
+  ASSERT_TRUE(history_test::AwaitAttemptsSent(writer, 1U));
   const DeliveryHealth health = writer.AttemptHealth();
   EXPECT_EQ(health.lost_count, 1U);
   EXPECT_EQ(health.sent_count, 1U);
@@ -534,10 +537,14 @@ TEST(RecordsWriter, AFrameOverTheP4BoundIsLostAndCounted) {
   limits.attempt_batch = 1U;
   RecordsWriter writer("0123456789abcdef", &channel, Into(lines), FixedUtc(), limits);
   AttemptRecordFacts large = AttemptFacts(1U, link::P4AttemptOutcome::failed);
-  // A message within the error's own bound (TypedError keeps 1 KiB), the
+  // Outside text within the error's ceiling (link::kExternalTextBytes), the
   // entry over the frame's.
-  large.error = TypedError::Plain("motion_execution_failed", std::string(1000U, 'x'));
-  ASSERT_EQ(large.error->message().size(), 1000U);
+  const std::string said(1000U, 'x');
+  ErrorParts parts;
+  parts.external_text = said;
+  large.error = TypedError::Make("motion_execution_failed", std::nullopt, parts);
+  ASSERT_NE(large.error->external_text(), nullptr);
+  ASSERT_EQ(large.error->external_text()->text()->size(), 1000U);
   writer.SubmitAttempt(large);
   writer.SubmitAttempt(AttemptFacts(2U));  // Fits, and carries the loss.
   ASSERT_TRUE(channel.AwaitFrames(1U));

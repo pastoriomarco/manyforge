@@ -301,30 +301,87 @@ TEST(LinkSchemaEncode, CopyOfAVerifiedMessageReadsTheSame) {
 /// An ErrorFrame whose LinkError carries an execution_control_ingress_busy
 /// detail (an optional string, enum and long).
 struct ErrorMessage {
-  HistErrorDetailsExecutionControlIngressBusyIn busy{};
+  ErrorDetailsExecutionControlIn busy{};
   LinkErrorIn error{};
   ErrorFrameIn frame{};
   L1FrameIn root{};
 
   ErrorMessage() {
     busy.command_in_progress = std::string_view("robot_move");
-    busy.lane = HistErrorDetailsExecutionControlIngressBusyLane::ordinary;
+    busy.lane = ErrorDetailsExecutionControlLane::ordinary;
     busy.maximum_admitted = 3;
     error.code = "execution_control_ingress_busy";
-    error.message = "busy";
-    error.details = {HistErrorDetails::execution_control_ingress_busy, &busy};
+    error.details = {ErrorDetails::execution_control, &busy};
     error.producer = "host";
     frame.error = &error;
     root.message = {L1Message::error, &frame};
   }
 };
 
+/// OD-516 (3.3), common.fbs `error_shape`: an error's reason and details arm
+/// are the ones its code allows (the generated sets); any other pair is
+/// refused typed, by Encode and by Copy, before the error is written.
+TEST(LinkSchemaEncode, AnErrorShapeItsCodeDoesNotAllowIsRefused) {
+  // A code that allows a reason and has no members, and a reason it does
+  // not allow, from the generated sets.
+  const ErrorShapeRow *row = nullptr;
+  for (const auto &candidate : kErrorShapes)
+    if (candidate.reason_count > 0U && candidate.arm == ErrorDetails::none) row = &candidate;
+  ASSERT_NE(row, nullptr);
+  const auto allowed = kErrorShapeReasons[row->first_reason];
+  std::optional<ErrorReason> other;
+  for (const auto reason : kErrorShapeReasons)
+    if (!ErrorShapeAllowed(row->code, reason, ErrorDetails::none)) other = reason;
+  ASSERT_TRUE(other.has_value());
+
+  const auto encode = [](const ErrorMessage &message) {
+    Encoder encoder(64U * 1024U, 256U, true);
+    encoder.Begin();
+    static_cast<void>(encoder.Finish(Encode(encoder, message.root), L1FrameIdentifier()));
+    return encoder.error();
+  };
+  ErrorDetailsNoneIn none{};
+  ErrorMessage message;
+  message.error.code = row->code;
+  message.error.details = {ErrorDetails::none, &none};
+  message.error.reason = allowed;
+  EXPECT_EQ(encode(message), EncodeError::kNone);
+  message.error.reason = std::nullopt;
+  EXPECT_EQ(encode(message), EncodeError::kNone);
+  message.error.reason = *other;
+  EXPECT_EQ(encode(message), EncodeError::kErrorShapeRefused);
+  // A code with members of its own sent with the empty arm, and a code
+  // without members sent with an arm.
+  ErrorMessage busy;
+  busy.busy.lane = std::nullopt;
+  EXPECT_EQ(encode(busy), EncodeError::kNone);
+  busy.error.details = {ErrorDetails::none, &none};
+  EXPECT_EQ(encode(busy), EncodeError::kErrorShapeRefused);
+  ErrorMessage unlisted;
+  unlisted.error.code = "example_code_without_members";
+  EXPECT_EQ(encode(unlisted), EncodeError::kErrorShapeRefused);
+  unlisted.error.details = {ErrorDetails::none, &none};
+  EXPECT_EQ(encode(unlisted), EncodeError::kNone);
+
+  // Copy refuses a verified error its code does not allow (flatc's Create*
+  // writes without the check).
+  flatbuffers::FlatBufferBuilder fbb;
+  const auto details = CreateErrorDetailsNone(fbb);
+  const auto error = CreateLinkErrorDirect(fbb, std::string(row->code).c_str(), *other, ErrorDetails::none,
+                                           details.Union(), "host");
+  fbb.Finish(CreateL1Frame(fbb, L1Message::error, CreateErrorFrame(fbb, error).Union()), L1FrameIdentifier());
+  const auto wire = VerifiedWire({fbb.GetBufferPointer(), fbb.GetSize()});
+  Encoder copier(64U * 1024U, 256U, true);
+  EXPECT_TRUE(CopyOnce(copier, wire).empty());
+  EXPECT_EQ(copier.error(), EncodeError::kErrorShapeRefused);
+}
+
 TEST(LinkSchemaEncode, AUnionValueCopiedIntoBuiltEncodesTheSame) {
   const ErrorMessage source;
   Encoder encoder(64U * 1024U, 256U, true);
   const auto wire = VerifiedWire(EncodeOnce(encoder, source.root));
   const auto *error = GetL1Frame(wire.data())->message_as_error()->error();
-  ASSERT_EQ(error->details_type(), HistErrorDetails::execution_control_ingress_busy);
+  ASSERT_EQ(error->details_type(), ErrorDetails::execution_control);
 
   // Copy first, then encode the parent that refers to it (encoder.hpp `Copy`).
   ErrorMessage parent;
@@ -332,7 +389,7 @@ TEST(LinkSchemaEncode, AUnionValueCopiedIntoBuiltEncodesTheSame) {
   Encoder copier(64U * 1024U, 256U, true);
   copier.Begin();
   parent.error.details = {error->details_type(), nullptr,
-                          CopyHistErrorDetails(copier, error->details_type(), error->details())};
+                          CopyErrorDetails(copier, error->details_type(), error->details())};
   ASSERT_FALSE(parent.error.details.built.IsNull());
   const auto bytes = copier.Finish(Encode(copier, parent.root), L1FrameIdentifier());
   ASSERT_EQ(copier.error(), EncodeError::kNone);
@@ -393,9 +450,9 @@ TEST(LinkSchemaEncode, CopyRefusesAStringOverItsCapacity) {
   // LinkError.code ("identity", 128 bytes) holds 129; Copy refuses it typed,
   // before it is written, and the encoder copies the next message.
   flatbuffers::FlatBufferBuilder fbb;
-  const auto busy = CreateHistErrorDetailsExecutionControlIngressBusy(fbb);
-  const auto error = CreateLinkErrorDirect(fbb, std::string(129U, 'c').c_str(), "busy",
-                                           HistErrorDetails::execution_control_ingress_busy, busy.Union(), "host");
+  const auto busy = CreateErrorDetailsExecutionControl(fbb);
+  const auto error = CreateLinkErrorDirect(fbb, std::string(129U, 'c').c_str(), flatbuffers::nullopt,
+                                           ErrorDetails::execution_control, busy.Union(), "host");
   const auto frame = CreateErrorFrame(fbb, error);
   fbb.Finish(CreateL1Frame(fbb, L1Message::error, frame.Union()), L1FrameIdentifier());
   const auto oversized = VerifiedWire({fbb.GetBufferPointer(), fbb.GetSize()});

@@ -46,8 +46,18 @@ std::variant<AttemptInputs, NodeFailure> Resolve(const ValueStore &store, const 
   AttemptInputRequest request = Request(node_id, std::move(literals));
   const auto segments = deployment::parse_value_path(path);
   auto compiled = CompileValuePath(request.kind, segments);
-  if (!compiled.has_value())
-    return TypedError::Plain("program_capture_resolution_failed", "the path names no parameter member");
+  if (!compiled.has_value()) {
+    // The capture's refusal for a path that names no parameter member
+    // (attempt_inputs.cpp `Unresolved`: the program_node arm's problem).
+    const std::string where = request.node_instance_id + ".value_sources." + path;
+    link::ValidationProblemIn problem;
+    problem.path = where;
+    problem.problem = ProblemKind::unknown_reference;
+    link::ErrorDetailsProgramNodeIn details;
+    details.problem = &problem;
+    return TypedError::Encode(codes::kProgramCaptureResolutionFailed, ErrorReason::captured_program_unreadable,
+                              details);
+  }
   SourcedParameter source;
   source.path = path;
   source.target = std::move(*compiled);
@@ -66,7 +76,7 @@ std::variant<AttemptInputs, NodeFailure> Resolve(const ValueStore &store, const 
 const CanonicalValue &Parameter(const std::variant<AttemptInputs, NodeFailure> &resolved, const std::string &id) {
   static CanonicalValue kept;
   if (!std::holds_alternative<AttemptInputs>(resolved)) {
-    ADD_FAILURE() << "refused: " << std::get<NodeFailure>(resolved).message();
+    ADD_FAILURE() << "refused: " << ErrorJson(std::get<NodeFailure>(resolved));
     kept = CanonicalValue();
     return kept;
   }

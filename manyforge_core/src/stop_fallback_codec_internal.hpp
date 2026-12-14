@@ -1,7 +1,7 @@
 #pragma once
 
 #include <manyforge_content_identity/content_identity.hpp>
-#include <stdexcept>
+#include <manyforge_core/types/typed_error.hpp>
 #include <utility>
 
 namespace manyforge::core::detail {
@@ -33,9 +33,12 @@ inline content_identity::CanonicalValue stop_fallback_wire_fields(
     result.emplace_back(key, stop_fallback_wire_fields(item));
   }
   if (!stop_object) return V(std::move(result));
-  if (!primary->is_string()) throw std::invalid_argument("invalid Stop fallback primary");
-  if (!modes->is_array() || modes->as_array().size() > 2U)
-    throw std::invalid_argument("invalid Stop fallback list");
+  if (!primary->is_string())
+    throw ProblemError(qualification ? "requested_stop_mode" : "stop_mode",
+                       ProblemKind::wrong_type);
+  if (!modes->is_array()) throw ProblemError("fallback_stop_modes", ProblemKind::wrong_type);
+  if (modes->as_array().size() > 2U)
+    throw ProblemError("fallback_stop_modes", ProblemKind::too_large);
   if (!modes->as_array().empty()) result.emplace_back("fallback_stop_modes", *modes);
   return V(std::move(result));
 }

@@ -173,6 +173,48 @@ def test_refusals(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     assert collect_bundle.main([str(tmp_path / "absent"), "--out", str(tmp_path / "c.tar.gz")]) == 66
 
 
+def _fake_docker_for_collect(tmp_path: Path) -> str:
+    fake_bin = tmp_path / "fake-docker-bin"
+    fake_bin.mkdir(exist_ok=True)
+    docker = fake_bin / "docker"
+    docker.write_text(
+        f"""#!/usr/bin/env bash
+set -euo pipefail
+cmd=${{1:-}}
+shift || true
+case "$cmd" in
+  image)
+    printf 'sha256:0000000000000000000000000000000000000000000000000000000000000000\\n'
+    ;;
+  run)
+    args=("$@")
+    for ((i = 0; i < ${{#args[@]}}; i++)); do
+      if [[ "${{args[i]}}" == "-m" && "${{args[i+1]:-}}" == "scripts.lib.launcher_helper" ]]; then
+        helper_tmpdir=${{TMPDIR:-}}
+        for ((j = 0; j < i; j++)); do
+          if [[ "${{args[j]}}" == "-e" && "${{args[j+1]:-}}" == TMPDIR=* ]]; then
+            helper_tmpdir=${{args[j+1]#TMPDIR=}}
+          fi
+        done
+        if [[ -n "$helper_tmpdir" ]]; then
+          PYTHONPATH="{REPOSITORY}" TMPDIR="$helper_tmpdir" python3 -m scripts.lib.launcher_helper "${{args[@]:i+2}}"
+        else
+          PYTHONPATH="{REPOSITORY}" python3 -m scripts.lib.launcher_helper "${{args[@]:i+2}}"
+        fi
+        exit $?
+      fi
+    done
+    exit 98
+    ;;
+  *) exit 98 ;;
+esac
+""",
+        encoding="utf-8",
+    )
+    docker.chmod(0o755)
+    return str(fake_bin) + os.pathsep + os.environ.get("PATH", "")
+
+
 @pytest.mark.parametrize("command,variable", [
     (["bash", str(REPOSITORY / "scripts/compose-dev.sh")], "MANYFORGE_DEV_RUNTIME_STATE_ROOT"),
     (["bash", str(REPOSITORY / "manyforge")], "MANYFORGE_RUNTIME_STATE_ROOT"),
@@ -181,6 +223,7 @@ def test_launchers_collect_from_their_runtime_state_root(tmp_path: Path, command
     root = state_root(tmp_path)
     out = tmp_path / "bundle.tar.gz"
     environment = {key: value for key, value in os.environ.items() if not key.startswith("MANYFORGE_")}
+    environment["PATH"] = _fake_docker_for_collect(tmp_path)
     completed = subprocess.run(
         [*command, "collect", "--start", OLD_START, "--out", str(out)], cwd=tmp_path,
         env={**environment, variable: str(root)}, capture_output=True, text=True, check=False)
@@ -227,6 +270,7 @@ def test_list_refusals(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> No
 def test_launchers_list_the_runs_of_their_runtime_state_root(tmp_path: Path, command: list[str], variable: str) -> None:
     root = state_root(tmp_path)
     environment = {key: value for key, value in os.environ.items() if not key.startswith("MANYFORGE_")}
+    environment["PATH"] = _fake_docker_for_collect(tmp_path)
     completed = subprocess.run(
         [*command, "collect", "--list"], cwd=tmp_path,
         env={**environment, variable: str(root)}, capture_output=True, text=True, check=False)

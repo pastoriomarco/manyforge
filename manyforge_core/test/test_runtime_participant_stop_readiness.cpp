@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <manyforge_core/resolved_stop_base_plan_codec.hpp>
+#include <manyforge_core/types/typed_error.hpp>
 #include <manyforge_core/runtime_participant_stop_readiness.hpp>
 #include "resolved_stop_base_plan_fixture.hpp"
 #include <stdexcept>
@@ -69,7 +70,7 @@ namespace {
       {}};
   auto binding = verify_runtime_participant_binding(std::move(value));
   if (!binding.ok()) {
-    throw std::logic_error(binding.error().message);
+    throw TypedError(binding.error());
   }
   return std::move(binding.value());
 }
@@ -134,7 +135,7 @@ namespace {
   value.expected_bindings.front().gripper_actuation_kind = actuation;
   auto sealed = verify_controller_lifecycle_expected_domain(std::move(value));
   if (!sealed.ok()) {
-    throw std::logic_error(sealed.error().message);
+    throw TypedError(sealed.error());
   }
   return std::move(sealed.value());
 }
@@ -175,11 +176,11 @@ TEST(RuntimeParticipantStopReadinessTest,
       "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbc");
   const auto successor = verify_runtime_participant_binding(
       std::move(successor_value));
-  ASSERT_TRUE(successor.ok()) << successor.error().message;
+  ASSERT_TRUE(successor.ok()) << ErrorJson(successor.error());
 
   const auto rebound = rebind_runtime_participant_stop_readiness_product(
       readiness.value(), predecessor, successor.value(), expected_domain);
-  ASSERT_TRUE(rebound.ok()) << rebound.error().message;
+  ASSERT_TRUE(rebound.ok()) << ErrorJson(rebound.error());
   EXPECT_EQ(rebound.value().value().component_lifecycle_generation,
             ComponentLifecycleGeneration(9U));
   EXPECT_EQ(rebound.value().value().resolved_stop_base_plan.retained_bundle_id,
@@ -192,12 +193,11 @@ TEST(RuntimeParticipantStopReadinessTest,
   auto changed_route = successor.value().value();
   changed_route.control_path->control_route_id = ControlRouteId("route.changed");
   const auto changed = verify_runtime_participant_binding(std::move(changed_route));
-  ASSERT_TRUE(changed.ok()) << changed.error().message;
+  ASSERT_TRUE(changed.ok()) << ErrorJson(changed.error());
   const auto refused = rebind_runtime_participant_stop_readiness_product(
       readiness.value(), predecessor, changed.value(), expected_domain);
   ASSERT_FALSE(refused.ok());
-  EXPECT_EQ(refused.error().details.at("reason"),
-            "runtime_participant_stop_product_rebind_changes_controller");
+  EXPECT_TRUE(HasReason(refused.error(), ErrorReason::runtime_participant_stop_product_rebind_changes_controller));
 }
 
 TEST(RuntimeParticipantStopReadinessTest, RejectsSelfAttestedControllerDomainSubstitution) {
@@ -215,8 +215,7 @@ TEST(RuntimeParticipantStopReadinessTest, RejectsSelfAttestedControllerDomainSub
                                          base},
       binding, expected);
   ASSERT_FALSE(readiness.ok());
-  EXPECT_EQ(readiness.error().details.at("reason"),
-            "runtime_participant_stop_controller_domain_referent_mismatch");
+  EXPECT_TRUE(HasReason(readiness.error(), ErrorReason::runtime_participant_stop_controller_domain_referent_mismatch));
 }
 
 TEST(RuntimeParticipantStopReadinessTest, RejectsStaleConfigurationOrResourceScope) {
@@ -226,18 +225,18 @@ TEST(RuntimeParticipantStopReadinessTest, RejectsStaleConfigurationOrResourceSco
   stale_value.control_path->active_control_configuration_generation =
       ActiveControlConfigurationGeneration(8U);
   auto stale = verify_runtime_participant_binding(std::move(stale_value));
-  ASSERT_TRUE(stale.ok()) << stale.error().message;
+  ASSERT_TRUE(stale.ok()) << ErrorJson(stale.error());
   auto result = VerifyReadiness(base, ComponentLifecycleGeneration(9U), stale.value(), binding);
   ASSERT_FALSE(result.ok());
-  EXPECT_EQ(result.error().details.at("reason"), "runtime_participant_stop_base_plan_join_invalid");
+  EXPECT_TRUE(HasReason(result.error(), ErrorReason::runtime_participant_stop_base_plan_join_invalid));
 
   auto widened_value = binding.value();
   widened_value.resources.back().resource_id = ResourceId("joint.3");
   auto widened = verify_runtime_participant_binding(std::move(widened_value));
-  ASSERT_TRUE(widened.ok()) << widened.error().message;
+  ASSERT_TRUE(widened.ok()) << ErrorJson(widened.error());
   result = VerifyReadiness(base, ComponentLifecycleGeneration(9U), widened.value(), binding);
   ASSERT_FALSE(result.ok());
-  EXPECT_EQ(result.error().details.at("reason"), "runtime_participant_stop_nominal_scope_invalid");
+  EXPECT_TRUE(HasReason(result.error(), ErrorReason::runtime_participant_stop_nominal_scope_invalid));
 }
 
 TEST(RuntimeParticipantStopReadinessTest, RejectsForgedPlanAndComponentGeneration) {
@@ -246,13 +245,12 @@ TEST(RuntimeParticipantStopReadinessTest, RejectsForgedPlanAndComponentGeneratio
   base.source_sequence += 1U;
   auto result = VerifyReadiness(base, ComponentLifecycleGeneration(9U), binding, binding);
   ASSERT_FALSE(result.ok());
-  EXPECT_EQ(result.error().details.at("reason"), "runtime_participant_stop_base_plan_unverified");
+  EXPECT_TRUE(HasReason(result.error(), ErrorReason::runtime_participant_stop_base_plan_unverified));
 
   const auto valid_base = BasePlan();
   result = VerifyReadiness(valid_base, ComponentLifecycleGeneration(0U), binding, binding);
   ASSERT_FALSE(result.ok());
-  EXPECT_EQ(result.error().details.at("reason"),
-            "runtime_participant_stop_component_generation_invalid");
+  EXPECT_TRUE(HasReason(result.error(), ErrorReason::runtime_participant_stop_component_generation_invalid));
 }
 
 TEST(RuntimeParticipantStopReadinessTest, RejectsSubstitutedProviderOrRuntimeUnitEpoch) {
@@ -264,11 +262,11 @@ TEST(RuntimeParticipantStopReadinessTest, RejectsSubstitutedProviderOrRuntimeUni
       ProviderManifestRevision("sha256:substituted-provider-revision");
   auto substituted_provider =
       verify_runtime_participant_binding(std::move(substituted_provider_value));
-  ASSERT_TRUE(substituted_provider.ok()) << substituted_provider.error().message;
+  ASSERT_TRUE(substituted_provider.ok()) << ErrorJson(substituted_provider.error());
   auto result = VerifyReadiness(base, ComponentLifecycleGeneration(9U),
                                 substituted_provider.value(), binding);
   ASSERT_FALSE(result.ok());
-  EXPECT_EQ(result.error().details.at("reason"), "runtime_participant_stop_nominal_target_invalid");
+  EXPECT_TRUE(HasReason(result.error(), ErrorReason::runtime_participant_stop_nominal_target_invalid));
 
   auto substituted_runtime_value = binding.value();
   auto target_runtime =
@@ -281,11 +279,11 @@ TEST(RuntimeParticipantStopReadinessTest, RejectsSubstitutedProviderOrRuntimeUni
   target_runtime->runtime_epoch = RuntimeEpoch("runtime.epoch.substituted");
   auto substituted_runtime =
       verify_runtime_participant_binding(std::move(substituted_runtime_value));
-  ASSERT_TRUE(substituted_runtime.ok()) << substituted_runtime.error().message;
+  ASSERT_TRUE(substituted_runtime.ok()) << ErrorJson(substituted_runtime.error());
   result =
       VerifyReadiness(base, ComponentLifecycleGeneration(9U), substituted_runtime.value(), binding);
   ASSERT_FALSE(result.ok());
-  EXPECT_EQ(result.error().details.at("reason"), "runtime_participant_stop_nominal_target_invalid");
+  EXPECT_TRUE(HasReason(result.error(), ErrorReason::runtime_participant_stop_nominal_target_invalid));
 
   auto substituted_runtime_unit_value = binding.value();
   auto target_runtime_unit =
@@ -304,11 +302,11 @@ TEST(RuntimeParticipantStopReadinessTest, RejectsSubstitutedProviderOrRuntimeUni
       [](const auto& lhs, const auto& rhs) { return lhs.runtime_unit_id < rhs.runtime_unit_id; });
   auto substituted_runtime_unit =
       verify_runtime_participant_binding(std::move(substituted_runtime_unit_value));
-  ASSERT_TRUE(substituted_runtime_unit.ok()) << substituted_runtime_unit.error().message;
+  ASSERT_TRUE(substituted_runtime_unit.ok()) << ErrorJson(substituted_runtime_unit.error());
   result = VerifyReadiness(base, ComponentLifecycleGeneration(9U), substituted_runtime_unit.value(),
                            binding);
   ASSERT_FALSE(result.ok());
-  EXPECT_EQ(result.error().details.at("reason"), "runtime_participant_stop_nominal_target_invalid");
+  EXPECT_TRUE(HasReason(result.error(), ErrorReason::runtime_participant_stop_nominal_target_invalid));
 }
 
 }  // namespace
@@ -320,13 +318,13 @@ TEST(RuntimeParticipantStopReadinessTest, PneumaticPlanRequiresExactIndependentl
                                     candidate.escalation_stages.end());
   candidate.containment_granularity = candidate.escalation_stages.back().containment_granularity;
   const auto made = MakeResolvedStopBasePlan(candidate);
-  ASSERT_TRUE(made.ok()) << made.error().message;
+  ASSERT_TRUE(made.ok()) << ErrorJson(made.error());
   const auto binding = Binding(made.value());
   const auto exact = ExpectedDomain(made.value(), binding, GripperActuationKind::kPneumatic);
   const RuntimeParticipantStopReadinessDTO input{
       binding.value().controllable_component_id, ComponentLifecycleGeneration(9U), exact.value(), made.value()};
   const auto accepted = verify_runtime_participant_stop_readiness(input, binding, exact);
-  ASSERT_TRUE(accepted.ok()) << accepted.error().message;
+  ASSERT_TRUE(accepted.ok()) << ErrorJson(accepted.error());
   const auto absent = ExpectedDomain(made.value(), binding);
   auto foreign = input;
   foreign.expected_controller_domain = absent.value();

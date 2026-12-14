@@ -42,8 +42,9 @@ class IRoboPlanCandidateClient {
       std::optional<core::ControlledStateDTO>* target) {
     if (target) target->reset();
     if (request.collision_mode == core::PlannerCollisionMode::kDiagnosticDisabled)
-      return core::Result<core::TrajectoryDTO>::Err(core::ErrorDTO{
-          "unsupported_capability", "Diagnostic planning is unavailable", {}});
+      return core::Result<core::TrajectoryDTO>::Err(core::MakeError(
+          core::ErrorCode::kUnsupportedCapability, core::ErrorReason::diagnostic_planning_unavailable,
+          link::ErrorDetailsCartesianPathT{}));
     return compute(request);
   }
 
@@ -56,8 +57,9 @@ class IRoboPlanCandidateClient {
       const core::Pose3DTO&, const core::ResolvedFrameDTO&,
       const core::ResolvedFrameDTO&, const core::ControlledStateDTO&, double,
       const std::optional<core::TolerancesDTO>&) {
-    return core::Result<std::vector<double>>::Err(core::ErrorDTO{
-        "unsupported_capability", "Diagnostic IK is unavailable", {}});
+    return core::Result<std::vector<double>>::Err(core::MakeError(
+        core::ErrorCode::kUnsupportedCapability, core::ErrorReason::diagnostic_ik_unavailable,
+        link::ErrorDetailsCartesianPathT{}));
   }
 
   /// True only for production clients whose worker scene is selected from the

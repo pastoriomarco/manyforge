@@ -33,18 +33,21 @@ using python::ToPython;
 constexpr const char *kGatewayErrorSource = R"PY(
 class GatewayError(Exception):
     """A typed failure of the gateway core: transport, envelope or a refused
-    local precondition. Owner refusals are replies, not errors."""
+    local precondition. Owner refusals are replies, not errors. Each member is
+    in the schema's JSON form; ``__str__`` renders the catalog's text."""
 
-    def __init__(self, code, message, details=None, producer="headless_api"):
-        details = dict(details or {})
-        super().__init__(code, message, details, producer)
+    def __init__(self, code, reason, details, producer, external_text=None, *, cause=None):
+        super().__init__(code, reason, details, producer, external_text)
         self.code = code
-        self.message = message
+        self.reason = reason
         self.details = details
         self.producer = producer
+        self.external_text = external_text
+        self.cause = cause
 
     def __str__(self):
-        return self.message
+        from manyforge_headless_api.error_render import render_error, typed_error
+        return render_error(typed_error(self))
 )PY";
 
 /// Request members with the GIL held; a value without a canonical form is
@@ -54,21 +57,27 @@ CanonicalValue::Object Members(const py::handle &members,
   try {
     return ToCanonicalObject(members);
   } catch (const GatewayError &error) {
-    RaiseGatewayError(GatewayError(invalid_code, error.what()));
+    auto failure =
+        core::MakeError(invalid_code, link::ErrorReason::request_members_not_canonical);
+    core::SetCause(failure, error.error());
+    RaiseGatewayError(GatewayError(std::move(failure)));
   }
 }
 
 std::optional<std::string> Principal(const py::object &principal) {
   if (principal.is_none()) return std::nullopt;
   if (!py::isinstance<py::str>(principal))
-    RaiseGatewayError(GatewayError("execution_request_attribution_invalid",
-                                   "the principal must be text"));
-  try {
-    return python::ToUtf8(principal);
-  } catch (const GatewayError &) {
     RaiseGatewayError(GatewayError(
         "execution_request_attribution_invalid",
-        "trusted execution principal must be bounded non-empty NFC text"));
+        link::ErrorReason::principal_must_text));
+  try {
+    return python::ToUtf8(principal);
+  } catch (const GatewayError &error) {
+    auto failure = core::MakeError(
+        "execution_request_attribution_invalid",
+        link::ErrorReason::principal_must_be_bounded_nfc_text);
+    core::SetCause(failure, error.error());
+    RaiseGatewayError(GatewayError(std::move(failure)));
   }
 }
 
@@ -213,13 +222,17 @@ void RegisterGateway(py::module_ &module) {
           if (value.is_none())
             return std::nullopt;
           if (!py::isinstance<py::str>(value))
-            RaiseGatewayError(GatewayError("scene_request_attribution_invalid",
-                                           "the request caller must be text"));
+            RaiseGatewayError(GatewayError(
+                "scene_request_attribution_invalid",
+                link::ErrorReason::request_caller_must_text));
           try {
             return python::ToUtf8(value);
-          } catch (const GatewayError &) {
-            RaiseGatewayError(GatewayError("scene_request_attribution_invalid",
-                                           "the request caller must be NFC text"));
+          } catch (const GatewayError &error) {
+            auto failure = core::MakeError(
+                "scene_request_attribution_invalid",
+                link::ErrorReason::request_caller_must_be_nfc_text);
+            core::SetCause(failure, error.error());
+            RaiseGatewayError(GatewayError(std::move(failure)));
           }
         };
         auto caller_id = caller_text(request_id);
@@ -227,14 +240,17 @@ void RegisterGateway(py::module_ &module) {
         std::optional<std::string> principal;
         if (!principal_id.is_none()) {
           if (!py::isinstance<py::str>(principal_id))
-            RaiseGatewayError(GatewayError("scene_request_attribution_invalid",
-                                           "the principal must be text"));
-          try {
-            principal = python::ToUtf8(principal_id);
-          } catch (const GatewayError &) {
             RaiseGatewayError(GatewayError(
                 "scene_request_attribution_invalid",
-                "trusted scene principal must be bounded non-empty NFC text"));
+                link::ErrorReason::principal_must_text));
+          try {
+            principal = python::ToUtf8(principal_id);
+          } catch (const GatewayError &error) {
+            auto failure = core::MakeError(
+                "scene_request_attribution_invalid",
+                link::ErrorReason::principal_must_be_bounded_nfc_text);
+            core::SetCause(failure, error.error());
+            RaiseGatewayError(GatewayError(std::move(failure)));
           }
         }
         return Released([&] {

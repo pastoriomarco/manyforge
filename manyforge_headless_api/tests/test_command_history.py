@@ -18,6 +18,7 @@ from manyforge_headless_api.activity_history import (
     command_finished_record,
     component_action_record,
     io_output_record,
+    runner_reply_outcome,
     unbind_request_caller,
     with_caller,
 )
@@ -77,8 +78,7 @@ def test_a_refused_command_row_carries_its_typed_error_facts_and_line() -> None:
     record = command_finished_record(
         "execute",
         "refused",
-        {"code": "control_freshness_expired", "message": "expired",
-         "details": {"age_ns": 3, "valid_for_ns": 2}},
+        {"code": "control_freshness_expired", "details": {"age_ns": 3, "valid_for_ns": 2}},
         {"repeat_count": 3, "program_run_id": 7, "command_kind": "program_run",
          "operation_id": None},
     )
@@ -88,10 +88,9 @@ def test_a_refused_command_row_carries_its_typed_error_facts_and_line() -> None:
         "subject": "execute",
         "action": None,
         "outcome": "refused",
-        "error": {"code": "control_freshness_expired", "message": "expired",
+        "error": {"code": "control_freshness_expired",
                   "details": {"age_ns": 3, "valid_for_ns": 2}},
         "components": [],
-        "message": "Execute refused: control_freshness_expired: expired · run 7 · 3 times",
         # Unknown facts are left out.
         "command": {"repeat_count": 3, "program_run_id": 7, "command_kind": "program_run"},
     }
@@ -102,7 +101,7 @@ def test_an_accepted_command_row_has_no_error() -> None:
         "motion_start", "accepted", None, {"repeat_count": 1}
     )
     assert record["error"] is None
-    assert record["message"] == "Motion start accepted"
+    assert "message" not in record
 
 
 def test_an_output_write_row_names_output_value_origin_and_time() -> None:
@@ -118,17 +117,13 @@ def test_an_output_write_row_names_output_value_origin_and_time() -> None:
         "outcome": "succeeded",
         "error": None,
         "components": [],
-        "message": "Output robot/DO3 set to true succeeded · 4 ms",
         "io_output": {"value": True, "origin": "manual", "duration_ms": 4.2},
     }
     refused = io_output_record(
-        "robot/DO3", "refused", {"code": "cell_latched", "message": "latched"},
+        "robot/DO3", "refused", {"code": "cell_latched"},
         {"value": 0.5, "origin": "manual", "duration_ms": 1.0},
     )
-    assert refused["error"] == {"code": "cell_latched", "message": "latched"}
-    assert refused["message"] == (
-        "Output robot/DO3 set to 0.5 refused: cell_latched: latched · 1 ms"
-    )
+    assert refused["error"] == {"code": "cell_latched"}
 
 
 def test_a_record_names_the_request_it_was_built_in_and_nothing_outside_one() -> None:
@@ -156,7 +151,7 @@ def test_a_record_names_the_request_it_was_built_in_and_nothing_outside_one() ->
 def _refuse(history: CommandHistory, *, source: str = "operator_ui",
             code: str = "control_freshness_expired") -> bool:
     return history.finished(
-        "execute", "refused", {"code": code, "message": "m"}, {},
+        "execute", "refused", {"code": code}, {},
         {"transport": "http", "source_label": source},
     )
 
@@ -179,7 +174,7 @@ def test_identical_refusals_are_counted_into_the_next_row() -> None:
     rows = _commands(core)
     assert [row["command"]["repeat_count"] for row in rows] == [1, 1, 1, 3]
     assert rows[0]["caller"] == {"transport": "http", "source_label": "operator_ui"}
-    assert rows[3]["message"].endswith("· 3 times")
+    assert rows[3]["command"]["repeat_count"] == 3
 
 
 def test_another_answer_ends_a_run_of_identical_refusals() -> None:
@@ -254,7 +249,6 @@ def test_a_refused_execute_is_one_row_with_its_caller_and_typed_details() -> Non
     assert row["outcome"] == "refused"
     assert row["error"] == {
         "code": "program_applied_non_executable",
-        "message": "Applied Program is not executable in the active Deployment",
         "details": {"target_role": "gripper"},
     }
     assert row["command"] == {
@@ -308,7 +302,7 @@ def test_a_refused_stop_is_recorded_and_an_accepted_one_is_not() -> None:
             super().stop(request, trusted_principal_id=trusted_principal_id)
             if self.refuse:
                 return {"ok": False, "error": {
-                    "code": "execution_operation_revision_stale", "message": "stale"}}
+                    "code": "execution_operation_revision_stale"}}
             return {"ok": True, "command": "stop", "accepted": {"event_id": 3}}
 
     core = _Core()
@@ -323,7 +317,7 @@ def test_a_refused_stop_is_recorded_and_an_accepted_one_is_not() -> None:
     [row] = _commands(core)
     assert row["subject"] == "stop"
     assert row["outcome"] == "refused"
-    assert row["error"] == {"code": "execution_operation_revision_stale", "message": "stale"}
+    assert row["error"] == {"code": "execution_operation_revision_stale"}
     assert row["caller"]["request_key"] == "c0" + "b3" * 15
 
 
@@ -346,7 +340,7 @@ def test_a_manual_output_write_is_one_row_with_its_caller() -> None:
     assert rows[0]["io_output"]["origin"] == "manual"
     assert rows[0]["io_output"]["duration_ms"] >= 0
     assert rows[0]["caller"] == {"request_id": "composer.9", "transport": "http"}
-    assert rows[1]["error"] == {"code": "cell_latched", "message": "refused"}
+    assert rows[1]["error"] == {"code": "cell_latched"}
     # An output write has its own row, not a command row.
     assert _commands(core) == []
 
@@ -382,7 +376,7 @@ def _ws_ingress(disposition: str, code: str) -> ExecutionControlIngress:
             ExecutionIngressResult(
                 disposition=disposition, code=code, execution_control_revision=4,
             ),
-            {"ok": False, "error": {"code": code, "message": "not now"}}
+            {"ok": False, "error": {"code": code}}
             if disposition == "rejected" else None,
         )
 
@@ -428,7 +422,7 @@ def test_a_refused_websocket_command_keeps_the_owner_message() -> None:
     core, _session = _serve_one_command("rejected", "program_not_applied")
     [row] = _commands(core)
     assert row["outcome"] == "refused"
-    assert row["error"] == {"code": "program_not_applied", "message": "not now"}
+    assert row["error"] == {"code": "program_not_applied"}
 
 
 def test_a_stale_websocket_command_answers_its_typed_refusal_details() -> None:
@@ -504,7 +498,7 @@ def test_accepted_runtime_scale_changes_are_counted_per_source_and_transport() -
         (1, 0.5), (1, 0.9), (1, 0.8), (3, 0.2),
     ]
     assert rows[3]["error"] is None
-    assert rows[3]["message"] == "Runtime scale accepted · scale 0.2 · 3 times"
+    assert rows[3]["command"]["repeat_count"] == 3
 
 
 def test_an_accepted_websocket_runtime_scale_is_recorded_with_its_scale() -> None:
@@ -610,7 +604,7 @@ def test_a_repeated_scene_preparation_failure_is_logged_once_per_run(caplog) -> 
 
     def committed() -> dict[str, Any]:
         if failing[0]:
-            raise HeadlessApiError("manager_unavailable", "Manager is unavailable")
+            raise HeadlessApiError("manager_command_unavailable", "Manager is unavailable")
         return {"apply_id": 1, "apply_generation": 1, "record_digest": "sha256:" + "1" * 64,
                 "scene_initialization": "none"}
 
@@ -639,3 +633,21 @@ def test_every_control_command_kind_has_a_history_name() -> None:
     from manyforge_headless_api.control_protocol import ExecutionCommandKind
 
     assert set(CONTROL_COMMAND_NAMES) == set(get_args(ExecutionCommandKind))
+
+
+def _runner_reply(end: dict[str, Any] | None) -> dict[str, Any]:
+    return {"schema_version": "manyforge.program_command_reply.v1", "command": {
+        "kind": "reset", "request_key": "f" * 32, "step": "releasing",
+        "accepted_at_ns": "1", "end": end}}
+
+
+def test_a_runner_row_end_gives_its_typed_error_whole() -> None:
+    error = {"code": "program_cycle_recovery_required", "reason": "stale", "details": {"x": 1},
+             "producer": "program_runner", "cause": {"code": "cause_code"}}
+    assert runner_reply_outcome(_runner_reply(None)) == ("accepted", None)
+    assert runner_reply_outcome(_runner_reply(
+        {"outcome": "succeeded", "error": None, "finished_at_ns": "2"})) == ("succeeded", None)
+    assert runner_reply_outcome(_runner_reply(
+        {"outcome": "interrupted", "error": error, "finished_at_ns": "2"})) == ("failed", error)
+    assert runner_reply_outcome(_runner_reply(
+        {"outcome": "refused", "error": error, "finished_at_ns": "2"})) == ("refused", error)

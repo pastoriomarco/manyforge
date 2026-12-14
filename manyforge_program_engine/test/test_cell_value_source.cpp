@@ -73,13 +73,10 @@ class ScriptedRequests final : public OwnerRequests {
   }
   /// The host accepts publication frame `index`.
   void Accept(const std::size_t index) { Answer(index, Accepted(FrameMembers(index))); }
-  /// The publication's refusal: `code`, `reason` as its fallback detail.
-  void Refuse(const std::size_t index, std::string code, const std::string &reason = {}) {
+  /// The publication's refusal: `code` with its typed `reason`.
+  void Refuse(const std::size_t index, std::string code, const std::optional<link::ErrorReason> reason = {}) {
     const Sent &row = sent.at(index);
-    Object details;
-    if (!reason.empty())
-      details.emplace_back("reason", Text(reason));
-    Answer(index, RefusalFrame(row.ref.link, row.ref.request_id, std::move(code), std::move(details)));
+    Answer(index, RefusalFrame(row.ref.link, row.ref.request_id, std::move(code), {}, reason));
   }
   std::vector<Sent> sent;
   std::uint64_t next{1U};
@@ -87,11 +84,12 @@ class ScriptedRequests final : public OwnerRequests {
 
 class RecordingLatch final : public PublicationFaultLatch {
  public:
-  std::optional<std::string> LatchPublicationFault(std::string message) override {
+  std::optional<std::string> LatchPublicationFault(const TypedError &fault) override {
     if (latched.has_value())
       return std::nullopt;
     latched = "fence-" + std::to_string(++count);
-    messages.push_back(std::move(message));
+    messages.push_back(fault.cause() != nullptr ? std::string(fault.cause()->code()->string_view())
+                                                : std::string(fault.code()));
     return latched;
   }
   bool ClearPublicationFault(const std::string_view reference) override {
@@ -258,8 +256,8 @@ class CellValueSourceTest : public ::testing::Test {
           continue;
         const std::string command = row.request.command;
         if (command == "applied_selection" && selection_refusal_.has_value()) {
-          requests_.Answer(i, RefusalFrame(row.ref.link, row.ref.request_id, *selection_refusal_,
-                                           selection_refusal_details_, "refused", "manager"));
+          requests_.Answer(i, RefusalFrame(row.ref.link, row.ref.request_id, *selection_refusal_, {},
+                                           selection_refusal_reason_, "manager"));
           answered = true;
           break;
         }
@@ -387,9 +385,9 @@ class CellValueSourceTest : public ::testing::Test {
   std::int64_t generation_{5};
   bool condition_{true};
   bool rule_state_condition_{false};
+  /// The refusal: its code and, when the code allows one, its reason.
   std::optional<std::string> selection_refusal_;
-  /// The refusal's details (its code's own details shape).
-  Object selection_refusal_details_;
+  std::optional<link::ErrorReason> selection_refusal_reason_;
   CanonicalValue::Array binding_targets_;
   std::map<FactKey, KeptFact> facts_;
 };
@@ -478,7 +476,7 @@ TEST_F(CellValueSourceTest, AFailedFollowKeepsTheSourceAndNeverFences) {
   requests_.Accept(requests_.Frames().at(0));
   const ValuePublisher *source = source_->publisher();
   selection_refusal_ = "manager_command_unavailable";
-  selection_refusal_details_ = {{"reason", Text("limit_expired")}};
+  selection_refusal_reason_ = link::ErrorReason::limit_expired;
   context_.cycle_generation = 8U;
   Follow();
   EXPECT_EQ(source_->publisher(), source);
@@ -530,7 +528,7 @@ TEST_F(CellValueSourceTest, ARefusedBaselineIsDeclaredLostAndAConfirmedLossLeave
   EXPECT_EQ(Member(loss, "cycle_generation"), Int(7));
   EXPECT_EQ(source_->publisher(), nullptr);  // No edit lands in a dead store.
   EXPECT_TRUE(latch_.latched.has_value());
-  requests_.Refuse(frames[1], "bb_sequence_gap", std::string(kSourceLostReason));
+  requests_.Refuse(frames[1], "stale_generation", link::ErrorReason::program_bb_source_lost);
   EXPECT_FALSE(latch_.latched.has_value());
   EXPECT_EQ(source_->open_losses(), 0U);
   // A repeated notice of the same scope is not a recovery: refused and
@@ -540,7 +538,7 @@ TEST_F(CellValueSourceTest, ARefusedBaselineIsDeclaredLostAndAConfirmedLossLeave
   ASSERT_EQ(frames.size(), 3U);
   requests_.Refuse(frames[2], "program_bb_scope_stale");
   frames = requests_.Frames();
-  requests_.Refuse(frames.back(), "bb_sequence_gap", std::string(kSourceLostReason));
+  requests_.Refuse(frames.back(), "stale_generation", link::ErrorReason::program_bb_source_lost);
   EXPECT_FALSE(latch_.latched.has_value());
   // The next Reset (a new Idle cycle) establishes a fresh, accepted source.
   context_.cycle_generation = 8U;
@@ -585,7 +583,7 @@ TEST_F(CellValueSourceTest, ALossTheHostDoesNotConfirmKeepsTheFence) {
   requests_.Refuse(requests_.Frames().at(1), "program_bb_scope_stale");
   EXPECT_TRUE(latch_.latched.has_value());
   ASSERT_EQ(latch_.messages.size(), 1U);
-  EXPECT_NE(latch_.messages[0].find("program_bb_scope_stale"), std::string::npos);
+  EXPECT_EQ(latch_.messages[0], "program_bb_scope_stale");
   EXPECT_EQ(source_->open_losses(), 1U);
 }
 
@@ -623,7 +621,7 @@ TEST_F(CellValueSourceTest, TheFenceWaitsForEveryUnconfirmedLoss) {
   Follow();
   requests_.Refuse(requests_.Frames().at(2), "program_bb_scope_stale");
   // The first loss is confirmed, the second is not.
-  requests_.Refuse(requests_.Frames().at(1), "bb_sequence_gap", std::string(kSourceLostReason));
+  requests_.Refuse(requests_.Frames().at(1), "stale_generation", link::ErrorReason::program_bb_source_lost);
   requests_.Refuse(requests_.Frames().at(3), "program_bb_scope_stale");
   EXPECT_TRUE(latch_.latched.has_value());
   EXPECT_EQ(source_->open_losses(), 1U);

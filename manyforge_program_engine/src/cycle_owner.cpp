@@ -48,104 +48,56 @@ using link::schema_json::FindMember;
   return value != nullptr && value->is_string() ? value->as_string() : std::string();
 }
 
-/// A code without a details shape of its own (error_details.fbs): the
-/// fallback arm, no members.
-[[nodiscard]] TypedError Error(const std::string_view code, const std::string_view message) {
-  return TypedError::Plain(code, message);
+/// The refusal's own `effect_disposition` says the effect never happened
+/// (`known_no_effect`, runtime.py 6807-6824): the typed member of the arms
+/// that carry one.
+[[nodiscard]] bool KnownNoEffect(const TypedError &error) {
+  if (error.empty())
+    return false;
+  const link::LinkError &failure = error.error();
+  const auto disposition = [](const auto *details) {
+    return details != nullptr && details->effect_disposition().has_value() &&
+           *details->effect_disposition() == link::ErrorDetailsInvalidRequestEffectDisposition::known_no_effect;
+  };
+  switch (failure.details_type()) {
+    case link::ErrorDetails::program_run: {
+      const auto *details = failure.details_as_program_run();
+      return details != nullptr && details->effect_disposition() != nullptr &&
+             details->effect_disposition()->string_view() == "known_no_effect";
+    }
+    case link::ErrorDetails::invalid_request:
+      return disposition(failure.details_as_invalid_request());
+    case link::ErrorDetails::kernel_refusal:
+      return disposition(failure.details_as_kernel_refusal());
+    case link::ErrorDetails::planning_failure:
+      return disposition(failure.details_as_planning_failure());
+    case link::ErrorDetails::rule_hold:
+      return disposition(failure.details_as_rule_hold());
+    default:
+      return false;
+  }
 }
 
-
-/// A code without a shape of its own, with text members (the fallback's
-/// `rest_members`, in key order).
-[[nodiscard]] TypedError PlainWith(const std::string_view code, const std::string_view message,
-                                   std::vector<link::ExecutionErrorDetailEntryIn> members,
-                                   const std::string_view producer = {}) {
-  std::sort(members.begin(), members.end(),
-            [](const link::ExecutionErrorDetailEntryIn &a, const link::ExecutionErrorDetailEntryIn &b) {
-              return a.key < b.key;
-            });
-  return TypedError::Plain(code, message, producer, {members.data(), members.size()});
-}
-
-/// An error as the status and the journal show it (cycle_journal.py:
-/// {code, message, details, producer}); presentation only.
+/// An error as the status and the journal show it (the schema's writer:
+/// code, reason, details, producer, cause, external text).
 [[nodiscard]] Object ErrorObject(const TypedError &error) {
-  return {{"code", Str(error.code())},
-          {"message", Str(error.message())},
-          {"details", CanonicalValue(PresentedDetails(error))},
-          {"producer", error.producer().empty() ? CanonicalValue() : Str(error.producer())}};
-}
-
-/// The presented details, null when there are none (CommandEndDTO).
-[[nodiscard]] CanonicalValue DetailsOrNull(const TypedError &error) {
-  Object details = PresentedDetails(error);
-  return details.empty() ? CanonicalValue() : CanonicalValue(std::move(details));
-}
-
-/// A text member of a typed error's fallback details (`rest_members`),
-/// else empty.
-[[nodiscard]] std::string_view RestMember(const TypedError &error, const std::string_view key) {
-  if (error.empty() || error.error().details_type() != link::HistErrorDetails::fallback)
-    return {};
-  const auto *members = error.error().details_as_fallback()->rest_members();
-  const auto *member = members != nullptr ? members->LookupByKey(key) : nullptr;
-  return member != nullptr && member->value() != nullptr ? member->value()->string_view() : std::string_view();
-}
-
-/// A plain error's text members (its fallback details), for a copy.
-[[nodiscard]] std::vector<link::ExecutionErrorDetailEntryIn> RestMembers(const TypedError &error) {
-  std::vector<link::ExecutionErrorDetailEntryIn> members;
-  if (error.empty() || error.error().details_type() != link::HistErrorDetails::fallback)
-    return members;
-  if (const auto *rest = error.error().details_as_fallback()->rest_members())
-    for (const auto *member : *rest)
-      members.push_back({member->key()->string_view(), member->value()->string_view()});
-  return members;
+  CanonicalValue value = ErrorValue(error);
+  return value.is_object() ? value.as_object() : Object{};
 }
 
 /// runtime.py: an Active TCP reset failure is the scene restore's, with the
-/// host's refusal as `cause_error` (its text members; behaviour row B-6).
+/// host's refusal as its typed cause (behaviour row B-6).
 [[nodiscard]] TypedError ActiveTcpResetFailed(const TypedError &cause) {
-  const std::vector<link::ExecutionErrorDetailEntryIn> members = RestMembers(cause);
-  link::HistErrorDetailsProgramCycleResetScenePreparationFailedCauseErrorDetailsIn details;
-  if (!members.empty())
-    details.rest_members = link::Seq<link::ExecutionErrorDetailEntryIn>{members.data(), members.size()};
-  link::HistErrorDetailsProgramCycleResetScenePreparationFailedCauseErrorIn error{cause.code(), &details,
-                                                                                  cause.message(), std::nullopt};
-  if (!cause.producer().empty())
-    error.producer = cause.producer();
-  return TypedError::Encode(
-      codes::kProgramCycleResetScenePreparationFailed, "Active TCP reset failed",
-      link::HistErrorDetailsProgramCycleResetScenePreparationFailedIn{"active_tcp_reset_failed", &error, nullptr});
+  return TypedError::Make(codes::kProgramCycleResetScenePreparationFailed, ErrorReason::active_tcp_reset_failed,
+                          {.cause = &cause.error()});
 }
 
-/// The `cause_code` a typed error's details name (the shapes that carry
-/// one), else empty.
+/// The code beneath a failure: the cause it carries, else empty.
 [[nodiscard]] std::string_view CauseCode(const TypedError &error) {
   if (error.empty())
     return {};
-  const link::LinkError &e = error.error();
-  const auto text = [](const flatbuffers::String *value) {
-    return value != nullptr ? value->string_view() : std::string_view();
-  };
-  switch (e.details_type()) {
-    case link::HistErrorDetails::program_run_started_then_failed:
-      return text(e.details_as_program_run_started_then_failed()->cause_code());
-    case link::HistErrorDetails::program_cycle_reconciliation_required:
-      return text(e.details_as_program_cycle_reconciliation_required()->cause_code());
-    case link::HistErrorDetails::program_cycle_reset_persistent_keys_failed:
-      return text(e.details_as_program_cycle_reset_persistent_keys_failed()->cause_code());
-    case link::HistErrorDetails::program_cycle_reset_scene_preparation_failed:
-      return text(e.details_as_program_cycle_reset_scene_preparation_failed()->cause_code());
-    case link::HistErrorDetails::program_scene_preparation_failed:
-      return text(e.details_as_program_scene_preparation_failed()->cause_code());
-    case link::HistErrorDetails::persistent_key_run_conflict:
-      return text(e.details_as_persistent_key_run_conflict()->cause_code());
-    case link::HistErrorDetails::fallback:
-      return RestMember(error, "cause_code");
-    default:
-      return {};
-  }
+  const link::ErrorCause *cause = error.cause();
+  return cause != nullptr && cause->code() != nullptr ? cause->code()->string_view() : std::string_view();
 }
 
 /// F18: the gripper targets the Program's `gripper.wait_for_status` nodes
@@ -330,10 +282,8 @@ void ForEachEdge(const link::L1FactFrame &fact, const std::uint8_t member, Visit
 /// the target parameter take the node's typed value, its literal or the
 /// build's default, OD-493 D3; a signal reference resolves through the
 /// binding's `signal_bindings`). A reference the rule cannot resolve refuses
-/// the run with the runner's ProgramRuntimeError text, which its start
-/// mapped to `program_run_admission_failed` (runtime.py 4858-4859, no
-/// details). The catalog's requirements are generic, so the values are read
-/// as canonical values (MemberValue; once per run start).
+/// the run as `program_run_admission_failed` with reason
+/// `effectful_node_target_invalid` (runtime.py 4858-4859).
 using EffectTargetMap = std::map<std::string, std::vector<std::pair<std::string, std::string>>, std::less<>>;
 [[nodiscard]] std::variant<EffectTargetMap, TypedError> EffectTargets(const AppliedProgram &applied) {
   EffectTargetMap out;
@@ -343,9 +293,18 @@ using EffectTargetMap = std::map<std::string, std::vector<std::pair<std::string,
   const CatalogParameterRules &catalog = CatalogParameterRules::Build();
   const link::ProgramBindingDocument *binding = applied.binding();
   std::optional<TypedError> refused;
-  const auto refuse = [&refused](std::string message) {
-    if (!refused.has_value())
-      refused = Error(codes::kProgramRunAdmissionFailed, std::move(message));
+  const auto refuse = [&refused](const link::ProgramNode &node, const std::string_view path,
+                                 const ProblemKind problem) {
+    if (refused.has_value())
+      return;
+    link::ValidationProblemIn finding;
+    finding.path = path;
+    finding.problem = problem;
+    link::ErrorDetailsProgramRunIn details;
+    details.problem = &finding;
+    details.node_instance_id = node.instance_id()->string_view();
+    refused = TypedError::Encode(codes::kProgramRunAdmissionFailed, ErrorReason::effectful_node_target_invalid,
+                                 details);
   };
   const auto object = [](const CanonicalValue *value) -> const Object * {
     return value != nullptr && value->is_object() ? &value->as_object() : nullptr;
@@ -387,7 +346,7 @@ using EffectTargetMap = std::map<std::string, std::vector<std::pair<std::string,
       std::vector<const Object *> references;
       if (!requirement.target_item_field.empty()) {
         if (!selected.has_value() || !selected->is_array())
-          return refuse("effectful node has no component reference");
+          return refuse(node, "target", ProblemKind::missing);
         for (const auto &item : selected->as_array())
           references.push_back(object(object(&item) != nullptr ? FindMember(*object(&item), requirement.target_item_field)
                                                                : nullptr));
@@ -396,20 +355,20 @@ using EffectTargetMap = std::map<std::string, std::vector<std::pair<std::string,
       }
       for (const Object *reference : references) {
         if (reference == nullptr)
-          return refuse("effectful node has no component reference");
+          return refuse(node, "target", ProblemKind::missing);
         const std::string component = Text(*reference, "component_id");
         if (FindMember(*reference, "signal_name") != nullptr) {
           const auto target = signal_target(component, Text(*reference, "signal_name"));
           if (!target.has_value())
-            return refuse("effectful signal has no unique captured target");
+          return refuse(node, "target", ProblemKind::ambiguous_reference);
           if (target->first != component)
-            return refuse("effectful signal target has a different component");
+          return refuse(node, "target", ProblemKind::mismatch);
           targets.insert(*target);
           continue;
         }
         const std::string command = Text(*reference, "command_target_id");
         if (component.empty() || command.empty())
-          return refuse("effectful node target is invalid");
+          return refuse(node, "target", ProblemKind::empty);
         targets.emplace(component, command);
       }
     }
@@ -427,7 +386,7 @@ using EffectTargetMap = std::map<std::string, std::vector<std::pair<std::string,
 /// problem's text, or nullopt.
 class PreviewDeploymentCheck final : public OwnerAnswerSink {
  public:
-  using Done = std::function<void(std::optional<std::string>)>;
+  using Done = std::function<void(std::optional<TypedError>)>;
   PreviewDeploymentCheck(std::string graph_revision, std::string retained_bundle_id, Done done)
       : graph_revision_(std::move(graph_revision)), retained_bundle_id_(std::move(retained_bundle_id)),
         done_(std::move(done)) {}
@@ -436,21 +395,21 @@ class PreviewDeploymentCheck final : public OwnerAnswerSink {
     if (result == nullptr)
       return;  // accepted, facts: the result follows
     if (const link::LinkError *error = result->error()) {
-      Finish(error->message()->str());
+      Finish(TypedError::Make(codes::kExecutionOwnerUnavailable, std::nullopt, {.cause = error}));
       return;
     }
     const link::TargetsReply *reply = result->value_as_run_targets();
     const link::ExecutionIdentity *identity = reply != nullptr ? reply->identity() : nullptr;
     if (identity == nullptr || identity->graph_revision()->string_view() != graph_revision_ ||
         identity->retained_bundle_id()->string_view() != retained_bundle_id_)
-      Finish(std::string("native execution owner and captured Program deployment disagree"));
+      Finish(TypedError::Make(codes::kExecutionOwnerUnavailable));
     else
       Finish(std::nullopt);
   }
   void OnLinkLost(const RequestRef, const LinkLost &) override {
-    Finish(std::string("the execution host connection was lost"));
+    Finish(TypedError::Make(codes::kExecutionOwnerUnavailable));
   }
-  void Finish(std::optional<std::string> problem) {
+  void Finish(std::optional<TypedError> problem) {
     if (done_) {
       auto done = std::move(done_);
       done_ = nullptr;
@@ -542,8 +501,7 @@ void CycleOwner::OnOperatorCommand(OperatorCommand command) {
       if (current_->replied)
         ReplyAccepted(command.reply_id, *current_);
       else
-        replies_.Refused(command.reply_id, Error(codes::kExecutionControlCommandInProgress,
-                                                 "the exact command is already in progress"));
+        replies_.Refused(command.reply_id, TypedError::Make(codes::kExecutionControlCommandInProgress));
       return;
     }
     for (const Row &row : ended_)
@@ -557,11 +515,9 @@ void CycleOwner::OnOperatorCommand(OperatorCommand command) {
   }
   // G.11: one command at a time; another meets the runner busy at once.
   if (current_.has_value()) {
-    link::HistErrorDetailsExecutionControlIngressBusyIn busy;
+    link::ErrorDetailsExecutionControlIn busy;
     busy.command_in_progress = current_->kind;
-    replies_.Refused(command.reply_id,
-                     TypedError::Encode(codes::kExecutionControlIngressBusy,
-                            "another Program command is in progress: " + current_->kind, busy));
+    replies_.Refused(command.reply_id, TypedError::Encode(codes::kExecutionControlIngressBusy, busy));
     return;
   }
   Row row;
@@ -581,18 +537,17 @@ void CycleOwner::OnOperatorCommand(OperatorCommand command) {
     // runtime.py `start_run` checks in this order: a cycle not Idle after an
     // explicit Reset first (`program_cycle_reset_required`), then the scene.
     if (tag == link::P1Command::start_run && state_ != CycleState::kIdleAfterReset) {
-      End(held, Error(codes::kProgramCycleResetRequired, "Program cycle is not Idle after an explicit Reset"));
+      End(held, TypedError::Make(codes::kProgramCycleResetRequired));
       return;
     }
     if (tag == link::P1Command::start_run && failure_.has_value() &&
         failure_->code() == codes::kProgramScenePreparationFailed) {
       // The allowed-commands table's reason (runtime.py): the scene is not
       // prepared until a preparation or a Reset converges it.
-      End(held, Error(codes::kProgramScenePreparationFailed, failure_->message()));
+      End(held, TypedError::Make(codes::kProgramScenePreparationFailed, failure_->reason()));
       return;
     }
-    End(held, Error("program_cycle_state_" + std::string(CycleStateName(state_)),
-                    "the Program cycle is " + std::string(CycleStateName(state_))));
+    End(held, TypedError::Make("program_cycle_state_" + std::string(CycleStateName(state_))));
     return;
   }
   if (tag == link::P1Command::start_run) {
@@ -608,8 +563,9 @@ void CycleOwner::OnOperatorCommand(OperatorCommand command) {
   // to the current run whatever run it named).
   if (owner_ != nullptr && command.program_run_id.has_value() && *command.program_run_id != owner_->id() &&
       RunKindOf(tag).has_value()) {
-    End(held, Error(codes::kProgramRunNotFound,
-                    "Program run " + std::to_string(*command.program_run_id) + " is not the current run"));
+    link::ErrorDetailsProgramRunIn details;
+    details.program_run_id = *command.program_run_id;
+    End(held, TypedError::Encode(codes::kProgramRunNotFound, ErrorReason::not_current_run, details));
     return;
   }
   if (const auto *recovery = std::get_if<RecoveryActionRequest>(&command.request);
@@ -658,7 +614,9 @@ void CycleOwner::OnOperatorCommand(OperatorCommand command) {
   const auto kind = RunKindOf(tag);
   auto request = RunRequestOf(std::move(command.request));
   if (!kind.has_value() || !request.has_value() || owner_ == nullptr) {
-    End(held, Error(codes::kProgramSelectionInvalid, "unknown Program command '" + held.kind + "'"));
+    link::ErrorDetailsProgramSelectionIn details;
+    details.command = held.kind;
+    End(held, TypedError::Encode(codes::kProgramSelectionInvalid, ErrorReason::command_unknown, details));
     return;
   }
   // Applied by the run at once (OD-470 (aw) B6); the reply is its first
@@ -697,10 +655,11 @@ void CycleOwner::OnOperatorCommand(OperatorCommand command) {
       *request);
   const bool revision_required = *kind == RunCommandKind::kPrepareManualHandover;
   if ((expected.has_value() && *expected != owner_->revision()) || (revision_required && !expected.has_value())) {
-    const link::HistErrorDetailsProgramRuntimeControlStaleIn stale{static_cast<std::int64_t>(owner_->revision()),
-                                                                   static_cast<std::int64_t>(expected.value_or(0U))};
+    link::ErrorDetailsProgramRunIn stale;
+    stale.expected_run_revision = static_cast<std::int64_t>(expected.value_or(0U));
+    stale.current_run_revision = static_cast<std::int64_t>(owner_->revision());
     End(held, TypedError::Encode(codes::kProgramRuntimeControlStale,
-                                 "Program run changed before runtime control admission", stale));
+                                 ErrorReason::run_changed_before_admission, stale));
     return;
   }
   switch (*kind) {
@@ -769,48 +728,16 @@ void CycleOwner::StartRun(Row &row, const StartRunRequest &request) {
 TypedError CycleOwner::StartedThenFailed(const TypedError &cause) const {
   // runtime.py `start_run`: a held Program-cycle claim is an accepted start,
   // so its later failure is `program_run_started_then_failed`, naming the
-  // cause and that a Reset is needed. The cause's own details are carried
-  // as the shape's forwarded members (its text members; a capture failure's
-  // `keys`, a capacity refusal's `bound`); the start's own values replace a
-  // cause member of the same name (runtime.py `{**cause.details, ...}`).
-  link::HistErrorDetailsProgramRunStartedThenFailedIn details;
-  details.cause_code = cause.code();
-  details.cause_message = cause.message();
-  details.cause_producer = cause.producer().empty() ? kEngineProducer : cause.producer();
+  // start's refusal whole as its cause (its own external text and cut mark
+  // travel with it) and that a Reset is needed.
+  link::ErrorDetailsProgramRunIn details;
   if (const auto generation = ClaimGeneration())
     details.claim_generation = static_cast<std::int64_t>(*generation);
   details.needs_reset = true;
   if (run_.has_value())
-    details.program_run_id = static_cast<std::int64_t>(*run_);
-  std::vector<std::string_view> keys;
-  std::vector<link::ExecutionErrorDetailEntryIn> members;
-  if (!cause.empty()) {
-    const link::LinkError &error = cause.error();
-    if (const auto *capture = error.details_as_program_capture_resolution_failed();
-        capture != nullptr && capture->keys() != nullptr) {
-      for (const auto *key : *capture->keys())
-        keys.push_back(key->string_view());
-      details.keys = link::Seq<std::string_view>{keys.data(), keys.size()};
-    }
-    if (const auto *fallback = error.details_as_fallback()) {
-      if (fallback->bound().has_value())
-        details.bound = static_cast<std::int64_t>(*fallback->bound());
-      if (const auto *rest = fallback->rest_members())
-        for (const auto *entry : *rest)
-          members.push_back({entry->key()->string_view(), entry->value()->string_view()});
-    }
-    // A forwarded member never shadows the start's own (the shape's fields).
-    std::erase_if(members, [](const link::ExecutionErrorDetailEntryIn &entry) {
-      return entry.key == "cause_code" || entry.key == "cause_message" || entry.key == "cause_producer" ||
-             entry.key == "claim_generation" || entry.key == "needs_reset" || entry.key == "program_run_id";
-    });
-    if (!members.empty())
-      details.rest_members = link::Seq<link::ExecutionErrorDetailEntryIn>{members.data(), members.size()};
-  }
-  const std::string run = run_.has_value() ? std::to_string(*run_) : std::string();
-  return TypedError::Encode(codes::kProgramRunStartedThenFailed,
-                "Program run " + run + " started, then failed: " + std::string(cause.message()) +
-                    ". Reset the Program cycle before another Run.", details);
+    details.program_run_id = *run_;
+  return TypedError::Encode(codes::kProgramRunStartedThenFailed, details,
+                            {.cause = cause.empty() ? nullptr : &cause.error()});
 }
 
 std::optional<TypedError> CycleOwner::NodeAvailabilityStale() const {
@@ -822,8 +749,7 @@ std::optional<TypedError> CycleOwner::NodeAvailabilityStale() const {
   // selection against the active environment, and the installed palette.
   const link::AppliedSelection *selection = applied_.selection();
   const link::NodeEnvironmentProjection *environment = applied_.node_environment();
-  using Field = link::HistErrorDetailsProgramNodeAvailabilityStaleMismatchedFieldsItem;
-  const auto Name = [](const Field field) { return std::string_view(link::EnumNameHistErrorDetailsProgramNodeAvailabilityStaleMismatchedFieldsItem(field)); };
+  using Field = link::ErrorDetailsProgramNodeMismatchedFieldsItem;
   std::vector<Field> stale;
   if (selection->graph_revision()->string_view() != environment->graph_revision()->string_view())
     stale.push_back(Field::graph_revision);
@@ -834,27 +760,20 @@ std::optional<TypedError> CycleOwner::NodeAvailabilityStale() const {
   if (!stale.empty()) {
     // OD-498 (a) B-4: the fields and the two digests typed, as 0.4.1's
     // (error_details.yaml program_node_availability_stale).
-    std::string message = "Program node availability has not reached the active environment: ";
-    for (std::size_t i = 0U; i < stale.size(); ++i)
-      message += (i == 0U ? "" : ", ") + std::string(Name(stale[i]));
-    const link::HistErrorDetailsProgramNodeAvailabilityStaleNodeEnvironmentDigestIn digests{
-        environment->environment_digest()->string_view(), selection->node_environment_digest()->string_view()};
-    link::HistErrorDetailsProgramNodeAvailabilityStaleIn details;
+    const link::ErrorDetailsProgramNodeNodeEnvironmentDigestIn digests{
+        environment->environment_digest()->string_view(), selection->node_environment_digest()->string_view(),
+        std::nullopt};
+    link::ErrorDetailsProgramNodeIn details;
     details.mismatched_fields = link::Seq<Field>{stale.data(), stale.size()};
     details.node_environment_digest = &digests;
-    link::LinkErrorIn error;
-    error.code = codes::kProgramNodeAvailabilityStale;
-    error.message = message;
-    error.details = {link::HistErrorDetails::program_node_availability_stale, &details};
-    error.producer = kEngineProducer;  // OD-470 (bg) 112: the engine is the producer.
-    return TypedError::Encode(error);
+    // OD-470 (bg) 112: the engine is the producer.
+    return TypedError::Encode(codes::kProgramNodeAvailabilityStale, details, {.producer = kEngineProducer});
   }
   // The installed palette catalog's environment (the Manager's verified
   // catalog and manifest) must be the active one.
   const auto *installed = environment->installed_environment_digest();
   if (installed == nullptr || installed->string_view() != environment->environment_digest()->string_view())
-    return TypedError::Plain(codes::kProgramNodeAvailabilityStale,
-                             "Installed palette catalog does not match the active environment", kEngineProducer);
+    return TypedError::Make(codes::kProgramNodeAvailabilityStale, std::nullopt, {.producer = kEngineProducer});
   return std::nullopt;
 }
 
@@ -906,25 +825,25 @@ void CycleOwner::StartAnswer(const LinkFrame &frame) {
   Row *row = Current();
   const link::L2ResultFrame *l2 = frame.l2_result();
   const link::L1ResultFrame *l1 = frame.l1_result();
-  const auto invalid = [this](const char *message) {
-    StartRefused(Error(codes::kExecutionCommandResponseInvalid, message));
+  const auto invalid = [this] {
+    StartRefused(TypedError::Make(codes::kExecutionCommandResponseInvalid, ErrorReason::readiness_answer_invalid));
   };
   switch (start_step_) {
     case StartStep::kApplied: {
       const auto *read = l2 != nullptr ? l2->value_as_manager_applied_selection() : nullptr;
       if (read == nullptr) {
-        invalid("the Manager answered another read than applied_selection");
+        invalid();
         return;
       }
       const link::AppliedSelection *value = read->value();
       if (value->source()->record_digest()->string_view() != start_request_.expected_applied_record_digest ||
           value->scenario_id()->string_view() != start_request_.scenario_id ||
           value->source_document_digest()->string_view() != start_request_.source_document_digest) {
-        StartRefused(Error(codes::kProgramRunAppliedSelectionStale, "Applied Program changed before Run admission"));
+        StartRefused(TypedError::Make(codes::kProgramRunAppliedSelectionStale, ErrorReason::changed_before_admission));
         return;
       }
       if (value->program_revision()->string_view() != start_request_.draft_program_revision) {
-        StartRefused(Error(codes::kProgramRunDraftAppliedMismatch, "Draft and Applied Program revisions differ"));
+        StartRefused(TypedError::Make(codes::kProgramRunDraftAppliedMismatch));
         return;
       }
       // The selection names identities; each artifact is read by the
@@ -938,7 +857,7 @@ void CycleOwner::StartAnswer(const LinkFrame &frame) {
     case StartStep::kAppliedProgram: {
       const auto *read = l2 != nullptr ? l2->value_as_manager_applied_program() : nullptr;
       if (read == nullptr) {
-        invalid("applied_program omitted its Program");
+        invalid();
         return;
       }
       applied_.Keep(AppliedProgram::Part::kProgram, frame.message(), read->value());
@@ -950,7 +869,7 @@ void CycleOwner::StartAnswer(const LinkFrame &frame) {
     case StartStep::kAppliedBinding: {
       const auto *read = l2 != nullptr ? l2->value_as_manager_applied_binding() : nullptr;
       if (read == nullptr) {
-        invalid("applied_binding omitted its Program binding");
+        invalid();
         return;
       }
       applied_.Keep(AppliedProgram::Part::kBinding, frame.message(), read->value());
@@ -970,7 +889,7 @@ void CycleOwner::StartAnswer(const LinkFrame &frame) {
     case StartStep::kFrameFacts: {
       const auto *read = l2 != nullptr ? l2->value_as_manager_program_frame_facts() : nullptr;
       if (read == nullptr) {
-        invalid("the Manager answered another read than program_frame_facts");
+        invalid();
         return;
       }
       applied_.Keep(AppliedProgram::Part::kFrameFacts, frame.message(), read->value());
@@ -983,7 +902,7 @@ void CycleOwner::StartAnswer(const LinkFrame &frame) {
     case StartStep::kManagerGraph: {
       const auto *read = l2 != nullptr ? l2->value_as_manager_manager_graph() : nullptr;
       if (read == nullptr) {
-        invalid("the Manager answered another read than manager_graph");
+        invalid();
         return;
       }
       applied_.Keep(AppliedProgram::Part::kManagerGraph, frame.message(), read->value());
@@ -994,7 +913,7 @@ void CycleOwner::StartAnswer(const LinkFrame &frame) {
     case StartStep::kEnvironment: {
       const auto *read = l2 != nullptr ? l2->value_as_manager_node_environment() : nullptr;
       if (read == nullptr) {
-        invalid("the Manager answered another read than node_environment");
+        invalid();
         return;
       }
       applied_.Keep(AppliedProgram::Part::kNodeEnvironment, frame.message(), read->value());
@@ -1031,7 +950,7 @@ void CycleOwner::StartAnswer(const LinkFrame &frame) {
     case StartStep::kReadiness: {
       const auto *read = l2 != nullptr ? l2->value_as_manager_run_readiness() : nullptr;
       if (read == nullptr) {
-        invalid("the Manager answered another read than run_readiness");
+        invalid();
         return;
       }
       const link::RunReadiness *readiness = read->value();
@@ -1040,13 +959,12 @@ void CycleOwner::StartAnswer(const LinkFrame &frame) {
         // `reasons[0]`); a refusal without one is a malformed reply.
         const auto *reasons = readiness->blocked_reasons();
         if (reasons->size() == 0U) {
-          invalid("run readiness refused Execute without a reason");
+          invalid();
           return;
         }
         const link::ReadinessReason *first = reasons->Get(0U);
-        // OD-498 (a) B-3: a rule hold names every blocking component, typed
-        // (error_details.yaml rule_holds); the other reasons' codes have no
-        // details shape of their own: their text members.
+        // A rule hold names every blocking component, typed (the rule_hold
+        // arm); another reason's code keeps the arm the shape table gives it.
         if (first->code()->string_view() == "rule_holds") {
           std::vector<std::string_view> components;
           if (const auto *ids = first->component_ids()) {
@@ -1054,26 +972,17 @@ void CycleOwner::StartAnswer(const LinkFrame &frame) {
             for (const auto *id : *ids)
               components.push_back(id->string_view());
           }
-          link::HistErrorDetailsRuleHoldsIn details;
+          link::ErrorDetailsRuleHoldIn details;
           if (first->rule_id() != nullptr)
             details.rule_id = first->rule_id()->string_view();
-          if (first->scope() != nullptr)
-            details.scope = first->scope()->string_view();
+          if (first->scope().has_value())
+            details.scope = first->scope().value();
           if (first->component_ids() != nullptr)
             details.component_ids = link::Seq<std::string_view>{components.data(), components.size()};
-          StartRefused(TypedError::Encode(first->code()->string_view(), first->message()->string_view(), details));
+          StartRefused(TypedError::Encode(first->code()->string_view(), details));
           return;
         }
-        std::vector<link::ExecutionErrorDetailEntryIn> members;
-        const auto add = [&members](const char *name, const flatbuffers::String *value) {
-          if (value != nullptr)
-            members.push_back({name, value->string_view()});
-        };
-        add("component_id", first->component_id());
-        add("rule_id", first->rule_id());
-        add("scope", first->scope());
-        add("signal_id", first->signal_id());
-        StartRefused(PlainWith(first->code()->string_view(), first->message()->string_view(), std::move(members)));
+        StartRefused(TypedError::Make(first->code()->string_view()));
         return;
       }
       // The end-effector TCP check (`_require_end_effector_tcps`).
@@ -1084,7 +993,7 @@ void CycleOwner::StartAnswer(const LinkFrame &frame) {
     case StartStep::kTargets: {
       const auto *reply = l1 != nullptr ? l1->value_as_run_targets() : nullptr;
       if (reply == nullptr) {
-        invalid("execution targets omitted their component inventory");
+        invalid();
         return;
       }
       for (const auto *component : *reply->targets()->components()) {
@@ -1098,9 +1007,9 @@ void CycleOwner::StartAnswer(const LinkFrame &frame) {
           if (target->command() == nullptr || target->command()->tcp_frame() == nullptr ||
               target->command()->tcp_frame()->kind() == link::ValueKind::Null) {
             const std::string robot = component->controllable_component_id()->str();
-            StartRefused(PlainWith(codes::kProgramEndEffectorTcpUnavailable,
-                                   robot + " has no end-effector TCP: the tool on its flange has no TCP",
-                                   {{"controllable_component_id", robot}}));
+            link::ErrorDetailsProgramRunIn details;
+            details.controllable_component_id = component->controllable_component_id()->string_view();
+            StartRefused(TypedError::Encode(codes::kProgramEndEffectorTcpUnavailable, details));
             return;
           }
         }
@@ -1119,7 +1028,7 @@ void CycleOwner::StartAnswer(const LinkFrame &frame) {
     case StartStep::kClaim: {
       const auto *reply = l1 != nullptr ? l1->value_as_run_cell_admission_acquire() : nullptr;
       if (reply == nullptr) {
-        invalid("the cell claim reply omitted its claim");
+        invalid();
         return;
       }
       // "Only a claim of this exact intent is this acquisition's"
@@ -1129,10 +1038,8 @@ void CycleOwner::StartAnswer(const LinkFrame &frame) {
         // OD-470 (bd) C-081: the claim the host holds is kept, so the
         // cycle ends terminal and the Reset releases it (close_run, then
         // cell_admission_release); the code stays.
-        FailAfterClaim(TypedError::Encode(codes::kProgramCycleReconciliationRequired,
-                                          "the cell claim receipt does not match the run start's intent",
-                                          link::HistErrorDetailsProgramCycleReconciliationRequiredIn{
-                                              codes::kProgramCycleReconciliationRequired, std::nullopt}));
+        FailAfterClaim(TypedError::Make(codes::kProgramCycleReconciliationRequired,
+                                        ErrorReason::claim_receipt_mismatch));
         return;
       }
       ReviseClaimAndFailure();
@@ -1147,7 +1054,8 @@ void CycleOwner::StartAnswer(const LinkFrame &frame) {
     case StartStep::kReapplied: {
       const auto *read = l2 != nullptr ? l2->value_as_manager_applied_selection() : nullptr;
       if (read == nullptr || SelectionJson(*read->value()) != SelectionJson(*applied_.selection())) {
-        StartRefused(Error(codes::kProgramRunAppliedSelectionStale, "Applied Program changed during Run admission"));
+        StartRefused(TypedError::Make(codes::kProgramRunAppliedSelectionStale,
+                                      ErrorReason::changed_during_admission));
         return;
       }
       if (auto refused = starter_.ReconcileStoredValues(applied_)) {  // the backstop after the claim
@@ -1248,7 +1156,8 @@ void CycleOwner::ClaimAtTargetsPublication(const link::CellValue *cell) {
     return;
   }
   if (cell != nullptr && cell->publication_generation() > publication) {
-    StartRefused(Error(codes::kProgramRunAppliedSelectionStale, "Applied Program changed during Run admission"));
+    StartRefused(TypedError::Make(codes::kProgramRunAppliedSelectionStale,
+                                  ErrorReason::changed_during_admission));
     return;
   }
   Claim(cell);
@@ -1258,7 +1167,7 @@ void CycleOwner::Claim(const link::CellValue *cell) {
   // The claim is the Run's first Kernel action (1.15.2): its intent as the
   // runner's, the admission generation from F8 (claim evidence only).
   if (cell == nullptr) {
-    StartRefused(Error(codes::kAuthoringNotReady, "the authoring admission generation (F8) is not known yet"));
+    StartRefused(TypedError::Make(codes::kAuthoringNotReady, ErrorReason::authoring_generation_unknown));
     return;
   }
   ClaimIntent intent;
@@ -1392,8 +1301,7 @@ void CycleOwner::Opened() {
         selection->graph_revision()->string_view() != identity->graph_revision()->string_view() ||
         program_generation == 0U || deployment_generation == 0U) {
       // After the claim: a start that failed (StartRefused, the claim held).
-      StartRefused(Error(codes::kProgramRunRecoveryFenceUnavailable,
-                         "current owners did not provide exact recovery generations"));
+      StartRefused(TypedError::Make(codes::kProgramRunRecoveryFenceUnavailable));
       return;
     }
     // Request to A: RunOwnerSetup::recovery_fences typed (RecoveryFences).
@@ -1463,7 +1371,7 @@ void CycleOwner::StartReset(Row &row, const ResetCycleRequest &request, const Ob
   // or null is stale), program_run_id, expected_claim_generation, and
   // terminal_reference / settlement_evidence_digest.
   if (request.expected_cycle_generation != generation_) {
-    End(row, Error(codes::kProgramCycleResetStale, "Reset does not identify the current Program cycle"));
+    End(row, TypedError::Make(codes::kProgramCycleResetStale, ErrorReason::cycle_not_current));
     return;
   }
   if (!claim_.present() && !run_.has_value()) {
@@ -1471,7 +1379,7 @@ void CycleOwner::StartReset(Row &row, const ResetCycleRequest &request, const Ob
     // fences may be populated.
     if (request.program_run_id.has_value() || request.expected_claim_generation.has_value() ||
         request.terminal_reference.has_value() || request.settlement_evidence_digest.has_value()) {
-      End(row, Error(codes::kProgramCycleResetStale, "Reset does not identify the current idle cycle"));
+      End(row, TypedError::Make(codes::kProgramCycleResetStale, ErrorReason::idle_cycle_not_current));
       return;
     }
   } else {
@@ -1492,7 +1400,7 @@ void CycleOwner::StartReset(Row &row, const ResetCycleRequest &request, const Ob
       terminal_ok = terminal_absent;
     }
     if (!run_ok || !claim_ok || !terminal_ok) {
-      End(row, Error(codes::kProgramCycleResetStale, "Reset does not identify the current Program cycle"));
+      End(row, TypedError::Make(codes::kProgramCycleResetStale, ErrorReason::cycle_not_current));
       return;
     }
   }
@@ -1510,10 +1418,16 @@ void CycleOwner::StartReset(Row &row, const ResetCycleRequest &request, const Ob
     const KeptFact *kept = loop_.LatestFact(ResetPositionCapabilityFactKey());
     const auto *capability = kept != nullptr ? kept->as<link::ResetPositionCapabilityValue>() : nullptr;
     if (capability == nullptr || !capability->available()) {
-      End(row, Error(codes::kProgramCycleResetPositionUnavailable,
-                     capability != nullptr && capability->reason() != nullptr
-                         ? capability->reason()->str()
-                         : std::string("Position-reset capability is unavailable (not pushed yet)")));
+      if (capability == nullptr) {
+        End(row, TypedError::Make(codes::kProgramCycleResetPositionUnavailable,
+                                  ErrorReason::capability_not_pushed));
+        return;
+      }
+      link::ErrorDetailsProgramRunIn details;
+      if (capability->reason() != nullptr)
+        details.capability_reason = capability->reason()->string_view();
+      End(row, TypedError::Encode(codes::kProgramCycleResetPositionUnavailable,
+                                  ErrorReason::capability_unavailable, details));
       return;
     }
     if (const auto *identity = capability->expected_deployment_identity())
@@ -1536,19 +1450,25 @@ void CycleOwner::StartReset(Row &row, const ResetCycleRequest &request, const Ob
       content_identity::canonical_json(CanonicalValue(payload)));
   reset_claim_.Clear();
   reset_claim_intent_.reset();
+  reset_claim_pending_ = false;
   applied_check_pending_ = false;
   applied_checked_ = false;
   reset_applied_.Clear();
-  // cycle_journal.py `begin_resetting` / `begin_idle_resetting` /
-  // `resume_resetting`: a run's Reset, or an idle Reset with an effect
-  // selected, records the Reset and its key; an idle Reset of the stored
-  // values alone (`publish_idle_reset`) leaves both.
-  refused_reset_kind_ = lifecycle_kind_;
-  refused_reset_key_ = causal_key_;
-  if (run_.has_value() || reload_initial_scene_ || reset_robot_position_ || state_ != CycleState::kIdleAfterReset) {
-    lifecycle_kind_ = "program_reset";
-    causal_key_ = reset_request_key_;
+  if (!run_.has_value() && !claim_.present()) {
+    // OD-563 (runtime.py `_reset_idle_cycle` 7037-7150): an idle Reset keeps
+    // the cycle as it is through its checks (the row `admitting`); one with
+    // a selected effect enters `resetting` in that effect's phase
+    // (`begin_idle_resetting`, ResetNext); the stored values alone never
+    // leave Idle (`publish_idle_reset`).
+    phase_ = Phase::kAdmitting;
+    Accept(row, "admitting");
+    ResetNext();
+    return;
   }
+  // cycle_journal.py `begin_resetting` / `resume_resetting`: a run's Reset
+  // records the Reset and its key.
+  lifecycle_kind_ = "program_reset";
+  causal_key_ = reset_request_key_;
   // OD-457: the accepted Reset releases every failure hold of its run, by
   // the operator's key (an offer's nested Reset: the offer action's key).
   if (run_.has_value())
@@ -1600,6 +1520,33 @@ void CycleOwner::StartReset(Row &row, const ResetCycleRequest &request, const Ob
 void CycleOwner::ResetNext() {
   Row *row = Current();
   switch (phase_) {
+    case Phase::kAdmitting:
+      // OD-563: an idle Reset's checks, the cycle as it was.
+      if (reload_initial_scene_ && !applied_checked_) {
+        // An idle Reload first reads the Applied selection: no Applied
+        // Scenario refuses it before the cycle, the claim or the stored
+        // values change (runtime.py `_reset_idle_cycle` 7088-7101; S2.8).
+        applied_checked_ = true;
+        applied_check_pending_ = true;
+        SendManagerRead(link::L2Request::manager_applied_selection, &kSelectionCommand);
+        return;
+      }
+      if (reload_initial_scene_ || reset_robot_position_) {
+        // cycle_journal.py `begin_idle_resetting`: the Reset and its key,
+        // `resetting` in its first selected effect's phase; then the Program
+        // Reset claim, proven from that status (runtime.py 7102-7110,
+        // `_acquire_reset_effect_claim`).
+        lifecycle_kind_ = "program_reset";
+        causal_key_ = reset_request_key_;
+        phase_ = reload_initial_scene_ ? Phase::kRestoringScene : Phase::kRestoringPosition;
+        SetState(CycleState::kResetting);
+        if (row != nullptr)
+          OnStep(row->id, PhaseName(phase_));
+        AcquireResetClaim();
+        return;
+      }
+      ResetEffects();  // the stored values alone: the cycle stays Idle
+      return;
     case Phase::kStopping:
       phase_ = Phase::kSettling;
       if (row != nullptr)
@@ -1629,100 +1576,9 @@ void CycleOwner::ResetNext() {
         }
         return;
       }
-      if ((reload_initial_scene_ || reset_robot_position_) && !claim_.present() && !reset_claim_.present()) {
-        // An idle Reload first reads the Applied selection: no Applied
-        // Scenario refuses it before the cycle, the claim or the stored
-        // values change (runtime.py `_reset_idle_cycle` 7088-7101; S2.8).
-        if (reload_initial_scene_ && !applied_checked_) {
-          applied_checked_ = true;
-          applied_check_pending_ = true;
-          SendManagerRead(link::L2Request::manager_applied_selection, &kSelectionCommand);
-          return;
-        }
-        // An idle Reset that reloads the scene acquires the Program Reset
-        // claim first (runtime.py 7770-7772, `_acquire_reset_effect_claim`).
-        AcquireResetClaim();
-        return;
-      }
       phase_ = Phase::kRestoringScene;
-      // runtime.py: the stored values first ("keys first: a refused key
-      // reset leaves the Scene as it is"; without a reload, before the
-      // position reset). An idle Reset asks the register too (runtime.py
-      // 7130-7133); with no effect selected its refusal leaves the cycle
-      // Idle (S2.8).
-      if (reset_stored_values_ && !run_.has_value() && !reset_applied_.has(AppliedProgram::Part::kSelection)) {
-        // An idle Reset reads the committed Applied Program first, in its
-        // `restoring_scene` phase (the read model follows it).
-        Changed();
-        if (reset_reads_ == nullptr) {
-          reset_reads_ = std::make_unique<AppliedReads>(
-              requests_, std::nullopt, false, [this](std::variant<AppliedReads::Result, TypedError> outcome) {
-                if (reset_reads_ != nullptr)
-                  ended_reads_.push_back(std::move(reset_reads_));
-                if (auto *refused = std::get_if<TypedError>(&outcome)) {
-                  const TypedError &cause = *refused;
-                  TypedError failure = TypedError::Encode(
-                      codes::kProgramCycleResetPersistentKeysFailed,
-                      "persistent keys could not be reset to their initial values: " + std::string(cause.message()),
-                      link::HistErrorDetailsProgramCycleResetPersistentKeysFailedIn{cause.code()});
-                  if (!reload_initial_scene_ && !reset_robot_position_)
-                    IdleResetRefused(std::move(failure));
-                  else
-                    ResetFailed(std::move(failure));
-                  return;
-                }
-                reset_applied_ = std::move(std::get<AppliedReads::Result>(outcome).applied);
-                phase_ = Phase::kSettling;
-                ResetNext();
-              });
-          reset_reads_->Start();
-        }
-        return;
-      }
-      if (reset_stored_values_)
-        if (auto refused = starter_.ResetStoredValues(run_.value_or(0U),
-                                                      run_.has_value() ? applied_ : reset_applied_)) {
-          if (!run_.has_value() && !reload_initial_scene_ && !reset_robot_position_)
-            IdleResetRefused(std::move(*refused));
-          else
-            ResetFailed(std::move(*refused));
-          return;
-        }
-      if (reload_initial_scene_) {
-        if (row != nullptr)
-          OnStep(row->id, "restoring_scene");
-        // `_prepare_scene_after_reset` (RP-09): converge and verify the
-        // current Applied scene. The Reset's scene authorization (OD-139)
-        // comes with the engine's cell claim (owed); without it the commits
-        // carry the authoring admission generation, as the runner's path
-        // without an authorization.
-        // OD-139: with the run's claim the commits carry the Reset's scene
-        // authorization and this cycle's status (runtime.py
-        // `_prepare_scene_after_reset`).
-        ScenePreparation::Options options{ScenePreparation::Mode::kPrepare, std::nullopt, std::nullopt,
-                                          std::nullopt};
-        // Request to C: ScenePreparation::Options::reset_authorization typed
-        // (the L2 commit's authorization table).
-        if (claim_.present() && terminal_reference_.has_value() && run_.has_value()) {
-          options.reset_authorization =
-              Object{{"program_run_id", Count(*run_)},
-                     {"cycle_claim_generation", Count(HeldClaim()->claim_generation())},
-                     {"terminal_or_settlement_reference", Str(*terminal_reference_)},
-                     {"program_cycle_status", CanonicalValue(KernelCycleStatus())}};
-        } else if (reset_claim_.present()) {
-          // The idle variant (6950-6958; production_ports.py `_commit`).
-          options.reset_authorization = Object{
-              {"cycle_generation", Count(generation_)},
-              {"reset_claim", CanonicalValue(Object{
-                                  {"request_key", Str(reset_request_key_)},
-                                  {"request_payload_digest", Str(reset_payload_digest_)},
-                                  {"reset_claim_generation", Count(ResetClaim()->claim_generation())}})},
-              {"program_cycle_status", CanonicalValue(KernelCycleStatus())}};
-        }
-        StartScene(std::move(options), SceneFor::kReset);
-        return;
-      }
-      [[fallthrough]];
+      ResetEffects();
+      return;
     case Phase::kRestoringScene:
       if (reset_robot_position_) {
         // runtime.py `_reset_robot_position_after_reset` (6786-6806).
@@ -1924,11 +1780,9 @@ void CycleOwner::FinishReset() {
 }
 
 void CycleOwner::IdleResetRefused(TypedError cause) {
+  // Refused before `begin_idle_resetting` (OD-563): the cycle never left
+  // its state, and its command and key are as they were.
   phase_ = Phase::kNone;
-  // Refused before `begin_idle_resetting`: the row keeps what it had.
-  lifecycle_kind_ = refused_reset_kind_;
-  causal_key_ = refused_reset_key_;
-  SetState(CycleState::kIdleAfterReset);
   if (Row *row = Current()) {
     row->rejected = true;  // no effect: the cycle stays Idle
     End(*row, std::move(cause));
@@ -1969,6 +1823,7 @@ std::string_view CycleOwner::PhaseName(const Phase phase) noexcept {
       return "releasing";
     case Phase::kNone:
     case Phase::kOpening:
+    case Phase::kAdmitting:
       break;
   }
   return {};
@@ -2008,6 +1863,10 @@ std::optional<RequestRef> CycleOwner::Sent(std::variant<RequestRef, TypedError> 
       StartRefused(std::move(*refused));
       return std::nullopt;
     }
+    if (phase_ == Phase::kAdmitting) {
+      IdleResetRefused(std::move(*refused));  // the Applied selection read: before any effect
+      return std::nullopt;
+    }
     ResetFailed(std::move(*refused));
     return std::nullopt;
   }
@@ -2040,6 +1899,27 @@ void CycleOwner::OnAnswer(const RequestRef request, const LinkFrame &frame) {
     reset_containment_settled_ = true;
     return;
   }
+  if (reset_claim_pending_) {
+    // The idle Reset's Program Reset claim, the one request its first effect
+    // phase waits for (AcquireResetClaim).
+    reset_claim_pending_ = false;
+    if (const link::LinkError *error = frame.refusal()) {
+      ResetFailed(TypedError::Of(frame.message(), *error));
+      return;
+    }
+    const auto *l1 = frame.l1_result();
+    const auto *reply = l1 != nullptr ? l1->value_as_run_cell_admission_acquire() : nullptr;
+    // "Only a claim of this exact intent is this acquisition's"
+    // (cell_admission.py `acquire`; runtime.py 6935).
+    if (reply == nullptr || !reset_claim_intent_.has_value() ||
+        !reset_claim_intent_->Matches(*reply->claim()->intent())) {
+      ResetFailed(TypedError::Make(codes::kProgramCycleReconciliationRequired, ErrorReason::idle_reset_claim_mismatch));
+      return;
+    }
+    reset_claim_.Keep(frame.message(), reply->claim());
+    ResetEffects();
+    return;
+  }
   if (const link::LinkError *error = frame.refusal()) {
     TypedError cause = TypedError::Of(frame.message(), *error);  // the typed Reset cause keeps its producer
     if (phase_ == Phase::kOpening) {
@@ -2049,26 +1929,20 @@ void CycleOwner::OnAnswer(const RequestRef request, const LinkFrame &frame) {
     if (phase_ == Phase::kRestoringPosition) {
       // runtime.py 6807-6824: a known no-effect refusal keeps its code;
       // any other leaves the robot position unknown.
-      // `effect_disposition` has no details shape (error_details.fbs): the
-      // fallback's text member.
-      if (RestMember(cause, "effect_disposition") == "known_no_effect") {
+      if (KnownNoEffect(cause)) {
         ResetFailed(std::move(cause));
         return;
       }
-      link::HistErrorDetailsProgramCycleReconciliationRequiredIn details{cause.code(), std::nullopt};
-      if (!cause.producer().empty())
-        details.cause_producer = cause.producer();
-      ResetFailed(TypedError::Encode(codes::kProgramCycleReconciliationRequired,
-                         "Robot position unknown after a failed position reset.", details));
+      ResetFailed(TypedError::Make(codes::kProgramCycleReconciliationRequired,
+                                   ErrorReason::position_unknown_after_reset, {.cause = &cause.error()}));
       return;
     }
-    if (phase_ == Phase::kSettling && applied_check_pending_) {
+    if (phase_ == Phase::kAdmitting && applied_check_pending_) {
       // runtime.py 7091-7101: no Applied Scenario refuses the Reload by
       // name, before any effect; another error refuses with its own.
       applied_check_pending_ = false;
       if (cause.code() == codes::kProgramAppliedSelectionNotFound)
-        cause = Error(codes::kProgramAppliedSelectionNotFound,
-                      "Reload initial scene needs a loaded Scenario; Load one first");
+        cause = TypedError::Make(codes::kProgramAppliedSelectionNotFound);
       IdleResetRefused(std::move(cause));
       return;
     }
@@ -2124,25 +1998,11 @@ void CycleOwner::OnAnswer(const RequestRef request, const LinkFrame &frame) {
         ResetNext();  // kSettling again: the run's work has retired
         return;
       }
+      return;
+    case Phase::kAdmitting:
       if (applied_check_pending_) {
         applied_check_pending_ = false;
-        ResetNext();  // kSettling again: now the claim
-        return;
-      }
-      if (reset_claim_pending_) {
-        reset_claim_pending_ = false;
-        const auto *l1 = frame.l1_result();
-        const auto *reply = l1 != nullptr ? l1->value_as_run_cell_admission_acquire() : nullptr;
-        // "Only a claim of this exact intent is this acquisition's"
-        // (cell_admission.py `acquire`; runtime.py 6935).
-        if (reply == nullptr || !reset_claim_intent_.has_value() ||
-            !reset_claim_intent_->Matches(*reply->claim()->intent())) {
-          ResetFailed(Error(codes::kProgramCycleReconciliationRequired,
-                            "Idle Reset claim receipt does not match its retained intent"));
-          return;
-        }
-        reset_claim_.Keep(frame.message(), reply->claim());
-        ResetNext();  // kSettling again, now with the claim
+        ResetNext();  // kAdmitting again: the Reset begins
       }
       return;
     case Phase::kNone:
@@ -2150,11 +2010,107 @@ void CycleOwner::OnAnswer(const RequestRef request, const LinkFrame &frame) {
   }
 }
 
+void CycleOwner::ResetEffects() {
+  Row *row = Current();
+  // OD-563: an idle Reset of the stored values alone (`publish_idle_reset`).
+  const auto values_only_idle = [this] {
+    return !run_.has_value() && !claim_.present() && !reload_initial_scene_ && !reset_robot_position_;
+  };
+  // runtime.py: the stored values first ("keys first: a refused key
+  // reset leaves the Scene as it is"; without a reload, before the
+  // position reset). An idle Reset asks the register too (runtime.py
+  // 7130-7133); with no effect selected its refusal leaves the cycle
+  // as it was (S2.8).
+  if (reset_stored_values_ && !run_.has_value() && !reset_applied_.has(AppliedProgram::Part::kSelection)) {
+    // A no-run Reset reads the committed Applied Program first (the read
+    // model follows it).
+    Changed();
+    if (reset_reads_ == nullptr) {
+      reset_reads_ = std::make_unique<AppliedReads>(
+          requests_, std::nullopt, false,
+          [this, values_only_idle](std::variant<AppliedReads::Result, TypedError> outcome) {
+            if (reset_reads_ != nullptr)
+              ended_reads_.push_back(std::move(reset_reads_));
+            if (phase_ == Phase::kNone)
+              return;  // the Reset ended meanwhile (a refused held-claim release)
+            if (auto *refused = std::get_if<TypedError>(&outcome)) {
+              const TypedError &cause = *refused;
+              TypedError failure = TypedError::Make(codes::kProgramCycleResetPersistentKeysFailed, std::nullopt,
+                                                    {.cause = &cause.error()});
+              if (values_only_idle())
+                IdleResetRefused(std::move(failure));
+              else
+                ResetFailed(std::move(failure));
+              return;
+            }
+            reset_applied_ = std::move(std::get<AppliedReads::Result>(outcome).applied);
+            ResetEffects();
+          });
+      reset_reads_->Start();
+    }
+    return;
+  }
+  if (reset_stored_values_)
+    if (auto refused = starter_.ResetStoredValues(run_.value_or(0U), run_.has_value() ? applied_ : reset_applied_)) {
+      if (values_only_idle())
+        IdleResetRefused(std::move(*refused));
+      else
+        ResetFailed(std::move(*refused));
+      return;
+    }
+  if (values_only_idle()) {
+    FinishReset();  // runtime.py 7129-7147: Idle throughout, a new generation
+    return;
+  }
+  if (reload_initial_scene_) {
+    if (row != nullptr)
+      OnStep(row->id, "restoring_scene");
+    // `_prepare_scene_after_reset` (RP-09): converge and verify the
+    // current Applied scene. The Reset's scene authorization (OD-139)
+    // comes with the engine's cell claim (owed); without it the commits
+    // carry the authoring admission generation, as the runner's path
+    // without an authorization.
+    // OD-139: with the run's claim the commits carry the Reset's scene
+    // authorization and this cycle's status (runtime.py
+    // `_prepare_scene_after_reset`).
+    ScenePreparation::Options options{ScenePreparation::Mode::kPrepare, std::nullopt, std::nullopt,
+                                      std::nullopt};
+    // Request to C: ScenePreparation::Options::reset_authorization typed
+    // (the L2 commit's authorization table).
+    if (claim_.present() && terminal_reference_.has_value() && run_.has_value()) {
+      options.reset_authorization =
+          Object{{"program_run_id", Count(*run_)},
+                 {"cycle_claim_generation", Count(HeldClaim()->claim_generation())},
+                 {"terminal_or_settlement_reference", Str(*terminal_reference_)},
+                 {"program_cycle_status", CanonicalValue(KernelCycleStatus())}};
+    } else if (reset_claim_.present()) {
+      // The idle variant (6950-6958; production_ports.py `_commit`).
+      options.reset_authorization = Object{
+          {"cycle_generation", Count(generation_)},
+          {"reset_claim", CanonicalValue(Object{
+                              {"request_key", Str(reset_request_key_)},
+                              {"request_payload_digest", Str(reset_payload_digest_)},
+                              {"reset_claim_generation", Count(ResetClaim()->claim_generation())}})},
+          {"program_cycle_status", CanonicalValue(KernelCycleStatus())}};
+    }
+    StartScene(std::move(options), SceneFor::kReset);
+    return;
+  }
+  // No scene selected: the position step follows.
+  phase_ = Phase::kRestoringScene;
+  ResetNext();
+}
+
 void CycleOwner::AcquireResetClaim() {
   // runtime.py 6909-6920: part 2 of the Reset's key (Part.RESET_CLAIM).
   const auto key = WithKeyPart(reset_request_key_, 2U);
   if (!key.has_value()) {
-    ResetFailed(Error(codes::kRequestKeyInvalid, "the Reset's request key is not 32 lowercase hex"));
+    link::ValidationProblemIn finding;
+    finding.path = "request_key";
+    finding.problem = ProblemKind::invalid_identifier;
+    link::ErrorDetailsValidationProblemIn details;
+    details.problem = &finding;
+    ResetFailed(TypedError::Encode(codes::kRequestKeyInvalid, details));
     return;
   }
   const link::CellValue *cell = LatestCell();
@@ -2186,10 +2142,17 @@ void CycleOwner::OnLinkLost(const RequestRef request, const LinkLost &lost) {
       ResetNext();
     return;
   }
-  TypedError cause = Error(lost.closed != nullptr ? std::string_view(lost.closed->code) : LinkConnectionLostCode(lost.link),
-                           "the link closed before the answer");
+  const std::string_view code =
+      lost.closed != nullptr ? std::string_view(lost.closed->code) : LinkConnectionLostCode(lost.link);
+  TypedError cause = lost.error() != nullptr
+                         ? TypedError::Make(code, std::nullopt, {.cause = lost.error()})
+                         : TypedError::Make(code);
   if (phase_ == Phase::kOpening) {
     StartRefused(std::move(cause));
+    return;
+  }
+  if (phase_ == Phase::kAdmitting && applied_check_pending_) {
+    IdleResetRefused(std::move(cause));  // the Applied selection read: before any effect
     return;
   }
   ResetFailed(std::move(cause));
@@ -2219,10 +2182,10 @@ void CycleOwner::OnEnded(const std::uint64_t row_id, std::optional<TypedError> r
   row->rejected = refusal.has_value();
   if (row->persistent_request && refusal.has_value() && run_.has_value()) {
     // runtime.py `_edit_persistent_value`: the run's refusal of the edit.
-    refusal = TypedError::Encode(
-        codes::kPersistentKeyRunConflict,
-        "Program run " + std::to_string(*run_) + " refused the edit: " + std::string(refusal->message()),
-        link::HistErrorDetailsPersistentKeyRunConflictIn{refusal->code()});
+    link::ErrorDetailsPersistentKeyIn details;
+    details.program_run_id = *run_;
+    refusal = TypedError::Encode(codes::kPersistentKeyRunConflict, ErrorReason::run_refused_edit, details,
+                                 {.cause = &refusal->error()});
   }
   End(*row, std::move(refusal));
 }
@@ -2301,7 +2264,7 @@ void CycleOwner::OnRunEnded(const RunId run, const RunState state) {
     if (state == RunState::kFailed) {
       const auto &reason = owner_->reason();
       error = reason.has_value() ? *reason
-                                 : Error(codes::kProgramTreeFailed, "the Program tree failed");
+                                 : TypedError::Make(codes::kProgramTreeFailed);
       // The history record names no producer (runtime.py
       // `_record_run_finished`). Request to E: TypedError::ClearProducer.
       error->ClearProducer();
@@ -2330,7 +2293,7 @@ void CycleOwner::OnRunEnded(const RunId run, const RunState state) {
 void CycleOwner::StartScenePreparation(Row &row, const ScenePreparationRequest &request) {
   // runtime.py `prepare_applied_scene`: only an authoritative Idle cycle.
   if (state_ != CycleState::kIdleAfterReset) {
-    End(row, Error(codes::kAuthoringNotReady, "Applied Program scene preparation requires authoritative Idle"));
+    End(row, TypedError::Make(codes::kAuthoringNotReady, ErrorReason::not_authoritative_idle));
     return;
   }
   // The authoring admission must be open (runtime.py: `authoring_allowed`
@@ -2339,18 +2302,17 @@ void CycleOwner::StartScenePreparation(Row &row, const ScenePreparationRequest &
   if (cell == nullptr || !cell->authoring_allowed()) {
     // F8's member (false), or null without the fact.
     const link::HistNullableBoolIn allowed{cell != nullptr ? std::optional<bool>(false) : std::nullopt};
-    link::HistErrorDetailsAuthoringNotReadyIn details;
+    link::ErrorDetailsAuthoringAdmissionIn details;
     details.authoring_allowed = &allowed;
-    link::Int64ValueIn generation;
+    link::HistInt64ValueIn generation;
     if (cell != nullptr) {
       generation.value = static_cast<std::int64_t>(cell->admission_generation());
       details.admission_generation = {
-          link::HistErrorDetailsAuthoringNotReadyAdmissionGenerationValue::integer_value, &generation};
+          link::ErrorDetailsAuthoringAdmissionAdmissionGenerationValue::integer_value, &generation};
     }
     if (request.expected_admission_generation.has_value())
       details.expected_admission_generation = static_cast<std::int64_t>(*request.expected_admission_generation);
-    End(row, TypedError::Encode(codes::kAuthoringNotReady, "authoring admission is not ready for scene preparation",
-                                details));
+    End(row, TypedError::Encode(codes::kAuthoringNotReady, ErrorReason::scene_preparation_admission, details));
     return;
   }
   ScenePreparation::Options options;
@@ -2386,35 +2348,17 @@ void CycleOwner::OnScenePrepared(std::variant<Object, TypedError> outcome) {
   Row *row = Current();
   if (scene_for_ == SceneFor::kReset) {
     if (auto *failure = std::get_if<TypedError>(&outcome)) {
-      // runtime.py `_prepare_scene_after_reset` (2789-2823): the details are
-      // exactly {cause_code, cause_producer}, the typed cause of what the
-      // scene preparation raised: the owner's when an owner refused it
-      // (`cause_code` of the preparation's details), else the preparation's
-      // own code. Each member once.
-      // The preparation's own shape names the owner's cause
-      // (program_scene_preparation_failed); another code is its own cause.
-      const link::LinkError &error = failure->error();
-      const auto *prepared = error.details_type() == link::HistErrorDetails::program_scene_preparation_failed
-                                 ? error.details_as_program_scene_preparation_failed()
-                                 : nullptr;
-      const bool owner = prepared != nullptr && prepared->cause_code() != nullptr;
-      link::HistNullableStringIdentityIn producer;
-      if (owner) {
-        if (prepared->cause_producer() != nullptr && prepared->cause_producer()->size() != 0U)
-          producer.value = prepared->cause_producer()->string_view();
-      } else if (!failure->producer().empty()) {
-        producer.value = failure->producer();
-      }
-      const link::HistErrorDetailsProgramCycleResetScenePreparationFailedIn details{
-          owner ? prepared->cause_code()->string_view() : failure->code(), nullptr, &producer};
-      // runtime.py `_record_reset`: History's `cause_code` is the code beneath
-      // the Reset's error. The runner's error was the
-      // `program_cycle_recovery_required` wrapper over this one; R2 drops the
-      // wrapper, so the code beneath is the scene preparation's failure that
-      // this Reset failure was raised from (`raise ... from error`).
+      // runtime.py `_prepare_scene_after_reset` (2789-2823): the Reset's
+      // failure carries the scene preparation as its cause, whole; when the
+      // preparation names an owner's refusal, that refusal is the cause
+      // (`raise ... from error`).
+      const link::ErrorCause *beneath = failure->cause();
       if (row != nullptr)
         row->reset_cause_code = std::string(failure->code());
-      ResetFailed(TypedError::Encode(codes::kProgramCycleResetScenePreparationFailed, failure->message(), details));
+      ResetFailed(TypedError::Make(codes::kProgramCycleResetScenePreparationFailed,
+                                   ErrorReason::scene_preparation_failed,
+                                   {.cause = beneath != nullptr ? ErrorCauseRef(beneath)
+                                                                : ErrorCauseRef(&failure->error())}));
       return;
     }
     // What this Reset's History row names (runtime.py 2780-2788, OD-305):
@@ -2458,7 +2402,8 @@ void CycleOwner::OnScenePrepared(std::variant<Object, TypedError> outcome) {
     TypedError recorded =
         failure->code() == codes::kProgramScenePreparationFailed
             ? *failure
-            : PlainWith(codes::kProgramScenePreparationFailed, failure->message(), RestMembers(*failure));
+            : TypedError::Make(codes::kProgramScenePreparationFailed, ErrorReason::selection_stale,
+                               {.cause = &failure->error()});
     failure_ = recorded;
     failed_phase_ = Phase::kNone;
     prior_scene_failure_.reset();
@@ -2551,13 +2496,14 @@ void CycleOwner::OnGlobalFact(const LinkFrame &frame) {
   }
 }
 
-void CycleOwner::OnLinkClosed(const LinkId link) {
+void CycleOwner::OnLinkClosed(const LinkLost &lost) {
   if (fault_latch_ == nullptr)
     return;
-  const el::LinkProfile &profile = link == LinkId::kExecutionHost ? el::kExecutionHostLink
-                                   : link == LinkId::kManager     ? el::kManagerLink
-                                                                  : el::kModelReceiverLink;
-  fault_latch_->LatchLinkFault(link, "the Program engine lost its link " + std::string(profile.socket_name));
+  // OD-517 E-5, C18/C19: the link's connection-lost error, the close cause
+  // its reason, the peer's error frame (when it sent one) its typed cause.
+  const TypedError fault = LinkClosedError(lost);
+  loop_.log().Warning(fault.code(), ErrorJson(fault));
+  fault_latch_->LatchLinkFault(lost.link, fault);
 }
 
 const link::CellValue *CycleOwner::LatestCell() const {
@@ -2727,12 +2673,10 @@ std::string_view CycleOwner::RowOutcome(const Row &row, const std::optional<Type
   if (row.refused_at_acceptance || !row.accepted_at.has_value())
     return "refused";
   const std::string_view code = refusal->code();
-  const bool cause_unknown = CauseCode(*refusal) == codes::kProgramCycleReconciliationRequired;
   if (code == codes::kProgramCycleReconciliationRequired ||
-      (code == codes::kProgramCycleRecoveryRequired && cause_unknown) ||
       code == LinkConnectionLostCode(LinkId::kExecutionHost) || code == LinkConnectionLostCode(LinkId::kManager))
     return "unknown";
-  if (code == codes::kProgramCycleRecoveryRequired || code == codes::kProgramRunStartedThenFailed)
+  if (code == codes::kProgramRunStartedThenFailed)
     return "failed";
   return row.rejected ? "refused" : "failed";
 }
@@ -2751,14 +2695,12 @@ Object CycleOwner::StatusRow(const Row &row) {
       {"reset_persistent_value", "persistent_value_reset"},
       {"clear_persistent_values", "persistent_values_clear"}};
   const auto kind = kKinds.find(row.kind);
-  // `CommandEndDTO`: the typed code with the error's own details, unless it
-  // succeeded (no text: the catalogue gives it).
+  // `CommandEndDTO`: the refusal's typed error whole, unless it succeeded
+  // (no text: the catalogue gives it; p2.fbs P2CommandEnd.error).
   Object end;
   if (row.finished_at.has_value()) {
-    const bool refused = row.refusal.has_value();
     end = {{"outcome", Str(RowOutcome(row, row.refusal))},
-           {"code", refused ? Str(row.refusal->code()) : CanonicalValue()},
-           {"details", refused ? DetailsOrNull(*row.refusal) : CanonicalValue()},
+           {"error", row.refusal.has_value() ? CanonicalValue(ErrorObject(*row.refusal)) : CanonicalValue()},
            {"finished_at_ns", Time(row.finished_at)}};
   }
   const std::string_view shown_kind = kind != kKinds.end() ? kind->second : std::string_view(row.kind);
@@ -2939,7 +2881,7 @@ void CycleOwner::BuildStatus() {
   if (!change.has_value())
     return;
   const Nanoseconds now = clock_.Now();
-  if (*change == link::P2EventClass::critical) {
+  if (*change == StatusChange::kTransition) {
     // Sent at once; the window restarts from it (a pending progress delta
     // is older: this one carries it).
     rate_.Published(now);
@@ -3047,15 +2989,17 @@ void CycleOwner::StartStoredValueCommand(Row &row, const StoredValueCommand::Act
   if (action == StoredValueCommand::Action::kReconcile && !run_.has_value())
     FollowSubjects();
   if (applied_values_ == nullptr || stored_values_ == nullptr) {
-    End(row, Error(stored_values_ == nullptr ? codes::kPersistentKeyRegisterUnavailable
-                                             : codes::kPersistentKeyProgramUnavailable,
-                   "the Program engine cannot read the Applied Program's stored values"));
+    if (stored_values_ == nullptr)
+      End(row, TypedError::Make(codes::kPersistentKeyRegisterUnavailable));
+    else
+      End(row, TypedError::Make(codes::kPersistentKeyProgramUnavailable, ErrorReason::program_missing));
     return;
   }
   const bool edit = action != StoredValueCommand::Action::kReconcile;
   if (edit && !row.request_key.empty() && completed_stored_requests_.contains(row.request_key)) {
-    End(row, Error(codes::kPersistentKeyRequestReplayed,
-                   "request " + row.request_key + " was already applied; it is never applied again"));
+    link::ErrorDetailsPersistentKeyIn details;
+    details.request_key = row.request_key;
+    End(row, TypedError::Encode(codes::kPersistentKeyRequestReplayed, details));
     return;
   }
   std::optional<StoredValueCommand::LiveRun> live;
@@ -3086,7 +3030,7 @@ void CycleOwner::StoredValueDone(const std::uint64_t row_id, StoredValueCommand:
   }
   if (auto *to_run = std::get_if<StoredValueCommand::ToRun>(&outcome)) {
     if (owner_ == nullptr) {
-      End(*row, Error(codes::kPersistentKeyRunConflict, "the run holding these values ended"));
+      End(*row, TypedError::Make(codes::kPersistentKeyRunConflict, ErrorReason::run_ended));
       return;
     }
     // The run's own store takes the edit (D23: its reply waits for the
@@ -3172,9 +3116,11 @@ void CycleOwner::AnswerCandidateCapacity(const std::uint64_t reply_id, const Can
   const auto excess = StoredValuesBeyondCapacity(capacity, stored);
   CanonicalValue shown;
   if (excess.has_value()) {
-    // p1_reply.fbs P1CapacityExcess: the error's code and message with its
-    // details' members {problem, values}.
-    Object members{{"code", Str(excess->code())}, {"message", Str(excess->message())}};
+    // p1_reply.fbs P1CapacityExcess: the typed error's code, reason and
+    // details (its `message` member is gone).
+    Object members{{"code", Str(excess->code())}};
+    if (const auto reason = excess->reason(); reason.has_value())
+      members.emplace_back("reason", Str(link::EnumNameErrorReason(*reason)));
     for (auto &[name, value] : PresentedDetails(*excess))
       members.emplace_back(name, std::move(value));
     shown = CanonicalValue(std::move(members));
@@ -3354,8 +3300,8 @@ void CycleOwner::StartNodeAvailability(const std::uint64_t reply, const NodeAvai
   if (request.graph_revision.empty() || request.node_environment_digest.empty() ||
       request.program_binding_id.empty() || request.program_revision.empty() ||
       request.retained_bundle_id.empty() || request.scenario_id.empty() || request.source_record_digest.empty()) {
-    replies_.Refused(reply, TypedError::Plain(codes::kProgramEngineRequestInvalid,
-                                              "the Program engine refused a malformed request", kEngineProducer));
+    replies_.Refused(reply, TypedError::Make(codes::kProgramEngineRequestInvalid, ErrorReason::request_malformed,
+                                             {.producer = kEngineProducer}));
     return;
   }
   const std::uint64_t read = next_read_++;
@@ -3379,13 +3325,14 @@ void CycleOwner::StartNodePreview(const std::uint64_t reply_id, const NodePrevie
   // runtime.py `preview_node_correction`: P1 compared the path and the body
   // (`program_run_path_invalid`); the body's shape is the request model's.
   if (!ValidNodePreviewRequest(request)) {
-    replies_.Refused(reply_id, TypedError::Plain(codes::kProgramEngineRequestInvalid,
-                                                 "the Program engine refused a malformed request", kEngineProducer));
+    replies_.Refused(reply_id, TypedError::Make(codes::kProgramEngineRequestInvalid,
+                                                ErrorReason::request_malformed, {.producer = kEngineProducer}));
     return;
   }
   if (!run_.has_value() || *run_ != request.program_run_id || owner_ == nullptr) {
-    replies_.Refused(reply_id, Error(codes::kProgramRunNotFound,
-                                     "Program run " + std::to_string(request.program_run_id) + " is not known"));
+    link::ErrorDetailsProgramRunIn details;
+    details.program_run_id = request.program_run_id;
+    replies_.Refused(reply_id, TypedError::Encode(codes::kProgramRunNotFound, ErrorReason::run_unknown, details));
     return;
   }
   // The exact held attempt of this node (`intervention(node_attempt_id)`):
@@ -3409,7 +3356,7 @@ void CycleOwner::StartNodePreview(const std::uint64_t reply_id, const NodePrevie
   const std::string graph = Text(reply.members, "graph_revision");
   const std::string bundle = Text(reply.members, "retained_bundle_id");
   auto check = std::make_unique<PreviewDeploymentCheck>(
-      graph, bundle, [this, check_id, reply_id, reply](std::optional<std::string> problem) mutable {
+      graph, bundle, [this, check_id, reply_id, reply](std::optional<TypedError> problem) mutable {
         if (const auto found = preview_checks_.find(check_id); found != preview_checks_.end()) {
           ended_checks_.push_back(std::move(found->second));
           preview_checks_.erase(found);
@@ -3417,10 +3364,7 @@ void CycleOwner::StartNodePreview(const std::uint64_t reply_id, const NodePrevie
         if (problem.has_value()) {
           PutMember(reply.members, "target", CanonicalValue());
           reply.operation.reset();
-          PutMember(reply.members, "unavailable_reason",
-                    CanonicalValue(Object{{"code", Str(codes::kExecutionOwnerUnavailable)},
-                                          {"message", Str(problem->empty() ? std::string(codes::kExecutionOwnerUnavailable)
-                                                                           : *problem)}}));
+          PutMember(reply.members, "unavailable_reason", ErrorValue(*problem));
         }
         replies_.Previewed(reply_id, std::move(reply));
       });
@@ -3430,7 +3374,7 @@ void CycleOwner::StartNodePreview(const std::uint64_t reply_id, const NodePrevie
   targets.frame = OutgoingRequest::L1{link::ElementIn{}, {link::L1Request::run_targets, &kTargetsCommand}};
   auto sent = requests_.Send(0U, targets, started);
   if (auto *refused = std::get_if<TypedError>(&sent))
-    started.Finish(std::string(refused->message()));
+    started.Finish(std::move(*refused));
 }
 
 void CycleOwner::NodeAvailabilityDone(const std::uint64_t read, const std::uint64_t reply,
@@ -3449,8 +3393,8 @@ void CycleOwner::NodeAvailabilityDone(const std::uint64_t read, const std::uint6
   const link::NodeEnvironmentProjection *environment = result.applied.node_environment();
   if (environment != nullptr && environment->environment_digest()->size() != 0U &&
       environment->environment_digest()->string_view() != identities.node_environment_digest) {
-    replies_.Refused(reply, Error(codes::kProgramNodeAvailabilityIncompatible,
-                                  "the node environment changed since the Manager's check"));
+    replies_.Refused(reply, TypedError::Make(codes::kProgramNodeAvailabilityIncompatible,
+                                             ErrorReason::environment_changed));
     return;
   }
   auto availability = starter_.NodeAvailability(result.applied,

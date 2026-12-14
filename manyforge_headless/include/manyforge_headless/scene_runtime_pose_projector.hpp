@@ -81,6 +81,11 @@ struct SceneRuntimeCarriedObjectLoss final {
   /// The applied `on_grasp_lost` (`raise_alarm`, `stop_motion` forced by a
   /// failed signal), for the loss's settlement.
   bool raise_alarm{};
+  bool detach{};
+  bool signal_attempted{};
+  std::optional<std::string> signal_error{};
+  std::optional<std::string> stop_error{};
+  std::optional<std::string> detach_result{};
 };
 
 /// The components a carried-object-lost Stop names: the holder and
@@ -139,9 +144,10 @@ using SceneRuntimeRequestKeyMinter =
 /// the gripper's `carried_object_lost.<target>` signal is published `true`
 /// (always); `stop_motion` requests the carrier's motion Stop; `detach`
 /// detaches the object at the observed cell pose. The update is not applied
-/// and the result is the typed error `carried_object_lost` (message: the error
-/// row's full text; details carry the four flags; `raise_alarm` is the
-/// Headless alarm's selector). The baseline is forgotten only after a
+/// and the result is the typed error `carried_object_lost` (its reason the
+/// same token; `raise_alarm` is the Headless alarm's selector, settled by the
+/// caller). The frozen schema gives that code no details arm, so the fact is
+/// its code and reason only. The baseline is forgotten only after a
 /// successful detach, so a refused detach is detected and retried on the next
 /// sample; without `detach` the attachment is marked lost and fires
 /// once.
@@ -169,6 +175,13 @@ public:
         std::string_view apply_policy = {},
         SceneRuntimePoseDeadband deadband = {});
 
+  [[nodiscard]] std::optional<SceneRuntimeCarriedObjectLoss>
+  TakeLastCarriedObjectLoss() {
+    auto out = std::move(last_carried_object_loss_);
+    last_carried_object_loss_.reset();
+    return out;
+  }
+
 private:
   [[nodiscard]] manyforge::core::SceneCommitResultDTO
   Commit(manyforge::core::RequestKey request_key,
@@ -180,8 +193,7 @@ private:
                     const manyforge::core::ProjectionRevisionDTO &projection,
                     manyforge::core::RequestKey request_key,
                     const manyforge::core::Pose3DTO &observed_in_cell,
-                    std::optional<SceneRuntimePoseMeasurement>
-                        pose_measurement = std::nullopt);
+                    std::optional<SceneRuntimePoseMeasurement> pose_measurement);
 
   struct GraspMeasurement final {
     manyforge::core::Pose3DTO baseline_offset;
@@ -215,6 +227,7 @@ private:
   /// loss; a restart re-baselines on the next sample.
   std::mutex grasp_baselines_mutex_;
   std::map<std::string, GraspBaseline> grasp_baselines_;
+  std::optional<SceneRuntimeCarriedObjectLoss> last_carried_object_loss_;
 };
 
 } // namespace manyforge::headless

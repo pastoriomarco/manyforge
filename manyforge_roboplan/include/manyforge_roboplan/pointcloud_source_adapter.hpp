@@ -73,7 +73,7 @@ class IPointCloudBridgeLink {
 /// within the budget, `stale` otherwise.
 [[nodiscard]] core::ComponentState PointCloudSourceState(
     bool process_started, const std::optional<std::string> &exit_reason,
-    std::string output_tail, bool forwarding, const PointCloudBridgeObservation &observed, std::int64_t stream_budget_ns,
+    const core::ExternalText &output_tail, bool forwarding, const PointCloudBridgeObservation &observed, std::int64_t stream_budget_ns,
     std::int64_t now_ns);
 
 /// The adapter: `prepare`/`recover` (re)start the bridge with forwarding off,

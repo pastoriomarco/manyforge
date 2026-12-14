@@ -5,6 +5,7 @@
 #include <filesystem>
 #include <unistd.h>
 
+#include <manyforge_core/types/typed_error.hpp>
 #include <manyforge_deployment/io_provider_domain.hpp>
 #include <manyforge_deployment/verified_retained_bundle.hpp>
 
@@ -215,8 +216,9 @@ TEST_F(IoProviderDomainTest,
   const auto derived = d::DeriveIoProviderDomains(
       graph, bundle->value().capability_provider_bindings, profiles, manifests);
   ASSERT_FALSE(derived.ok());
-  EXPECT_EQ(derived.error().details.at("reason"),
-            "io_ros_connection_component_has_controller_binding");
+  EXPECT_TRUE(c::HasReason(
+      derived.error(),
+      c::ErrorReason::io_ros_connection_component_has_controller_binding));
 }
 
 TEST_F(IoProviderDomainTest,
@@ -254,7 +256,7 @@ TEST_F(IoProviderDomainTest,
   const auto independent = d::DeriveIoProviderDomains(
       graph, retained.bundle->value().capability_provider_bindings, profiles,
       ros_manifests);
-  ASSERT_TRUE(independent.ok()) << independent.error().message;
+  ASSERT_TRUE(independent.ok()) << independent.error().code;
   ASSERT_EQ(independent.value().provider_domains.size(), 1U);
   EXPECT_EQ(independent.value().provider_domains.front(),
             original.control_domains.front());
@@ -266,8 +268,9 @@ TEST_F(IoProviderDomainTest,
       graph, retained.bundle->value().capability_provider_bindings, profiles,
       ros_manifests);
   ASSERT_FALSE(refused.ok());
-  EXPECT_EQ(refused.error().details.at("reason"),
-            "io_ros_connection_component_has_controller_binding");
+  EXPECT_TRUE(c::HasReason(
+      refused.error(),
+      c::ErrorReason::io_ros_connection_component_has_controller_binding));
 }
 
 TEST_F(IoProviderDomainTest,
@@ -285,7 +288,7 @@ TEST_F(IoProviderDomainTest,
   // The new84 ROS guard must not become a blanket rule for non-ROS providers.
   const auto derived = d::DeriveIoProviderDomains(
       graph, bundle->value().capability_provider_bindings, profiles, manifests);
-  ASSERT_TRUE(derived.ok()) << derived.error().message;
+  ASSERT_TRUE(derived.ok()) << derived.error().code;
   ASSERT_EQ(derived.value().provider_domains.size(), 1U);
   EXPECT_EQ(derived.value().provider_domains.front(),
             bundle->value().cell_graph.control_domains.front());

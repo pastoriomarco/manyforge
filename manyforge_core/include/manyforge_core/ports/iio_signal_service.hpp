@@ -96,9 +96,7 @@ class IIoSignalService {
   // The existing Kernel gate owns late-register fencing. This service only
   // erases actual watches for the exact attempt, never installs tombstones.
   virtual Result<void> ReleaseNodeWatches(const IoWatchScopeDTO&) {
-    return Result<void>::Err({"unsupported_capability",
-                              "I/O scoped watch release is not installed",
-                              {{"reason", "io_watch_scope_release_unsupported"}}});
+    return Result<void>::Err(MakeError("unsupported_capability", ErrorReason::io_watch_scope_release_unsupported));
   }
   virtual Result<void> ReleaseRunWatches(const ProgramRunNumber& run_id) = 0;
 
@@ -114,8 +112,7 @@ class IIoSignalService {
   /// Lower revisions are inert; equal revision with another snapshot refuses.
   virtual Result<void> SetProgramRunMockSimulationPaused(
       const ProgramRunMockSimulationPauseRequestDTO&) {
-    return Result<void>::Err({"unsupported_capability",
-        "Run Mock simulation clock is not installed", {{"reason", "mock_simulation_unsupported"}}});
+    return Result<void>::Err(MakeError("unsupported_capability", ErrorReason::mock_simulation_unsupported));
   }
 
   /// End affects only the exact current captured Run/node occurrence. Older
@@ -123,8 +120,7 @@ class IIoSignalService {
   virtual Result<void> EndProgramNodeMockSimulation(
       const ProgramNodeMockSimulationScopeDTO&, std::size_t maximum_node_entries) {
     (void)maximum_node_entries;
-    return Result<void>::Err(ErrorDTO{"unsupported_capability",
-        "Node Mock simulation end is not installed", {{"reason", "mock_simulation_unsupported"}}});
+    return Result<void>::Err(MakeError("unsupported_capability", ErrorReason::mock_simulation_unsupported));
   }
 
   virtual Result<ProgramNodeMockSimulationAcknowledgementDTO>
@@ -132,26 +128,18 @@ class IIoSignalService {
       const ProgramNodeMockSimulationRequestDTO&,
       std::span<const ResolvedProgramMockSimulationSignalDTO>, std::size_t maximum_node_entries) {
     (void)maximum_node_entries;
-    return Result<ProgramNodeMockSimulationAcknowledgementDTO>::Err(
-        {"unsupported_capability", "Node Mock simulation is not installed",
-         {{"reason", "mock_simulation_unsupported"}}});
+    return Result<ProgramNodeMockSimulationAcknowledgementDTO>::Err(MakeError("unsupported_capability", ErrorReason::mock_simulation_unsupported));
   }
 
  private:
   static ErrorDTO BlackboardUnsupported() {
-    return {"unsupported_capability",
-            "Program blackboard source is not installed",
-            {{"reason", "program_bb_service_unsupported"}}};
+    return MakeError("unsupported_capability", ErrorReason::program_bb_service_unsupported);
   }
   static ErrorDTO ChangedOutsideUnsupported() {
-    return {"unsupported_capability",
-            "Core-held changed_outside signals are not installed",
-            {{"reason", "io_changed_outside_unsupported"}}};
+    return MakeError("unsupported_capability", ErrorReason::io_changed_outside_unsupported);
   }
   static ErrorDTO RuleUnsupported() {
-    return {"unsupported_capability",
-            "I/O rule service is not installed",
-            {{"reason", "io_rule_service_unsupported"}}};
+    return MakeError("unsupported_capability", ErrorReason::io_rule_service_unsupported);
   }
 };
 

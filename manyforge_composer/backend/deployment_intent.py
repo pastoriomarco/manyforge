@@ -605,7 +605,8 @@ def _validate_robot_controller_owner(component: dict[str, Any], label: str) -> d
     )
     configuration = _require_object(component["configuration"], f"{label}.configuration")
     _require_exact_fields(
-        configuration, required=set(), optional={"device_address_ref"},
+        configuration, required=set(),
+        optional={"anomaly_reactions", "device_address_ref", "send_period_factor"},
         label=f"{label}.configuration",
     )
     normalized_configuration: dict[str, Any] = {}
@@ -613,6 +614,9 @@ def _validate_robot_controller_owner(component: dict[str, Any], label: str) -> d
         normalized_configuration["device_address_ref"] = _require_id(
             configuration["device_address_ref"], f"{label}.configuration.device_address_ref"
         )
+    # An owner-less I/O device's settings; a robot controller refuses them at Apply.
+    normalized_configuration.update(
+        _validate_io_device_settings(configuration, f"{label}.configuration"))
     return {
         "component_id": _require_id(component["component_id"], f"{label}.component_id"),
         "component_profile_id": _require_id(
@@ -631,7 +635,7 @@ def _validate_io_member(component: dict[str, Any], label: str) -> dict[str, Any]
     _require_exact_fields(
         component,
         required={"component_id", "component_profile_id", "owner", "role"},
-        optional={"active", "mock_inputs"},
+        optional={"active", "anomaly_reactions", "mock_inputs", "send_period_factor"},
         label=label,
     )
     result = {
@@ -645,6 +649,36 @@ def _validate_io_member(component: dict[str, Any], label: str) -> dict[str, Any]
     }
     if "mock_inputs" in component:
         result["mock_inputs"] = _validate_mock_inputs(component["mock_inputs"], f"{label}.mock_inputs")
+    result.update(_validate_io_device_settings(component, label))
+    return result
+
+
+_ANOMALY_REACTIONS = {
+    "output_overwritten": ("record", "alarm", "fail_node"),
+    "wrong_io_seq_number": ("record", "alarm"),
+    "output_externally_set": ("record", "alarm", "fail_node"),
+}
+
+
+def _validate_io_device_settings(row: dict[str, Any], label: str) -> dict[str, Any]:
+    """An I/O device's settings (OD-494 (9)): `send_period_factor` (an integer
+    1 to 10) and `anomaly_reactions` (one reaction per anomaly, IO_BANK
+    §11.6). The device's adapter family checks them again at Apply."""
+    result: dict[str, Any] = {}
+    if "send_period_factor" in row:
+        factor = row["send_period_factor"]
+        if type(factor) is not int or not 1 <= factor <= 10:
+            _fail(f"{label}.send_period_factor must be an integer from 1 to 10")
+        result["send_period_factor"] = factor
+    if "anomaly_reactions" in row:
+        reactions = _require_object(row["anomaly_reactions"], f"{label}.anomaly_reactions")
+        for anomaly, reaction in reactions.items():
+            if anomaly not in _ANOMALY_REACTIONS:
+                _fail(f"{label}.anomaly_reactions has the unknown anomaly {anomaly}")
+            if reaction not in _ANOMALY_REACTIONS[anomaly]:
+                _fail(f"{label}.anomaly_reactions.{anomaly} is one of "
+                      + ", ".join(_ANOMALY_REACTIONS[anomaly]))
+        result["anomaly_reactions"] = dict(reactions)
     return result
 
 

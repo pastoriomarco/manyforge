@@ -1,12 +1,12 @@
-#include <manyforge_core/stop_event_codec.hpp>
-
 #include <algorithm>
 #include <cstddef>
-#include <span>
 #include <manyforge_content_identity/canonical_value.hpp>
+#include <manyforge_core/stop_event_codec.hpp>
 #include <manyforge_core/types/error_catalog.generated.hpp>
 #include <manyforge_core/types/program_contract.hpp>
 #include <manyforge_core/types/stop_evidence_policy.hpp>
+#include <manyforge_core/types/typed_error.hpp>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -18,24 +18,24 @@ using content_identity::CanonicalValue;
 
 constexpr std::uint64_t kMaximumSafeInteger = 9007199254740991ULL;
 
-void Require(const bool condition, const char* message) {
-  if (!condition) throw std::invalid_argument(message);
+void Require(const bool condition, const char* path, const ProblemKind kind) {
+  if (!condition) throw ProblemError(path, kind);
 }
 
 [[nodiscard]] CanonicalValue Integer(const std::uint64_t value) {
-  Require(value <= kMaximumSafeInteger, "Stop event integer exceeds the lossless I-JSON range");
+  Require(value <= kMaximumSafeInteger, "integer", ProblemKind::out_of_range);
   return CanonicalValue(static_cast<double>(value));
 }
 
 /// Kernel monotonic time, as operation rows write it: a number up to
 /// 2^53 - 1 ns (about 104 days of uptime), canonical decimal text above.
 [[nodiscard]] CanonicalValue Time(const std::int64_t value) {
-  Require(value >= 0, "Stop event time is negative");
+  Require(value >= 0, "time", ProblemKind::out_of_range);
   return content_identity::nonnegative_int64_value(value);
 }
 
 [[nodiscard]] CanonicalValue Token(const std::string_view token) {
-  Require(!token.empty(), "Stop event enum value has no wire token");
+  Require(!token.empty(), "token", ProblemKind::empty);
   return CanonicalValue(std::string(token));
 }
 
@@ -76,13 +76,13 @@ void Require(const bool condition, const char* message) {
 [[nodiscard]] CanonicalValue GroupNames(const StopEventRecord& record) {
   CanonicalValue::Array names;
   const auto stored = std::min<std::size_t>(record.group_count, kStopEventGroupSlots);
-  Require(stored == 0U || (record.capture != nullptr && record.capture->table != nullptr),
-          "Stop event names groups without the capture that names them");
+  Require(stored == 0U || (record.capture != nullptr && record.capture->table != nullptr), "groups",
+          ProblemKind::missing);
   names.reserve(stored);
   for (std::size_t index = 0U; index < stored; ++index) {
     const auto& selections = record.capture->table->named_selections;
     const auto group = record.groups[index];
-    Require(group <= selections.size(), "Stop event group index is outside its capture");
+    Require(group <= selections.size(), "groups[]", ProblemKind::out_of_range);
     names.emplace_back(group == selections.size() ? std::string("all")
                                                   : selections[group].group_id);
   }
@@ -100,13 +100,12 @@ void Require(const bool condition, const char* message) {
 }
 
 [[nodiscard]] std::span<const StopCoveredEntry> Covered(const StopEventRecord& record) {
-  Require(record.covered_count <= record.covered.size(),
-          "Stop event covered count exceeds its entries");
+  Require(record.covered_count <= record.covered.size(), "covered", ProblemKind::cardinality);
   return {record.covered.data(), record.covered_count};
 }
 
 [[nodiscard]] CanonicalValue::Object Common(const StopEventRecord& record, const char* row) {
-  Require(record.event_id.nonzero(), "Stop event record is empty");
+  Require(record.event_id.nonzero(), "event_id", ProblemKind::missing);
   return CanonicalValue::Object{
       {"schema_version", Text(kStopEventPayloadSchema)},
       {"row", CanonicalValue(row)},
@@ -146,7 +145,7 @@ std::string EncodeStopEventAccepted(const StopEventRecord& record) {
   }
 
   Require(record.stale_count <= record.stale.size() && record.stale_count <= record.stale_total,
-          "Stop event stale count exceeds its entries");
+          "stale_diagnostics", ProblemKind::cardinality);
   CanonicalValue::Array stale;
   stale.reserve(record.stale_count);
   for (std::size_t index = 0U; index < record.stale_count; ++index) {
@@ -191,9 +190,9 @@ std::string EncodeStopEventAccepted(const StopEventRecord& record) {
 }
 
 std::string EncodeStopEventCompleted(const StopEventRecord& record) {
-  Require(record.result != StopEventResult::kPending &&
-              record.completed_at_ns >= record.accepted_at_ns,
-          "Stop event record is not complete");
+  Require(
+      record.result != StopEventResult::kPending && record.completed_at_ns >= record.accepted_at_ns,
+      "result", ProblemKind::incomplete);
   auto payload = Common(record, "completed");
   CanonicalValue::Array covered;
   for (const auto& entry : Covered(record)) {

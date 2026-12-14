@@ -1,6 +1,6 @@
 import { ioSignalId, type SetOutputResult } from '../types/components';
 import type { ExecutionOwnerStatus } from '../types/robotControl';
-import { codedErrorText } from './componentPresentation';
+import { typedErrorText } from './componentPresentation';
 
 interface ManualValve {
   /** The wire signal id `<component>/<signal>`. */
@@ -66,7 +66,7 @@ export async function writeManualPneumaticValves(
     io.checkCurrent();
     const result = await io.setOutput(valve.signalId, valve.value);
     if (result.outcome === 'succeeded') continue;
-    const reason = result.error === undefined ? '' : `: ${codedErrorText(result.error)} (${result.error.code})`;
+    const reason = result.error === undefined ? '' : `: ${typedErrorText(result.error)} (${result.error.code})`;
     throw new Error(result.outcome === 'unknown'
       ? `Valve write ${valve.signalId} outcome unknown (not resent)${reason}.`
       : `Valve write ${valve.signalId} failed${reason}.`);

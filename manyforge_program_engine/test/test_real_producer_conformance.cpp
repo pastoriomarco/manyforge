@@ -89,9 +89,9 @@ class P1Port {
   };
   class Latch final : public PublicationFaultLatch {
    public:
-    std::optional<std::string> LatchPublicationFault(std::string) override { return std::nullopt; }
+    std::optional<std::string> LatchPublicationFault(const TypedError &) override { return std::nullopt; }
     bool ClearPublicationFault(std::string_view) override { return false; }
-    void LatchLinkFault(LinkId, std::string) override {}
+    void LatchLinkFault(LinkId, const TypedError &) override {}
   };
   class Sequence final : public StatusSequence {
    public:

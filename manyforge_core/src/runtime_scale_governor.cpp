@@ -2,6 +2,7 @@
 #include <cmath>
 #include <limits>
 #include <manyforge_core/detail/runtime_scale_governor.hpp>
+#include <manyforge_core/types/typed_error.hpp>
 #include <stdexcept>
 
 namespace manyforge::core::detail {
@@ -145,8 +146,8 @@ RuntimeScaleGovernor::RuntimeScaleGovernor(double initial_scale, RuntimeScaleBou
   if (!valid_scale(initial_scale) || !std::isfinite(bounds.max_rate_per_s) ||
       bounds.max_rate_per_s <= 0.0 || !std::isfinite(bounds.max_rate_change_per_s2) ||
       bounds.max_rate_change_per_s2 <= 0.0) {
-    throw std::invalid_argument(
-        "runtime scale governor requires finite positive bounds and [0,1] scale");
+    throw ProblemError(valid_scale(initial_scale) ? "bounds" : "initial_scale",
+                       ProblemKind::out_of_range);
   }
 }
 
@@ -155,12 +156,12 @@ RuntimeScaleGovernor::RuntimeScaleGovernor(double initial_scale, RuntimeScaleBou
     : RuntimeScaleGovernor(initial_scale, bounds) {
   if (!std::isfinite(initial_rate_per_s) ||
       std::abs(initial_rate_per_s) > bounds.max_rate_per_s * (1.0 + kRoundoff)) {
-    throw std::invalid_argument("runtime scale continuation has an invalid rate");
+    throw ProblemError("initial_rate_per_s", ProblemKind::out_of_range);
   }
   rate_ = initial_rate_per_s;
   target_ = -1.0;  // Force preparation, even when the new target equals the current scale.
   if (!retarget(target_scale)) {
-    throw std::invalid_argument("runtime scale continuation cannot preserve its bounds");
+    throw ProblemError("target_scale", ProblemKind::out_of_range);
   }
 }
 

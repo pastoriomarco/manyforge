@@ -1,4 +1,5 @@
 #include <gtest/gtest.h>
+#include <manyforge_core/types/typed_error.hpp>
 
 #include <algorithm>
 #include <manyforge_core/types/runtime_profile.hpp>
@@ -139,7 +140,20 @@ void expect_schema_rejection(CanonicalValue identity) {
   EXPECT_THROW(resolve_and_qualify_runtime_profile(
                    reference_for("ros2_control_xarm", document, store_key),
                    store_key, document),
-               ClosedSchemaError);
+               core::ProblemError);
+}
+
+/// Run `call` and assert it refuses with one typed problem.
+template <typename Call>
+void ExpectProblem(Call call, std::string_view path,
+                   const manyforge::core::ProblemKind kind) {
+  try {
+    call();
+    ADD_FAILURE() << "accepted; expected a refusal at " << path;
+  } catch (const manyforge::core::ProblemError &error) {
+    EXPECT_EQ(error.problem().path, std::string(path));
+    EXPECT_EQ(error.problem().problem, kind);
+  }
 }
 
 TEST(RuntimeProfileCodec, OldSealedRosSchemaRefusesWithRecompileGuidance) {
@@ -219,10 +233,10 @@ TEST(RuntimeProfileCodec,
   const auto normalized = validate_and_normalize_unqualified_artifact_candidate(
       empty->compiled_schema(), parse_strict_json_model_yaml("{}"));
   EXPECT_EQ(canonical_json(normalized.normalized_root()), "{}");
-  EXPECT_THROW(validate_and_normalize_unqualified_artifact_candidate(
+  ExpectProblem([&] { (void)validate_and_normalize_unqualified_artifact_candidate(
                    empty->compiled_schema(),
-                   parse_strict_json_model_yaml("{unexpected: true}")),
-               ClosedSchemaError);
+                   parse_strict_json_model_yaml("{unexpected: true}")); },
+                "manyforge.value_schema.runtime.empty.v1.unexpected", core::ProblemKind::unknown_member);
 
   ProfileSpec unknown;
   unknown.configuration_schema_id =

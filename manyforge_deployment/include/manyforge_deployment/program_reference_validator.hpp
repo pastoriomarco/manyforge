@@ -1,5 +1,6 @@
 #pragma once
 
+#include <manyforge_core/types/typed_error.hpp>
 #include <manyforge_deployment/canonical_value.hpp>
 #include <manyforge_deployment/retained_bundle.hpp>
 #include <manyforge_deployment/verified_retained_bundle.hpp>
@@ -27,6 +28,11 @@ struct ProgramReferenceDiagnostic final {
   std::string code;
   ProgramReferenceLocation location;
   CanonicalValue payload;
+  /// The typed cause of a diagnostic raised by another check
+  /// (`signal_type_mismatch`: the signal checker's error). The wire row
+  /// carries its code and reason as `payload.cause` (ErrorCodeReason,
+  /// manager_command_reply.fbs ReferenceDiagnosticPayload).
+  std::optional<core::ErrorDTO> cause;
 };
 
 class ProgramReferenceValidationRefusal final : public std::runtime_error {

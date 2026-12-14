@@ -1,5 +1,5 @@
 import type { ApplicationStartId } from '../api/applicationIdentity';
-import type { ProgramRunEnd } from './components';
+import type { ApplyResult, ProgramRunEnd, TypedError } from './components';
 import type { ProgramBindingDocument } from './programBindingTransport.generated';
 import type { Nanoseconds } from './nanoseconds';
 import type { AuthoringWorkspaceIdentity } from './headless';
@@ -31,6 +31,17 @@ export interface HealthResponse {
   timestamp: number;
   /** The startup project was not opened; cleared by the next Load or New. */
   startupScenarioNotice?: StartupScenarioNotice | null;
+  rosDiscovery?: RosDiscoveryStatus;
+}
+
+export interface RosDiscoveryStatus {
+  mode: 'site-default' | 'site-setting' | 'manual-env';
+  rmw: string;
+  scope: 'loopback' | 'peers' | 'manual';
+  peers: string[];
+  interface: string | null;
+  shm: 'off' | 'on' | 'unknown';
+  duplicatesCollapsed: boolean;
 }
 
 export interface StartupScenarioNotice {
@@ -780,6 +791,8 @@ export interface StructuredError {
   origin: FailureOrigin | null;
   /** The owner that produced the error (`headless_api`, `component_manager`, ...), when reported. */
   producer?: string;
+  /** The typed error behind this one (C18): its code, when the owner sent one. */
+  cause?: { code: string };
 }
 
 /** The typed `{code, message, details}` carrier without run-origin context. */
@@ -813,7 +826,7 @@ export interface ProgramRunOperationFailure {
   operatorFacingRunRevision: number;
   operation: { operationId: number; operationRevision: number };
   resourceIds: string[];
-  failure: { code: string; message: string };
+  failure: TypedError;
   recoveryClass: string;
   terminalFacts: Array<{ kind: string; effect: string }>;
 }
@@ -884,12 +897,12 @@ export interface ProgramRunStatus {
   valuesRevision: number;
   activeOperationCount: number | null;
   operationFailures: ProgramRunOperationFailure[];
-  /**
-   * Why the run is in its state (a failure, a Stop or a pause), null when the
-   * owner names no reason. Its message is the status `message`.
-   */
-  reason: StructuredError | null;
-  message: string;
+  /** The node's or the owner's failure, its typed error whole; null when there is none. */
+  error: TypedError | null;
+  /** A hold's outcome code alone: set only when `error` is null. */
+  reasonCode: string | null;
+  /** Where the failure came from; null when the run names no failure. */
+  origin: FailureOrigin | null;
   /** Why the run ended; null while it has not. */
   runEnd: ProgramRunEnd | null;
   /**
@@ -922,12 +935,13 @@ export interface ProgramResetRobotPositionAvailability {
 /** How a command ended (PLCopen Done, Error, CommandAborted). */
 export type CommandOutcome = 'succeeded' | 'refused' | 'failed' | 'unknown' | 'interrupted';
 
+/**
+ * How a command ended, for every kind of row: its typed error whole, null
+ * exactly when it succeeded. Text comes from the error catalogue.
+ */
 export interface CommandEnd {
   outcome: CommandOutcome;
-  /** The command's typed code; null exactly when it succeeded. */
-  code: string | null;
-  /** The typed error's own details; never message text. */
-  details: Record<string, JsonValue> | null;
+  error: TypedError | null;
   /** Wall clock, ns since the epoch, exact as sent. */
   finishedAtNs: Nanoseconds;
 }
@@ -950,7 +964,10 @@ export interface CommandRow<Kind extends string = string> {
 }
 
 /** The command in progress and the last ended ones, newest first (at most 8). */
-export interface CommandRows<Kind extends string = string, Row extends CommandRow<Kind> = CommandRow<Kind>> {
+export interface CommandRows<
+  Kind extends string = string,
+  Row extends CommandRow<Kind> = CommandRow<Kind>,
+> {
   inProgress: Row | null;
   ended: Row[];
 }
@@ -960,6 +977,8 @@ export type RunnerCommandRowKind =
   | 'manual_result_stage' | 'recovery_action' | 'resume_halt' | 'start_motion'
   | 'resume_motion' | 'prepare_manual_handover' | 'persistent_value_set'
   | 'persistent_value_reset' | 'persistent_values_clear';
+
+export type RunnerCommandRow = CommandRow<RunnerCommandRowKind>;
 
 export type ApplyCommandRowKind =
   | 'deployment_apply' | 'deployment_revert' | 'scenario_load' | 'scenario_new'
@@ -974,6 +993,8 @@ export type ApplyStepSource =
 
 export interface ApplyCommandRow extends CommandRow<ApplyCommandRowKind> {
   stepSource: ApplyStepSource | null;
+  /** The Apply's component rows (at most 256), also when it failed; null when none. */
+  components: ApplyResult['components'] | null;
 }
 
 export type ApplyCommandRows = CommandRows<ApplyCommandRowKind, ApplyCommandRow>;
@@ -1217,7 +1238,7 @@ export interface CycleRecoveryAction {
 }
 
 export interface CycleRecoveryOffer {
-  schemaVersion: 'manyforge.cycle_recovery_offer.v6';
+  schemaVersion: 'manyforge.cycle_recovery_offer.v7';
   offerId: string;
   offerRevision: number;
   generatedAtNs: Nanoseconds;
@@ -1246,9 +1267,15 @@ export interface CycleRecoveryOffer {
   };
   /**
    * The held node's own failure (or the Stop that holds it). Several nodes can
-   * be held at once (see `recoveryHolds`), so each offer carries its full reason.
+   * be held at once (see `recoveryHolds`), so each offer carries its full reason:
+   * the code, its reason token, the typed details (null for an operator Stop) and the origin.
    */
-  reason: StructuredError;
+  reason: {
+    code: string;
+    reason?: string;
+    details: Record<string, JsonValue> | null;
+    origin: FailureOrigin | null;
+  };
   evidenceRefs: string[];
   /** The captured node policy; `maxRetries` 0 is Unlimited. */
   policy: {
@@ -2156,9 +2183,10 @@ export interface ManagerStatusProjection {
   };
 }
 
+/** The Manager's typed error (C19): its code and the limit's reason. */
 export interface ManagerFault {
   code: string;
-  details: Record<string, string>;
+  reason: string;
 }
 
 export interface ManagerGraphProjection {
@@ -2200,17 +2228,10 @@ export interface ManagerApplyPreparedActivation {
 }
 
 export interface ManagerApplyFailure {
-  /** The failed Apply step. */
-  code: string;
-  /** The producer's message. */
-  message: string;
+  /** The failed Apply step's typed error (its `cause`, when present, is the innermost). */
+  error: TypedError;
   phase: ManagerApplyLifecyclePhase;
   effectDisposition: 'known' | 'unknown';
-  /** The typed inner cause: its own code (the step code when it had none). */
-  causeCode: string;
-  causeDetails: Record<string, string>;
-  /** The owner that produced the cause (`component_manager`, `kernel`, ...). */
-  producer: string;
   /**
    * Stated by the source. `before_effect`: the Apply made no configuration,
    * runtime, component or Scene change; an admission claim, a Kernel fence and
@@ -2329,7 +2350,7 @@ export interface ProgramNodeCorrectionPreview {
     componentId: string;
     commandTargetId: string;
   } | null;
-  unavailableReason: { code: string; message: string } | null;
+  unavailableReason: TypedError | null;
   previewCheck: 'trajectory_planned_and_collision_validated' | null;
   /** The unchanged native motion-preview result, when one was requested. */
   preview:

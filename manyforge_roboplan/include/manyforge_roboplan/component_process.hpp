@@ -1,6 +1,8 @@
 #pragma once
 
 #include <functional>
+
+#include <manyforge_core/types/error_code.hpp>
 #include <memory>
 #include <optional>
 #include <string>
@@ -32,7 +34,7 @@ class IComponentProcess {
   [[nodiscard]] virtual std::optional<std::string> exited() = 0;
   /// The last lines of its retained output for a fault's `output_tail`
   /// (bounded, memory only); empty when none.
-  [[nodiscard]] virtual std::string output_tail() const = 0;
+  [[nodiscard]] virtual core::ExternalText output_tail() const = 0;
 };
 
 /// Starts the process; throws `std::runtime_error` when it can't start.

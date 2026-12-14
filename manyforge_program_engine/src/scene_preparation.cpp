@@ -1,5 +1,6 @@
 #include "manyforge_program_engine/scene_preparation.hpp"
 
+#include "manyforge_program_engine/engine_surface.hpp"
 #include "manyforge_program_engine/node_actions.hpp"
 #include "manyforge_program_engine/program_values.hpp"
 
@@ -40,59 +41,37 @@ using link::schema_json::FindMember;
 }
 [[nodiscard]] bool Same(const CanonicalValue &a, const CanonicalValue &b) { return Canonical(a) == Canonical(b); }
 
-/// The preparation's failure with what it names of its cause (error_details.fbs
-/// HistErrorDetailsProgramScenePreparationFailed): each member given is
-/// written, an empty text included; `cause_details` are the refusal's text
-/// details by key.
-[[nodiscard]] TypedError Failure(const std::string_view message,
-                                 const std::optional<std::string_view> cause_code = std::nullopt,
-                                 const std::optional<std::string_view> cause_producer = std::nullopt,
-                                 const std::optional<std::string_view> cause_message = std::nullopt,
-                                 const std::optional<link::Seq<link::ExecutionErrorDetailEntryIn>> cause_details = std::nullopt) {
-  link::HistErrorDetailsProgramScenePreparationFailedCauseDetailsIn details;
-  if (cause_details.has_value() && cause_details->size != 0U)
-    details.rest_members = cause_details;
-  const link::HistErrorDetailsProgramScenePreparationFailedIn shape{
-      cause_code, cause_details.has_value() ? &details : nullptr, cause_message, cause_producer};
-  return TypedError::Encode(codes::kProgramScenePreparationFailed, message, shape);
+/// The preparation's failure: the reason the census gives the site and, when
+/// a refusal caused it, that refusal whole as the typed cause (C18).
+[[nodiscard]] TypedError Failure(const ErrorReason reason,
+                                 const link::LinkError *cause = nullptr,
+                                 const link::ErrorDetailsProgramRunIn *details = nullptr) {
+  if (details != nullptr)
+    return TypedError::Encode(codes::kProgramScenePreparationFailed, reason, *details,
+                              ErrorParts{.producer = kEngineProducer, .cause = cause});
+  return TypedError::Make(codes::kProgramScenePreparationFailed, reason,
+                          ErrorParts{.producer = kEngineProducer, .cause = cause});
 }
 
-[[nodiscard]] TypedError Stale(const std::string_view message) {
-  return TypedError::Plain(codes::kProgramRunAppliedSelectionStale, message);
+[[nodiscard]] TypedError Stale(const ErrorReason reason) {
+  return TypedError::Make(codes::kProgramRunAppliedSelectionStale, reason);
 }
 
-/// A refused or failed request's typed details, every arm (OD-499 (60) P7,
-/// C18/C19), as their JSON object sorted by key, read once at this cold
-/// edge (the one generated converter); as text members (a string as it
-/// is, any other value as its canonical JSON) for the failure's
-/// `cause_details` (HistErrorDetailsProgramScenePreparationFailedCauseDetails:
-/// text only).
-class CauseDetails {
- public:
-  explicit CauseDetails(const link::LinkError &error) {
-    const CanonicalValue json = link::schema_json::ToCanonicalValue(
-        reinterpret_cast<const flatbuffers::Table *>(&error), link::schema_json::TableIndex("LinkError"));
-    if (const CanonicalValue *details = json.find_object_member("details"); details != nullptr && details->is_object())
-      object_ = details->as_object();
-    std::sort(object_.begin(), object_.end(), [](const auto &a, const auto &b) { return a.first < b.first; });
-    texts_.reserve(object_.size());
-    for (const auto &[key, value] : object_)
-      texts_.push_back(value.is_string() ? value.as_string() : content_identity::canonical_json(value));
-    for (std::size_t i = 0U; i < object_.size(); ++i)
-      entries_.push_back({object_[i].first, texts_[i]});
-  }
-  CauseDetails(const CauseDetails &) = delete;
-  CauseDetails &operator=(const CauseDetails &) = delete;
-  /// Every member, as text.
-  [[nodiscard]] link::Seq<link::ExecutionErrorDetailEntryIn> All() const noexcept { return {entries_.data(), entries_.size()}; }
-  /// Every member, typed as the error carries it.
-  [[nodiscard]] const Object &object() const noexcept { return object_; }
+/// A refusal or error as the schema's LinkError JSON form (the whole typed
+/// error: code, reason, details, producer, cause, outside text), for the P1
+/// clear outcome's `error`.
+[[nodiscard]] CanonicalValue ErrorJson(const link::LinkError &error) {
+  return link::schema_json::ToCanonicalValue(
+      reinterpret_cast<const flatbuffers::Table *>(&error), link::schema_json::TableIndex("LinkError"));
+}
 
- private:
-  Object object_;
-  std::vector<std::string> texts_;
-  std::vector<link::ExecutionErrorDetailEntryIn> entries_;
-};
+/// The same error as its ErrorCause JSON form: a cause has no cause
+/// (OD-511 (d)), for the P1 clear outcome's `cause`.
+[[nodiscard]] CanonicalValue ErrorCauseJson(const link::LinkError &error) {
+  CanonicalValue::Object members = ErrorJson(error).as_object();
+  std::erase_if(members, [](const auto &member) { return member.first == "cause"; });
+  return CanonicalValue(std::move(members));
+}
 
 /// F8's admission generation as the reply shows it (null before F8).
 [[nodiscard]] CanonicalValue Generation(const std::optional<std::uint64_t> generation) {
@@ -450,7 +429,7 @@ void ScenePreparation::Start() {
 void ScenePreparation::Send(const OutgoingRequest &request, const Await then) {
   auto sent = requests_.Send(run_, request, *this);
   if (const auto *refused = std::get_if<TypedError>(&sent)) {
-    Fail(Failure(refused->message(), refused->code(), refused->producer()));
+    Fail(Failure(ErrorReason::owner_refused, &refused->error()));
     return;
   }
   pending_ = std::get<RequestRef>(sent);
@@ -511,12 +490,12 @@ link::L2Result ScenePreparation::Expected(const Await was) const {
 std::variant<ScenePreparation::View, TypedError> ScenePreparation::ViewOf(
     const link::SceneSceneOwnerReadResult *reply) const {
   if (reply == nullptr)
-    return Failure("the logical-scene owner's read is malformed");
+    return Failure(ErrorReason::owner_read_malformed);
   const link::ProjectionRevision &active = *reply->projection_revision();
   const link::LogicalSceneSnapshot &snapshot = *reply->logical_scene();
   if (TextOf(active.retained_bundle_id()) != target_.capture.retained_bundle_id ||
       TextOf(active.graph_revision()) != target_.capture.graph_revision)
-    return Failure("logical-scene owner and captured Program deployment disagree");
+    return Failure(ErrorReason::deployment_mismatch);
   View view;
   view.revision = RevisionOf<Revision>(active);
   view.projection_revision = JsonEdge(&active, "ProjectionRevision");
@@ -637,7 +616,7 @@ void ScenePreparation::Commit(Object operation) {
   if (authored && !authorize) {
     admission = AdmissionGeneration();
     if (!admission.has_value()) {
-      Fail(Failure("the authoring admission generation (F8) is not known yet"));
+      Fail(Failure(ErrorReason::authoring_generation_unknown));
       return;
     }
   }
@@ -646,12 +625,14 @@ void ScenePreparation::Commit(Object operation) {
   // The typed views over the commit's own data, for this Send only.
   OperationWire wire;
   if (!wire.Read(*in_flight_)) {
-    Fail(Failure("the scene operation " + kind + " lacks a member the scene transaction requires"));
+    link::ErrorDetailsProgramRunIn details;
+    details.operation_kind = kind;
+    Fail(Failure(ErrorReason::scene_operation_incomplete, nullptr, &details));
     return;
   }
   AuthorizationWire authorization;
   if (authorize && !authorization.Read(*options_.reset_authorization)) {
-    Fail(Failure("the Reset's scene authorization lacks a member the scene transaction requires"));
+    Fail(Failure(ErrorReason::reset_authorization_incomplete));
     return;
   }
   const RevisionWire expected(expected_);
@@ -736,7 +717,7 @@ void ScenePreparation::Verified(const View &view) {
   // `verify_initial_scene`: the proof still identifies the scene.
   if (!proof_.has_value() || !Same(CanonicalValue(*proof_), CanonicalValue(Proof(view))) ||
       !view.attachments.empty()) {
-    Fail(Failure("prepared logical scene changed before Program capture"));
+    Fail(Failure(ErrorReason::prepared_scene_changed));
     return;
   }
   Send(ManagerRead(link::L2Request::manager_applied_selection, &kSelectionCommand), Await::kAppliedAgain);
@@ -763,8 +744,6 @@ void ScenePreparation::OnAnswer(const RequestRef request, const LinkFrame &frame
   const link::LinkError *error = failed_commit != nullptr ? failed_commit->error() : frame.refusal();
   if (error != nullptr) {
     const std::string_view code = TextOf(error->code());
-    const std::string_view message = TextOf(error->message());
-    const CauseDetails details(*error);
     const bool no_effect = failed_commit != nullptr &&
                            (failed_commit->projection_status() == link::SceneProjectionCommitStatus::not_attempted ||
                             failed_commit->projection_status() ==
@@ -780,34 +759,33 @@ void ScenePreparation::OnAnswer(const RequestRef request, const LinkFrame &frame
         refused.emplace_back(row);
       if (was == Await::kClearCurrent) {
         Finish({{"state", Str("failed")}, {"reason", Str("apply_status_unavailable")},
-                {"message", Str(message)}, {"last_observed_remaining", CanonicalValue(std::move(remaining))},
+                {"last_observed_remaining", CanonicalValue(std::move(remaining))},
                 {"refused", CanonicalValue(std::move(refused))}});
         return;
       }
       const std::string id = Text(*in_flight_, "scene_resource_id");
       if (!no_effect) {
         Finish({{"state", Str("unknown")}, {"resource_id", Str(id)}, {"reason", Str("scene_outcome_unknown")},
-                {"message", Str(message)}, {"cause_code", Str(code)},
-                {"cause_details", CanonicalValue(details.object())},
+                {"cause", ErrorCauseJson(*error)},
                 {"last_observed_remaining", CanonicalValue(std::move(remaining))},
                 {"refused", CanonicalValue(std::move(refused))}});
         return;
       }
       if (Text(*in_flight_, "kind") == "detach_carried_object") {
-        refused_.push_back({{"resource_id", Str(id)}, {"code", Str(code)}, {"message", Str(message)}});
+        refused_.push_back({{"resource_id", Str(id)}, {"error", ErrorJson(*error)}});
         std::erase_if(commits_, [&](const Object &operation) {
           return Text(operation, "kind") == "remove_object" && Text(operation, "scene_resource_id") == id;
         });
         ClearNext();
         return;
       }
-      Finish({{"state", Str("failed")}, {"resource_id", Str(id)}, {"reason", Str(code)},
-              {"message", Str(message)}, {"owner_refused", CanonicalValue(true)},
+      Finish({{"state", Str("failed")}, {"resource_id", Str(id)}, {"reason", Str("owner_refused")},
+              {"owner_refused", CanonicalValue(true)}, {"cause", ErrorCauseJson(*error)},
               {"last_observed_remaining", CanonicalValue(std::move(remaining))},
               {"refused", CanonicalValue(std::move(refused))}});
       return;
     }
-    if (was == Await::kCommit && code == "authoring_not_ready" && no_effect) {
+    if (was == Await::kCommit && code == codes::kAuthoringNotReady && no_effect) {
       // The runner re-read after a short poll; the engine waits for the
       // next pushed F8 or F17 change, visibly, with no deadline.
       sink_.OnSceneStep("waiting_for_scene_authoring");
@@ -815,15 +793,8 @@ void ScenePreparation::OnAnswer(const RequestRef request, const LinkFrame &frame
       await_ = Await::kAuthoring;
       return;
     }
-    // The refusal is kept as the failure's cause (`cause_code`,
-    // `cause_producer`, `cause_message`; runtime.py
-    // `_prepare_scene_after_reset`); an uncertain commit's whole details too
-    // (`cause_details`).
-    Fail(Failure("the scene preparation was refused: " + std::string(message), code, TextOf(error->producer()),
-                 message,
-                 was == Await::kCommit && !no_effect ? std::optional<link::Seq<link::ExecutionErrorDetailEntryIn>>(details.All())
-                                                     : std::nullopt));
-    return;
+    // The refusal is the failure's typed cause, whole (C18).
+    Fail(Failure(ErrorReason::owner_refused, error));
   }
   // The awaited read's value table, typed; an answer of another arm has
   // none, which each step refuses as it refuses a malformed one.
@@ -836,11 +807,11 @@ void ScenePreparation::OnAnswer(const RequestRef request, const LinkFrame &frame
           selection != nullptr ? TextOf(selection->source()->record_digest()) : std::string_view();
       if (record_digest.empty() ||
           (options_.expected_record_digest.has_value() && record_digest != *options_.expected_record_digest)) {
-        Fail(Stale("Applied Program changed before scene preparation"));
+        Fail(Stale(ErrorReason::changed_before_scene_preparation));
         return;
       }
       if (TextOf(selection->scenario_id()).empty() || TextOf(selection->source_document_digest()).empty()) {
-        Fail(Stale("Applied Program omitted its Scenario identity"));
+        Fail(Stale(ErrorReason::scenario_identity_missing));
         return;
       }
       applied_.Keep(AppliedProgram::Part::kSelection, frame.message(), selection);
@@ -852,8 +823,12 @@ void ScenePreparation::OnAnswer(const RequestRef request, const LinkFrame &frame
     case Await::kAppliedBinding: {
       // The artifacts the selection named, kept beside it.
       if (value == nullptr) {
-        Fail(Stale(std::string("the Manager's read omitted the Applied ") +
-                   (was == Await::kAppliedProgram ? "program" : "program_binding")));
+        link::ErrorDetailsProgramSelectionIn details;
+        details.part = was == Await::kAppliedProgram
+                           ? link::ErrorDetailsProgramSelectionPart::program
+                           : link::ErrorDetailsProgramSelectionPart::program_binding;
+        Fail(TypedError::Encode(codes::kProgramRunAppliedSelectionStale,
+                                ErrorReason::applied_part_missing, details));
         return;
       }
       if (was == Await::kAppliedProgram) {
@@ -865,7 +840,7 @@ void ScenePreparation::OnAnswer(const RequestRef request, const LinkFrame &frame
       applied_.Keep(AppliedProgram::Part::kBinding, frame.message(), value);
       auto target = targets_.FromApplied(applied_);
       if (auto *refused = std::get_if<TypedError>(&target)) {
-        Fail(Failure(refused->message(), refused->code()));
+        Fail(Failure(ErrorReason::owner_refused, &refused->error()));
         return;
       }
       target_ = std::move(std::get<SceneTarget>(target));
@@ -883,7 +858,7 @@ void ScenePreparation::OnAnswer(const RequestRef request, const LinkFrame &frame
       View next = std::move(std::get<View>(view));
       if (was != Await::kView && (next.cell_id != view_.cell_id ||
                                   !Same(CanonicalValue(Identity(next)), CanonicalValue(Identity(view_))))) {
-        Fail(Failure("logical scene changed identity during initialization"));
+        Fail(Failure(ErrorReason::scene_identity_changed));
         return;
       }
       view_ = std::move(next);
@@ -915,7 +890,7 @@ void ScenePreparation::OnAnswer(const RequestRef request, const LinkFrame &frame
       const link::ProjectionRevision *committed = commit != nullptr ? commit->committed_projection_revision() : nullptr;
       if (committed == nullptr || TextOf(committed->retained_bundle_id()) != target_.capture.retained_bundle_id ||
           TextOf(committed->graph_revision()) != target_.capture.graph_revision) {
-        Fail(Failure("scene commit changed captured structural or lineage identity"));
+        Fail(Failure(ErrorReason::commit_identity_changed));
         return;
       }
       expected_ = RevisionOf<Revision>(*committed);
@@ -936,7 +911,7 @@ void ScenePreparation::OnAnswer(const RequestRef request, const LinkFrame &frame
       const View &verified = std::get<View>(view);
       if (!Same(CanonicalValue(Identity(verified)), CanonicalValue(Identity(view_))) || !verified.attachments.empty() ||
           !Matches(verified)) {
-        Fail(Failure("logical-scene owner did not publish the exact initialized scene"));
+        Fail(Failure(ErrorReason::scene_not_published));
         return;
       }
       proof_ = Proof(verified);
@@ -959,7 +934,7 @@ void ScenePreparation::OnAnswer(const RequestRef request, const LinkFrame &frame
       const auto *selection = static_cast<const link::AppliedSelection *>(value);
       if (selection == nullptr || link::schema_json::CanonicalJsonOf(selection, "AppliedSelection") !=
                                       link::schema_json::CanonicalJsonOf(applied_.selection(), "AppliedSelection")) {
-        Fail(Stale("Applied Program changed during scene preparation"));
+        Fail(Stale(ErrorReason::changed_during_scene_preparation));
         return;
       }
       const Object *revision = ObjectMember(view_.projection_revision, "scene_revision");
@@ -981,7 +956,7 @@ void ScenePreparation::OnAnswer(const RequestRef request, const LinkFrame &frame
         const auto *status = static_cast<const link::AppliedStatus *>(value);
         if (status == nullptr || status->program_revision() != nullptr ||
             TextOf(status->record_digest()) != *options_.expected_record_digest) {
-          Fail(Stale("Applied Scene changed before clearing"));
+          Fail(Stale(ErrorReason::scene_changed_before_clear));
           return;
         }
         target_.capture.retained_bundle_id = TextOf(status->retained_bundle_id());
@@ -994,7 +969,7 @@ void ScenePreparation::OnAnswer(const RequestRef request, const LinkFrame &frame
       // publication {publication_generation}}.
       const auto *status = static_cast<const link::ManagerStatusProjection *>(value);
       if (!CanonicalEmptyAt(status, options_.expected_publication_generation)) {
-        Fail(Stale("Applied Scene changed before clearing"));
+        Fail(Stale(ErrorReason::scene_changed_before_clear));
         return;
       }
       const link::L2ManagerActive &active = *status->status()->active();
@@ -1007,7 +982,7 @@ void ScenePreparation::OnAnswer(const RequestRef request, const LinkFrame &frame
       const auto *activation = static_cast<const link::CommittedActivation *>(value);
       if (activation == nullptr || activation->scene_initialization() != link::SceneInitialization::initialize ||
           TextOf(activation->record_digest()) != *options_.expected_record_digest) {
-        Fail(Stale("Applied Scene changed before clearing"));
+        Fail(Stale(ErrorReason::scene_changed_before_clear));
         return;
       }
       committed_activation_ = Activation{activation->apply_id(), activation->apply_generation(),
@@ -1066,8 +1041,7 @@ void ScenePreparation::OnLinkLost(const RequestRef request, const LinkLost &lost
   if (finished_ || pending_ != std::optional<RequestRef>(request))
     return;
   pending_.reset();
-  Fail(Failure("the Manager link closed before the answer: the outcome is unknown",
-               lost.closed != nullptr ? std::string_view(lost.closed->code) : LinkConnectionLostCode(lost.link)));
+  Fail(Failure(ErrorReason::link_lost, lost.error()));
 }
 
 void ScenePreparation::OnSceneFact() {
@@ -1130,7 +1104,6 @@ void ScenePreparation::ClearNext() {
     refused.emplace_back(row);
   if (!remaining.empty() && refused_.empty()) {
     Finish({{"state", Str("failed")}, {"reason", Str("scene_changed")},
-            {"message", Str("Scene still contains objects after clearing")},
             {"last_observed_remaining", CanonicalValue(std::move(left))}});
     return;
   }

@@ -1,5 +1,6 @@
 #include <manyforge_deployment/prepared_activation_input.hpp>
 
+#include <manyforge_core/types/typed_error.hpp>
 #include <manyforge_deployment/content_identity.hpp>
 
 #include "verified_retained_bundle_internal.hpp"
@@ -8,6 +9,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <exception>
 #include <filesystem>
 #include <set>
 #include <string>
@@ -21,68 +23,69 @@ inline constexpr std::size_t kMaxPreparedArtifactCount = 4096U;
 inline constexpr std::size_t kMaxPreparedArtifactBytes = 16U * 1024U * 1024U;
 inline constexpr std::size_t kMaxPreparedClosureBytes = 96U * 1024U * 1024U;
 
-[[noreturn]] void fail(const std::string &message) {
-  throw PreparedActivationInputError(message);
-}
-
 [[nodiscard]] const CanonicalValue::Object &
 object(const CanonicalValue &value, const std::string_view path) {
   const auto *result = std::get_if<CanonicalValue::Object>(&value.storage());
-  if (result == nullptr) fail(std::string(path) + " must be an object");
+  if (result == nullptr)
+    throw core::ProblemError(std::string(path), core::ProblemKind::wrong_type);
   return *result;
 }
 
 [[nodiscard]] const CanonicalValue::Array &
 array(const CanonicalValue &value, const std::string_view path) {
   const auto *result = std::get_if<CanonicalValue::Array>(&value.storage());
-  if (result == nullptr) fail(std::string(path) + " must be an array");
+  if (result == nullptr)
+    throw core::ProblemError(std::string(path), core::ProblemKind::wrong_type);
   return *result;
 }
 
 [[nodiscard]] const CanonicalValue &member(const CanonicalValue &value,
                                            const std::string_view name) {
   const auto *result = value.find_object_member(name);
-  if (result == nullptr) {
-    fail("prepared activation input is missing " + std::string(name));
-  }
+  if (result == nullptr)
+    throw core::ProblemError(std::string(name), core::ProblemKind::missing);
   return *result;
 }
 
 [[nodiscard]] const std::string &text(const CanonicalValue &value,
                                       const std::string_view name) {
   const auto *result = std::get_if<std::string>(&value.storage());
-  if (result == nullptr || result->empty()) {
-    fail("prepared activation input " + std::string(name) +
-         " must be non-empty text");
-  }
+  if (result == nullptr)
+    throw core::ProblemError(std::string(name), core::ProblemKind::wrong_type);
+  if (result->empty())
+    throw core::ProblemError(std::string(name), core::ProblemKind::empty);
   return *result;
 }
 
+/// `label` empty: the fields of the prepared input's root object.
 void require_exact_fields(const CanonicalValue &value,
                           const std::set<std::string, std::less<>> &expected,
                           const std::string_view label) {
+  const auto at = [&](const std::string &name) {
+    return label.empty() ? name : std::string(label) + "." + name;
+  };
   std::set<std::string, std::less<>> actual;
-  for (const auto &[name, ignored] : object(value, label)) {
+  for (const auto &[name, ignored] : object(value, label.empty() ? "$" : label)) {
     static_cast<void>(ignored);
     actual.insert(name);
   }
   if (actual == expected) return;
   for (const auto &name : expected) {
-    if (!actual.contains(name)) fail(std::string(label) + " is missing " + name);
+    if (!actual.contains(name))
+      throw core::ProblemError(at(name), core::ProblemKind::missing);
   }
   for (const auto &name : actual) {
-    if (!expected.contains(name)) {
-      fail(std::string(label) + " has unexpected field " + name);
-    }
+    if (!expected.contains(name))
+      throw core::ProblemError(at(name), core::ProblemKind::unknown_member);
   }
-  fail(std::string(label) + " fields are inconsistent");
+  throw core::ProblemError(label.empty() ? "$" : std::string(label),
+                           core::ProblemKind::mismatch);
 }
 
 void require_digest(const std::string &value, const std::string_view name) {
-  if (!is_sha256_digest(value)) {
-    fail("prepared activation input " + std::string(name) +
-         " must be a SHA-256 identity");
-  }
+  if (!is_sha256_digest(value))
+    throw core::ProblemError(std::string(name),
+                             core::ProblemKind::invalid_identifier);
 }
 
 [[nodiscard]] std::size_t size_value(const CanonicalValue &value,
@@ -91,7 +94,7 @@ void require_digest(const std::string &value, const std::string_view name) {
   if (number == nullptr || !std::isfinite(*number) || *number < 0.0 ||
       std::floor(*number) != *number ||
       *number > static_cast<double>(kMaxPreparedArtifactBytes)) {
-    fail(std::string(label) + " is outside the prepared-artifact byte bound");
+    throw core::ProblemError(std::string(label), core::ProblemKind::out_of_range);
   }
   return static_cast<std::size_t>(*number);
 }
@@ -109,14 +112,14 @@ void decode_base64_chunk(const std::string_view encoded, std::string &output,
                          const std::string_view label) {
   if (encoded.empty() || encoded.size() % 4U != 0U ||
       encoded.size() > 512U * 1024U) {
-    fail(std::string(label) + " is not one bounded base64 chunk");
+    throw core::ProblemError(std::string(label), core::ProblemKind::syntax);
   }
   for (std::size_t offset = 0U; offset < encoded.size(); offset += 4U) {
     const bool third_padding = encoded[offset + 2U] == '=';
     const bool fourth_padding = encoded[offset + 3U] == '=';
     if ((third_padding && !fourth_padding) ||
         ((third_padding || fourth_padding) && offset + 4U != encoded.size())) {
-      fail(std::string(label) + " has invalid base64 padding");
+      throw core::ProblemError(std::string(label), core::ProblemKind::syntax);
     }
     const int first = base64_value(encoded[offset]);
     const int second = base64_value(encoded[offset + 1U]);
@@ -125,7 +128,8 @@ void decode_base64_chunk(const std::string_view encoded, std::string &output,
     if (first < 0 || second < 0 || third < 0 || fourth < 0 ||
         (third_padding && (second & 0x0f) != 0) ||
         (fourth_padding && !third_padding && (third & 0x03) != 0)) {
-      fail(std::string(label) + " is not canonical base64");
+      throw core::ProblemError(std::string(label),
+                               core::ProblemKind::not_canonical);
     }
     output.push_back(static_cast<char>((first << 2) | (second >> 4)));
     if (!third_padding) {
@@ -142,7 +146,7 @@ parse_artifacts(const CanonicalValue &value, const std::string_view label,
                 std::size_t &total_bytes) {
   const auto &rows = array(value, label);
   if (rows.size() > kMaxPreparedArtifactCount) {
-    fail(std::string(label) + " exceeds the prepared-artifact count bound");
+    throw core::ProblemError(std::string(label), core::ProblemKind::too_large);
   }
   std::vector<PreparedActivationArtifact> result;
   result.reserve(rows.size());
@@ -154,10 +158,10 @@ parse_artifacts(const CanonicalValue &value, const std::string_view label,
                           "content_digest", "encoding"},
                          row_label);
     const auto &key = text(member(rows[index], "content_addressed_store_key"),
-                           "content_addressed_store_key");
+                           row_label + ".content_addressed_store_key");
     const auto &digest = text(member(rows[index], "content_digest"),
-                              "content_digest");
-    require_digest(digest, "content_digest");
+                              row_label + ".content_digest");
+    require_digest(digest, row_label + ".content_digest");
     const bool valid_key = key.size() <= 1024U && key.front() != '/' &&
                            key.find('\\') == std::string::npos &&
                            key.find("../") == std::string::npos &&
@@ -170,11 +174,13 @@ parse_artifacts(const CanonicalValue &value, const std::string_view label,
                                     value == '-' || value == ':';
                            });
     if (!valid_key || (!previous_key.empty() && key <= previous_key)) {
-      fail(row_label + " has a noncanonical or duplicate store key");
+      throw core::ProblemError(row_label + ".content_addressed_store_key",
+                               core::ProblemKind::not_canonical);
     }
     previous_key = key;
-    if (text(member(rows[index], "encoding"), "encoding") != "base64") {
-      fail(row_label + " has an unsupported encoding");
+    if (text(member(rows[index], "encoding"), row_label + ".encoding") != "base64") {
+      throw core::ProblemError(row_label + ".encoding",
+                               core::ProblemKind::unsupported);
     }
     const auto declared_size =
         size_value(member(rows[index], "byte_size"), row_label + ".byte_size");
@@ -182,20 +188,23 @@ parse_artifacts(const CanonicalValue &value, const std::string_view label,
     bytes.reserve(declared_size);
     const auto &chunks = array(member(rows[index], "chunks"), row_label + ".chunks");
     if (chunks.empty() || chunks.size() > 128U) {
-      fail(row_label + " has an invalid base64 chunk count");
+      throw core::ProblemError(row_label + ".chunks",
+                               core::ProblemKind::cardinality);
     }
     for (std::size_t chunk = 0U; chunk < chunks.size(); ++chunk) {
-      decode_base64_chunk(text(chunks[chunk], "artifact chunk"), bytes,
-                          row_label + ".chunks[" + std::to_string(chunk) + "]");
+      const auto chunk_label = row_label + ".chunks[" + std::to_string(chunk) + "]";
+      decode_base64_chunk(text(chunks[chunk], chunk_label), bytes, chunk_label);
       if (bytes.size() > declared_size) {
-        fail(row_label + " expands beyond its declared byte size");
+        throw core::ProblemError(row_label + ".chunks",
+                                 core::ProblemKind::out_of_range);
       }
     }
     if (bytes.size() != declared_size || sha256_digest(bytes) != digest) {
-      fail(row_label + " differs from its declared size or digest");
+      throw core::ProblemError(row_label, core::ProblemKind::integrity_failed);
     }
     if (total_bytes > kMaxPreparedClosureBytes - bytes.size()) {
-      fail("prepared activation artifact closure exceeds its byte bound");
+      throw core::ProblemError("activation_payload.artifact_closure",
+                               core::ProblemKind::too_large);
     }
     total_bytes += bytes.size();
     result.push_back({core::ContentAddressedStoreKey(key),
@@ -215,7 +224,8 @@ parse_artifacts(const CanonicalValue &value, const std::string_view label,
            artifact.bytes.size() == reference.byte_size;
   });
   if (found == artifacts.end()) {
-    fail("prepared activation model-map artifact is absent");
+    throw core::ProblemError("activation_payload.raw_artifacts",
+                             core::ProblemKind::missing);
   }
   return found->bytes;
 }
@@ -246,7 +256,7 @@ parse_scene_meshes(const CanonicalValue &value,
                    const std::vector<PreparedActivationArtifact> &raw_artifacts) {
   const auto &rows = array(value, "scene_meshes");
   if (rows.size() > kMaxPreparedArtifactCount) {
-    fail("scene_meshes exceeds the prepared-artifact count bound");
+    throw core::ProblemError("scene_meshes", core::ProblemKind::too_large);
   }
   std::vector<PreparedSceneMesh> result;
   result.reserve(rows.size());
@@ -256,14 +266,17 @@ parse_scene_meshes(const CanonicalValue &value,
                          {"byte_size", "content_digest", "resource_uri"},
                          row_label);
     const auto &uri =
-        text(member(rows[index], "resource_uri"), "scene_meshes.resource_uri");
-    if (uri.size() > 4096U) fail(row_label + " resource_uri exceeds its bound");
+        text(member(rows[index], "resource_uri"), row_label + ".resource_uri");
+    if (uri.size() > 4096U)
+      throw core::ProblemError(row_label + ".resource_uri",
+                               core::ProblemKind::too_large);
     if (!result.empty() && uri <= result.back().resource_uri) {
-      fail("scene_meshes are not uniquely sorted by resource_uri");
+      throw core::ProblemError(row_label + ".resource_uri",
+                               core::ProblemKind::not_canonical);
     }
     const auto &digest = text(member(rows[index], "content_digest"),
-                              "scene_meshes.content_digest");
-    require_digest(digest, "scene_meshes.content_digest");
+                              row_label + ".content_digest");
+    require_digest(digest, row_label + ".content_digest");
     const auto byte_size =
         size_value(member(rows[index], "byte_size"), row_label + ".byte_size");
     if (std::none_of(raw_artifacts.begin(), raw_artifacts.end(),
@@ -271,8 +284,8 @@ parse_scene_meshes(const CanonicalValue &value,
                        return artifact.content_digest.value() == digest &&
                               artifact.bytes.size() == byte_size;
                      })) {
-      fail(row_label + " (" + uri +
-           ") names no carried raw artifact of its digest and size");
+      throw core::ProblemError(row_label + ".content_digest",
+                               core::ProblemKind::unknown_reference);
     }
     result.push_back({uri, core::ContentDigest(digest), byte_size});
   }
@@ -305,44 +318,41 @@ CanonicalValue prepared_scene_meshes_value(std::vector<PreparedSceneMesh> meshes
 core::Result<PreparedActivationProgramOutcomeDTO>
 parse_prepared_activation_program_outcome(const CanonicalValue &prepared) {
   using Reply = core::Result<PreparedActivationProgramOutcomeDTO>;
-  const auto missing = [](std::string_view field) {
-    return core::ErrorDTO{"headless_source_invalid",
-                          "headless source is missing field " +
-                              std::string(field),
-                          {}};
+  const auto headless = [](std::string path, const core::ProblemKind kind) {
+    return core::ProblemError(std::move(path), kind)
+        .AsError("headless_source_invalid");
   };
   const auto string_value =
       [&](const CanonicalValue &object,
           std::string_view field) -> core::Result<std::string> {
     const auto *value = object.find_object_member(field);
     if (!value)
-      return core::Result<std::string>::Err(missing(field));
+      return core::Result<std::string>::Err(
+          headless(std::string(field), core::ProblemKind::missing));
     if (!value->is_string() || value->as_string().empty())
-      return core::Result<std::string>::Err({"headless_source_invalid",
-                                             "headless source field " +
-                                                 std::string(field) +
-                                                 " must be a non-empty string",
-                                             {}});
+      return core::Result<std::string>::Err(
+          headless(std::string(field),
+                   value->is_string() ? core::ProblemKind::empty
+                                      : core::ProblemKind::wrong_type));
     return core::Result<std::string>::Ok(value->as_string());
   };
-  const auto invalid = [](std::string message) {
-    return Reply::Err(
-        {"program_applied_selection_invalid", std::move(message), {}});
+  const auto invalid = [](std::string path, const core::ProblemKind kind) {
+    return Reply::Err(core::ProblemError(std::move(path), kind)
+                          .AsError("program_applied_selection_invalid"));
   };
   const auto *outcome = prepared.find_object_member("program_outcome");
-  if (!outcome)
-    return Reply::Err(missing("program_outcome"));
+  if (!outcome) return Reply::Err(headless("program_outcome", core::ProblemKind::missing));
   const auto kind = string_value(*outcome, "kind");
   if (!kind.ok())
     return Reply::Err(kind.error());
   if (kind.value() == "no_program") {
     if (!outcome->is_object() || outcome->as_object().size() != 1U)
-      return invalid("inconsistent no_program outcome");
+      return invalid("program_outcome", core::ProblemKind::mismatch);
     const auto *revision = prepared.find_object_member("program_revision");
     if (!revision)
-      return Reply::Err(missing("program_revision"));
+      return Reply::Err(headless("program_revision", core::ProblemKind::missing));
     if (!revision->is_null())
-      return invalid("inconsistent no_program outcome");
+      return invalid("program_outcome", core::ProblemKind::mismatch);
     return Reply::Ok({});
   }
   if (kind.value() == "bound") {
@@ -352,10 +362,9 @@ parse_prepared_activation_program_outcome(const CanonicalValue &prepared) {
     return Reply::Ok({core::ProgramBindingId(binding.value()), std::nullopt});
   }
   if (kind.value() != "non_executable")
-    return invalid("active Program outcome kind is unsupported");
+    return invalid("program_outcome.kind", core::ProblemKind::unsupported);
   const auto *encoded = outcome->find_object_member("outcome");
-  if (!encoded)
-    return Reply::Err(missing("outcome"));
+  if (!encoded) return Reply::Err(headless("outcome", core::ProblemKind::missing));
   try {
     auto decoded = DecodeProgramNonExecutableOutcome(canonical_json(*encoded));
     const std::pair<std::string_view, std::string_view> fields[] = {
@@ -367,25 +376,28 @@ parse_prepared_activation_program_outcome(const CanonicalValue &prepared) {
       if (!actual.ok())
         return Reply::Err(actual.error());
       if (actual.value() != expected)
-        return invalid("active Program outcome differs from its preparation");
+        return invalid("program_outcome", core::ProblemKind::mismatch);
     }
     return Reply::Ok({std::nullopt, std::move(decoded)});
-  } catch (const ProgramBindingOutcomeError &error) {
-    return invalid(std::string("active Program outcome is invalid: ") +
-                   error.what());
+  } catch (const core::ProblemError &error) {
+    // The decoder's typed problem, nested under the outcome.
+    return Reply::Err(error.Within("program_outcome")
+                          .AsError("program_applied_selection_invalid"));
   }
 }
 
 PreparedScenarioOrigin
 parse_prepared_activation_origin(const CanonicalValue &value) {
   if (text(member(value, "kind"), "origin.kind") != "scenario")
-    fail("prepared activation origin kind is unsupported");
+    throw core::ProblemError("origin.kind", core::ProblemKind::unsupported);
   require_exact_fields(
       value,
       {"kind", "scenario_id", "source_document_digest", "project_path"},
       "origin");
   const auto &scenario = text(member(value, "scenario_id"), "origin.scenario_id");
-  if (scenario.size() > 256U) fail("prepared activation origin scenario_id exceeds its bound");
+  if (scenario.size() > 256U)
+    throw core::ProblemError("origin.scenario_id",
+                             core::ProblemKind::too_large);
   const auto &source = text(member(value, "source_document_digest"), "origin.source_document_digest");
   require_digest(source, "origin.source_document_digest");
   const auto &project =
@@ -395,8 +407,8 @@ parse_prepared_activation_origin(const CanonicalValue &value) {
       !path.is_absolute() ||
       path.lexically_normal().generic_string() != project ||
       (project.size() > 1U && project.back() == '/'))
-    fail("prepared activation origin project_path must be a bounded "
-         "normalized absolute folder");
+    throw core::ProblemError("origin.project_path",
+                             core::ProblemKind::invalid_value);
   return PreparedScenarioOrigin{scenario, core::ContentDigest(source),
                                 project};
 }
@@ -448,12 +460,13 @@ parse_prepared_activation_input(const CanonicalValue &value) {
       std::get_if<std::string>(&schema->storage()) != nullptr &&
       std::get<std::string>(schema->storage()) !=
           kPreparedActivationInputSchemaVersion) {
-    fail("prepared activation input schema_version " +
-         std::get<std::string>(schema->storage()) +
-         " is unsupported; only " +
-         std::string(kPreparedActivationInputSchemaVersion) +
-         " opens (launch-time Program parameter overrides were removed); "
-         "stop ManyForge, start it with fresh runtime state and prepare the Scenario again");
+    core::ValidationProblem problem;
+    problem.path = "schema_version";
+    problem.problem = core::ProblemKind::version_unsupported;
+    link::ExpectedTokenT expected;
+    expected.token = std::string(kPreparedActivationInputSchemaVersion);
+    problem.expected.Set(std::move(expected));
+    throw core::ProblemError(std::move(problem));
   }
   require_exact_fields(
       value,
@@ -461,10 +474,11 @@ parse_prepared_activation_input(const CanonicalValue &value) {
        "deployment_revision", "graph_revision", "node_environment_digest",
        "prepared_activation_id", "program_outcome", "program_revision",
        "retained_bundle_id", "origin", "scene_meshes", "schema_version"},
-      "prepared activation input");
+      "");
   const auto &schema = text(member(value, "schema_version"), "schema_version");
   if (schema != kPreparedActivationInputSchemaVersion) {
-    fail("prepared activation input has an unsupported schema_version");
+    throw core::ProblemError("schema_version",
+                             core::ProblemKind::version_unsupported);
   }
   const auto &prepared_id =
       text(member(value, "prepared_activation_id"), "prepared_activation_id");
@@ -487,7 +501,8 @@ parse_prepared_activation_input(const CanonicalValue &value) {
   if (no_program) {
     require_exact_fields(outcome_value, {"kind"}, "program_outcome");
     if (!member(value, "program_revision").is_null()) {
-      fail("no_program must not carry a Program identity");
+      throw core::ProblemError("program_revision",
+                               core::ProblemKind::not_allowed);
     }
   } else if (outcome_kind == "bound") {
     require_exact_fields(outcome_value, {"kind", "program_binding_id"},
@@ -499,12 +514,12 @@ parse_prepared_activation_input(const CanonicalValue &value) {
     try {
       program_outcome = DecodeProgramNonExecutableOutcome(
           canonical_json(member(outcome_value, "outcome")));
-    } catch (const ProgramBindingOutcomeError &error) {
-      fail(std::string("prepared activation Program outcome is invalid: ") +
-           error.what());
+    } catch (const core::ProblemError &error) {
+      throw error.Within("program_outcome");
     }
   } else {
-    fail("prepared activation Program outcome kind is unsupported");
+    throw core::ProblemError("program_outcome.kind",
+                             core::ProblemKind::unsupported);
   }
   const auto &node_environment_digest =
       text(member(value, "node_environment_digest"), "node_environment_digest");
@@ -526,16 +541,17 @@ parse_prepared_activation_input(const CanonicalValue &value) {
   const auto &assistant_mode = text(member(value, "assistant_mode"), "assistant_mode");
   if (assistant_mode != "required" && assistant_mode != "optional" &&
       assistant_mode != "forbidden") {
-    fail("prepared activation input assistant_mode is unsupported");
+    throw core::ProblemError("assistant_mode", core::ProblemKind::unsupported);
   }
 
   CanonicalValue::Object identity;
-  for (const auto &[name, field] : object(value, "prepared activation input")) {
+  for (const auto &[name, field] : object(value, "$")) {
     if (name != "prepared_activation_id") identity.emplace_back(name, field);
   }
   if (sha256_digest(canonical_json(CanonicalValue(std::move(identity)))) !=
       prepared_id) {
-    fail("prepared activation input has a false content identity");
+    throw core::ProblemError("prepared_activation_id",
+                             core::ProblemKind::integrity_failed);
   }
 
   const auto &payload = member(value, "activation_payload");
@@ -552,7 +568,8 @@ parse_prepared_activation_input(const CanonicalValue &value) {
       bundle->value().catalogs.node_environment.environment_digest.value() !=
           node_environment_digest ||
       bundle->value().compiled_products.symbol_role_maps.size() > 1U) {
-    fail("prepared activation retained bundle differs from its summary");
+    throw core::ProblemError("activation_payload.retained_bundle",
+                             core::ProblemKind::mismatch);
   }
   std::size_t artifact_bytes_total = 0U;
   auto raw_artifacts = parse_artifacts(member(payload, "raw_artifacts"),
@@ -569,8 +586,7 @@ parse_prepared_activation_input(const CanonicalValue &value) {
     captured_uris.reserve(scene_meshes.size());
     for (const auto &mesh : scene_meshes) captured_uris.push_back(mesh.resource_uri);
     if (captured_uris != program_scene_mesh_uris(member(payload, "program"))) {
-      fail("prepared activation scene_meshes differ from the carried Program's "
-           "scene meshes");
+      throw core::ProblemError("scene_meshes", core::ProblemKind::mismatch);
     }
   }
   const bool only_scene_mesh_artifacts = std::all_of(
@@ -585,7 +601,8 @@ parse_prepared_activation_input(const CanonicalValue &value) {
     const auto &map_product =
         bundle->value().compiled_products.symbol_role_maps.front();
     if (map_product.artifact_refs.size() != 1U) {
-      fail("prepared activation retained model map is incoherent");
+      throw core::ProblemError("compiled_products.symbol_role_maps",
+                               core::ProblemKind::cardinality);
     }
     const RetainedModelMapQuery map_query{bundle->retained_bundle_id(),
                                           map_product.product_id};
@@ -593,45 +610,51 @@ parse_prepared_activation_input(const CanonicalValue &value) {
         *bundle, map_query,
         artifact_bytes(raw_artifacts, map_product.artifact_refs.front()));
     if (!model_map.has_value()) {
-      fail("prepared activation retained model map is unverifiable");
+      throw core::ProblemError("compiled_products.symbol_role_maps",
+                               core::ProblemKind::integrity_failed);
     }
   } else if (!bundle->value().cell_graph.controllable_components.empty() ||
              !bundle->value().cell_graph.model_instances.empty() ||
              program_binding_id.has_value() || (!no_program && !program_outcome.has_value()) ||
              (!no_program && !only_scene_mesh_artifacts)) {
-    fail("prepared activation may omit model data only for an empty candidate "
-         "with no executable Program");
+    throw core::ProblemError("activation_payload",
+                             core::ProblemKind::not_allowed);
   }
   const detail::PreparedCatalogSource catalog_source(catalog_artifacts);
   std::shared_ptr<const ProgramBindingContract> program;
   if (no_program) {
     if (!member(payload, "program").is_null() || assistant_mode != "optional") {
-      fail("no_program must have no Program and optional assistant mode");
+      throw core::ProblemError("activation_payload.program",
+                               core::ProblemKind::not_allowed);
     }
   } else {
     program = verify_program_binding_contract(
         canonical_json(member(payload, "program")), *bundle, model_map, catalog_source);
     if (program == nullptr ||
         program->value().program_revision != *program_revision) {
-      fail("prepared activation Program differs from its summary");
+      throw core::ProblemError("activation_payload.program",
+                               core::ProblemKind::mismatch);
     }
   }
   const auto &binding_value = member(payload, "program_binding");
   std::shared_ptr<const ProgramBinding> binding;
   if (program_binding_id.has_value()) {
     if (!model_map.has_value()) {
-      fail("prepared activation binding has no retained model map");
+      throw core::ProblemError("activation_payload.program_binding",
+                               core::ProblemKind::missing);
     }
     binding = reload_verified_program_binding(canonical_json(binding_value),
                                               *bundle, *model_map, catalog_source);
     if (binding == nullptr ||
         binding->program_binding_id().value() != *program_binding_id ||
         binding->value().program_revision != program->value().program_revision) {
-      fail("prepared activation Program binding differs from its summary");
+      throw core::ProblemError("activation_payload.program_binding",
+                               core::ProblemKind::mismatch);
     }
   } else if (no_program) {
     if (!binding_value.is_null()) {
-      fail("no_program must not carry a Program binding");
+      throw core::ProblemError("activation_payload.program_binding",
+                               core::ProblemKind::not_allowed);
     }
   } else if (!binding_value.is_null() ||
              program_outcome->program_revision !=
@@ -642,13 +665,12 @@ parse_prepared_activation_input(const CanonicalValue &value) {
                  bundle->value().cell_graph.graph_revision) {
     // A non-executable outcome is bound to this exact Program and candidate
     // and never carries (or substitutes) a binding.
-    fail("prepared activation non-executable Program outcome differs from "
-         "its summary");
+    throw core::ProblemError("program_outcome", core::ProblemKind::mismatch);
   }
   const bool assistant_available = bundle->value().assistant.has_value();
   if ((assistant_mode == "required" && !assistant_available) ||
       (assistant_mode == "forbidden" && assistant_available)) {
-    fail("prepared activation assistant mode differs from retained contents");
+    throw core::ProblemError("assistant_mode", core::ProblemKind::mismatch);
   }
 
   VerifiedPreparedActivationClosure closure{

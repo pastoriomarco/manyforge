@@ -22,9 +22,7 @@ class IObservedRobotStateProvider {
   virtual Result<ObservedStatePublicationDTO> addressed_publication(
       const ControlBindingId&, const ControlBindingRevision&) const {
     return Result<ObservedStatePublicationDTO>::Err(
-        ErrorDTO{kErrorStartStateMismatch,
-                 "Addressed observed-state publication is unavailable",
-                 {{"reason", "addressed_observed_state_unavailable"}}});
+        MakeError(kErrorStartStateMismatch, ErrorReason::addressed_observed_state_unavailable));
   }
 };
 

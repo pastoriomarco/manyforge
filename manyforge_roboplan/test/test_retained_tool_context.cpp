@@ -9,6 +9,7 @@
 
 #include <manyforge_deployment/model_source.hpp>
 #include <manyforge_roboplan/retained_tool_context.hpp>
+#include <manyforge_core/types/typed_error.hpp>
 
 namespace manyforge::roboplan_backend {
 namespace {
@@ -89,7 +90,7 @@ void ExpectNear(const std::array<double, 3> &actual, const std::array<double, 3>
 TEST(RetainedToolContext, DefaultTcpAndToolPayloadInTheFlangeFrame) {
   const RetainedToolContextSource source(CellUrdf(), Frames(), nullptr);
   const auto context = source.Compose(std::nullopt);
-  ASSERT_TRUE(context.ok()) << context.error().message;
+  ASSERT_TRUE(context.ok()) << core::ErrorJson(context.error());
   const auto &tcp = context.value().tcp_pose_in_flange;
   EXPECT_NEAR(tcp.position_m.x_m, 0.0, 1e-12);
   EXPECT_NEAR(tcp.position_m.y_m, 0.0, 1e-12);
@@ -115,8 +116,11 @@ TEST(RetainedToolContext, TcpSwitchChangesTheTcpAndAMovingFrameIsRefused) {
   for (const std::string frame : {"finger_tip", "link5", "no_such_link"}) {
     const auto refused = source.Compose(frame);
     ASSERT_FALSE(refused.ok()) << frame;
-    EXPECT_EQ(refused.error().details.at("reason"), "tool_context_frame_not_rigid");
-    EXPECT_EQ(refused.error().details.at("frame"), frame);
+    EXPECT_TRUE(core::HasReason(refused.error(),
+                                core::ErrorReason::tool_context_frame_not_rigid));
+    const auto *arm = core::DetailsOf<link::ErrorDetailsKernelRefusalT>(refused.error());
+    ASSERT_NE(arm, nullptr);
+    EXPECT_EQ(arm->frame_id, frame);
   }
 }
 
@@ -139,14 +143,14 @@ TEST(RetainedToolContext, NoEndEffectorMarkIsTheFlangeAndAnExplicitTcpStillCompo
   frames.end_effector_tcp_frame.reset();
   const RetainedToolContextSource source(CellUrdf(), frames, nullptr);
   const auto none = source.Compose(std::nullopt);
-  ASSERT_TRUE(none.ok()) << none.error().message;
+  ASSERT_TRUE(none.ok()) << core::ErrorJson(none.error());
   EXPECT_EQ(none.value().tcp_pose_in_flange, core::Pose3DTO{});
   EXPECT_DOUBLE_EQ(none.value().payload_mass_kg, 0.5);
   const auto tool_tcp = source.Compose(std::string("tool_tcp"));
-  ASSERT_TRUE(tool_tcp.ok()) << tool_tcp.error().message;
+  ASSERT_TRUE(tool_tcp.ok()) << core::ErrorJson(tool_tcp.error());
   EXPECT_NEAR(tool_tcp.value().tcp_pose_in_flange.position_m.z_m, 0.11, 1e-12);
   const auto flange = source.Compose(std::string("flange"));
-  ASSERT_TRUE(flange.ok()) << flange.error().message;
+  ASSERT_TRUE(flange.ok()) << core::ErrorJson(flange.error());
   EXPECT_EQ(flange.value().tcp_pose_in_flange, core::Pose3DTO{});
 }
 
@@ -159,7 +163,7 @@ TEST(RetainedToolContext, AttachAddsTheObjectAtItsPoseAndDetachRemovesIt) {
   scene = Carrying(1.0);
   const auto carrying = source.Compose(std::nullopt);
   ASSERT_TRUE(empty.ok());
-  ASSERT_TRUE(carrying.ok()) << carrying.error().message;
+  ASSERT_TRUE(carrying.ok()) << core::ErrorJson(carrying.error());
   EXPECT_EQ(carrying.value().tcp_pose_in_flange, empty.value().tcp_pose_in_flange);
   EXPECT_DOUBLE_EQ(carrying.value().payload_mass_kg, 1.5);
   // 0.5 kg at (0, 0.02, 0.05) and 1 kg at (0, 0, 0.13).
@@ -178,11 +182,13 @@ TEST(RetainedToolContext, AttachAddsTheObjectAtItsPoseAndDetachRemovesIt) {
   scene = Carrying(1.0, kTool, "finger");
   const auto moving = source.Compose(std::nullopt);
   ASSERT_FALSE(moving.ok());
-  EXPECT_EQ(moving.error().details.at("reason"), "tool_context_frame_not_rigid");
+  EXPECT_TRUE(core::HasReason(moving.error(),
+                              core::ErrorReason::tool_context_frame_not_rigid));
   scene = Carrying(1.0, kTool, "cup");
   const auto unknown = source.Compose(std::nullopt);
   ASSERT_FALSE(unknown.ok());
-  EXPECT_EQ(unknown.error().details.at("reason"), "tool_context_frame_unknown");
+  EXPECT_TRUE(core::HasReason(unknown.error(),
+                              core::ErrorReason::tool_context_frame_unknown));
 }
 
 // OD-372: an object the robot's arm target holds on the mounted tool's frame
@@ -194,7 +200,7 @@ TEST(RetainedToolContext, ArmHeldObjectOnAToolFrameAddsItsMass) {
   const RetainedToolContextSource source(CellUrdf(), Frames(), nullptr);
   const auto by_arm = source.Compose(std::nullopt, held);
   const auto by_tool = source.Compose(std::nullopt, *Carrying(1.0));
-  ASSERT_TRUE(by_arm.ok()) << by_arm.error().message;
+  ASSERT_TRUE(by_arm.ok()) << core::ErrorJson(by_arm.error());
   ASSERT_TRUE(by_tool.ok());
   EXPECT_EQ(by_arm.value(), by_tool.value());
 }

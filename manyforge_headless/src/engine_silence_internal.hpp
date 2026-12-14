@@ -34,6 +34,8 @@ namespace manyforge::headless::detail {
 
 inline constexpr std::chrono::seconds kEngineSilenceBound{5};
 inline constexpr std::string_view kEngineSilentCode = "program_engine_silent";
+/// The producer of the Manager's own refusals on the run link.
+inline constexpr std::string_view kSilenceProducer = "manager";
 
 /// What an M1 relay asks of the engine's state before and after a request,
 /// by the request's P1 command.
@@ -92,12 +94,12 @@ class EngineSilence final : public RelayGate {
       silent = silent_;
     }
     if (!silent && command == link::P1Command::reset_cycle) return std::nullopt;
-    // `engine_answering` is a JSON boolean in 0.4.1; the fallback arm carries
-    // text members only (no `program_engine_silent` shape in error_details).
-    return TextError(kEngineSilentCode,
-                     silent ? "the Program engine has work waiting but has made no progress for 5 s"
-                            : "the Program engine was not answering; a Reset clears this",
-                     "manager", {{"engine_answering", silent ? "false" : "true"}});
+    // The latch's two states are the code's two reasons: the engine is
+    // silent (work waiting, no progress) or it answers again and only the
+    // latch stands (a Reset clears it).
+    return ErrorOf(kEngineSilentCode,
+                   silent ? link::ErrorReason::silent : link::ErrorReason::latched,
+                   kSilenceProducer);
   }
 
   void Relayed(const link::P1Command command, const bool accepted) override {

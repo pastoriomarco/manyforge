@@ -3,6 +3,20 @@
 #include <utility>
 
 namespace manyforge::roboplan_backend {
+namespace {
+
+// The action's error: `code`, with the error's reason and outside text
+// (ActionError carries no details; a cause only where a ruling set one).
+[[nodiscard]] core::ActionError action_error(std::string code, const core::ErrorDTO &error) {
+  return core::ActionError{
+      std::move(code), error.reason ? std::optional<core::ErrorReason>(*error.reason) : std::nullopt,
+      std::nullopt,
+      error.external_text ? std::optional<core::ExternalText>(*error.external_text) : std::nullopt,
+      std::nullopt};
+}
+
+} // namespace
+
 
 Ros2ControlComponentAdapter::Ros2ControlComponentAdapter(
     std::shared_ptr<RetainedRos2ControlRuntimeHandle> handle,
@@ -73,8 +87,7 @@ core::ActionResult Ros2ControlComponentAdapter::Run(const core::ComponentAction 
       break;
     }
     return {RetainedRos2ControlSwitchOutcome::kNotSent,
-            core::ErrorDTO{"component_action_unsupported",
-                           "This component does not offer this action", {}}};
+            core::MakeError("component_action_unsupported")};
   }();
   return ros2_control_action_result(action, result);
 }
@@ -110,8 +123,7 @@ core::ActionResult Ros2ControlDriverRestartAdapter::Run(const core::ComponentAct
     core::ActionResult failed;
     failed.action = action;
     failed.outcome = core::ActionOutcome::kFailed;
-    failed.error = core::ActionError{restarted.error().code, restarted.error().message,
-                                     std::nullopt, std::nullopt};
+    failed.error = action_error(restarted.error().code, restarted.error());
     return failed;
   }
   // The new launch: Prepare's wait for its controllers, then Recover's step.
@@ -147,10 +159,10 @@ core::ActionResult ros2_control_action_result(const core::ComponentAction action
   // A lifecycle step the handle refused carries the handle's generic motion
   // code; for a component action it is the component's refusal.
   if (result.error)
-    out.error = core::ActionError{result.error->code == "execution_rejected"
-                                      ? std::string("component_action_refused")
-                                      : result.error->code,
-                                  result.error->message, std::nullopt, std::nullopt};
+    out.error = action_error(result.error->code == "execution_rejected"
+                                 ? std::string("component_action_refused")
+                                 : result.error->code,
+                             *result.error);
   return out;
 }
 

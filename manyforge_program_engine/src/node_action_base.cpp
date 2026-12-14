@@ -44,33 +44,15 @@ std::optional<bool> BoolOf(const CanonicalValue *value) {
   return value->as_bool();
 }
 
-NodeFailure Failure(const std::string_view code, const std::string_view message) {
-  return TypedError::Plain(code, message);
+NodeFailure Failure(const std::string_view code, const std::optional<ErrorReason> reason, const ErrorParts &parts) {
+  return TypedError::Make(code, reason, parts);
 }
 
-NodeFailure PlainFailure(const std::string_view feedback) { return Failure(codes::kProgramNodeFailed, feedback); }
+NodeFailure PlainFailure(const ErrorReason reason) { return Failure(codes::kProgramNodeFailed, reason); }
 
 namespace {
 
 namespace sj = link::schema_json;
-
-[[nodiscard]] int LinkErrorTable() {
-  static const int index = sj::TableIndex("LinkError");
-  return index;
-}
-
-/// A LinkError from its JSON (cold: the failure path only), or nullopt when
-/// the code's details shape cannot hold `json`'s details.
-[[nodiscard]] std::optional<TypedError> ErrorOfJson(const CanonicalValue &json) {
-  flatbuffers::FlatBufferBuilder builder;
-  try {
-    builder.Finish(flatbuffers::Offset<link::LinkError>(sj::FromCanonicalValue(builder, LinkErrorTable(), json).o));
-  } catch (const sj::SchemaJsonError &) {
-    return std::nullopt;
-  }
-  const std::string_view bytes(reinterpret_cast<const char *>(builder.GetBufferPointer()), builder.GetSize());
-  return TypedError::Of(bytes, *flatbuffers::GetRoot<link::LinkError>(builder.GetBufferPointer()));
-}
 
 /// The cancel row of `element` (its request's element, l1.fbs `<element>_cancel`).
 [[nodiscard]] link::L1Request CancelRowOf(const link::L1Request request) noexcept {
@@ -91,73 +73,38 @@ Object JsonObjectOf(const void *table, const std::string_view table_name) {
   return json.is_object() ? json.as_object() : Object{};
 }
 
-namespace {
-
-/// TerminalFailure's one JSON edge: `json` is the result's typed error (its
-/// code, message, producer and details) as its JSON object.
-NodeFailure TerminalFailureOfJson(Object json, const std::string_view code, const std::string_view message,
-                                  const std::string_view producer) {
-  std::erase_if(json, [](const auto &member) { return member.first == "producer"; });
-  if (Find(json, "details") == nullptr)
-    json.emplace_back("details", CanonicalValue(Object{}));
-  json.emplace_back("producer", Str(producer));
-  if (auto typed = ErrorOfJson(CanonicalValue(json)))
-    return std::move(*typed);
-  // A member the code's shape has no field for: every member kept as text in
-  // the fallback arm (OD-491: nothing dropped).
-  std::vector<std::string> texts;
-  if (const CanonicalValue *details = Find(json, "details"); details != nullptr && details->is_object())
-    for (const auto &[name, value] : details->as_object()) {
-      texts.push_back(name);
-      texts.push_back(value.is_string() ? value.as_string() : content_identity::canonical_json(value));
-    }
-  std::vector<link::ExecutionErrorDetailEntryIn> members;
-  members.reserve(texts.size() / 2U);
-  for (std::size_t i = 0U; i + 1U < texts.size(); i += 2U)
-    members.push_back(link::ExecutionErrorDetailEntryIn{texts[i], texts[i + 1U]});
-  return TypedError::Plain(code, message, producer,
-                           link::Seq<link::ExecutionErrorDetailEntryIn>{members.data(), members.size()});
-}
-
-template <class Error>
-NodeFailure TerminalFailureOf(const Error *error, const std::string_view table, const std::string_view fallback) {
+NodeFailure TerminalFailure(const link::LinkError *error, const std::string_view fallback) {
+  // The result's own typed error (OD-502 (67)) is the node's failure as it
+  // is (its producer, else `owner`: production_ports.py); a result that
+  // names none fails with `fallback`.
   if (error == nullptr || View(error->code()).empty())
-    return TypedError::Plain(fallback, "the request failed", "owner");
-  const std::string_view producer = View(error->producer()).empty() ? "owner" : View(error->producer());
-  return TerminalFailureOfJson(JsonObjectOf(error, table), View(error->code()), View(error->message()), producer);
-}
-
-}  // namespace
-
-NodeFailure TerminalFailure(const link::ExecutionError *error, const std::string_view fallback) {
-  // The result's ExecutionError (OD-502 (67)), its details union
-  // discriminated by `code`, read into the code's typed shape.
-  return TerminalFailureOf(error, "ExecutionError", fallback);
+    return TypedError::Make(fallback, std::nullopt, {.producer = "owner"});
+  return TypedError::CopyOf(*error, "owner");
 }
 
 namespace latch_bounds {
 
-std::size_t RefusalFrameBytes(const link::catalog::RuntimeCapacities &capacities) noexcept {
+std::size_t RefusalFrameBytes() noexcept {
   // A refusal is the result frame of its link with the typed LinkError (OD-405:
   // any of the three links a node's request or cancel uses).
   using engine_link::Link;
-  return std::max({engine_link::TypedErrorMaxWireBytes(Link::kL1, capacities),
-                   engine_link::TypedErrorMaxWireBytes(Link::kL2, capacities),
-                   engine_link::TypedErrorMaxWireBytes(Link::kL3, capacities)});
+  return std::max({engine_link::TypedErrorMaxWireBytes(Link::kL1),
+                   engine_link::TypedErrorMaxWireBytes(Link::kL2),
+                   engine_link::TypedErrorMaxWireBytes(Link::kL3)});
 }
 
-std::size_t FrameResultBytes(const link::catalog::RuntimeCapacities &capacities) noexcept {
+std::size_t FrameResultBytes() noexcept {
   // The host's answer to a published write: its reply in an L1 result frame,
   // or its refusal.
   namespace cat = link::catalog;
   const std::size_t reply = cat::kMinWireBytesL1Frame + cat::kMinWireBytesL1ResultFrame +
                             cat::kPublishProgramBbkeysReplyMaxWireBytes + link::Encoder::kFinishOverhead;
-  return std::max(reply, RefusalFrameBytes(capacities));
+  return std::max(reply, RefusalFrameBytes());
 }
 
 }  // namespace latch_bounds
 
-void KeepError(TypedCopy<link::ExecutionError> &into, const link::ExecutionError *error) {
+void KeepError(TypedCopy<link::LinkError> &into, const link::LinkError *error) {
   if (error == nullptr || !into.Set([error](link::Encoder &encoder) { return link::Copy(encoder, *error); }))
     into.Clear();
 }
@@ -165,83 +112,34 @@ void KeepError(TypedCopy<link::ExecutionError> &into, const link::ExecutionError
 NodeFailure RefusalOf(const LinkFrame &frame) { return TypedError::Of(frame.message(), *frame.refusal()); }
 
 
-NodeFailure Recoded(const NodeFailure &cause, const std::string_view code, const Object &extra) {
-  CanonicalValue json = sj::ToCanonicalValue(reinterpret_cast<const flatbuffers::Table *>(&cause.error()),
-                                             LinkErrorTable());
-  Object error = json.as_object();
-  Object details;
-  for (auto &[name, value] : error) {
-    if (name == "code")
-      value = Str(code);
-    else if (name == "details" && value.is_object())
-      details = value.as_object();
-  }
-  for (const auto &[name, value] : extra) {
-    std::erase_if(details, [&name](const auto &member) { return member.first == name; });
-    details.emplace_back(name, value);
-  }
-  for (auto &[name, value] : error)
-    if (name == "details")
-      value = CanonicalValue(details);
-  if (auto typed = ErrorOfJson(CanonicalValue(std::move(error))))
-    return std::move(*typed);
-  // A member the new code's shape has no field for: every member kept as
-  // text in the fallback arm (OD-491: nothing dropped).
-  std::vector<std::string> texts;
-  for (const auto &[name, value] : details) {
-    texts.push_back(name);
-    texts.push_back(value.is_string() ? value.as_string() : content_identity::canonical_json(value));
-  }
-  std::vector<link::ExecutionErrorDetailEntryIn> members;
-  members.reserve(texts.size() / 2U);
-  for (std::size_t i = 0U; i + 1U < texts.size(); i += 2U)
-    members.push_back(link::ExecutionErrorDetailEntryIn{texts[i], texts[i + 1U]});
-  return TypedError::Plain(code, cause.message(), cause.producer(),
-                           link::Seq<link::ExecutionErrorDetailEntryIn>{members.data(), members.size()});
+NodeFailure Recoded(const NodeFailure &cause, const std::string_view code, const std::optional<ErrorReason> reason) {
+  // C18 (OD-517 E-1): the node's own code; the peer's error whole as cause.
+  return TypedError::Make(code, reason, {.cause = &cause.error()});
 }
 
-NodeFailure LostFailure(const std::string_view code, const std::string_view reason, const link::LinkError *cause) {
-  static constexpr std::string_view kMessage = "the connection closed before the request's result";
-  static constexpr std::string_view kUnknown = "unknown";
-  // C18: the peer's typed error (the link's error frame) as the cause.
-  std::array<link::ExecutionErrorDetailEntryIn, 4U> members{
-      link::ExecutionErrorDetailEntryIn{"outcome", kUnknown}, link::ExecutionErrorDetailEntryIn{"reason", reason}, {}, {}};
-  std::size_t count = 2U;
-  if (cause != nullptr) {
-    members[count++] = link::ExecutionErrorDetailEntryIn{"cause_code", cause->code()->string_view()};
-    members[count++] = link::ExecutionErrorDetailEntryIn{"cause_producer", cause->producer()->string_view()};
+NodeFailure LostFailure(const std::string_view code, const LinkLost &lost) {
+  // OD-517 E-5: one reason, `link_lost`; the link's typed error as the
+  // cause: its error frame's error, else its connection-lost code with the
+  // close cause as reason.
+  ErrorParts parts;
+  const engine_link::LinkClosed *closed = lost.closed.get();
+  link::ErrorCauseIn link_error;
+  if (const link::LinkError *frame = lost.error(); frame != nullptr) {
+    parts.cause = frame;
+  } else {
+    link_error.code = closed != nullptr ? std::string_view(closed->code) : LinkConnectionLostCode(lost.link);
+    if (closed != nullptr)
+      link_error.reason = engine_link::CloseCauseReason(closed->cause);
+    parts.cause = &link_error;
   }
-  const link::Seq<link::ExecutionErrorDetailEntryIn> causes{members.data() + 2U, count - 2U};
   if (code == codes::kSceneProgramRequestFailed) {
-    link::HistErrorDetailsSceneProgramRequestFailedIn details;
-    details.outcome = link::HistErrorDetailsSceneProgramRequestFailedOutcome::unknown;
-    details.reason = reason;
-    return TypedError::Encode(code, kMessage, details);
+    link::ErrorDetailsSceneObjectIn details;
+    details.outcome = link::ErrorDetailsApplyOutcome::unknown;
+    return TypedError::Encode(code, ErrorReason::link_lost, details, parts);
   }
-  if (code == codes::kPoseSourceApplyFailed) {
-    link::HistErrorDetailsPoseSourceApplyFailedIn details;
-    details.outcome = link::HistErrorDetailsSceneProgramRequestFailedOutcome::unknown;
-    details.reason = reason;
-    return TypedError::Encode(code, kMessage, details);
-  }
-  if (code == codes::kActiveTcpResetFailed) {
-    link::HistErrorDetailsActiveTcpResetFailedIn details;
-    details.outcome = kUnknown;
-    details.reason = reason;
-    if (cause != nullptr)
-      details.rest_members = causes;
-    return TypedError::Encode(code, kMessage, details);
-  }
-  if (code == codes::kOwnerRequestFailed) {
-    link::HistErrorDetailsOwnerRequestFailedIn details;
-    details.outcome = kUnknown;
-    details.reason = reason;
-    if (cause != nullptr)
-      details.rest_members = causes;
-    return TypedError::Encode(code, kMessage, details);
-  }
-  // A kind's own code without a shape: the fallback arm, both members as text.
-  return TypedError::Plain(code, kMessage, {}, link::Seq<link::ExecutionErrorDetailEntryIn>{members.data(), count});
+  link::ErrorDetailsOwnerStateIn details;
+  details.outcome = "unknown";
+  return TypedError::Encode(code, ErrorReason::link_lost, details, parts);
 }
 
 bool HeldBeforeAdmission(const std::string_view code) noexcept {
@@ -508,8 +406,7 @@ LeafStep ActionBase::Take(LeafContext &context, const std::size_t slot, Kept &ke
       if (!latches_.cancel_refusal.empty()) {
         // E4: a refused cancellation is a failure (spec 410 §5): the
         // refusal's details kept, its code as `cancel_refusal`.
-        return LeafStep::Failed(Recoded(RefusalOf(latches_.cancel_refusal), codes::kOwnerCancellationFailed,
-                                        {{"cancel_refusal", Str(latches_.cancel_refusal.code())}}));
+        return LeafStep::Failed(Recoded(RefusalOf(latches_.cancel_refusal), codes::kOwnerCancellationFailed));
       }
       return Waiting();
     }
@@ -530,13 +427,13 @@ LeafStep ActionBase::Take(LeafContext &context, const std::size_t slot, Kept &ke
 
 LeafStep ActionBase::OnLost(LeafContext &context, const LinkLost &lost) {
   // OD-405: the request without its result is `unknown`, never re-sent.
-  const std::string code = lost.closed != nullptr ? std::string(lost.closed->code)
-                                                  : std::string(LinkConnectionLostCode(lost.link));
   if (frame_request_.has_value() && frame_request_->link == lost.link) {
     std::vector<PublicationFrame> to_send;
     if (ValuePublisher *publisher = store().publisher();
-        publisher != nullptr && write_.has_value() && write_->frame.has_value())
-      static_cast<void>(publisher->OnUnknown(*write_->frame, code, to_send));
+        publisher != nullptr && write_.has_value() && write_->frame.has_value()) {
+      const TypedError failure = LinkClosedError(lost);
+      static_cast<void>(publisher->OnUnknown(*write_->frame, failure.error(), to_send));
+    }
     for (auto &frame : to_send)
       if (services().frames != nullptr && store().publisher() != nullptr)
         services().frames->SendFrame(*store().publisher(), std::move(frame));
@@ -544,9 +441,9 @@ LeafStep ActionBase::OnLost(LeafContext &context, const LinkLost &lost) {
     return OnOther(context, RunEvent(lost));
   }
   // The runner's raised request (`a_raised_request_fails_as_before`): the
-  // owner request failed, its outcome unknown; the link's code is the
-  // reason (typed end to end).
-  return LeafStep::Failed(LostFailure(LostRequestCode(), code, lost.error()));
+  // owner request failed, its outcome unknown, reason `link_lost`, the
+  // link's typed error its cause (OD-517 E-5).
+  return LeafStep::Failed(LostFailure(LostRequestCode(), lost));
 }
 
 EndResult ActionBase::End(LeafContext &context) {

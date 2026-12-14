@@ -1,20 +1,22 @@
 #pragma once
 
-// The Manager's `scene_changes` status section (OD-400): the last scene
-// commit outcomes its command lane decided outside a Program node attempt,
-// in memory only, for History. Headless records each record once from the
-// status stream, whoever made the change.
+// One record of the Manager's `scene_change` events (OD-400 and its
+// amendment): a scene commit outcome its command lane decided outside a
+// Program node attempt, in memory only, for History. Each record is one
+// event frame of the status stream (manager_status_stream.hpp); Headless
+// records each once, whoever made the change.
 
 #include "manyforge_headless/source_contract.hpp"
 
 #include <manyforge_content_identity/canonical_value.hpp>
 #include <manyforge_content_identity/content_identity.hpp>
 #include <manyforge_core/types/scene_transaction.hpp>
+#include <manyforge_core/types/typed_error.hpp>
+#include <manyforge_link_schema/external_text.hpp>
+#include <manyforge_link_schema/link_catalog.generated.hpp>
 
-#include <array>
 #include <cstddef>
 #include <cstdint>
-#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -24,31 +26,28 @@
 
 namespace manyforge::headless::detail {
 
-/// The bounds of one record's texts, in bytes of their JSON encoding (so a
-/// text full of escaped characters is cut earlier): History's bounds of an
-/// error code, an error message and a caller or object text. An error's
-/// details are kept only when their canonical encoding fits their bound, as
-/// History keeps them.
-inline constexpr std::size_t kSceneChangeCodeBytes = 256U;
-inline constexpr std::size_t kSceneChangeTextBytes = 2048U;
-inline constexpr std::size_t kSceneChangeDetailsBytes = 2048U;
+/// The bounds of one record's free texts: a caller, object or source label,
+/// and a request key. The typed error is carried lean (OD-547 (2)), the form
+/// its bound below measures; its whole form is its writer's record.
 inline constexpr std::size_t kSceneChangeNameBytes = 256U;
 inline constexpr std::size_t kSceneChangeRequestIdBytes = 64U;
+/// The largest encoded error: the LinkError's canonical JSON at its schema
+/// maxima (`catalog::kLinkErrorMaxJsonBytes`, a constant: lean details and
+/// the cause by reference, OD-547; C16). The record is JSON, so its bound is
+/// the JSON one, not the FlatBuffers wire size.
+inline constexpr std::size_t kSceneChangeErrorMaximumBytes =
+    link::catalog::kLinkErrorMaxJsonBytes;
 
-/// The largest encoded record: the bounded texts with their quotes, the
-/// longest operation kind, outcome and transport, three numbers of at most
-/// 24 bytes each, and 300 bytes for the member names and punctuation.
+/// The largest encoded record: the error, the bounded free texts with their
+/// quotes (each cut by its encoded size, SceneChangeText), the longest
+/// operation kind, outcome and transport, three numbers of at most 24 bytes
+/// each, and 300 bytes for the member names.
 inline constexpr std::size_t kSceneChangeRecordMaximumBytes =
-    (kSceneChangeCodeBytes + 2U) + (kSceneChangeTextBytes + 2U) +
-    kSceneChangeDetailsBytes + 3U * (kSceneChangeNameBytes + 2U) +
-    (kSceneChangeRequestIdBytes + 2U) +
+    kSceneChangeErrorMaximumBytes + 3U * (kSceneChangeNameBytes + 2U) +
+    (kSceneChangeRequestIdBytes + 2U) + 6U * (4U + 2U) +
     (std::string_view("detach_carried_object_at_current_pose").size() + 2U) +
     (std::string_view("succeeded").size() + 2U) + (std::string_view("http").size() + 2U) +
     3U * 24U + 300U;
-/// The largest section payload: `{"records":[` and `]}`, the records and
-/// their commas. It always fits one status stream frame (OD-400).
-inline constexpr std::size_t kSceneChangesPayloadMaximumBytes =
-    14U + kSceneChangeRingCapacity * (kSceneChangeRecordMaximumBytes + 1U);
 
 /// The JSON-encoded length of one UTF-8 sequence starting with `byte`
 /// (RFC 8785: two-character escapes, `\u00XX` for other control bytes).
@@ -122,7 +121,8 @@ SceneChangeTarget(const core::SceneOperationRequestDTO &operation) {
 /// One record: `{duration_ms, error, operation_kind, outcome, principal_id,
 /// request_id, scene_resource_id, scene_revision_id, sequence, source_label,
 /// transport}` as canonical JSON. `outcome` is succeeded, refused or unknown;
-/// `error` the refusal's typed error (null on success).
+/// `error` the refusal's typed error in its lean form (ErrorLeanCanonicalValue,
+/// the encoder kSceneChangeErrorMaximumBytes bounds; null on success).
 [[nodiscard]] inline std::string
 SceneChangeRecord(const std::uint64_t sequence,
                   const core::SceneTransactionRequestDTO &request,
@@ -131,34 +131,17 @@ SceneChangeRecord(const std::uint64_t sequence,
                   const double duration_ms) {
   using content_identity::CanonicalValue;
   const auto optional_text = [](const std::optional<std::string> &value,
-                                  const std::size_t limit) {
-    return value.has_value() ? CanonicalValue(SceneChangeText(*value, limit))
-                             : CanonicalValue(nullptr);
+                                 const std::size_t limit) {
+    return value.has_value()
+               ? CanonicalValue(SceneChangeText(*value, limit))
+               : CanonicalValue(nullptr);
   };
-  CanonicalValue encoded_error(nullptr);
-  if (error != nullptr) {
-    CanonicalValue::Object members{
-        {"code", CanonicalValue(SceneChangeText(error->code, kSceneChangeCodeBytes))},
-        {"message",
-         CanonicalValue(SceneChangeText(error->message, kSceneChangeTextBytes))},
-    };
-    if (!error->details.empty()) {
-      CanonicalValue::Object details;
-      details.reserve(error->details.size());
-      for (const auto &[name, value] : error->details)
-        details.emplace_back(name, CanonicalValue(value));
-      CanonicalValue value(std::move(details));
-      if (content_identity::canonical_json(value).size() <=
-          kSceneChangeDetailsBytes)
-        members.emplace_back("details", std::move(value));
-    }
-    encoded_error = CanonicalValue(std::move(members));
-  }
   const auto [operation_kind, scene_resource_id] =
       SceneChangeTarget(request.operation);
   return content_identity::canonical_json(CanonicalValue(CanonicalValue::Object{
       {"duration_ms", CanonicalValue(duration_ms)},
-      {"error", std::move(encoded_error)},
+      {"error", error != nullptr ? core::ErrorLeanCanonicalValue(*error)
+                                 : CanonicalValue(nullptr)},
       {"operation_kind", CanonicalValue(std::string(operation_kind))},
       {"outcome", CanonicalValue(std::string(outcome))},
       {"principal_id",
@@ -176,42 +159,5 @@ SceneChangeRecord(const std::uint64_t sequence,
       {"transport", optional_text(request.request_transport, 4U)},
   }));
 }
-
-/// The last `kSceneChangeRingCapacity` records. One producer (the command
-/// lane): no lock, a fixed array, memory only.
-class SceneChangeRing final {
-public:
-  /// The sequence the next record carries.
-  [[nodiscard]] std::uint64_t next_sequence() const noexcept {
-    return added_ + 1U;
-  }
-
-  /// Keeps `record` (sequence `next_sequence()`) in place of the oldest and
-  /// returns the section payload `{"records":[...]}`, oldest first: one
-  /// string built from the held records, never re-encoded.
-  [[nodiscard]] std::shared_ptr<const std::string> Add(std::string record) {
-    records_[added_ % kSceneChangeRingCapacity] = std::move(record);
-    ++added_;
-    const auto first =
-        added_ > kSceneChangeRingCapacity ? added_ - kSceneChangeRingCapacity : 0U;
-    std::size_t bytes = 14U;
-    for (auto index = first; index < added_; ++index)
-      bytes += records_[index % kSceneChangeRingCapacity].size() + 1U;
-    std::string payload;
-    payload.reserve(bytes);
-    payload += "{\"records\":[";
-    for (auto index = first; index < added_; ++index) {
-      if (index != first)
-        payload += ',';
-      payload += records_[index % kSceneChangeRingCapacity];
-    }
-    payload += "]}";
-    return std::make_shared<const std::string>(std::move(payload));
-  }
-
-private:
-  std::array<std::string, kSceneChangeRingCapacity> records_{};
-  std::uint64_t added_{};
-};
 
 } // namespace manyforge::headless::detail

@@ -38,9 +38,6 @@ const std::string kRecord = "sha256:" + std::string(64, '1');
 const std::string kDocument = "sha256:" + std::string(64, '2');
 const std::string kStart = "3f9a00000000002a";
 
-/// The runner's controller-profile refusal (`_simulation_lane_required`).
-const std::string kNoProfile = "no unique ROS controller profile";
-
 [[nodiscard]] CanonicalValue Node(const char *id, const char *kind, CanonicalValue::Array children = {},
                                   Object parameters = {}) {
   return Obj({{"children", Arr(std::move(children))},
@@ -146,10 +143,10 @@ const std::string kNoProfile = "no unique ROS controller profile";
 }
 
 /// Describe's answer: "described" when the Program is admitted, else the
-/// refusal's code and text.
+/// refusal's code and its typed failure.
 struct Outcome {
   std::string code;
-  std::string message;
+  TypedError failure;
 };
 
 /// Describe over the Applied Program as the engine reads it on L2: the
@@ -176,12 +173,41 @@ struct Outcome {
   ProgramRunStarter starter(RunStarterConfig{kStart, nullptr});
   auto described = starter.Describe(5U, TypedStart(Members()), applied, {});
   if (const auto *refused = std::get_if<TypedError>(&described))
-    return Outcome{std::string(refused->code()), std::string(refused->message())};
+    return Outcome{std::string(refused->code()), *refused};
   return Outcome{"described", {}};
 }
 
-void ExpectMessage(const Outcome &outcome, const std::string &needle) {
-  EXPECT_NE(outcome.message.find(needle), std::string::npos) << outcome.message;
+/// The finding a refusal names (`program_run.problem`), null when none.
+[[nodiscard]] const link::ValidationProblem *ProblemOf(const Outcome &outcome) {
+  const auto *details = outcome.failure.error().details_as_program_run();
+  return details != nullptr ? details->problem() : nullptr;
+}
+
+/// The refusal is a dependency of the wrong shape, with `problem` at `path`.
+void ExpectInvalid(const Outcome &outcome, const std::string &path, const link::ProblemKind problem) {
+  ASSERT_FALSE(outcome.failure.empty()) << outcome.code;
+  EXPECT_EQ(outcome.failure.reason(), std::optional<ErrorReason>(ErrorReason::simulation_dependency_invalid))
+      << ErrorJson(outcome.failure);
+  const auto *finding = ProblemOf(outcome);
+  ASSERT_NE(finding, nullptr) << outcome.code;
+  EXPECT_EQ(finding->path()->string_view(), path);
+  EXPECT_EQ(finding->problem(), problem);
+}
+
+/// The refusal is the dependency the Applied cell does not have current.
+void ExpectNotCurrent(const Outcome &outcome, const std::string &component) {
+  ASSERT_FALSE(outcome.failure.empty()) << outcome.code;
+  EXPECT_EQ(outcome.failure.reason(), std::optional<ErrorReason>(ErrorReason::simulation_dependency_not_current))
+      << ErrorJson(outcome.failure);
+  const auto *details = outcome.failure.error().details_as_program_run();
+  ASSERT_NE(details, nullptr) << outcome.code;
+  ASSERT_NE(details->component_id(), nullptr) << outcome.code;
+  EXPECT_EQ(details->component_id()->string_view(), component);
+}
+
+/// The refusal names no unique ROS controller profile for `component`.
+void ExpectNoProfile(const Outcome &outcome, const std::string &component) {
+  ExpectInvalid(outcome, component, link::ProblemKind::cardinality);
 }
 
 /// One cell's Manager graph (the runner's `_simulation_lane_fixture`):
@@ -343,13 +369,13 @@ TEST(Ref8H03SimulatorDependency, ANoUniqueProfileRefusesAMixedControllerTarget) 
   arm.dropped_profile = "lite6_robot";
   const Outcome arm_outcome = DescribeProgram(IoProgram({Motion("step.arm", "lite6_robot")}), Graph(arm));
   EXPECT_EQ(arm_outcome.code, codes::kProgramRunAdmissionFailed);
-  ExpectMessage(arm_outcome, kNoProfile);
+  ExpectNoProfile(arm_outcome, "lite6_robot");
 
   Cell other;
   other.dropped_profile = "robot.other";
   const Outcome other_outcome = DescribeProgram(IoProgram({Motion("step.other", "robot.other")}), Graph(other));
   EXPECT_EQ(other_outcome.code, codes::kProgramRunAdmissionFailed);
-  ExpectMessage(other_outcome, kNoProfile);
+  ExpectNoProfile(other_outcome, "robot.other");
 }
 
 // KEEP-AS-REFERENCE test_io_exemption_follows_provider_domain_kind_not_role_or_node_name
@@ -361,13 +387,13 @@ TEST(Ref8H03SimulatorDependency, AnIoComponentWithoutAProviderDomainKindNeedsACo
   no_domain.provider_domain = false;
   const Outcome without = DescribeProgram(IoProgram(), Graph(no_domain));
   EXPECT_EQ(without.code, codes::kProgramRunAdmissionFailed);
-  ExpectMessage(without, kNoProfile);
+  ExpectNoProfile(without, "station_io");
 
   Cell no_kind;
   no_kind.provider_kind = false;
   const Outcome kindless = DescribeProgram(IoProgram(), Graph(no_kind));
   EXPECT_EQ(kindless.code, codes::kProgramRunAdmissionFailed);
-  ExpectMessage(kindless, kNoProfile);
+  ExpectNoProfile(kindless, "station_io");
 }
 
 // KEEP-AS-REFERENCE test_io_provider_still_passes_exact_runtime_unit_checks
@@ -378,13 +404,13 @@ TEST(Ref8H03SimulatorDependency, AnIoProviderStillPassesTheExactRuntimeUnitCheck
   missing.station_unit_ids = {"missing.unit"};
   const Outcome missing_outcome = DescribeProgram(IoProgram(), Graph(missing));
   EXPECT_EQ(missing_outcome.code, codes::kProgramRunAdmissionFailed);
-  ExpectMessage(missing_outcome, "runtime is not current");
+  ExpectNotCurrent(missing_outcome, "station_io");
 
   Cell duplicate;
   duplicate.duplicate_cell_unit = true;
   const Outcome duplicate_outcome = DescribeProgram(IoProgram(), Graph(duplicate));
   EXPECT_EQ(duplicate_outcome.code, codes::kProgramRunAdmissionFailed);
-  ExpectMessage(duplicate_outcome, "runtime is not current");
+  ExpectNotCurrent(duplicate_outcome, "station_io");
 
   Cell profileless;
   profileless.station_unit_ids = {"io.unit"};
@@ -393,7 +419,7 @@ TEST(Ref8H03SimulatorDependency, AnIoProviderStillPassesTheExactRuntimeUnitCheck
                                          {"configuration", Obj({})}}));
   const Outcome profileless_outcome = DescribeProgram(IoProgram(), Graph(profileless));
   EXPECT_EQ(profileless_outcome.code, codes::kProgramRunAdmissionFailed);
-  ExpectMessage(profileless_outcome, "no runtime profile");
+  ExpectInvalid(profileless_outcome, "station_io", link::ProblemKind::missing);
 }
 
 // KEEP-AS-REFERENCE test_mixed_provider_and_controller_component_keeps_controller_profile_check
@@ -404,7 +430,7 @@ TEST(Ref8H03SimulatorDependency, AMixedProviderAndControllerComponentKeepsItsPro
   without_profile.station_control_binding = true;
   const Outcome refused = DescribeProgram(IoProgram(), Graph(without_profile));
   EXPECT_EQ(refused.code, codes::kProgramRunAdmissionFailed);
-  ExpectMessage(refused, kNoProfile);
+  ExpectNoProfile(refused, "station_io");
 
   Cell with_profile;
   with_profile.station_control_binding = true;
@@ -421,7 +447,7 @@ TEST(Ref8H03SimulatorDependency, AMotionTargetWithoutItsProfileIsRefusedWithTheP
   const Outcome outcome = DescribeProgram(ProgramOf(Node("root", "sequence", {Motion("step.arm", "lite6_robot")})),
                                           Graph(cell));
   EXPECT_EQ(outcome.code, codes::kProgramRunAdmissionFailed);
-  ExpectMessage(outcome, kNoProfile);
+  ExpectNoProfile(outcome, "lite6_robot");
 }
 
 // KEEP-AS-REFERENCE test_simulation_dependency_skips_a_lane_free_pneumatic_tool
@@ -454,7 +480,7 @@ TEST(Ref8H03SimulatorDependency, ALaneFreePneumaticToolNeedsNoControllerProfile)
   cell.gripper_targets = {commanded};
   const Outcome refused = DescribeProgram(program, Graph(cell));
   EXPECT_EQ(refused.code, codes::kProgramRunAdmissionFailed);
-  ExpectMessage(refused, kNoProfile);
+  ExpectNoProfile(refused, "robot.other");
 }
 
 // KEEP-AS-REFERENCE test_run_start_admits_io_only_program_past_simulation_dependency
@@ -478,7 +504,7 @@ TEST(Ref8H03SimulatorDependency, AnIoOnlyOrRealMotionProgramPassesTheSimulatorDe
   const Outcome refused = DescribeProgram(ProgramOf(Node("root", "sequence", {Motion("step.arm", "lite6_robot")})),
                                           Graph(profileless));
   EXPECT_EQ(refused.code, codes::kProgramRunAdmissionFailed);
-  ExpectMessage(refused, kNoProfile);
+  ExpectNoProfile(refused, "lite6_robot");
 }
 
 // KEEP-AS-REFERENCE test_mock_simulator_node_start_is_refused_before_claim_capture_or_host_start
@@ -495,7 +521,8 @@ TEST(Ref8H03SimulatorDependency, AMockSimulatorNodeIsRefusedAtDescribe) {
                                       : simulator;
       const Outcome outcome = DescribeProgram(ProgramOf(tree), Graph(Cell{}));
       EXPECT_EQ(outcome.code, codes::kProgramRunAdmissionFailed) << node << " target " << with_target;
-      ExpectMessage(outcome, "simulator");
+      EXPECT_EQ(outcome.failure.reason(), std::optional<ErrorReason>(ErrorReason::required_simulator_unavailable))
+          << ErrorJson(outcome.failure);
     }
   }
 }
@@ -516,12 +543,13 @@ TEST(Ref8H03SimulatorDependency, ASimulatorDependencyUsesTheExactCatalogScopeCap
   // Without the captured Manager graph a simulator node cannot be judged.
   const Outcome no_graph = DescribeProgram(program, std::nullopt);
   EXPECT_EQ(no_graph.code, codes::kProgramRunAdmissionFailed);
-  EXPECT_EQ(no_graph.message, "Program simulation dependency has no fresh captured Manager graph");
+  EXPECT_EQ(no_graph.failure.reason(),
+            std::optional<ErrorReason>(ErrorReason::simulation_dependency_graph_unavailable));
 
   // A mock cell with no Scenario simulator cannot supply it.
   const Outcome mock = DescribeProgram(program, Graph(Cell{}));
   EXPECT_EQ(mock.code, codes::kProgramRunAdmissionFailed);
-  ExpectMessage(mock, "simulator");
+  EXPECT_EQ(mock.failure.reason(), std::optional<ErrorReason>(ErrorReason::required_simulator_unavailable));
 
   // An Isaac cell with the Scenario's simulator component supplies it.
   Cell isaac;
@@ -529,7 +557,7 @@ TEST(Ref8H03SimulatorDependency, ASimulatorDependencyUsesTheExactCatalogScopeCap
   isaac.other_lane = "isaac";
   isaac.scenario_simulator = true;
   const Outcome supplied = DescribeProgram(program, Graph(isaac));
-  EXPECT_EQ(supplied.code, "described") << supplied.message;
+  EXPECT_EQ(supplied.code, "described");
 }
 
 // KEEP-AS-REFERENCE test_context_bind_rechecks_current_source_and_unbinds_raw_owner
@@ -545,7 +573,8 @@ TEST(Ref8H03SimulatorDependency, AStaleManagerSourceRefusesATargetBoundSimulator
   const Outcome outcome = DescribeProgram(ProgramOf(Node("root", "sequence", {Motion("step.arm", "lite6_robot")})),
                                           Graph(cell));
   EXPECT_EQ(outcome.code, codes::kProgramRunAdmissionFailed);
-  EXPECT_EQ(outcome.message, "Program simulation dependency has no fresh captured Manager graph");
+  EXPECT_EQ(outcome.failure.reason(),
+            std::optional<ErrorReason>(ErrorReason::simulation_dependency_graph_unavailable));
 }
 
 }  // namespace

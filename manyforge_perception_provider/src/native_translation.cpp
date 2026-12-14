@@ -208,7 +208,7 @@ EstimateInstances::Result ToResult(const Result & result)
   message.attempt = result.attempt;
   message.provider_session = result.provider_session;
   message.outcome = static_cast<std::uint8_t>(result.outcome);
-  message.reason = result.reason;
+  message.reason = static_cast<std::uint8_t>(result.reason);
   message.capture = CaptureHeader(result.capture);
   if (result.capture) {
     message.capture_epoch = result.capture->epoch;

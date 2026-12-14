@@ -2,11 +2,11 @@
 // values per pair, move rows replacing cell values, overlap and unresolved
 // selections, and the shape check.
 
-#include <manyforge_core/collision/collision_rule_resolver.hpp>
-
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <manyforge_core/collision/collision_rule_resolver.hpp>
+#include <manyforge_core/types/typed_error.hpp>
 #include <optional>
 #include <string>
 #include <vector>
@@ -86,7 +86,7 @@ TEST(CollisionRuleResolver, SelectionPairsOfACarriedObjectAndASceneObject) {
   const auto missing = resolve_collision_selection_pairs(world(), {attached("gripper")},
                                                          {object("endplate")});
   ASSERT_FALSE(missing.ok());
-  EXPECT_EQ(missing.error().details.at("reason"), "collision_rule_selection_unresolved");
+  EXPECT_TRUE(HasReason(missing.error(), ErrorReason::collision_rule_selection_unresolved));
 }
 
 TEST(CollisionRuleResolver, FirstRuleHoldsEveryRobotEnvironmentPair) {
@@ -288,9 +288,12 @@ TEST(CollisionRuleResolver, TwoMoveRulesHoldingOnePairAreRefused) {
       resolve_collision_rules(world(), {}, {everything(0.001)}, {first, second});
   ASSERT_FALSE(resolved.ok());
   EXPECT_EQ(resolved.error().code, kErrorInvalidCollisionRule);
-  EXPECT_EQ(resolved.error().details.at("reason"), "collision_rules_overlap");
-  EXPECT_EQ(resolved.error().details.at("collision_rule_id"), "first");
-  EXPECT_EQ(resolved.error().details.at("other_collision_rule_id"), "second");
+  EXPECT_TRUE(HasReason(resolved.error(), ErrorReason::collision_rules_overlap));
+  EXPECT_EQ(DetailsOf<link::ErrorDetailsCollisionT>(resolved.error())->collision_rule_id,
+            "first");
+  EXPECT_EQ(
+      DetailsOf<link::ErrorDetailsCollisionT>(resolved.error())->other_collision_rule_id,
+      "second");
   // The same two rules as cell rules are refused too.
   EXPECT_FALSE(resolve_collision_rules(world(), {}, {everything(0.001), first, second}, {}).ok());
 }
@@ -304,8 +307,10 @@ TEST(CollisionRuleResolver, SelectionThatNamesNothingIsRefused) {
     const CollisionRule rule{"rule", {selection}, {object("table")}, CollisionContactRule{std::nullopt, 0.0, std::nullopt}};
     const auto resolved = resolve_collision_rules(world(), {}, {everything(0.001)}, {rule});
     ASSERT_FALSE(resolved.ok());
-    EXPECT_EQ(resolved.error().details.at("reason"), "collision_rule_selection_unresolved");
-    EXPECT_EQ(resolved.error().details.at("collision_rule_id"), "rule");
+    EXPECT_TRUE(HasReason(resolved.error(), ErrorReason::collision_rule_selection_unresolved));
+    EXPECT_EQ(
+        DetailsOf<link::ErrorDetailsCollisionT>(resolved.error())->collision_rule_id,
+        "rule");
   }
 }
 

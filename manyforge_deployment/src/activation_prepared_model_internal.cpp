@@ -13,6 +13,7 @@
 #include <variant>
 
 #include <manyforge_core/types/component_type.hpp>
+#include <manyforge_core/types/typed_error.hpp>
 #include <manyforge_deployment/artifact_codec.hpp>
 #include <manyforge_deployment/closed_schema.hpp>
 #include <manyforge_deployment/content_identity.hpp>
@@ -26,26 +27,29 @@ namespace {
 constexpr std::string_view kZeroDigest =
     "sha256:0000000000000000000000000000000000000000000000000000000000000000";
 
-[[noreturn]] void fail(std::string message) {
-  throw std::invalid_argument("Activation prepared model " +
-                              std::move(message));
+/// A build invariant of this file: the compiler's own schema or catalog.
+[[noreturn]] void invariant() {
+  throw core::TypedError(core::MakeError(
+      "invariant_violation", core::ErrorReason::deployment_internal_invariant));
+}
+
+[[noreturn]] void fail(std::string path, const core::ProblemKind kind) {
+  throw core::ProblemError(std::move(path), kind);
 }
 
 [[nodiscard]] const CanonicalValue::Object &object(const CanonicalValue &value,
                                                    std::string_view label) {
   const auto *result = std::get_if<CanonicalValue::Object>(&value.storage());
-  if (result == nullptr) {
-    fail(std::string(label) + " must be an object");
-  }
+  if (result == nullptr)
+    fail(std::string(label), core::ProblemKind::wrong_type);
   return *result;
 }
 
 [[nodiscard]] const CanonicalValue::Array &array(const CanonicalValue &value,
                                                  std::string_view label) {
   const auto *result = std::get_if<CanonicalValue::Array>(&value.storage());
-  if (result == nullptr) {
-    fail(std::string(label) + " must be an array");
-  }
+  if (result == nullptr)
+    fail(std::string(label), core::ProblemKind::wrong_type);
   return *result;
 }
 
@@ -54,18 +58,18 @@ constexpr std::string_view kZeroDigest =
                                            std::string_view label) {
   static_cast<void>(object(value, label));
   const auto *result = value.find_object_member(name);
-  if (result == nullptr) {
-    fail(std::string(label) + " is missing " + std::string(name));
-  }
+  if (result == nullptr)
+    fail(std::string(label) + "." + std::string(name), core::ProblemKind::missing);
   return *result;
 }
 
 [[nodiscard]] const std::string &text(const CanonicalValue &value,
                                       std::string_view label) {
   const auto *result = std::get_if<std::string>(&value.storage());
-  if (result == nullptr || result->empty()) {
-    fail(std::string(label) + " must be non-empty text");
-  }
+  if (result == nullptr)
+    fail(std::string(label), core::ProblemKind::wrong_type);
+  if (result->empty())
+    fail(std::string(label), core::ProblemKind::empty);
   return *result;
 }
 
@@ -131,9 +135,7 @@ constexpr std::string_view kZeroDigest =
       break;
     }
   }
-  if (in_string || escaped || indentation != 0U) {
-    throw std::logic_error("catalog formatter lost structural state");
-  }
+  if (in_string || escaped || indentation != 0U) invariant();
   result.push_back('\n');
   return result;
 }
@@ -206,7 +208,7 @@ artifact_rows(const std::vector<PreparedModelSourceArtifact> &artifacts) {
   if (schema == nullptr ||
       schema->qualification() != CatalogSchemaQualification::kQualified ||
       schema->compiled_schema() == nullptr) {
-    throw std::logic_error("model-asset schema is not build-qualified");
+    invariant();
   }
   return validate_and_normalize_unqualified_artifact_candidate(
              *schema->compiled_schema(),
@@ -254,8 +256,7 @@ artifact_rows(const std::vector<PreparedModelSourceArtifact> &artifacts) {
     for (std::size_t steps = 0U; current != root_link; ++steps) {
       const auto joint = parent_joint.find(current);
       if (joint == parent_joint.end() || steps > urdf.joints.size())
-        fail("passive tool link " + link.name + " is not under its mount " +
-             std::string(root_link));
+        fail("urdf.links[" + link.name + "]", core::ProblemKind::graph_shape);
       point = origin_point(joint->second->origin, point);
       current = joint->second->parent_link_name;
     }
@@ -280,13 +281,12 @@ artifact_rows(const std::vector<PreparedModelSourceArtifact> &artifacts) {
                                "frame role bindings"))
     if (text(member(row, "frame_role_id", "frame role binding"), "frame role") == root_role)
       return text(member(row, "source_link_name", "frame role binding"), "root link");
-  fail("semantics bind no root frame role link");
+  fail("semantics.frame_role_bindings", core::ProblemKind::missing);
 }
 
 [[nodiscard]] std::string source_store_key(std::string_view digest) {
-  if (!is_sha256_digest(digest)) {
-    fail("source artifact does not carry one SHA-256 identity");
-  }
+  if (!is_sha256_digest(digest))
+    fail("content_digest", core::ProblemKind::invalid_identifier);
   return "sha256/" + std::string(digest.substr(7U));
 }
 
@@ -300,19 +300,19 @@ artifact_rows(const std::vector<PreparedModelSourceArtifact> &artifacts) {
   const auto receipt =
       parse_strict_json_model_yaml(canonical_preparation_receipt);
   const auto &receipt_root = receipt.root();
-  if (canonical_json(receipt_root) != canonical_preparation_receipt) {
-    fail("preparation receipt is not canonical JSON");
-  }
+  if (canonical_json(receipt_root) != canonical_preparation_receipt)
+    fail("preparation_receipt", core::ProblemKind::not_canonical);
   if (text(member(receipt_root, "accepted_package_uri_prefix",
                   "preparation receipt"),
            "preparation receipt.accepted_package_uri_prefix") !=
       expected_package_uri_prefix) {
-    fail("preparation receipt selects a different package URI prefix");
+    fail("preparation_receipt.accepted_package_uri_prefix",
+         core::ProblemKind::mismatch);
   }
 
   if (artifacts.empty() ||
       artifacts.size() > core::kMaxModelAssetCollectionItems) {
-    fail("source artifact count is outside the compiler bound");
+    fail("source_artifacts", core::ProblemKind::too_large);
   }
   std::sort(artifacts.begin(), artifacts.end(),
             [](const auto &left, const auto &right) {
@@ -324,15 +324,15 @@ artifact_rows(const std::vector<PreparedModelSourceArtifact> &artifacts) {
     if (artifact.logical_uri.empty() || artifact.media_type.empty() ||
         artifact.bytes.empty() ||
         !logical_uris.insert(artifact.logical_uri).second) {
-      fail("source artifacts are empty or contain duplicate identities");
+      fail("source_artifacts", core::ProblemKind::invalid_value);
     }
     if (!is_sha256_digest(artifact.content_digest.value()) ||
         sha256_digest(artifact.bytes) != artifact.content_digest.value()) {
-      fail("source artifact bytes differ from their exact identity");
+      fail("source_artifacts[" + artifact.logical_uri + "].content_digest",
+           core::ProblemKind::integrity_failed);
     }
-    if (artifact.bytes.size() > kMaxModelSourceClosureBytes - aggregate_bytes) {
-      fail("source closure exceeds the compiler-owned byte bound");
-    }
+    if (artifact.bytes.size() > kMaxModelSourceClosureBytes - aggregate_bytes)
+      fail("source_artifacts", core::ProblemKind::too_large);
     aggregate_bytes += static_cast<std::uint64_t>(artifact.bytes.size());
   }
 
@@ -347,9 +347,7 @@ artifact_rows(const std::vector<PreparedModelSourceArtifact> &artifacts) {
   auto own_field = std::find_if(root.begin(), root.end(), [](const auto &item) {
     return item.first == "model_revision";
   });
-  if (own_field == root.end()) {
-    throw std::logic_error("normalized ModelAsset lost model_revision");
-  }
+  if (own_field == root.end()) invariant();
   own_field->second = CanonicalValue(revision);
   const std::string catalog_bytes =
       pretty_json(canonical_json(CanonicalValue(std::move(root))));
@@ -357,9 +355,7 @@ artifact_rows(const std::vector<PreparedModelSourceArtifact> &artifacts) {
   const auto *schema =
       build_qualified_closed_schema_registry().find_catalog_schema_family(
           core::CatalogRecordKind::kModelAsset);
-  if (schema == nullptr || schema->compiled_schema() == nullptr) {
-    throw std::logic_error("model-asset schema disappeared during generation");
-  }
+  if (schema == nullptr || schema->compiled_schema() == nullptr) invariant();
   const core::ContentDigest catalog_digest(sha256_digest(catalog_bytes));
   const core::ContentAddressedStoreKey catalog_key("catalog/model-assets/" +
                                                    std::string(model_asset_id) +
@@ -533,14 +529,13 @@ std::vector<ActivationPreparedModel> qualify_activation_prepared_models(
         return !is_model_free_runtime_kind(profile.runtime_kind);
       }));
   if (intent.components.size() != profiles.size() ||
-      physical_count != prepared_sources.size()) {
-    fail("component/profile/prepared sets differ");
-  }
+      physical_count != prepared_sources.size()) invariant();
 
   std::map<std::string, PreparedComponentModelSource, std::less<>> prepared;
   for (auto &source : prepared_sources) {
     if (!prepared.emplace(source.component_id, std::move(source)).second) {
-      fail("prepared component set contains a duplicate identity");
+      fail("prepared_components[" + source.component_id + "]",
+           core::ProblemKind::duplicate);
     }
   }
 
@@ -549,34 +544,36 @@ std::vector<ActivationPreparedModel> qualify_activation_prepared_models(
   for (std::size_t index = 0U; index < intent.components.size(); ++index) {
     const auto &component = intent.components[index];
     const auto &profile = profiles[index];
-    if (profile.component_id != component.component_id) {
-      fail("component profile order differs from authored intent");
-    }
+    if (profile.component_id != component.component_id) invariant();
     if (is_model_free_runtime_kind(profile.runtime_kind)) {
       if (component.model_source || component.root_pose_in_cell ||
           prepared.contains(component.component_id))
-        fail("model-free component cannot carry a prepared model");
+        fail("components[" + component.component_id + "]",
+             core::ProblemKind::not_allowed);
       continue;
     }
     if (!component.model_source)
-      fail("physical component has no captured model");
+      fail("components[" + component.component_id + "].model_source",
+           core::ProblemKind::missing);
     auto found = prepared.find(component.component_id);
     if (found == prepared.end()) {
-      fail("authored component has no prepared model");
+      fail("components[" + component.component_id + "]", core::ProblemKind::missing);
     }
     auto source = std::move(found->second);
     prepared.erase(found);
     if (source.model_asset_id != profile.model_asset_id ||
         source.accepted_package_uri_prefix !=
             profile.accepted_package_uri_prefix) {
-      fail("prepared model differs from its repository-owned profile");
+      fail("components[" + component.component_id + "].model_asset_id",
+           core::ProblemKind::mismatch);
     }
 
     std::map<std::string, const CapturedModelSourceArtifact *, std::less<>>
         captured_resources;
     for (const auto &resource : component.model_source->resources) {
       if (!captured_resources.emplace(resource.logical_uri, &resource).second) {
-        fail("captured component contains duplicate resource identities");
+        fail("components[" + component.component_id + "].model_source.resources",
+             core::ProblemKind::duplicate);
       }
     }
 
@@ -605,11 +602,11 @@ std::vector<ActivationPreparedModel> qualify_activation_prepared_models(
           text(member(rewrite, "media_type", "resource rewrite"),
                "resource rewrite.media_type");
       if (!asset_uris.insert(asset_uri).second) {
-        fail("preparation receipt repeats an asset URI");
+        fail("preparation_receipt.resource_rewrites", core::ProblemKind::duplicate);
       }
       const auto captured = captured_resources.find(original_uri);
       if (captured == captured_resources.end()) {
-        fail("preparation receipt names an uncaptured resource");
+        fail("preparation_receipt.resource_rewrites", core::ProblemKind::missing);
       }
       artifacts.push_back(
           {asset_uri, media_type, captured->second->content_digest,
@@ -617,7 +614,7 @@ std::vector<ActivationPreparedModel> qualify_activation_prepared_models(
       captured_resources.erase(captured);
     }
     if (!captured_resources.empty()) {
-      fail("captured component contains a resource absent from its receipt");
+      fail("preparation_receipt.resource_rewrites", core::ProblemKind::incomplete);
     }
 
     const auto &semantics =
@@ -657,7 +654,7 @@ std::vector<ActivationPreparedModel> qualify_activation_prepared_models(
         std::move(model.source_artifacts)));
   }
   if (!prepared.empty()) {
-    fail("prepared model set contains an unused component");
+    fail("prepared_components", core::ProblemKind::incomplete);
   }
   return result;
 }

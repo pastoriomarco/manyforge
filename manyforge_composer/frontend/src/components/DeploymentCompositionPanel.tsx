@@ -34,6 +34,7 @@ import { DeploymentFocusedEditor } from './DeploymentFocusedEditor';
 import { ComponentOverview, type ComponentOverviewProps } from './ComponentOverview';
 import type { StructuralResourceState } from '../state/structuralResource';
 import type { SourceModelProjection } from '../types/api';
+import { typedErrorText } from '../state/componentPresentation';
 import type { TargetStopChain } from '../utils/interruptAuthoring';
 import type {
   ManualControlGripperDescriptor,
@@ -196,8 +197,9 @@ export function DeploymentCompositionPanel({
     maintenanceStatus.status?.state === 'failed'
       || maintenanceStatus.status?.state === 'unknown_effect'
       ? `Deployment maintenance stopped: ${
-        maintenanceStatus.status.failure?.message
-          ?? 'Manager reported a terminal failure.'
+        maintenanceStatus.status.failure === null
+          ? 'Manager reported a terminal failure.'
+          : typedErrorText(maintenanceStatus.status.failure.error)
       }`
       : `Deployment transition is ${
         maintenanceStatus.status?.phase

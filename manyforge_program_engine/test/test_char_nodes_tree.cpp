@@ -226,7 +226,7 @@ struct TreeRig {
   Run &Open(NodeSpec root) {
     auto opened = Run::Open(Setup(std::move(root)), clock, services);
     if (auto *refused = std::get_if<TypedError>(&opened)) {
-      ADD_FAILURE() << "refused: " << refused->code() << " " << refused->message();
+      ADD_FAILURE() << "refused: " << ErrorJson(*refused);
       std::abort();
     }
     run = std::get<std::unique_ptr<Run>>(std::move(opened));
@@ -272,7 +272,7 @@ constexpr std::string_view kProbeArm = "io_clear_outside_change";
 [[nodiscard]] HeldEvent ProbeResult(const RequestRef ref, const bool ok = true) {
   if (ok)
     return ResultFrame(ref.link, ref.request_id, kProbeArm);
-  return RefusalFrame(ref.link, ref.request_id, "probe_refused", {}, "refused", "kernel");
+  return RefusalFrame(ref.link, ref.request_id, "probe_refused", {}, std::nullopt);
 }
 
 /// An `accepted` naming the probe's request. clear_outside_change has no
@@ -365,7 +365,7 @@ TEST(CharTreeTurns, AFailurePauseMidRoundStepsOnlyResumingBranches_N017) {
   rig.holds = &holds;
   rig.SendsAndWaits("A");
   rig.leaves.probes["A"].resume = [](LeafContext &, const RunEvent &) {
-    return LeafStep::Failed(TypedError::Plain("probe_failed", "failed"));
+    return LeafStep::Failed(TypedError::Make("probe_failed"));
   };
   rig.SendsAndWaits("C");
   program_engine::Run &run = rig.Open(Parallel("par", "all", {Leaf("A"), Leaf("C"), Repeat("B", 2, Leaf("Bi"))}));
@@ -655,10 +655,10 @@ TEST(CharTreeRouting, NoRouteForAnUnusedRequestOrRunId_N035) {
   const auto resumes = [&engine] {
     return std::count(engine.journal.begin(), engine.journal.end(), std::string("resume:a"));
   };
-  for (const auto &[id, text] : {std::pair{IntegerValue(0), std::string("0")},
-                                 std::pair{CanonicalValue(9'007'199'254'740'992.0), std::string("9007199254740992")}}) {
+  for (const auto &id : {IntegerValue(0), CanonicalValue(9'007'199'254'740'992.0)}) {
     const HeldEvent fact = FactNaming("request_id", id);
-    EXPECT_EQ(engine.loop.Admit(fact.frame()), "fact job for a request not outstanding " + text);
+    EXPECT_EQ(engine.loop.Admit(fact.frame()),
+              std::optional<LinkBreach>(LinkBreach{"job", manyforge::link::ProblemKind::stale}));
     engine.loop.Arrive(fact.frame());
     engine.Settle();
   }
@@ -681,7 +681,7 @@ TEST(CharTreeRouting, OnRequestSentOnlyForARequestTheLinkTook_N036) {
   {
     TreeRig rig;
     rig.SendsAndWaits("a");
-    rig.services.refusal = TypedError::Plain("engine_link_capacity_exceeded", "full");
+    rig.services.refusal = TypedError::Make("engine_link_capacity_exceeded");
     program_engine::Run &run = rig.Open(Leaf("a"));
     run.Advance();
     EXPECT_TRUE(rig.observer.sent.empty());
@@ -743,7 +743,7 @@ TEST(CharTreeHolds, AsRecordedKeepsTheResultAndAStillHeldResultParksAgain_N067_N
   holds.held_results.insert("A");
   rig.holds = &holds;
   rig.leaves.probes["A"].enter = [](LeafContext &) {
-    return LeafStep::Failed(TypedError::Plain("probe_failed", "failed"));
+    return LeafStep::Failed(TypedError::Make("probe_failed"));
   };
   program_engine::Run &run = rig.Open(Sequence("root", {Leaf("A")}));
   run.Advance();
@@ -786,25 +786,31 @@ TEST(CharTreeHolds, AsRecordedKeepsTheResultAndAStillHeldResultParksAgain_N067_N
   return Refused(std::move(setup));
 }
 
-void ExpectCapture(const TypedError &error, const std::optional<std::string> &node, const std::string &problem,
-                   const std::string &message) {
+void ExpectCapture(const TypedError &error, const std::optional<std::string> &node, const ErrorReason reason,
+                   const std::optional<std::pair<std::string_view, ProblemKind>> problem = std::nullopt) {
   EXPECT_EQ(error.code(), codes::kProgramCaptureResolutionFailed);
-  EXPECT_EQ(error.message(), message);
+  EXPECT_EQ(error.reason(), std::optional<ErrorReason>(reason));
   // The whole details: {node_instance_id (null when none), problem}.
-  link::HistNullableStringIdentityIn node_instance_id;
-  if (node.has_value())
-    node_instance_id.value = *node;
-  link::HistErrorDetailsProgramCaptureResolutionFailedIn details;
-  details.node_instance_id = &node_instance_id;
-  details.problem = problem;
-  EXPECT_EQ(error, TypedError::Encode(codes::kProgramCaptureResolutionFailed, message, details));
+  const auto *details = error.error().details_as_program_node();
+  ASSERT_NE(details, nullptr);
+  std::string_view node_instance_id;
+  if (const auto *member = details->node_instance_id(); member != nullptr && member->value() != nullptr)
+    node_instance_id = member->value()->string_view();
+  EXPECT_EQ(node_instance_id, node.has_value() ? std::string_view(*node) : std::string_view());
+  if (problem.has_value()) {
+    ASSERT_NE(details->problem(), nullptr);
+    EXPECT_EQ(details->problem()->path()->string_view(), problem->first);
+    EXPECT_EQ(details->problem()->problem(), problem->second);
+  } else {
+    EXPECT_EQ(details->problem(), nullptr);
+  }
 }
 
 TEST(CharRunOpen, ARunWithoutLeafActionsIsRefused_N001) {
   TreeRig rig;
   RunSetup setup = rig.Setup(Leaf("a"));
   setup.leaves = nullptr;
-  ExpectCapture(Refused(std::move(setup)), std::nullopt, "leaf_factory_missing", "the run has no leaf actions");
+  ExpectCapture(Refused(std::move(setup)), std::nullopt, ErrorReason::leaf_factory_missing);
 }
 
 TEST(CharRunOpen, AMinimumBackgroundCycleOutsideOneMsToOneSIsRefused) {
@@ -812,72 +818,81 @@ TEST(CharRunOpen, AMinimumBackgroundCycleOutsideOneMsToOneSIsRefused) {
     TreeRig rig;
     RunSetup setup = rig.Setup(Leaf("a"));
     setup.minimum_background_cycle = cycle;
-    ExpectCapture(Refused(std::move(setup)), std::nullopt, "minimum_background_cycle_invalid",
-                  "the minimum background cycle must be 1 ms to 1 s");
+    ExpectCapture(Refused(std::move(setup)), std::nullopt, ErrorReason::minimum_background_cycle_invalid);
   }
 }
 
 TEST(CharRunOpen, ANodeWithoutAnInstanceIdIsRefused_N003) {
-  ExpectCapture(RefusedTree(Sequence("root", {Leaf("")})), std::nullopt, "node_instance_id_missing",
-                "a captured node has no node_instance_id");
-  ExpectCapture(RefusedTree(Sequence("root", {Leaf("a"), Leaf("a")})), "a", "node_instance_id_duplicate",
-                "two captured nodes share one node_instance_id");
+  ExpectCapture(RefusedTree(Sequence("root", {Leaf("")})), std::nullopt, ErrorReason::node_instance_id_missing);
+  ExpectCapture(RefusedTree(Sequence("root", {Leaf("a"), Leaf("a")})), "a",
+                ErrorReason::node_instance_id_duplicate);
 }
 
 TEST(CharRunOpen, ChildrenCountsAreChecked_N005_N006) {
   NodeSpec leaf = Leaf("a");
   leaf.children.push_back(Leaf("b"));
-  ExpectCapture(RefusedTree(leaf), "a", "children_count", "a leaf node has children");
+  ExpectCapture(RefusedTree(leaf), "a", ErrorReason::children_count,
+                std::pair<std::string_view, ProblemKind>{"children", ProblemKind::cardinality});
   for (const NodeKind kind : {NodeKind::kInverter, NodeKind::kRepeat, NodeKind::kRetry}) {
     const std::optional<CanonicalValue> count =
         kind == NodeKind::kInverter ? std::nullopt : std::optional<CanonicalValue>(CanonicalValue(1.0));
-    ExpectCapture(RefusedTree(Composite("d", kind, {Leaf("a"), Leaf("b")}, count)), "d", "children_count",
-                  "a decorator needs exactly one child");
-    ExpectCapture(RefusedTree(Composite("d", kind, {}, count)), "d", "children_count",
-                  "a decorator needs exactly one child");
+    ExpectCapture(RefusedTree(Composite("d", kind, {Leaf("a"), Leaf("b")}, count)), "d",
+                  ErrorReason::children_count,
+                  std::pair<std::string_view, ProblemKind>{"children", ProblemKind::cardinality});
+    ExpectCapture(RefusedTree(Composite("d", kind, {}, count)), "d", ErrorReason::children_count,
+                  std::pair<std::string_view, ProblemKind>{"children", ProblemKind::cardinality});
   }
   for (const NodeKind kind : {NodeKind::kSequence, NodeKind::kFallback}) {
-    ExpectCapture(RefusedTree(Composite("c", kind, {})), "c", "children_count",
-                  "a composite needs at least one child");
+    ExpectCapture(RefusedTree(Composite("c", kind, {})), "c", ErrorReason::children_count,
+                  std::pair<std::string_view, ProblemKind>{"children", ProblemKind::cardinality});
   }
-  ExpectCapture(RefusedTree(Parallel("p", "all", {})), "p", "children_count", "a composite needs at least one child");
+  ExpectCapture(RefusedTree(Parallel("p", "all", {})), "p", ErrorReason::children_count,
+                std::pair<std::string_view, ProblemKind>{"children", ProblemKind::cardinality});
 }
 
 TEST(CharRunOpen, AFixedParameterOnAKindWithoutOneIsRefused_N008) {
+  const std::pair<std::string_view, ProblemKind> problem{"fixed_parameter", ProblemKind::not_allowed};
   ExpectCapture(RefusedTree(Composite("s", NodeKind::kSequence, {Leaf("a")}, CanonicalValue(1.0))), "s",
-                "parameter_not_accepted", "this node kind takes no composite parameter");
+                ErrorReason::parameter_not_accepted, problem);
   ExpectCapture(RefusedTree(Composite("f", NodeKind::kFallback, {Leaf("a")}, CanonicalValue(1.0))), "f",
-                "parameter_not_accepted", "this node kind takes no composite parameter");
+                ErrorReason::parameter_not_accepted, problem);
   ExpectCapture(RefusedTree(Composite("i", NodeKind::kInverter, {Leaf("a")}, CanonicalValue(1.0))), "i",
-                "parameter_not_accepted", "this node kind takes no composite parameter");
+                ErrorReason::parameter_not_accepted, problem);
   NodeSpec leaf = Leaf("a");
   leaf.fixed_parameter = CanonicalValue(1.0);
-  ExpectCapture(RefusedTree(leaf), "a", "parameter_not_accepted", "this node kind takes no composite parameter");
+  ExpectCapture(RefusedTree(leaf), "a", ErrorReason::parameter_not_accepted, problem);
 }
 
 TEST(CharRunOpen, AFixedParallelPolicyMustBeAllOrOne_N009) {
   for (const CanonicalValue &policy : {CanonicalValue(std::string("some")), CanonicalValue(1.0)}) {
-    ExpectCapture(RefusedTree(Composite("p", NodeKind::kParallel, {Leaf("a")}, policy)), "p", "parameter_invalid",
-                  "parallel success_policy must be 'all' or 'one'");
+    ExpectCapture(RefusedTree(Composite("p", NodeKind::kParallel, {Leaf("a")}, policy)), "p",
+                  ErrorReason::parameter_invalid,
+                  std::pair<std::string_view, ProblemKind>{"success_policy", ProblemKind::invalid_value});
   }
 }
 
 TEST(CharRunOpen, AFixedLoopCountMustBeAnInteger_N010) {
   ExpectCapture(RefusedTree(Composite("r", NodeKind::kRepeat, {Leaf("a")}, CanonicalValue(1.5))), "r",
-                "parameter_invalid", "num_cycles must be an integer");
+                ErrorReason::parameter_invalid,
+                std::pair<std::string_view, ProblemKind>{"num_cycles", ProblemKind::wrong_type});
   ExpectCapture(RefusedTree(Composite("r", NodeKind::kRetry, {Leaf("a")}, CanonicalValue(std::string("3")))), "r",
-                "parameter_invalid", "num_attempts must be an integer");
+                ErrorReason::parameter_invalid,
+                std::pair<std::string_view, ProblemKind>{"num_attempts", ProblemKind::wrong_type});
   ExpectCapture(RefusedTree(Composite("r", NodeKind::kRepeat, {Leaf("a")}, CanonicalValue(2e15))), "r",
-                "parameter_invalid", "num_cycles must be an integer");
+                ErrorReason::parameter_invalid,
+                std::pair<std::string_view, ProblemKind>{"num_cycles", ProblemKind::wrong_type});
   ExpectCapture(RefusedTree(Composite("r", NodeKind::kRepeat, {Leaf("a")}, CanonicalValue(-2.0))), "r",
-                "parameter_invalid", "num_cycles must be -1 or in [1, 1000000]");
+                ErrorReason::parameter_invalid,
+                std::pair<std::string_view, ProblemKind>{"num_cycles", ProblemKind::out_of_range});
 }
 
 TEST(CharRunOpen, AParameterResolvedPerAttemptNeedsAResolver) {
-  ExpectCapture(RefusedTree(Composite("r", NodeKind::kRepeat, {Leaf("a")})), "r", "parameter_resolver_missing",
-                "num_cycles is either fixed or resolved per attempt");
-  ExpectCapture(RefusedTree(Composite("p", NodeKind::kParallel, {Leaf("a")})), "p", "parameter_resolver_missing",
-                "success_policy is either fixed or resolved per attempt");
+  ExpectCapture(RefusedTree(Composite("r", NodeKind::kRepeat, {Leaf("a")})), "r",
+                ErrorReason::parameter_resolver_missing,
+                std::pair<std::string_view, ProblemKind>{"num_cycles", ProblemKind::missing});
+  ExpectCapture(RefusedTree(Composite("p", NodeKind::kParallel, {Leaf("a")})), "p",
+                ErrorReason::parameter_resolver_missing,
+                std::pair<std::string_view, ProblemKind>{"success_policy", ProblemKind::missing});
 }
 
 }  // namespace

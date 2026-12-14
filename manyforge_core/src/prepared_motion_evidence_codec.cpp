@@ -3,6 +3,7 @@
 #include <manyforge_content_identity/content_identity.hpp>
 #include <manyforge_core/prepared_motion_evidence_codec.hpp>
 #include <manyforge_core/prepared_planning_codec.hpp>
+#include <manyforge_core/types/typed_error.hpp>
 #include <stdexcept>
 #include <utility>
 
@@ -13,28 +14,17 @@ using content_identity::CanonicalValue;
 constexpr double kMaximumSafeInteger = 9'007'199'254'740'991.0;
 constexpr std::size_t kMaximumIdentityBytes = 128U;
 
-class Invalid final : public std::invalid_argument {
- public:
-  using std::invalid_argument::invalid_argument;
-};
+constexpr std::string_view kInvalidCode = "prepared_motion_evidence_invalid";
 
-[[noreturn]] void fail(std::string reason) {
-  throw Invalid(std::move(reason));
-}
-
-template <class Value>
-[[nodiscard]] Result<Value> rejected(std::string reason) {
-  return Result<Value>::Err(
-      ErrorDTO{"prepared_motion_evidence_invalid",
-               "prepared motion evidence is not an exact closed Prepare product",
-               {{"reason", std::move(reason)}}});
+[[noreturn]] void fail(const ErrorReason reason) {
+  throw TypedError(MakeError(kInvalidCode, reason));
 }
 
 [[nodiscard]] CanonicalValue numbers(const std::vector<double>& values) {
   CanonicalValue::Array result;
   result.reserve(values.size());
   for (const double value : values) {
-    if (!std::isfinite(value)) fail("finite_number_required");
+    if (!std::isfinite(value)) fail(ErrorReason::finite_number_required);
     result.emplace_back(value);
   }
   return CanonicalValue(std::move(result));
@@ -53,8 +43,8 @@ template <class Value>
   });
 }
 
-void require_digest(std::string_view value, std::string reason) {
-  if (!content_identity::is_sha256_digest(value)) fail(std::move(reason));
+void require_digest(std::string_view value, const ErrorReason reason) {
+  if (!content_identity::is_sha256_digest(value)) fail(reason);
 }
 
 [[nodiscard]] CanonicalValue embedded(std::string bytes) {
@@ -82,7 +72,7 @@ void require_digest(std::string_view value, std::string reason) {
   const auto encoded_result = EncodePreparedPlanResult(value.planning_result, replacement);
   if (!encoded_result.ok() || !value.planning_result.trajectory.has_value() ||
       value.planning_result.error.has_value()) {
-    fail("accepted_planning_result_required");
+    fail(ErrorReason::accepted_planning_result_required);
   }
   return CanonicalValue(CanonicalValue::Object{
       {"planning_result", embedded(encoded_result.value())},
@@ -92,9 +82,9 @@ void require_digest(std::string_view value, std::string reason) {
 
 [[nodiscard]] CanonicalValue revision_value(const CollisionWorldRevision& value) {
   if (value.revision_id == 0U || static_cast<double>(value.revision_id) > kMaximumSafeInteger) {
-    fail("collision_world_revision_id_invalid");
+    fail(ErrorReason::collision_world_revision_id_invalid);
   }
-  require_digest(value.content_hash, "collision_world_content_hash_invalid");
+  require_digest(value.content_hash, ErrorReason::collision_world_content_hash_invalid);
   return CanonicalValue(CanonicalValue::Object{
       {"revision_id", CanonicalValue(static_cast<double>(value.revision_id))},
       {"content_hash", CanonicalValue(value.content_hash)}});
@@ -102,9 +92,9 @@ void require_digest(std::string_view value, std::string reason) {
 
 [[nodiscard]] CanonicalValue revision_value(const CollisionPolicyRevision& value) {
   if (value.revision_id == 0U || static_cast<double>(value.revision_id) > kMaximumSafeInteger) {
-    fail("collision_policy_revision_id_invalid");
+    fail(ErrorReason::collision_policy_revision_id_invalid);
   }
-  require_digest(value.content_hash, "collision_policy_content_hash_invalid");
+  require_digest(value.content_hash, ErrorReason::collision_policy_content_hash_invalid);
   return CanonicalValue(CanonicalValue::Object{
       {"revision_id", CanonicalValue(static_cast<double>(value.revision_id))},
       {"content_hash", CanonicalValue(value.content_hash)}});
@@ -114,7 +104,7 @@ void require_digest(std::string_view value, std::string reason) {
   if (!value.accepted || value.severity != CollisionDecisionSeverity::kNone ||
       value.action != CollisionDecisionAction::kDispatch || value.first_failing_waypoint ||
       value.first_failing_time_ns || !value.collision_world_revision || value.failure_archive_id) {
-    fail("accepted_collision_decision_required");
+    fail(ErrorReason::accepted_collision_decision_required);
   }
   return CanonicalValue(CanonicalValue::Object{
       {"accepted", CanonicalValue(true)},
@@ -131,7 +121,7 @@ void require_digest(std::string_view value, std::string reason) {
 [[nodiscard]] CanonicalValue cartesian_fidelity_value(
     const std::optional<CartesianFidelityMetricsDTO>& value) {
   if (!value) return CanonicalValue(nullptr);
-  if (!valid_cartesian_fidelity_metrics(*value)) fail("cartesian_fidelity_metrics_invalid");
+  if (!valid_cartesian_fidelity_metrics(*value)) fail(ErrorReason::cartesian_fidelity_metrics_invalid);
   return CanonicalValue(CanonicalValue::Object{
       {"certified_max_rotation_error_rad", CanonicalValue(value->certified_max_rotation_error_rad)},
       {"certified_max_translation_error_m",
@@ -166,7 +156,7 @@ void require_digest(std::string_view value, std::string reason) {
       (metrics.peak_tcp_linear_speed_frame.has_value() &&
        (metrics.peak_tcp_linear_speed_frame->empty() ||
         !metrics.peak_tcp_linear_speed_mps.has_value()))) {
-    fail("trajectory_validation_metrics_invalid");
+    fail(ErrorReason::trajectory_validation_metrics_invalid);
   }
   CanonicalValue::Object metrics_fields{
       {"peak_abs_joint_acceleration_rad_s2",
@@ -192,7 +182,7 @@ void validate_piece_diagnostics(const MovingReplacementValidationEvidenceDTO& pa
   // Only the complete candidate carries authored-path fidelity authority.
   if (pair.unchanged_prefix.cartesian_fidelity_metrics ||
       pair.changed_future.cartesian_fidelity_metrics)
-    fail("moving_replacement_piece_fidelity_forbidden");
+    fail(ErrorReason::moving_replacement_piece_fidelity_forbidden);
 }
 
 [[nodiscard]] CanonicalValue validation_value(const PreparedMotionValidationEvidenceDTO& value) {
@@ -201,7 +191,7 @@ void validate_piece_diagnostics(const MovingReplacementValidationEvidenceDTO& pa
       !value.collision_decision.collision_world_revision ||
       !same_revision(*value.collision_decision.collision_world_revision,
                      value.collision_world_revision)) {
-    fail("accepted_validation_evidence_required");
+    fail(ErrorReason::accepted_validation_evidence_required);
   }
   CanonicalValue::Object noncollision{
       {"trajectory_metrics", metrics_value(*value.noncollision_result.trajectory_metrics)},
@@ -227,11 +217,11 @@ template <class Value, class Encoder>
   try {
     const auto bytes = content_identity::canonical_json(encoder(value));
     if (bytes.size() > content_identity::kMaximumCanonicalJsonBytes) {
-      fail("canonical_byte_bound_exceeded");
+      fail(ErrorReason::canonical_byte_bound_exceeded);
     }
     return Result<std::string>::Ok(bytes);
   } catch (const std::exception& error) {
-    return rejected<std::string>(error.what());
+    return Result<std::string>::Err(CauseOf(error, kInvalidCode, {}));
   }
 }
 

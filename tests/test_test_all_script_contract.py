@@ -81,8 +81,8 @@ def test_reduced_aggregate_has_an_explicit_retained_selector() -> None:
     assert "run_observability_client_tests" in retained_body
     assert "run_bridge_tests" in retained_body
     assert "run_composer_backend_tests" in retained_body
-    assert "run_composer_frontend_build" in retained_body
-    assert "run_composer_frontend_tests" in retained_body
+    # The one frontend entry (scripts/frontend-check.sh, OD-562 (2)).
+    assert "run_composer_frontend" in retained_body
     assert "manyforge_headless_api/process_tests/" in source
     assert "-p no:cacheprovider" in source
     assert "tests/test_public_contract_entrypoint_reconciliation.py" in source

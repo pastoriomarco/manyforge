@@ -5,7 +5,6 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 
-import argparse
 from collections import deque
 from contextlib import ExitStack
 from dataclasses import dataclass
@@ -455,7 +454,8 @@ def _capture_beyond_count(root: Path, units: list) -> Path | None:
 
 def rotate_retained_logs(root: Path, policy: SiteRetentionPolicy, *,
                          disk_facts: Callable[[int], DiskFacts] = _disk_facts,
-                         default_roots: Path | None = None) -> RetentionResult:
+                         default_roots: Path | None = None,
+                         locked_identity: tuple[int, int] | None = None) -> RetentionResult:
     """One pass, only before start/after confirmed stop and a no-users check.
 
     Console captures beyond MAXIMUM_CONSOLE_CAPTURES go first, then units
@@ -473,7 +473,10 @@ def rotate_retained_logs(root: Path, policy: SiteRetentionPolicy, *,
         if root == Path("/"):
             raise ValueError("filesystem root is not a ManyForge state root")
         root_fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-        fcntl.flock(root_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if locked_identity is not None:
+            _check_root_identity(root, root_fd, expected_identity=locked_identity)
+        else:
+            fcntl.flock(root_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         pruned, session_warning = run_session.prune_own_files(
             root, root_fd, policy, reader=disk_facts)
         deleted.extend(pruned)
@@ -591,61 +594,3 @@ def rotate_retained_logs(root: Path, policy: SiteRetentionPolicy, *,
         if root_fd >= 0:
             os.close(root_fd)
     return RetentionResult(tuple(deleted))
-
-
-def main() -> int:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=("tail", "rotate", "retained", "prepare"))
-    parser.add_argument("path", type=Path)
-    parser.add_argument("--current-id", default="")
-    parser.add_argument("--legacy-evidence", type=Path)
-    parser.add_argument("--default-roots", type=Path)
-    parser.add_argument("--timestamp")
-    parser.add_argument("--state-root", type=Path)
-    parser.add_argument("--site-settings", type=Path)
-    arguments = parser.parse_args()
-    if arguments.command == "prepare":
-        try:
-            data = sys.stdin.buffer.read(65537)
-            if len(data) > 65536:
-                raise ValueError("stopped-container summary exceeds 64KB")
-            summary = json.loads(data)
-            print(prepare_capture(arguments.path, arguments.timestamp or "", summary,
-                                  state_root=arguments.state_root))
-            return 0
-        except (OSError, ValueError, TypeError, AttributeError) as error:
-            print(f"Could not prepare capture: {str(error)[:300]}", file=sys.stderr)
-            return 69
-    if arguments.command == "tail":
-        try:
-            capture_tail(sys.stdin.buffer, arguments.path)
-            return 0
-        except OSError as error:
-            print(f"Could not write console tail: {str(error)[:300]}", file=sys.stderr)
-            return 69
-    if arguments.command == "retained":
-        try:
-            rows = json.load(sys.stdin)
-            if not isinstance(rows, list) or arguments.legacy_evidence is None:
-                raise ValueError("incomplete stopped-container inventory")
-            for identity, mounted in retained_candidates(rows, arguments.path, arguments.current_id, arguments.legacy_evidence):
-                print(identity + " " + ("mounted" if mounted else "legacy"))
-            return 0
-        except (ValueError, TypeError, OSError) as error:
-            print(f"WARNING ManyForge could not qualify retained containers: {str(error)[:300]}", file=sys.stderr)
-            return 69
-    try:
-        policy = run_session.read_site_disk_limits(arguments.site_settings)
-    except (OSError, ValueError) as error:
-        result = RetentionResult(warning=f"invalid retention site setting: {error}")
-    else:
-        result = rotate_retained_logs(arguments.path, policy, default_roots=arguments.default_roots)
-    for name in result.deleted:
-        print(f"ManyForge removed oldest closed log/evidence unit: {name}", file=sys.stderr)
-    if result.warning:
-        print(f"WARNING ManyForge {result.warning}", file=sys.stderr)
-    return 0
-
-
-if __name__ == "__main__":
-    raise SystemExit(main())

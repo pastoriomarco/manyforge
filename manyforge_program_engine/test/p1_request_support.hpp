@@ -71,7 +71,7 @@ namespace manyforge::program_engine::test {
   const std::string name = envelope.find_object_member("command")->as_string();
   auto decoded = DecodeP1(name, *envelope.find_object_member("request"));
   if (const auto *refused = std::get_if<TypedError>(&decoded)) {
-    ADD_FAILURE() << name << " refused: " << refused->code() << ": " << refused->message();
+    ADD_FAILURE() << name << " refused: " << refused->code() << ": " << ErrorJson(*refused);
     return OperatorCommand{};
   }
   return std::get<OperatorCommand>(std::move(decoded));

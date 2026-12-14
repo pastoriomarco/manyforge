@@ -34,8 +34,8 @@ describe('OD-455 History rows', () => {
       ['count_up', 'logic.set_value', 3, 0],
     ]);
     expect([counts.succeeded, counts.failed]).toEqual([6, 1]);
-    const message = String(event.payload.message);
-    expect(message).toMatch(/^Program run 7 · instant nodes · 6 succeeded, 1 failed \(2 kinds\) · [0-9:.]+ to [0-9:.]+$/);
+    expect(event.payload.code).toBe('program_run_node_counts');
+    const message = 'program node counts';
     const markup = renderToStaticMarkup(createElement(ExecutionHistoryPanel, {
       open: true,
       onClose: vi.fn(),
@@ -51,6 +51,7 @@ describe('OD-455 History rows', () => {
       selectedDetail: { schemaVersion: 'manyforge.historian_detail.v3', sequence: 3, event, sections: SECTIONS },
     }));
     expect(markup).toContain(`<strong>${message}</strong>`);
+    expect(markup).toContain('<strong>Program node counts</strong>');
     expect(markup).toContain('aria-label="Instant node counts"');
     expect(markup).toContain('<td>count_up</td><td>logic.set_value</td><td>3</td><td>0</td>');
     expect(markup).toContain('<td>check_ready</td><td>logic.check_condition</td><td>3</td><td>1</td>');

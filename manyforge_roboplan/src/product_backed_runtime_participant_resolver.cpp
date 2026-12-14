@@ -1,6 +1,7 @@
 #include "product_backed_runtime_participant_resolver.hpp"
 #include "sealed_program_execution_capture.hpp"
 #include <manyforge_core/program_frame_identity.hpp>
+#include <manyforge_core/types/typed_error.hpp>
 #include <manyforge_core/types/collision_world_snapshot.hpp>
 #include <manyforge_deployment/program_io_stop_response_validation.hpp>
 
@@ -31,13 +32,11 @@ namespace core = manyforge::core;
 namespace deployment = manyforge::deployment;
 
 template <typename Value>
-[[nodiscard]] core::Result<Value>
-Reject(std::string message, std::string reason,
-       core::ErrorCode code = core::ErrorCode::kExecutionRejected) {
+[[nodiscard]] core::Result<Value> Reject(
+    const core::ErrorReason reason,
+    const core::ErrorCode code = core::ErrorCode::kExecutionRejected) {
   return core::Result<Value>::Err(
-      core::ErrorDTO{std::string(core::to_string(code)),
-                     std::move(message),
-                     {{"reason", std::move(reason)}}});
+      core::MakeError(std::string(core::to_string(code)), reason));
 }
 
 [[nodiscard]] core::CapabilityId
@@ -154,14 +153,12 @@ PhysicallyContainedBy(const core::RuntimeParticipantBinding &physical,
       continue;
     }
     if (result != nullptr) {
-      throw std::runtime_error(
-          "Program target resolves to multiple physical runtime owners");
+      throw core::ProblemError("runtime_participant_binding", core::ProblemKind::ambiguous_reference);
     }
     result = &binding;
   }
   if (result == nullptr) {
-    throw std::runtime_error(
-        "Program target has no composed physical runtime owner");
+    throw core::ProblemError("runtime_participant_binding", core::ProblemKind::missing);
   }
   return *result;
 }
@@ -182,8 +179,7 @@ FindExactPrecomposedBinding(
       continue;
     }
     if (result != nullptr) {
-      throw std::runtime_error(
-          "operation resolves to multiple exact precomposed runtime owners");
+      throw core::ProblemError("runtime_participant_binding", core::ProblemKind::ambiguous_reference);
     }
     result = &binding;
   }
@@ -207,8 +203,7 @@ void InsertProviderOccurrence(
       provider, ProviderOccurrence{runtime_unit_id, runtime_epoch});
   if (!inserted &&
       found->second != ProviderOccurrence{runtime_unit_id, runtime_epoch}) {
-    throw std::runtime_error(
-        "physical runtime advertises conflicting provider occurrences");
+    throw core::ProblemError("runtime_participant_binding", core::ProblemKind::mismatch);
   }
 }
 
@@ -218,8 +213,7 @@ void InsertProviderOccurrence(
     const core::RuntimeParticipantBinding &physical) {
   if (!target.desired_route().has_value() ||
       !physical.value().control_path.has_value()) {
-    throw std::runtime_error(
-        "Program target or physical owner has no active control route");
+    throw core::ProblemError("runtime_participant_binding", core::ProblemKind::missing);
   }
   const auto &control = *physical.value().control_path;
   if (*target.desired_route() != control.control_route_id ||
@@ -227,8 +221,7 @@ void InsertProviderOccurrence(
       target.control_domain()->control_domain_id != control.control_domain_id ||
       target.control_domain()->control_domain_revision !=
           control.control_domain_revision) {
-    throw std::runtime_error(
-        "Program target crosses the physical owner's active control route");
+    throw core::ProblemError("runtime_participant_binding", core::ProblemKind::mismatch);
   }
 
   std::map<core::ProviderInstanceId, ProviderOccurrence> available_occurrences;
@@ -267,8 +260,7 @@ void InsertProviderOccurrence(
   for (const auto &provider : required_providers) {
     const auto found = available_occurrences.find(provider);
     if (found == available_occurrences.end()) {
-      throw std::runtime_error(
-          "Program target names a provider outside the physical owner");
+      throw core::ProblemError("runtime_participant_binding", core::ProblemKind::unknown_reference);
     }
     provider_epochs.push_back(
         {provider, found->second.runtime_unit_id, found->second.runtime_epoch});
@@ -316,24 +308,28 @@ ProductBackedRuntimeParticipantResolver::ResolveOperationTarget(
     const auto binding =
         held.binding ? std::move(held.binding) : LoadProgramBinding(program_binding_id);
     if (!binding)
-      throw std::invalid_argument("no exact retained Program Binding");
+      throw core::ProblemError("program_binding", core::ProblemKind::missing);
     const auto program =
         held.program ? std::move(held.program)
                      : LoadProgram(binding->value().program_revision);
     if (!program ||
         program->value().node_environment != binding->value().node_environment)
-      throw std::invalid_argument("no exact canonical Program");
+      throw core::ProblemError("program", core::ProblemKind::missing);
     const auto &targets = binding->value().target_bindings;
     const auto target =
         std::find_if(targets.begin(), targets.end(), [&](const auto &row) {
           return row.target == target_ref;
         });
     if (target == targets.end())
-      throw std::invalid_argument("no declared target");
+      throw core::ProblemError("program.target", core::ProblemKind::unknown_reference);
     return core::Result<core::ProgramTargetBindingDTO>::Ok(*target);
   } catch (const std::exception &error) {
-    return core::Result<core::ProgramTargetBindingDTO>::Err(core::ErrorDTO{
-        "execution_operation_target_unavailable", error.what(), {}});
+    // The target query's public refusal is its own code on every catch; the
+    // thrown catalog, Binding or Program failure is that refusal's cause
+    // (C18).
+    auto refused = core::MakeError("execution_operation_target_unavailable");
+    core::SetCause(refused, core::CauseOf(error, refused.code, "kernel"));
+    return core::Result<core::ProgramTargetBindingDTO>::Err(std::move(refused));
   }
 }
 
@@ -347,13 +343,11 @@ core::RuntimeUnitId retained_provider_runtime_unit(
     const auto *runtime_unit =
         std::get_if<core::RuntimeUnitId>(&endpoint.source_id);
     if (!runtime_unit)
-      throw std::invalid_argument(
-          "capability-provider endpoint source kind and value differ");
+      throw core::ProblemError("capability_provider.endpoint_source", core::ProblemKind::wrong_type);
     selected.insert(*runtime_unit);
   }
   if (selected.size() != 1U)
-    throw std::invalid_argument(
-        "capability provider has no single exact runtime-unit owner");
+    throw core::ProblemError("capability_provider.runtime_unit", core::ProblemKind::cardinality);
   return *selected.begin();
 }
 
@@ -513,9 +507,7 @@ ProductBackedRuntimeParticipantResolver::ReadQualifiedStopResponse(
                             installed.control_path == value.control_path &&
                             installed.resources == value.resources;
                    }))
-    return Reply::Err({"invalid_request",
-                       "Stop metadata is outside the exact composed binding",
-                       {}});
+    return Reply::Err(core::MakeError("invalid_request"));
   try {
     const deployment::FilesystemVerifiedRetainedProductArtifactSource artifacts(
         package_root_);
@@ -524,7 +516,8 @@ ProductBackedRuntimeParticipantResolver::ReadQualifiedStopResponse(
         *retained_bundle_, retained_model_map_, path.control_binding_id,
         path.control_binding_revision, path.control_route_id, artifacts);
   } catch (const std::exception &error) {
-    return Reply::Err({"stop_metadata_unavailable", error.what(), {}});
+    return Reply::Err(
+        core::CauseOf(error, "stop_metadata_unavailable", "kernel"));
   }
 }
 
@@ -564,9 +557,7 @@ void ProductBackedRuntimeParticipantResolver::ValidateComposition() {
                    binding.value().graph_revision !=
                        retained_bundle_->value().cell_graph.graph_revision;
           })) {
-    throw std::invalid_argument(
-        "product-backed participant resolver inputs do not share one active "
-        "runtime product");
+    throw core::ProblemError("participant_resolver.product", core::ProblemKind::mismatch);
   }
   std::sort(intrinsic_direct_bindings_.begin(),
             intrinsic_direct_bindings_.end());
@@ -581,16 +572,14 @@ void ProductBackedRuntimeParticipantResolver::ValidateComposition() {
                           return binding.value().program_binding_id == id;
                         });
                   })) {
-    throw std::invalid_argument(
-        "compiler-direct bindings must identify exact composed participants");
+    throw core::ProblemError("participant_resolver.direct_bindings", core::ProblemKind::unknown_reference);
   }
 
   std::vector<collision::RetainedComponentCollisionBodyProjectionInput>
       semantic_bodies;
   for (const auto &role : retained_model_map_.model_collision_bodies()) {
     if (!role.owner_component_id.has_value()) {
-      throw std::invalid_argument(
-          "passive-model collision geometry has no runtime body alias");
+      throw core::ProblemError("model.collision_bodies", core::ProblemKind::missing);
     }
     for (std::size_t index = 0U; index < role.compiled_link_names.size();
          ++index) {
@@ -642,15 +631,19 @@ core::Result<std::vector<core::CollisionRule>>
 ProductBackedRuntimeParticipantResolver::ResolveCellCollisionRules(
     const std::vector<core::CollisionRuleDTO> &rules) const {
   using Reply = core::Result<std::vector<core::CollisionRule>>;
-  const auto refuse = [](const core::CollisionRuleDTO &rule, std::string message,
-                         std::string reason,
-                         std::map<std::string, std::string> details = {}) {
-    details.emplace("reason", std::move(reason));
-    details.emplace("collision_rule_id", rule.rule_id);
-    return Reply::Err(core::ErrorDTO{
+  const auto refuse = [](const core::CollisionRuleDTO &rule,
+                         const core::ErrorReason reason,
+                         std::string component_id = {},
+                         std::string collision_body_id = {},
+                         std::string model_group = {}) {
+    link::ErrorDetailsCollisionT details;
+    details.collision_rule_id = rule.rule_id;
+    details.component_id = std::move(component_id);
+    details.collision_body_id = std::move(collision_body_id);
+    details.model_group = std::move(model_group);
+    return Reply::Err(core::MakeError(
         std::string(core::to_string(core::ErrorCode::kInvalidCollisionRule)),
-        "Deployment collision rule " + rule.rule_id + ": " + std::move(message),
-        std::move(details)});
+        reason, std::move(details)));
   };
   const auto &bodies = retained_model_map_.model_collision_bodies();
   // The physical bodies of one collision body (role): its semantic ids, then
@@ -709,10 +702,10 @@ ProductBackedRuntimeParticipantResolver::ResolveCellCollisionRules(
                                        *attached->collision_body_role_id);
               if (ids.empty()) {
                 refusal = refuse(
-                    rule, "collision body is not in the cell's collision model",
-                    "collision_rule_selection_unresolved",
-                    {{"component_id", attached->component_id.value()},
-                     {"collision_body_id", *attached->collision_body_role_id}});
+                    rule,
+                    core::ErrorReason::collision_rule_selection_unresolved,
+                    attached->component_id.value(),
+                    *attached->collision_body_role_id);
                 return;
               }
               side.emplace_back(
@@ -749,10 +742,9 @@ ProductBackedRuntimeParticipantResolver::ResolveCellCollisionRules(
               }
               if (ids.collision_body_ids.empty()) {
                 refusal = refuse(
-                    rule, "model group has no collision body in the cell's collision model",
-                    "collision_rule_selection_unresolved",
-                    {{"component_id", group->component_id.value()},
-                     {"model_group", group->group}});
+                    rule,
+                    core::ErrorReason::collision_rule_selection_unresolved,
+                    group->component_id.value(), {}, group->group);
                 return;
               }
               std::sort(ids.collision_body_ids.begin(), ids.collision_body_ids.end());
@@ -768,18 +760,17 @@ ProductBackedRuntimeParticipantResolver::ResolveCellCollisionRules(
                   body->body.component_id, body->body.collision_body_id.value())};
               if (ids.collision_body_ids.empty()) {
                 refusal = refuse(
-                    rule, "collision body is not in the cell's collision model",
-                    "collision_rule_selection_unresolved",
-                    {{"component_id", body->body.component_id.value()},
-                     {"collision_body_id", body->body.collision_body_id.value()}});
+                    rule,
+                    core::ErrorReason::collision_rule_selection_unresolved,
+                    body->body.component_id.value(),
+                    body->body.collision_body_id.value());
                 return;
               }
               side.emplace_back(std::move(ids));
             } else {
               // One Scene object and the TCP's contact bodies exist per move.
-              refusal = refuse(rule,
-                               "selection is available on a motion's rules only",
-                               "collision_rule_selection_invalid");
+              refusal = refuse(
+                  rule, core::ErrorReason::collision_rule_selection_invalid);
               return;
             }
           }
@@ -804,8 +795,8 @@ ProductBackedRuntimeParticipantResolver::ActiveTcpContactBodies(
     const std::optional<ActiveTcp> &active) const {
   using Reply = core::Result<std::vector<core::CollisionBodyId>>;
   if (!active || !active->reference())
-    return Reply::Err({"io_source_unavailable", "Active TCP is unavailable",
-                       {{"reason", "active_tcp_unavailable"}}});
+    return Reply::Err(core::MakeError(
+        "io_source_unavailable", core::ErrorReason::active_tcp_unavailable));
   auto value = robot_binding.value();
   const auto robot = value.controllable_component_id;
   auto endpoint = ResolveRobotTcp(
@@ -845,17 +836,23 @@ ProductBackedRuntimeParticipantResolver::ResolveAttachActiveTcp(
   try {
     if (!binding)
       binding = LoadProgramBinding(binding_id);
-  } catch (const deployment::ProgramBindingError &) {
-    return Reply::Err({"attach_holder_unavailable", "Applied holder binding is unavailable", {}});
+  } catch (const core::TypedError &) {
+    // The Binding reload's refusals (program_binding.cpp
+    // reload_verified_program_binding: TypedError or ProblemError) and the
+    // read-only source's key/content mismatch, as the former
+    // ProgramBindingError was.
+    return Reply::Err(core::MakeError("attach_holder_unavailable"));
+  } catch (const core::ProblemError &) {
+    return Reply::Err(core::MakeError("attach_holder_unavailable"));
   }
   if (!binding)
-    return Reply::Err({"attach_holder_unavailable", "Applied holder binding is unavailable", {}});
+    return Reply::Err(core::MakeError("attach_holder_unavailable"));
   const auto &targets = binding->value().target_bindings;
   const auto holder = std::find_if(targets.begin(), targets.end(), [&](const auto &row) {
     return row.target == holder_ref;
   });
   if (holder == targets.end())
-    return Reply::Err({"attach_holder_unavailable", "Applied holder is unavailable", {}});
+    return Reply::Err(core::MakeError("attach_holder_unavailable"));
   const auto &index = retained_model_map_.kinematic_index();
   auto ancestors = index.ancestors_of(holder->target.component_id);
   ancestors.insert(ancestors.begin(), holder->target.component_id);
@@ -868,7 +865,7 @@ ProductBackedRuntimeParticipantResolver::ResolveAttachActiveTcp(
     if (motion == physical_bindings_.end()) continue;
     const auto active = read(robot);
     if (!active || !active->value() || !active->reference())
-      return Reply::Err({"attach_active_tcp_unavailable", "The holder's robot has no Active TCP", {}});
+      return Reply::Err(core::MakeError("attach_active_tcp_unavailable"));
     const auto &frame = active->reference()->frame;
     // OD-372: on a robot holder, the TCP of a tool mounted on the robot is a
     // frame its kinematics places, unless it is on a moving part of the tool.
@@ -879,7 +876,7 @@ ProductBackedRuntimeParticipantResolver::ResolveAttachActiveTcp(
     if (active->reference()->target != holder_ref ||
         !index.carries(robot, holder->target.component_id) ||
         frame.component_id != holder->target.component_id)
-      return Reply::Err({"attach_active_tcp_not_holder", "Active TCP does not belong to the holder", {}});
+      return Reply::Err(core::MakeError("attach_active_tcp_not_holder"));
     const auto *target = retained_model_map_.find_target(
         holder->target.component_id, holder->target.command_target_id);
     if (!target || std::none_of(target->frames.begin(), target->frames.end(), [&](const auto &frame) {
@@ -890,10 +887,10 @@ ProductBackedRuntimeParticipantResolver::ResolveAttachActiveTcp(
                  model->model_revision == active->value()->frame.model_revision &&
                  model->compiled_frame_name == active->value()->frame.compiled_frame_name;
         }))
-      return Reply::Err({"attach_active_tcp_not_holder", "Active TCP frame is not a holder frame", {}});
+      return Reply::Err(core::MakeError("attach_active_tcp_not_holder"));
     return Reply::Ok(frame);
   }
-  return Reply::Err({"attach_active_tcp_unavailable", "The holder has no carrying robot", {}});
+  return Reply::Err(core::MakeError("attach_active_tcp_unavailable"));
 }
 
 core::Result<core::ProgramFrameBindingDTO>
@@ -907,13 +904,11 @@ ProductBackedRuntimeParticipantResolver::ResolveObservationFrame(
     core::ProgramFrameBindingDTO candidate{reference, model->model_instance_id,
         model->model_revision, model->compiled_frame_name};
     if (selected && *selected != candidate)
-      return core::Result<core::ProgramFrameBindingDTO>::Err(
-          {"frame_missing", "component frame is ambiguous in the applied model", {}});
+      return core::Result<core::ProgramFrameBindingDTO>::Err(core::MakeError("frame_missing"));
     selected = std::move(candidate);
   }
   if (!selected)
-    return core::Result<core::ProgramFrameBindingDTO>::Err(
-        {"frame_missing", "component frame is absent from the applied model", {}});
+    return core::Result<core::ProgramFrameBindingDTO>::Err(core::MakeError("frame_missing"));
   return core::Result<core::ProgramFrameBindingDTO>::Ok(std::move(*selected));
 }
 
@@ -971,10 +966,9 @@ ProductBackedRuntimeParticipantResolver::ResolveBoundTarget(
             binding, target_ref, capability_id, *retained_bundle_,
             retained_model_map_));
   } catch (const std::exception &exception) {
-    return Reject<deployment::RuntimeProgramTargetBinding>(
-        std::string("exact bound target resolution failed: ") +
-            exception.what(),
-        "runtime_bound_target_resolution_failed");
+    return core::Result<deployment::RuntimeProgramTargetBinding>::Err(
+        core::CauseOf(exception, "execution_rejected", "kernel",
+                      core::ErrorReason::runtime_bound_target_resolution_failed));
   }
 }
 
@@ -991,7 +985,7 @@ ProductBackedRuntimeParticipantResolver::ResolveObservationTarget(
   try {
     if (capability_id.value() != "model.kinematics.fk" &&
         capability_id.value() != "tool.gripper.feedback") {
-      throw std::invalid_argument("unsupported observation capability");
+      throw core::ProblemError("observation.capability", core::ProblemKind::unsupported);
     }
     const bool frame_query = capability_id.value() == "model.kinematics.fk";
     auto selection = observation_selection_.load();
@@ -1010,14 +1004,14 @@ ProductBackedRuntimeParticipantResolver::ResolveObservationTarget(
         binding = held.binding ? std::move(held.binding)
                                : LoadProgramBinding(program_binding_id);
         if (!binding) {
-          throw std::invalid_argument("no exact retained Program Binding");
+          throw core::ProblemError("program_binding", core::ProblemKind::missing);
         }
         const auto program =
             held.program ? std::move(held.program)
                          : LoadProgram(binding->value().program_revision);
         if (!program || program->value().node_environment !=
                             binding->value().node_environment) {
-          throw std::invalid_argument("no exact canonical Program");
+          throw core::ProblemError("program", core::ProblemKind::missing);
         }
       }
       auto target = deployment::resolve_runtime_program_target(
@@ -1038,7 +1032,7 @@ ProductBackedRuntimeParticipantResolver::ResolveObservationTarget(
     const auto &read_target =
         selection->frame_state_target ? *selection->frame_state_target : target;
     if (!read_target.control_binding())
-      throw std::invalid_argument("observation has no exact ControlBinding");
+      throw core::ProblemError("observation.control_binding", core::ProblemKind::missing);
     const auto &selected = *read_target.control_binding();
     const auto representative = std::find_if(
         current_representatives.begin(), current_representatives.end(),
@@ -1054,8 +1048,7 @@ ProductBackedRuntimeParticipantResolver::ResolveObservationTarget(
         });
     if (representative == current_representatives.end() ||
         !retained_bindings_share_backend_owner(physical, *representative))
-      throw std::invalid_argument(
-          "selected observation has no current native realization");
+      throw core::ProblemError("observation.realization", core::ProblemKind::missing);
     // The sealed read capability selects this exact retained CB. Its existing
     // native representative already owns the full coordinate realization.
     // A read-only Program need not declare execution resource roles or build
@@ -1065,7 +1058,7 @@ ProductBackedRuntimeParticipantResolver::ResolveObservationTarget(
       // as this runtime's retained planning adapter, not any target-wide claim.
       const auto &provider = target.capability_provider_binding();
       if (!provider)
-        throw std::invalid_argument("selected FK has no retained provider");
+        throw core::ProblemError("observation.fk.provider", core::ProblemKind::missing);
       const auto runtime_unit = retained_provider_runtime_unit(*provider);
       const auto *anchor =
           std::get_if<core::TargetBindingCapabilityProviderTargetDTO>(
@@ -1101,13 +1094,18 @@ ProductBackedRuntimeParticipantResolver::ResolveObservationTarget(
                                                 path.provider_runtime_epoch;
                                    });
               }))
-        throw std::invalid_argument(
-            "selected FK provider has no current native realization");
+        throw core::ProblemError("observation.fk.realization", core::ProblemKind::missing);
     }
     return core::Result<Target>::Ok({target, *representative});
+  } catch (const core::TypedError &inner) {
+    // The boundary's code stays; the inner typed refusal is its cause (C18).
+    auto error = core::MakeError("execution_target_binding_unavailable");
+    error.producer = "kernel";
+    core::SetCause(error, inner.error());
+    return core::Result<Target>::Err(std::move(error));
   } catch (const std::exception &exception) {
-    return core::Result<Target>::Err(core::ErrorDTO{
-        "execution_target_binding_unavailable", exception.what(), {}});
+    return core::Result<Target>::Err(core::CauseOf(
+        exception, "execution_target_binding_unavailable", "kernel"));
   }
 }
 
@@ -1129,11 +1127,17 @@ ProductBackedRuntimeParticipantResolver::ResolveProgramCapture(
     const auto program = LoadProgram(capture.program_revision);
     return detail::ResolveSealedProgramCapture(std::move(capture), program,
                                                binding, *retained_bundle_);
+  } catch (const core::TypedError &inner) {
+    // The boundary's code stays; the inner typed refusal is its cause (C18).
+    auto error = core::MakeError("execution_rejected",
+                                 core::ErrorReason::program_capture_resolution_failed);
+    error.producer = "kernel";
+    core::SetCause(error, inner.error());
+    return core::Result<core::ProgramRunExecutionCaptureDTO>::Err(std::move(error));
   } catch (const std::exception &exception) {
-    return Reject<core::ProgramRunExecutionCaptureDTO>(
-        std::string("Program capture product resolution failed: ") +
-            exception.what(),
-        "program_capture_resolution_failed");
+    return core::Result<core::ProgramRunExecutionCaptureDTO>::Err(
+        core::CauseOf(exception, "execution_rejected", "kernel",
+                      core::ErrorReason::program_capture_resolution_failed));
   }
 }
 
@@ -1183,16 +1187,17 @@ ProductBackedRuntimeParticipantResolver::ResolveRobotTcp(
   using Endpoint = core::RuntimeMotionEndpointBindingDTO;
   // Current with no Active TCP, or form 2 with no default TCP.
   const auto no_tcp = [&](const std::optional<core::ProgramTargetReferenceDTO> &target) {
-    core::ErrorDTO error{std::string(core::to_string(core::ErrorCode::kExecutionRejected)),
-                         target ? "the component has no default TCP; choose one"
-                                : "no end-effector TCP; choose one",
-                         {{"reason", target ? "default_tcp_unavailable" : "end_effector_tcp_unavailable"},
-                          {"robot", robot.value()}}};
+    // OD-112 A: the run-time refusal is execution_rejected with the reason.
+    link::ErrorDetailsKernelRefusalT details;
+    details.robot = robot.value();
     if (target) {
-      error.details.emplace("component_id", target->component_id.value());
-      error.details.emplace("command_target_id", target->command_target_id.value());
+      details.component_id = target->component_id.value();
+      details.command_target_id = target->command_target_id.value();
     }
-    return core::Result<Endpoint>::Err(std::move(error));
+    return core::Result<Endpoint>::Err(core::MakeError(
+        core::ErrorCode::kExecutionRejected,
+        target ? core::ErrorReason::default_tcp_unavailable : core::ErrorReason::end_effector_tcp_unavailable,
+        std::move(details)));
   };
   std::optional<core::TcpEntryReferenceDTO> selected;
   if (std::holds_alternative<core::CurrentTcpDTO>(selector)) {
@@ -1229,9 +1234,9 @@ ProductBackedRuntimeParticipantResolver::ResolveRobotTcp(
              candidate.collision_body_role_id == role;
     });
     if (body == bodies.end())
-      return Reject<Endpoint>("motion endpoint body is absent from its exact frame model",
-                              "runtime_motion_endpoint_body_unresolved",
-                              core::ErrorCode::kInvariantViolation);
+      return Reject<Endpoint>(
+          core::ErrorReason::runtime_motion_endpoint_body_unresolved,
+          core::ErrorCode::kInvariantViolation);
     std::vector<std::string> ids;
     for (std::size_t index = 0; index < body->compiled_link_names.size(); ++index)
       ids.push_back(core::make_component_collision_body_id(
@@ -1260,9 +1265,7 @@ ProductBackedRuntimeParticipantResolver::Resolve(
         operation.expected_graph_revision !=
             retained_bundle_->value().cell_graph.graph_revision) {
       return Reject<core::RuntimeParticipantBinding>(
-          "operation does not name one participant in the active retained "
-          "product",
-          "runtime_participant_product_mismatch",
+          core::ErrorReason::runtime_participant_product_mismatch,
           core::ErrorCode::kMissingReference);
     }
     const auto &participant = operation.participants[participant_index];
@@ -1273,8 +1276,7 @@ ProductBackedRuntimeParticipantResolver::Resolve(
           operation, participant, physical_bindings_);
       if (precomposed == nullptr) {
         return Reject<core::RuntimeParticipantBinding>(
-            "direct-control operation differs from its compiled product",
-            "direct_control_product_mismatch",
+            core::ErrorReason::direct_control_product_mismatch,
             core::ErrorCode::kInvalidRequest);
       }
       const auto *motion =
@@ -1289,8 +1291,7 @@ ProductBackedRuntimeParticipantResolver::Resolve(
             robot_tcps ? robot_tcps(value.controllable_component_id) : std::nullopt;
         if (!state)
           return Reject<core::RuntimeParticipantBinding>(
-              "direct-control robot has no Active TCP owner",
-              "runtime_motion_endpoint_unresolved",
+              core::ErrorReason::runtime_motion_endpoint_unresolved,
               core::ErrorCode::kMissingReference);
         auto endpoint = ResolveRobotTcp(
             motion != nullptr ? motion->tcp_endpoint : set_tcp->tcp,
@@ -1346,9 +1347,7 @@ ProductBackedRuntimeParticipantResolver::Resolve(
     if (binding == nullptr ||
         binding->value().program_revision != operation.program_revision) {
       return Reject<core::RuntimeParticipantBinding>(
-          "operation has no exact generated Program Binding in the active "
-          "product",
-          "runtime_program_binding_unavailable",
+          core::ErrorReason::runtime_program_binding_unavailable,
           core::ErrorCode::kMissingReference);
     }
     if (program == nullptr)
@@ -1356,8 +1355,8 @@ ProductBackedRuntimeParticipantResolver::Resolve(
     if (program == nullptr || program->value().node_environment !=
                                   binding->value().node_environment) {
       return Reject<core::RuntimeParticipantBinding>(
-          "operation has no exact canonical Program in the active product",
-          "runtime_program_unavailable", core::ErrorCode::kMissingReference);
+          core::ErrorReason::runtime_program_unavailable,
+          core::ErrorCode::kMissingReference);
     }
 
     auto target = deployment::resolve_runtime_program_target(
@@ -1393,8 +1392,8 @@ ProductBackedRuntimeParticipantResolver::Resolve(
       const auto moving = find_role(participant.target);
       if (moving == targets.end())
         return Reject<core::RuntimeParticipantBinding>(
-            "moving target role is absent from its exact Program binding",
-            "runtime_motion_endpoint_unresolved", core::ErrorCode::kMissingReference);
+            core::ErrorReason::runtime_motion_endpoint_unresolved,
+            core::ErrorCode::kMissingReference);
       const auto &robot = candidate_value.controllable_component_id;
       const auto state = robot_tcps ? robot_tcps(robot) : std::nullopt;
       // The moving role's `robot_tcps` (absent: no list, so every
@@ -1425,21 +1424,16 @@ ProductBackedRuntimeParticipantResolver::Resolve(
     }
     if (!PhysicallyContainedBy(physical, candidate.value())) {
       return Reject<core::RuntimeParticipantBinding>(
-          "resolved Program participant widens or crosses its composed "
-          "physical runtime owner",
-          "runtime_program_binding_crosses_physical_owner",
+          core::ErrorReason::runtime_program_binding_crosses_physical_owner,
           core::ErrorCode::kInvariantViolation);
     }
     return candidate;
   } catch (const std::exception &exception) {
     return Reject<core::RuntimeParticipantBinding>(
-        std::string("exact product-backed participant resolution failed: ") +
-            exception.what(),
-        "runtime_participant_product_resolution_failed");
+        core::ErrorReason::runtime_participant_product_resolution_failed);
   } catch (...) {
     return Reject<core::RuntimeParticipantBinding>(
-        "exact product-backed participant resolution failed",
-        "runtime_participant_product_resolution_failed");
+        core::ErrorReason::runtime_participant_product_resolution_failed);
   }
 }
 
@@ -1455,14 +1449,13 @@ ProductBackedRuntimeParticipantResolver::ValidateExecutionOrigin(
           FindExactPrecomposedBinding(operation, participant,
                                       physical_bindings_) == nullptr) {
         return Reject<void>(
-            "direct-control operation differs from its compiled product",
-            "direct_control_product_mismatch",
+            core::ErrorReason::direct_control_product_mismatch,
             core::ErrorCode::kInvalidRequest);
       }
     } else if (!participant.execution_scope.has_value()) {
       return Reject<void>(
-          "Program effects require private captured node origin",
-          "program_execution_scope_missing", core::ErrorCode::kInvalidRequest);
+          core::ErrorReason::program_execution_scope_missing,
+          core::ErrorCode::kInvalidRequest);
     }
   }
   return core::Result<void>::Ok();

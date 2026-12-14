@@ -281,7 +281,7 @@ static_assert(!ExposesGenericStop<IManagerKernelApplyFencePort>);
     case NativeProjectionBootstrapStatusState::kFailedProjectionUncertain:
       health.state = ProjectionHealthState::kUnavailable;
       health.active_projection_revision.reset();
-      error = ErrorDTO{"projection_failed", "test uncertainty", {}};
+      error = MakeError("projection_failed");
       break;
   }
   return NativeProjectionBootstrapStatusDTO{
@@ -442,7 +442,7 @@ class RecordingPublicationStore final : public IActiveBundlePublicationStore {
       }
     }
     return Result<ActiveBundlePublicationReceiptDTO>::Err(
-        ErrorDTO{"missing_reference", "publication generation is not present", {}});
+        MakeError("missing_reference"));
   }
 
  private:
@@ -521,7 +521,7 @@ TEST(ComponentManagerPortContracts, AggregateHealthForTargetRejectsContradiction
   EXPECT_FALSE(aggregate.healthy_for_target(target));
 
   aggregate = NamedAggregateHealth();
-  aggregate.error = ErrorDTO{"projection_failed", "aggregate error", {}};
+  aggregate.error = MakeError("projection_failed");
   EXPECT_FALSE(aggregate.healthy_for_target(target));
 
   aggregate = NamedAggregateHealth();
@@ -529,7 +529,7 @@ TEST(ComponentManagerPortContracts, AggregateHealthForTargetRejectsContradiction
   EXPECT_FALSE(aggregate.healthy_for_target(target));
 
   aggregate = NamedAggregateHealth();
-  aggregate.native_projection_health.front().error = ErrorDTO{"projection_failed", "row error", {}};
+  aggregate.native_projection_health.front().error = MakeError("projection_failed");
   EXPECT_FALSE(aggregate.healthy_for_target(target));
 
   aggregate = NamedAggregateHealth();
@@ -579,7 +579,7 @@ TEST(ComponentManagerPortContracts, AggregateBindingEqualityRejectsOmissionExtra
 
 TEST(ComponentManagerPortContracts,
      BootstrapResultPresenceRejectsFabricatedSuccessEvidence) {
-  const ErrorDTO error{"projection_failed", "test failure", {}};
+  const auto error = MakeError("projection_failed");
 
   ProjectionBootstrapRebuildResultDTO rebuild{
       BootstrapId{"bootstrap-1"},
@@ -655,11 +655,7 @@ TEST(ComponentManagerPortContracts,
       RetainedBundleId{kDigest},
       GraphRevision{kOtherDigest},
   };
-  const ErrorDTO error{
-      "bootstrap_prerequisite_unavailable",
-      "test prerequisite failure",
-      {},
-  };
+  const auto error = MakeError("bootstrap_prerequisite_unavailable");
   for (const auto state : {ProjectionBootstrapPrerequisiteState::kReadyCommandFenced,
                            ProjectionBootstrapPrerequisiteState::kUnavailable,
                            ProjectionBootstrapPrerequisiteState::kConflictingActiveProjection}) {
@@ -737,7 +733,7 @@ TEST(ComponentManagerPortContracts, BootstrapPrerequisiteReadyForRequiresAnExact
 
   status.active_projection = Projection();
   status.state = ProjectionBootstrapPrerequisiteState::kConflictingActiveProjection;
-  status.error = ErrorDTO{"bootstrap_projection_conflict", "test conflict", {}};
+  status.error = MakeError("bootstrap_projection_conflict");
   ASSERT_TRUE(status.presence_valid());
   status.active_projection->retained_bundle_id = RetainedBundleId{""};
   EXPECT_FALSE(status.presence_valid());
@@ -776,7 +772,7 @@ TEST(ComponentManagerPortContracts,
   EXPECT_TRUE(rebuilding.presence_valid());
 
   rebuilding.state = ProjectionBootstrapStatusState::kFailedProjectionUncertain;
-  rebuilding.error = ErrorDTO{"projection_failed", "bootstrap uncertain", {}};
+  rebuilding.error = MakeError("projection_failed");
   EXPECT_TRUE(rebuilding.presence_valid());
 
   rebuilding.bootstrap_evidence = BootstrapEvidence();
@@ -823,7 +819,7 @@ TEST(ComponentManagerPortContracts, BootstrapStatusPresenceIsClosedByPhase) {
   };
   EXPECT_TRUE(ready.presence_valid());
   ready.bootstrap_evidence->candidate_aggregate_health.error =
-      ErrorDTO{"projection_failed", "aggregate error", {}};
+      MakeError("projection_failed");
   EXPECT_FALSE(ready.presence_valid());
 
   ProjectionBootstrapStatusDTO finalized{
@@ -1113,7 +1109,7 @@ TEST(ComponentManagerPortContracts, FenceAttemptReconciliationHasOneRetryableNoR
   result.state = ApplyFenceAcquireAttemptReconcileState::kConflicting;
   result.accepted_fence.reset();
   EXPECT_FALSE(result.presence_valid());
-  result.error = ErrorDTO{"fence_attempt_conflict", "conflict", {}};
+  result.error = MakeError("fence_attempt_conflict");
   result.required_compensation_or_operator_direction =
       "inspect the conflicting Kernel request ledger entry";
   EXPECT_TRUE(result.presence_valid());

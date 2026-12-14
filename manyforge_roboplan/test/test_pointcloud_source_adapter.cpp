@@ -55,7 +55,11 @@ class FakeProcess final : public IComponentProcess {
     if (log_->on_exited) log_->on_exited();
     return log_->exit;
   }
-  std::string output_tail() const override { return log_->output_tail; }
+  core::ExternalText output_tail() const override {
+    core::ExternalText tail;
+    tail.text = log_->output_tail;
+    return tail;
+  }
 
  private:
   std::shared_ptr<ProcessLog> log_;
@@ -175,7 +179,7 @@ TEST(PointCloudSourceAdapter, StaleStreamIsFreshnessOnlyNeverAFault) {
   state = f.adapter.State(20 * kSecond);
   EXPECT_EQ(state.streams.front().freshness, core::StreamFreshness::kStale);
   EXPECT_EQ(state.lifecycle, core::ComponentLifecycle::kEnabled);
-  EXPECT_FALSE(state.fault.has_value());
+  EXPECT_FALSE(state.fault != nullptr);
 }
 
 TEST(PointCloudSourceAdapter, ProcessExitIsAFaultThatRecoverClears) {
@@ -183,20 +187,25 @@ TEST(PointCloudSourceAdapter, ProcessExitIsAFaultThatRecoverClears) {
   ASSERT_EQ(f.adapter.Run(core::ComponentAction::kPrepare, {}).outcome,
             core::ActionOutcome::kSucceeded);
   f.log->output_tail = "bridge started";
-  EXPECT_FALSE(f.adapter.State(5).fault.has_value());
+  EXPECT_FALSE(f.adapter.State(5).fault != nullptr);
   f.log->exit = "exit code 1";
   f.log->output_tail.clear();
   auto state = f.adapter.State(5);
   EXPECT_EQ(state.lifecycle, core::ComponentLifecycle::kFault);
-  ASSERT_TRUE(state.fault.has_value());
+  ASSERT_TRUE(state.fault != nullptr);
   EXPECT_EQ(state.fault->code, core::FaultCode::kProcessExited);
   EXPECT_EQ(state.fault->operator_action, core::FaultOperatorAction::kRecover);
   EXPECT_TRUE(state.fault->clearable);
-  EXPECT_TRUE(state.fault->details.empty());
+  // A silent exit still reports why it exited, as the fault's outside text.
+  ASSERT_TRUE(state.fault->external_text.has_value());
+  EXPECT_EQ(state.fault->external_text->text, "exit code 1");
+  EXPECT_FALSE(state.fault->external_text->cut);
   // The bridge's last output lines, when it left any.
   f.log->output_tail = "point cloud bridge crashed";
-  EXPECT_EQ(f.adapter.State(5).fault->details,
-            (std::map<std::string, std::string>{{"output_tail", "point cloud bridge crashed"}}));
+  const auto crashed = f.adapter.State(5).fault->external_text;
+  ASSERT_TRUE(crashed.has_value());
+  EXPECT_EQ(crashed->text, "point cloud bridge crashed");
+  EXPECT_FALSE(crashed->cut);
   EXPECT_EQ(f.adapter.Run(core::ComponentAction::kEnable, {}).error->code,
             "component_not_prepared");
   f.log->exit.reset();
@@ -225,7 +234,7 @@ TEST(PointCloudSourceAdapter, PrepareStopsTheOldBridgeOnItsThreadAStateReaderOnl
   };
   auto reader = std::async(std::launch::async, [&] {
     const auto state = f.adapter.State(0);
-    return std::pair{std::this_thread::get_id(), state.fault.has_value()};
+    return std::pair{std::this_thread::get_id(), state.fault != nullptr};
   });
   entered.get_future().wait();
   EXPECT_EQ(f.adapter.Run(core::ComponentAction::kPrepare, {}).outcome,

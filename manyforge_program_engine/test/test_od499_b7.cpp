@@ -88,8 +88,13 @@ TEST(Od499B7, WithoutTheCommittedFrameFactsTheStoredValuesFailClosed) {
   const AppliedProgram applied = Applied(false);
   auto read = source.FromApplied(applied);
   ASSERT_TRUE(std::holds_alternative<TypedError>(read));
-  EXPECT_EQ(std::get<TypedError>(read).code(), codes::kPersistentKeyProgramUnavailable);
-  EXPECT_EQ(std::get<TypedError>(read).message(), "Applied Scenario 'cell' has no committed program frame facts");
+  const TypedError &error = std::get<TypedError>(read);
+  EXPECT_EQ(error.code(), codes::kPersistentKeyProgramUnavailable);
+  EXPECT_EQ(error.reason(), std::optional<ErrorReason>(ErrorReason::frame_facts_missing));
+  const auto *details = error.error().details_as_persistent_key();
+  ASSERT_NE(details, nullptr);
+  ASSERT_NE(details->scenario_id(), nullptr);
+  EXPECT_EQ(details->scenario_id()->string_view(), "cell");
 }
 
 }  // namespace

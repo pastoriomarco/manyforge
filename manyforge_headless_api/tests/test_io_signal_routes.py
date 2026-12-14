@@ -7,6 +7,7 @@ import pytest
 from fastapi.testclient import TestClient
 from pydantic import ValidationError
 
+from manyforge_headless_api.error_render import render_error, typed_error
 from manyforge_headless_api.app import create_app
 from manyforge_headless_api.execution import ExecutionCommandClient
 from manyforge_headless_api.tests.fake_gateway import FakeGateway
@@ -183,10 +184,11 @@ def test_disabled_mock_toggle_is_an_accepted_model_without_delivery() -> None:
 
 
 def test_mock_ingress_failure_is_a_publication_error_receipt() -> None:
-    error = {"code": "io_ingress_failed", "message": "ingress full", "details": {}}
+    # The host's typed error (LinkError, no text); REST adds its rendered text.
+    error = {"code": "io_inbox_full", "reason": None, "details": {}, "producer": "execution_host"}
     client, _sent = _client(_receipt(_unavailable(), cursor=None, publication_error=error))
     response = client.set_mock_io_input(MockIoInputRequest.model_validate(_mock()))
-    assert response["publication_error"] == error
+    assert response["publication_error"] == {**error, "message": render_error(typed_error(error))}
 
 
 _CURSOR = {

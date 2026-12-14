@@ -7,7 +7,7 @@
 //   io_signals and participant resources, which no run-open message carried
 //   (latch_bounds were 0, so latching a refusal allocated on the judge path).
 // - (72) C, C19: StopResult, ResetResult and SimulationResult carry the
-//   bounded ExecutionError; ErrorBody (an unbounded dynamic map) is deleted.
+//   bounded LinkError; ErrorBody (an unbounded dynamic map) is deleted.
 //
 // The global operator new is replaced in this binary and counted on the
 // test's thread (as test_run_allocations.cpp).
@@ -138,9 +138,9 @@ TEST(OD505Item72, JudgingARefusalAllocatesNothingOnceTheCapacitiesReservedItsLat
   EXPECT_EQ(failed.failure()->code(), "owner_request_failed");
 }
 
-// (72) C: a Reset's failed end carries the Kernel's typed ExecutionError,
+// (72) C: a Reset's failed end carries the Kernel's typed LinkError,
 // read into the node's failure with its details.
-TEST(OD505Item72, AResetsTypedExecutionErrorIsTheNodesFailure) {
+TEST(OD505Item72, AResetsTypedLinkErrorIsTheNodesFailure) {
   Rig rig;
   auto action = rig.Make("kernel.reset_operation", {{"target", Target("ur5_robot", "arm")}});
   auto context = rig.Context();
@@ -150,7 +150,6 @@ TEST(OD505Item72, AResetsTypedExecutionErrorIsTheNodesFailure) {
                ResultOf(context, context.LastRef(),
                         {{"outcome", Text("failed")},
                          {"error", Obj({{"code", Text("operation_reset_failed")},
-                                        {"message", Text("the reset did not settle")},
                                         {"details", Obj({})},
                                         {"producer", Text("kernel")}})}}));
   ASSERT_TRUE(failed.failed());
@@ -190,12 +189,18 @@ TEST(OD505Item72, AResetsTypedExecutionErrorIsTheNodesFailure) {
 }
 
 [[nodiscard]] CanonicalValue Error(const std::string &code) {
-  return Obj({{"code", Text(code)}, {"message", Long(1024, 'm')}, {"details", Obj({})}, {"producer", Long(128)}});
+  // The external text at its capacity stands for the bytes the former
+  // message took.
+  return Obj({{"code", Text(code)},
+              {"details", Obj({})},
+              {"producer", Long(128)},
+              {"external_text", Obj({{"text", Long(1024, 't')}, {"cut", CanonicalValue(true)}})}});
 }
 
-/// A rule row's error (ErrorCodeReason) at its capacities.
+/// A rule row's error (ErrorCodeReason) at its capacities (the reason is a
+/// typed enum: its width does not vary).
 [[nodiscard]] CanonicalValue CodeReason(const std::string &code) {
-  return Obj({{"code", Text(code)}, {"reason", Long(256, 'r')}});
+  return Obj({{"code", Text(code)}, {"reason", Text("link_lost")}});
 }
 
 /// A rule row with every member the digest keeps at its capacity, and the
@@ -306,13 +311,13 @@ TEST(OD510Admission, AnF4RowPastTheRunsCapacitiesClosesTheLinkAndTheMotionIsUnkn
   const HeldEvent past = FactOf(ref, "operation_assessment", Completed("OperationAssessmentValue", F4With({WidestRuleRow(1U)}, 32U)));
   const auto broken = rig.engine.loop.Admit(past.frame());
   ASSERT_TRUE(broken.has_value());
-  EXPECT_EQ(*broken, "an operation_assessment row of request " + std::to_string(submit) +
-                         " exceeds the run's declared capacities");
+  EXPECT_EQ(*broken, (LinkBreach{"fact.operation_assessment", link::ProblemKind::too_large}));
   // EngineLinkPort::Violation with the broken rule.
-  const el::PlainError error("execution_command_response_invalid", *broken, "program_runner");
+  const auto error =
+      el::CodeError("execution_command_response_invalid", link::ErrorReason::link_rule_broken, "program_runner");
   rig.engine.loop.LinkClosed(LinkId::kExecutionHost,
                              el::LinkClosed{"execution_owner_connection_lost", el::CloseCause::kViolation,
-                                            el::EncodeErrorFrame(el::Link::kL1, error.in()).value_or(std::string())});
+                                            el::EncodeErrorFrame(el::Link::kL1, error).value_or(std::string())});
   rig.engine.Settle();
   const CanonicalValue *attempt = AttemptOf(rig.records.attempts, "arm_move");
   ASSERT_NE(attempt, nullptr);
@@ -321,14 +326,17 @@ TEST(OD510Admission, AnF4RowPastTheRunsCapacitiesClosesTheLinkAndTheMotionIsUnkn
   ASSERT_NE(cause, nullptr);
   ASSERT_TRUE(cause->is_object());
   EXPECT_EQ(*cause->find_object_member("code"), Text("owner_request_failed"));
+  // OD-517 E-5: one reason, `link_lost`; the outcome is unknown.
+  EXPECT_EQ(*cause->find_object_member("reason"), Text("link_lost"));
   const CanonicalValue *details = cause->find_object_member("details");
   ASSERT_NE(details, nullptr);
   EXPECT_EQ(*details->find_object_member("outcome"), Text("unknown"));
-  EXPECT_EQ(*details->find_object_member("reason"), Text("execution_owner_connection_lost"));
-  // C18: the link's error frame is the cause.
-  ASSERT_NE(details->find_object_member("cause_code"), nullptr);
-  EXPECT_EQ(*details->find_object_member("cause_code"), Text("execution_command_response_invalid"));
-  EXPECT_EQ(*details->find_object_member("cause_producer"), Text("program_runner"));
+  // C18, E-1: the link's error frame is the cause, typed.
+  const CanonicalValue *link_error = cause->find_object_member("cause");
+  ASSERT_NE(link_error, nullptr);
+  EXPECT_EQ(*link_error->find_object_member("code"), Text("execution_command_response_invalid"));
+  EXPECT_EQ(*link_error->find_object_member("reason"), Text("link_rule_broken"));
+  EXPECT_EQ(*link_error->find_object_member("producer"), Text("program_runner"));
 }
 
 }  // namespace

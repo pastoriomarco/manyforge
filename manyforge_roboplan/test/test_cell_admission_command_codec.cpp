@@ -4,6 +4,7 @@
 #include <flatbuffers/flatbuffers.h>
 #include <gtest/gtest.h>
 #include <manyforge_content_identity/content_identity.hpp>
+#include <manyforge_core/types/typed_error.hpp>
 #include <manyforge_link_schema/link_catalog.generated.hpp>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -158,10 +159,13 @@ public:
       const core::CellAdmissionClaimIntentDTO &intent) override {
     ++calls;
     ++acquire_calls;
-    if (acquire_calls >= 3U)
+    if (acquire_calls >= 3U) {
+      link::ErrorDetailsStateMismatchT details;
+      details.expected_generation = 8U;
+      details.current_generation = 7U;
       return core::Result<core::CellAdmissionClaimDTO>::Err(
-          core::ErrorDTO{"stale_generation", "cell-admission request rejected",
-                         {{"admission_generation", "8"}}});
+          core::MakeError("stale_generation", std::move(details)));
+    }
     return core::Result<core::CellAdmissionClaimDTO>::Ok(
         {intent, core::CellAdmissionClaimGeneration(3U),
          core::AdmissionGeneration(8U), 42});
@@ -438,14 +442,19 @@ TEST(CellAdmissionCommandCodec, RefusesEnumValuesOutsideTheSchema) {
   EXPECT_EQ(Refusal<link::CellAdmissionUpdateReadinessCommand>([](auto &b) {
               const auto cycle = link::CreateProgramCycleStatus(
                   b, 3U, link::ProgramCycleState::running, 1U, 7U);
-              const auto message = b.CreateString("Runner contact failed");
+              const auto details = link::CreateErrorDetailsNone(b).Union();
+              const auto error = link::CreateLinkError(
+                  b, b.CreateString("program_runner_contact_lost"), fb::nullopt,
+                  link::ErrorDetails::none, details, b.CreateString(""), 0, 0);
               const auto loss = link::CreateProgramRunnerContactLoss(
-                  b, cycle, static_cast<link::ProgramRunnerLossPredicate>(4U), message);
+                  b, cycle, static_cast<link::ProgramRunnerLossPredicate>(4U), error);
               return link::CreateCellAdmissionUpdateReadinessCommand(
                   b, link::CreateCellAdmissionReadinessSnapshot(b, true, 0, loss, true,
                                                                 1U, 1U, true, true));
             }),
-            "Program Runner loss predicate is unsupported");
+            core::ProblemError("cell_admission.readiness.program_runner_loss.failure_predicate",
+                               core::ProblemKind::unsupported)
+                .what());
   EXPECT_EQ(Refusal<link::CellAdmissionPublishOperatorAlarmAttentionCommand>([](auto &b) {
               const auto cell = b.CreateString("cell.test");
               const auto boot = b.CreateString("boot.test");
@@ -483,12 +492,10 @@ TEST(CellAdmissionCommandCodec,
   const auto &error = *response.find_object_member("error");
   EXPECT_EQ(error.find_object_member("code")->as_string(),
             "stale_generation");
-  EXPECT_EQ(error.find_object_member("message")->as_string(),
-            "cell-admission request rejected");
   EXPECT_EQ(error.find_object_member("details")
-                ->find_object_member("admission_generation")
-                ->as_string(),
-            "8");
+                ->find_object_member("expected_generation")
+                ->as_number(),
+            8.0);
 }
 
 TEST(CellAdmissionCommandCodec, PrivateDtoAndResponseRoundTripsAreLossless) {
@@ -507,7 +514,11 @@ TEST(CellAdmissionCommandCodec, PrivateDtoAndResponseRoundTripsAreLossless) {
                   .request,
               packet.request);
   }
-  const core::ErrorDTO error{"code", "message", {{"key", "value"}}};
+  link::ErrorDetailsPlanningJobT job;
+  job.job_id = "job";
+  job.state = "planning";
+  auto error = core::MakeError("planning_job_unfinished", std::move(job));
+  error.producer = "kernel";
   const auto bytes = cm::EncodeKernelCellAdmissionRpcResponse(
       "cell_admission_release", error);
   const auto decoded = cm::DecodeKernelCellAdmissionRpcResponse(bytes);
@@ -619,7 +630,7 @@ TEST(CellAdmissionCommandCodec, WritesTheTypedAnswerOfEachCommand) {
 
   fbb.Clear();
   const auto refused = CellAdmissionReply(
-      fbb, "cell_admission_acquire", core::ErrorDTO{"stale_generation", "stale", {{"admission_generation", "9"}}});
+      fbb, "cell_admission_acquire", core::MakeError("stale_generation"));
   const auto *refusal = std::get_if<host_detail::ReplyRefusal>(&refused);
   ASSERT_NE(refusal, nullptr);
   EXPECT_EQ(refusal->error.code, "stale_generation");
@@ -652,12 +663,11 @@ TEST(CellAdmissionCommandCodec, FreezesExactCommandSpecificJsonShapes) {
   EXPECT_EQ(claim_json.find(R"("result":)"), std::string::npos);
   EXPECT_EQ(claim_json.find(R"("authoring_admission":)"), std::string::npos);
 
-  const core::ErrorDTO error{"stale_generation", "stale",
-                             {{"admission_generation", "9"}}};
+  const auto error = core::MakeError("stale_generation");
   EXPECT_EQ(
       ci::canonical_json(CellAdmissionResponseValue(
           "cell_admission_acquire", error)),
-      R"({"api_version":"manyforge.execution_command_response.v5","command":"cell_admission_acquire","error":{"code":"stale_generation","details":{"admission_generation":"9"},"message":"stale","producer":"kernel"},"ok":false})");
+      R"({"api_version":"manyforge.execution_command_response.v5","command":"cell_admission_acquire","error":{"code":"stale_generation","details":{},"producer":"kernel"},"ok":false})");
 
   auto payload = Envelope("cell_admission_release", Release()).as_object();
   for (auto &[key, value] : payload) {
@@ -669,23 +679,20 @@ TEST(CellAdmissionCommandCodec, FreezesExactCommandSpecificJsonShapes) {
 }
 
 TEST(CellAdmissionCommandCodec,
-     PrivateTransportAdmitsItsExactBoundAndRejectsOneByteOver) {
-  const core::ErrorDTO empty{"code", "", {}};
-  const auto base = cm::EncodeKernelCellAdmissionRpcResponse(
-      "cell_admission_release", empty);
+     PrivateTransportAdmitsItsBoundAndRejectsMore) {
+  const auto encode = [](const core::ErrorDTO &error) {
+    return cm::EncodeKernelCellAdmissionRpcResponse("cell_admission_release", error);
+  };
+  const auto base = encode(core::MakeError("code"));
   ASSERT_LT(base.size(), cm::kMaximumManagedRuntimeRpcPacketBytes);
-  core::ErrorDTO maximum{"code",
-                         std::string(cm::kMaximumManagedRuntimeRpcPacketBytes -
-                                         base.size(),
-                                     'm'),
-                         {}};
-  const auto admitted = cm::EncodeKernelCellAdmissionRpcResponse(
-      "cell_admission_release", maximum);
-  EXPECT_EQ(admitted.size(), cm::kMaximumManagedRuntimeRpcPacketBytes);
-  maximum.message.push_back('m');
-  EXPECT_THROW(cm::EncodeKernelCellAdmissionRpcResponse(
-                   "cell_admission_release", maximum),
-               std::invalid_argument);
+  const auto room = cm::kMaximumManagedRuntimeRpcPacketBytes - base.size();
+  // The error is packed as a flat buffer, whose strings pad to 4 bytes: the
+  // longest admitted code stays within a few bytes of the bound, and a padded
+  // step more is refused.
+  auto admitted = core::MakeError(std::string(room - 4U, 'm'));
+  EXPECT_LE(encode(admitted).size(), cm::kMaximumManagedRuntimeRpcPacketBytes);
+  admitted.code.append(12U, 'm');
+  EXPECT_THROW(encode(admitted), std::invalid_argument);
   std::string malformed(cm::kMaximumManagedRuntimeRpcPacketBytes + 1U, 'x');
   EXPECT_THROW(cm::DecodeKernelCellAdmissionRpcResponse(malformed),
                std::invalid_argument);
@@ -841,12 +848,11 @@ TEST(CellAdmissionCommandCodec,
 }
 
 TEST(CellAdmissionCommandCodec, RunnerContactLossSharesTheClosedCycleCodec) {
-  const core::ProgramRunnerContactLossDTO loss{
+  core::ProgramRunnerContactLossDTO loss{
       {3U, core::ProgramCycleStateDTO::kRunning,
        core::ProgramRunNumber(1U), core::CellAdmissionClaimGeneration(7U), std::nullopt,
        std::nullopt},
-      "program_runner_liveness_probe", "Runner contact failed",
-      "program_runner_contact_lost"};
+      "program_runner_liveness_probe", core::MakeError(core::kProgramRunnerContactLostCode)};
   const auto projection =
       ProgramRunnerLossValue(loss, core::ApplicationStartId{0x3f9aU});
   EXPECT_EQ(projection.find_object_member("application_start_id")->as_string(),
@@ -867,7 +873,7 @@ TEST(CellAdmissionCommandCodec, RunnerContactLossSharesTheClosedCycleCodec) {
   EXPECT_FALSE(std::get<core::CellAdmissionReadinessSnapshotDTO>(legacy.request)
                    .program_runner_loss);
   for (const auto& name :
-       {"failure_predicate", "established_cycle", "message", "fault_code"}) {
+       {"failure_predicate", "established_cycle", "error"}) {
     auto malformed = loss_fields;
     for (auto& [key, value] : malformed)
       if (key == name) value = Value(false);
@@ -887,8 +893,7 @@ TEST(CellAdmissionCommandCodec, RunnerContactLossSharesTheClosedCycleCodec) {
   // A Runner fault carries its typed code as its own field.
   auto fault = loss;
   fault.failure_predicate = "program_runner_fault";
-  fault.message = "key ACK missing";
-  fault.fault_code = "program_bbkey_publication_failed";
+  fault.error = core::MakeError("program_bbkey_publication_failed");
   auto fault_fields =
       ProgramRunnerLossValue(fault, core::ApplicationStartId{0x3f9aU}).as_object();
   std::erase_if(fault_fields, [](const auto& member) {
@@ -899,7 +904,9 @@ TEST(CellAdmissionCommandCodec, RunnerContactLossSharesTheClosedCycleCodec) {
                 .program_runner_loss, fault);
   auto misattributed = loss_fields;
   for (auto& [key, value] : misattributed)
-    if (key == "fault_code") value = Value("program_bbkey_publication_failed");
+    if (key == "error")
+      value = Value(core::ErrorCanonicalValue(
+          core::MakeError("program_bbkey_publication_failed")));
   EXPECT_THROW(Decode(with_loss(Value(std::move(misattributed)))), std::invalid_argument);
 }
 

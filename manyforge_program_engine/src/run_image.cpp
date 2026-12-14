@@ -28,15 +28,24 @@ namespace {
 
 namespace codes = core::error_codes;
 
-[[nodiscard]] TypedError CaptureRefused(const NodeSpec *node, const std::string_view problem,
-                                        const std::string &message) {
+[[nodiscard]] TypedError CaptureRefused(const NodeSpec *node, const ErrorReason reason,
+                                        const link::ValidationProblemIn *problem = nullptr) {
   link::HistNullableStringIdentityIn node_instance_id;
   if (node != nullptr && !node->node_instance_id.empty())
     node_instance_id.value = node->node_instance_id;
-  link::HistErrorDetailsProgramCaptureResolutionFailedIn details;
+  link::ErrorDetailsProgramNodeIn details;
   details.node_instance_id = &node_instance_id;
   details.problem = problem;
-  return TypedError::Encode(codes::kProgramCaptureResolutionFailed, message, details);
+  return TypedError::Encode(codes::kProgramCaptureResolutionFailed, reason, details);
+}
+
+/// The node's own check on one field, with the captured field's path.
+[[nodiscard]] TypedError FieldRefused(const NodeSpec &spec, const ErrorReason reason, const std::string_view path,
+                                      const ProblemKind kind) {
+  link::ValidationProblemIn problem;
+  problem.path = path;
+  problem.problem = kind;
+  return CaptureRefused(&spec, reason, &problem);
 }
 
 /// One node's own checks, in the run's order: id, children, parameter.
@@ -44,66 +53,60 @@ namespace codes = core::error_codes;
                                                   std::set<std::string_view> &ids,
                                                   const bool resolves_parameters) {
   if (spec.node_instance_id.empty())
-    return CaptureRefused(&spec, "node_instance_id_missing",
-                          "a captured node has no node_instance_id");
+    return CaptureRefused(&spec, ErrorReason::node_instance_id_missing);
   if (!ids.insert(spec.node_instance_id).second)
-    return CaptureRefused(&spec, "node_instance_id_duplicate",
-                          "two captured nodes share one node_instance_id");
+    return CaptureRefused(&spec, ErrorReason::node_instance_id_duplicate);
   const std::size_t children = spec.children.size();
   switch (spec.kind) {
     case NodeKind::kLeaf:
       if (children != 0U)
-        return CaptureRefused(&spec, "children_count", "a leaf node has children");
+        return FieldRefused(spec, ErrorReason::children_count, "children", ProblemKind::cardinality);
       break;
     case NodeKind::kInverter:
     case NodeKind::kRepeat:
     case NodeKind::kRetry:
       if (children != 1U)
-        return CaptureRefused(&spec, "children_count", "a decorator needs exactly one child");
+        return FieldRefused(spec, ErrorReason::children_count, "children", ProblemKind::cardinality);
       break;
     case NodeKind::kSequence:
     case NodeKind::kFallback:
     case NodeKind::kParallel:
       if (children == 0U)
-        return CaptureRefused(&spec, "children_count", "a composite needs at least one child");
+        return FieldRefused(spec, ErrorReason::children_count, "children", ProblemKind::cardinality);
       break;
   }
   const std::string_view parameter = CompositeParameter(spec.kind);
   if (parameter.empty()) {
     if (spec.fixed_parameter.has_value())
-      return CaptureRefused(&spec, "parameter_not_accepted",
-                            "this node kind takes no composite parameter");
+      return FieldRefused(spec, ErrorReason::parameter_not_accepted, "fixed_parameter", ProblemKind::not_allowed);
   } else if (spec.fixed_parameter.has_value()) {
     // A fixed value is checked once, here (control_flow.py constructors).
     if (spec.kind == NodeKind::kParallel) {
       if (!SuccessPolicyOne(*spec.fixed_parameter).has_value())
-        return CaptureRefused(&spec, "parameter_invalid", std::string(kSuccessPolicyCause));
+        return FieldRefused(spec, ErrorReason::parameter_invalid, parameter, ProblemKind::invalid_value);
     } else {
-      const auto count = LoopCount(*spec.fixed_parameter, parameter);
-      if (const auto *cause = std::get_if<std::string>(&count))
-        return CaptureRefused(&spec, "parameter_invalid", *cause);
+      const auto count = LoopCount(*spec.fixed_parameter);
+      if (const auto *problem = std::get_if<ProblemKind>(&count))
+        return FieldRefused(spec, ErrorReason::parameter_invalid, parameter, *problem);
     }
   } else if (!resolves_parameters) {
     // Fixed or resolved per attempt, never defaulted.
-    return CaptureRefused(&spec, "parameter_resolver_missing",
-                          std::string(parameter) + " is either fixed or resolved per attempt");
+    return FieldRefused(spec, ErrorReason::parameter_resolver_missing, parameter, ProblemKind::missing);
   }
   return std::nullopt;
 }
 
 }  // namespace
 
-std::variant<std::int64_t, std::string> LoopCount(const CanonicalValue &value,
-                                                  const std::string_view parameter) {
-  const std::string name(parameter);
+std::variant<std::int64_t, ProblemKind> LoopCount(const CanonicalValue &value) {
   if (!value.is_number())
-    return name + " must be an integer";
+    return ProblemKind::wrong_type;
   const double number = value.as_number();
   if (std::floor(number) != number || std::fabs(number) > 1e15)
-    return name + " must be an integer";
+    return ProblemKind::wrong_type;
   const auto count = static_cast<std::int64_t>(number);
   if (count != kIndefinitely && (count < 1 || count > kMaximumLoopCount))
-    return name + " must be -1 or in [1, " + std::to_string(kMaximumLoopCount) + "]";
+    return ProblemKind::out_of_range;
   return count;
 }
 

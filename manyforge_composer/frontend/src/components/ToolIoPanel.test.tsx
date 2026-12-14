@@ -203,8 +203,9 @@ describe('ToolIoPanelView', () => {
     expect(outcome({ value: false, sending: false, result: { outcome: 'unknown' }, error: null }))
       .toContain('Write off: no response, the outcome is unknown. It is not resent.');
     expect(outcome({ value: true, sending: false, error: null,
-      result: { outcome: 'failed', error: { code: 'not_a_catalog_code', message: 'refused by the device' } } }))
-      .toContain('Write on failed: refused by the device');
+      result: { outcome: 'failed', error: { code: 'not_a_catalog_code', details: {}, producer: 'execution_host',
+        external_text: { text: 'refused by the device', cut: false } } } }))
+      .toContain('Write on failed: not_a_catalog_code · &quot;refused by the device&quot;');
     expect(outcome({ value: true, sending: false, result: null, error: 'Cell latched' }))
       .toContain('data-io-write="refused">Cell latched');
     expect(outcome({ value: true, sending: true, result: null, error: null }))
@@ -497,7 +498,7 @@ describe('parseMockIoInputReceipt', () => {
 
   it('carries an ingress failure as a publication error', () => {
     expect(parseMockIoInputReceipt(body(unavailable, {
-      published_cursor: null, publication_error: { code: 'io_ingress_failed', message: 'full', details: {} },
+      published_cursor: null, publication_error: { code: 'io_ingress_failed', reason: null, details: {}, producer: 'execution_host', message: 'full' },
     }), selector, true).publicationError).toEqual({ code: 'io_ingress_failed', message: 'full' });
   });
 
@@ -511,7 +512,7 @@ describe('parseMockIoInputReceipt', () => {
     ['a retired owner epoch member', body(fresh, { published_cursor: { ...cursor, owner_epoch: 'owner.1' } })],
     ['another source', body(fresh, { published_cursor: { ...cursor, source_id: 'other' } })],
     ['an extra cursor field', body(fresh, { published_cursor: { ...cursor, source_epoch: '3' } })],
-    ['a cursor with an error', body(fresh, { publication_error: { code: 'x', message: 'y' } })],
+    ['a cursor with an error', body(fresh, { publication_error: { code: 'x', reason: null, details: {}, producer: 'p', message: 'y' } })],
     ['a null error', body(unavailable, { published_cursor: null, publication_error: null })],
     ['an unknown field', body(fresh, { delivered: true })],
     ['the query command', { ...body(fresh), command: 'query_target' }],

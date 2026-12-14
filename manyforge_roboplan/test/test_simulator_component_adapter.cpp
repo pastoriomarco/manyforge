@@ -35,7 +35,7 @@ class FakeSimulation final : public ISimulationControl {
     return {next, core::ActionError{next == core::ActionOutcome::kUnknown
                                         ? "simulation_no_response"
                                         : "simulation_request_failed",
-                                    "x", std::nullopt, std::nullopt}};
+                                    std::nullopt, std::nullopt, std::nullopt, {}}};
   }
 };
 
@@ -43,7 +43,7 @@ TEST(SimulatorComponentState, PlayingIsEnabled) {
   const auto state = SimulatorComponentState(SimulationState::kPlaying, 7);
   EXPECT_EQ(state.lifecycle, core::ComponentLifecycle::kEnabled);
   EXPECT_FALSE(state.reason.has_value());
-  EXPECT_FALSE(state.fault.has_value());
+  EXPECT_FALSE(state.fault != nullptr);
   EXPECT_EQ(state.activity, core::ComponentActivity::kIdle);
   EXPECT_EQ(state.observed_at_ns, 7);
 }
@@ -53,7 +53,7 @@ TEST(SimulatorComponentState, PausedAndStoppedArePreparedWithReasonNeverFault) {
   EXPECT_EQ(paused.lifecycle, core::ComponentLifecycle::kPrepared);
   ASSERT_TRUE(paused.reason.has_value());
   EXPECT_EQ(paused.reason->code, kSimulationPausedReason);
-  EXPECT_FALSE(paused.fault.has_value());
+  EXPECT_FALSE(paused.fault != nullptr);
   const auto stopped = SimulatorComponentState(SimulationState::kStopped, 0);
   EXPECT_EQ(stopped.lifecycle, core::ComponentLifecycle::kPrepared);
   ASSERT_TRUE(stopped.reason.has_value());

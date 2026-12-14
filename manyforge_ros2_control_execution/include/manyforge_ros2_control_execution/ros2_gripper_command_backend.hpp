@@ -407,8 +407,9 @@ private:
     std::vector<std::string> evidence;
     std::string evidence_state;
     bool externally_failed = false;
-    std::string error;
-    std::string reason_code;
+    /// The last command's failure (its code, reason and outside text); the
+    /// status's `error`.
+    std::optional<core::ErrorDTO> failure;
     /// OD-422 (1): this gripper's id and status subject, and its status
     /// changes not yet handed to the observer (under `mutex`). Never
     /// bounded by dropping: every thread that records drains it right after

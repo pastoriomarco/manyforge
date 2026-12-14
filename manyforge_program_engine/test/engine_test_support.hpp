@@ -168,7 +168,7 @@ class ScriptedLeaf final : public LeafAction {
     switch (script_.kind) {
       case LeafScript::Kind::kInstant:
         if (script_.always_fail || number_ <= script_.fail_first)
-          return LeafStep::Failed(TypedError::Plain("test_leaf_failed", "failed"));
+          return LeafStep::Failed(TypedError::Make("test_leaf_failed"));
         return LeafStep::Succeeded();
       case LeafScript::Kind::kWaitRequest: {
         // One request with one result (an IO element's `clear_outside_change`).
@@ -335,7 +335,7 @@ class ScriptedLeaf final : public LeafAction {
           return LeafStep::NotStarted(*event.refusal);
         if (script_.owner_refusal)
           return LeafStep::Failed(*event.refusal);
-        return LeafStep::Failed(TypedError::Plain(code, ""));
+        return LeafStep::Failed(TypedError::Make(code));
       }
       case Judged::Kind::kRequestFact:
         // A fact naming its request (F4, the operation's assessment) reaches
@@ -353,7 +353,7 @@ class ScriptedLeaf final : public LeafAction {
         // Still waiting for the result.
         return LeafStep::Running(Wait::ForRequest(cancel_.value_or(*request_)));
       case Judged::Kind::kLost:
-        return LeafStep::Failed(TypedError::Plain(event.lost_code, ""));
+        return LeafStep::Failed(TypedError::Make(event.lost_code));
       case Judged::Kind::kCommand:
         if (script_.keep_waiting)
           return LeafStep::Running(Wait::ForCommand());
@@ -436,7 +436,7 @@ class QueuedParameters final : public ParameterResolver {
     ++calls;
     auto &queue = answers[std::string(parameter)];
     if (queue.empty())
-      return TypedError::Plain("node_input_unavailable", "missing input");
+      return TypedError::Make("node_input_unavailable");
     auto answer = std::move(queue.front());
     queue.pop_front();
     return answer;
@@ -543,7 +543,7 @@ struct Engine {
     auto opened = loop.OpenRun(std::move(setup));
     if (auto *refused = std::get_if<TypedError>(&opened)) {
       ADD_FAILURE() << "the run was refused: " << refused->code() << " "
-                    << refused->message();
+                    << ErrorJson(*refused);
       std::abort();
     }
     return *std::get<Run *>(opened);

@@ -453,10 +453,10 @@ void EngineFactPublisher::AnswerCurrentFacts(CurrentFactsEntry &read) {
     // read's typed refusal, the profile's frame-too-large code (its result
     // refused by its encoder, engine_link.hpp ReceiverProfile).
     const auto &profile = engine_link::kExecutionHostReceiver;
-    const engine_link::PlainError too_large(profile.frame_too_large_code,
-                                            "the current facts exceed the link's frame bound", profile.producer);
     const AnsweringRead answering;
-    static_cast<void>(read.answer(engine_link::EncodeReceiverRefusal(profile, read.request_id, too_large.in())));
+    static_cast<void>(read.answer(engine_link::EncodeReceiverRefusal(
+        profile, read.request_id,
+        engine_link::CodeError(profile.frame_too_large_code, std::nullopt, profile.producer))));
     return;
   }
   const AnsweringRead answering;

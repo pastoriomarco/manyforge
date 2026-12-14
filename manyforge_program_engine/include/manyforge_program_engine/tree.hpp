@@ -146,7 +146,7 @@ class RunObserver {
   /// OD-510 (2): a frame for one of the run's requests, before it is routed
   /// (EventLoop::Admit): the link rule it breaks (the link then closes, a
   /// peer violation), else nullopt.
-  [[nodiscard]] virtual std::optional<std::string> Admit(const LinkFrame &frame) {
+  [[nodiscard]] virtual std::optional<LinkBreach> Admit(const LinkFrame &frame) {
     static_cast<void>(frame);
     return std::nullopt;
   }

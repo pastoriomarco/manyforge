@@ -85,11 +85,6 @@ using Object = CanonicalValue::Object;
                                                     {"w", Num(qw)}})}})}})}};
 }
 
-/// A refusal whose message the test names (the host's own words).
-[[nodiscard]] HeldEvent RefusalWithMessage(const RequestRef ref, std::string code, std::string message) {
-  return RefusalFrame(ref.link, ref.request_id, std::move(code), {}, std::move(message));
-}
-
 /// Held time per hold scope, set by the test (its held time is cumulative).
 class HeldPerScope final : public HeldTimeSource {
  public:
@@ -156,13 +151,16 @@ TEST(ExecutableNodeRuntimeH14, ARefusedOwnerCancellationFailsAndAFreshAttemptSta
   const EndResult end = action->End(context);
   ASSERT_FALSE(end.ended());
   ASSERT_EQ(context.sent.size(), 2U);
-  EXPECT_EQ(context.Last().command, "cancel");
-  const LeafStep failed = JudgeAct(*action, context, RefusalWithMessage(context.LastRef(), "operation_not_cancellable",
-                                                                       "owner unreachable"));
+  const LeafStep failed =
+      JudgeAct(*action, context,
+               RefusalFrame(context.LastRef().link, context.LastRef().request_id, "late_cancel_owner_unavailable",
+                            {}, std::nullopt, "owner"));
   ASSERT_TRUE(failed.failed());
   ASSERT_TRUE(failed.failure().has_value());
   EXPECT_EQ(failed.failure()->code(), codes::kOwnerCancellationFailed);
-  EXPECT_NE(failed.failure()->message().find("owner unreachable"), std::string_view::npos);
+  // The owner's refusal is the failure's typed cause, whole.
+  ASSERT_NE(failed.failure()->cause(), nullptr);
+  EXPECT_EQ(failed.failure()->cause()->code()->string_view(), "late_cancel_owner_unavailable");
   auto again = rig.Again("leaf");
   auto fresh = rig.Context("leaf");
   EXPECT_TRUE(again->Enter(fresh).running());
@@ -183,14 +181,16 @@ TEST(ExecutableNodeRuntimeH14, AnEndedCellStopIsNeverWithdrawnAndItsRefusalFails
   ASSERT_FALSE(end.ended());
   ASSERT_EQ(context.sent.size(), 1U);  // no cancel
   EXPECT_EQ(context.Last().command, "cell_stop");
-  const LeafStep failed = JudgeAct(*action, context, RefusalFrame(context.LastRef().link, context.LastRef().request_id,
-                                                                 "execution_owner_unavailable",
-                                                                 {{"reason", Text("limit_expired")}},  // required detail
-                                                                 "owner unreachable"));
+  const LeafStep failed = JudgeAct(*action, context,
+                                   RefusalFrame(context.LastRef().link, context.LastRef().request_id,
+                                                "execution_owner_unavailable", {}, ErrorReason::limit_expired,
+                                                "owner", "owner unreachable"));
   ASSERT_TRUE(failed.failed());
   ASSERT_TRUE(failed.failure().has_value());
   EXPECT_EQ(failed.failure()->code(), "execution_owner_unavailable");
-  EXPECT_NE(failed.failure()->message().find("owner unreachable"), std::string_view::npos);
+  EXPECT_TRUE(failed.failure()->has_reason(ErrorReason::limit_expired));
+  ASSERT_NE(failed.failure()->external_text(), nullptr);
+  EXPECT_EQ(failed.failure()->external_text()->text()->string_view(), "owner unreachable");
 }
 
 // =========================================================================
@@ -254,7 +254,7 @@ TEST(ExecutableNodeRuntimeH14, WaitForValueReadsTheWatchedKeyFreshAndFixesItsThr
                              {FromKey("logic.wait_for_value", "value", "target", link::ProgramValueType::int64)}, "root");
   auto context = rig.Context("wait");
   const LeafStep entered = action->Enter(context);
-  ASSERT_TRUE(entered.running()) << (entered.failure().has_value() ? entered.failure()->message() : "");  // still empty
+  ASSERT_TRUE(entered.running()) << (entered.failure().has_value() ? ErrorJson(*entered.failure()) : "");  // still empty
   ASSERT_TRUE(std::holds_alternative<InputWrite>(rig.store->WriteInput("count", Int(2), OperatorOrigin())));
   EXPECT_TRUE(rig.events.Met().empty());
   ASSERT_TRUE(std::holds_alternative<InputWrite>(rig.store->WriteInput("target", Int(10), OperatorOrigin())));
@@ -281,7 +281,13 @@ TEST(ExecutableNodeRuntimeH14, WaitForValueCountModeCountsHeldTime) {
   const LeafStep timed_out = wait.Wake(ProgramAt(105));
   ASSERT_TRUE(timed_out.failed());
   ASSERT_TRUE(timed_out.failure().has_value());
-  EXPECT_EQ(timed_out.failure()->message().rfind("wait_timed_out: 'count'", 0), 0U);
+  EXPECT_EQ(timed_out.failure()->code(), "program_node_failed");
+  EXPECT_TRUE(timed_out.failure()->has_reason(ErrorReason::wait_timed_out));
+  const auto *node = timed_out.failure()->error().details_as_program_node();
+  ASSERT_NE(node, nullptr);
+  ASSERT_NE(node->key(), nullptr);
+  EXPECT_EQ(node->key()->string_view(), "count");
+  EXPECT_EQ(node->timeout_s(), std::optional<double>(2.0));
 }
 
 // =========================================================================

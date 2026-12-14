@@ -44,8 +44,6 @@ namespace manyforge::program_engine {
 
 /// B's `OPERATOR_STOP_POLICY`: the operator-Stop pause parameter.
 inline constexpr std::string_view kOperatorStopPolicy = "operator_stop_policy";
-/// The message base gave every interrupted native operation.
-inline constexpr std::string_view kInterruptedMessage = "native operation was interrupted";
 /// `PROGRAM_MOTION_STOP_RECOVERY_CLASS`.
 inline constexpr std::string_view kOrdinaryOperatorStopClass = "ordinary_operator_stop";
 
@@ -122,18 +120,10 @@ struct OperationSnapshot {
   const link::OperationState *operation{nullptr};
   /// `reason_code`: `operation_<state>`, or the cause's typed code.
   std::string_view reason_code;
-  /// The cause's message as the producer gave it (DescribedMessage adds
-  /// the structured cause, presentation).
-  std::string_view message;
   /// The typed cause (the first participant's terminal error, else the
-  /// result's); null when the reason is the state's own.
-  const link::ExecutionError *cause{nullptr};
-  /// The result's own terminal error (SubmitResult's ExecutionError, OD-502
-  /// (67)) when it is the cause.
-  const link::ExecutionError *result_cause{nullptr};
-  /// The cause's message is described (DescribedMessage) for a failed
-  /// operation (production_ports.py `_owner_failure_message`).
-  bool described{false};
+  /// result's own terminal error, OD-502 (67)); null when the reason is the
+  /// state's own.
+  const link::LinkError *cause{nullptr};
   friend bool operator==(const OperationSnapshot &, const OperationSnapshot &) = default;
 };
 
@@ -155,14 +145,17 @@ struct StopScope {
   friend bool operator==(const StopScope &, const StopScope &) = default;
 };
 
-/// B's `StopOutcome`, as recorded (it owns its texts). The deciding row's
+/// B's `StopOutcome`, as recorded (it owns its cause's copy). The deciding row's
 /// assessment, the outcome's payload (OD-491 157 option iii), is the
 /// recorder's own copy of that row (RunOwner: the hold's assessment copy):
 /// ClassifyStopOutcome reports only whether the outcome carries it.
 struct StopOutcome {
   StopOutcomeKind kind{StopOutcomeKind::kNone};
   std::optional<std::string> reason_code;
-  std::optional<std::string> message;
+  /// The typed cause the outcome was decided on (C18): the operation's
+  /// terminal error, or the refusal that held a node before admission;
+  /// empty when the reason is the state's own.
+  TypedError cause;
   std::optional<std::string> policy_parameter;
   std::optional<std::uint64_t> owner_task_id;
   /// The outcome carries the deciding row's assessment (its payload).
@@ -186,14 +179,14 @@ struct StopOutcome {
 [[nodiscard]] std::optional<OperationState> OperationStateOf(const RequestFacts &facts);
 /// A Stop held the node before admission at `hold_revision`.
 [[nodiscard]] StopOutcome HeldBeforeAdmission(std::optional<std::uint64_t> hold_revision,
-                                              std::string_view message = kInterruptedMessage);
+                                              const link::LinkError *cause = nullptr);
 /// Base `_hold_stopped_unstarted`'s condition: interrupted, retired, with a
 /// Stop event, every terminal fact `no_effect` or `effect_settled`.
 [[nodiscard]] bool StoppedUnstarted(const OperationSnapshot &snapshot);
 /// One node's Stop outcome (pure). kNone also while it is not decided yet.
 /// A pending terminal cleanup decides as the settled one would, with that
 /// assessment (OD-396). Allocates only the outcome's texts (a Stop that is
-/// recorded).
+/// recorded: its cause's copy).
 [[nodiscard]] StopOutcome ClassifyStopOutcome(const NodeStopFacts &facts, const StopScope &scope);
 
 /// The snapshot of a request from its latest F4 row and, once it arrived,
@@ -204,11 +197,6 @@ struct StopOutcome {
 [[nodiscard]] std::optional<OperationSnapshot> OperationSnapshotFromFacts(std::uint64_t request_id,
                                                                           const RequestFacts &facts);
 
-/// The snapshot's message as recorded: a failed operation's cause with its
-/// structured cause and failed reference named once
-/// (orchestration_ports.py `describe_owner_failure`, read from the typed
-/// details); the message as it is otherwise. Allocates (a recorded failure).
-[[nodiscard]] std::string DescribedMessage(const OperationSnapshot &snapshot);
 
 /// One terminal fact of a participant that did not complete
 /// (production_ports.py `_operation_failure_fact`).

@@ -217,8 +217,8 @@ def test_client_surfaces_exact_owner_rejection_code(tmp_path: Path) -> None:
                         "error": {
                             "code": "scene_runtime_identity_changed",
                             "details": {},
-                            "message": "runtime advanced",
                             "producer": "component_manager",
+                            "reason": "scene_runtime_identity_changed",
                         },
                         "ok": False,
                     }
@@ -234,7 +234,9 @@ def test_client_surfaces_exact_owner_rejection_code(tmp_path: Path) -> None:
         server.close()
         worker.join(timeout=1.0)
     assert raised.value.code == "scene_runtime_identity_changed"
-    assert str(raised.value) == "runtime advanced"
+    assert raised.value.reason == "scene_runtime_identity_changed"
+    assert raised.value.details == {}
+    assert str(raised.value) == "scene_runtime_identity_changed"
 
 
 def test_client_parses_and_cross_checks_committed_scene_application(
@@ -644,7 +646,6 @@ def test_manager_scene_runtime_validates_optional_reference_payload(
     server.listen(1)
     error = {
         "code": "program_reference_validation_failed",
-        "message": "Invalid references",
         "reference_validation": {
             "diagnostics": [{"code": "missing_reference", "location": {
                 "document": "program", "path": "/nodes/0",

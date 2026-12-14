@@ -12,15 +12,21 @@
 namespace manyforge::deployment {
 
 /// A `collision_rules` list that does not have the authored shape. `reason()`
-/// is the typed reason code; `what()` names the path and the violation.
+/// is the typed reason code, `path()` the offending schema path; `what()`
+/// names both and the violation.
 class CollisionRuleCodecError final : public std::invalid_argument {
 public:
-  CollisionRuleCodecError(std::string reason, const std::string &message)
-      : std::invalid_argument(message), reason_(std::move(reason)) {}
+  CollisionRuleCodecError(std::string reason, std::string path,
+                          const std::string &message)
+      : std::invalid_argument(path + ": " + message), reason_(std::move(reason)),
+        path_(std::move(path)) {}
   [[nodiscard]] const std::string &reason() const noexcept { return reason_; }
+  /// The schema path of the offending member (`collision_rules[2].a[0]...`).
+  [[nodiscard]] const std::string &path() const noexcept { return path_; }
 
 private:
   std::string reason_;
+  std::string path_;
 };
 
 /// Where a `collision_rules` list is authored. It decides the allowed

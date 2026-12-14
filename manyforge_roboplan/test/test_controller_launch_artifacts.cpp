@@ -23,6 +23,7 @@
 namespace {
 
 using namespace manyforge::roboplan_backend;
+namespace core = manyforge::core;
 
 [[nodiscard]] std::string read_file(const std::filesystem::path &path) {
   std::ifstream stream(path, std::ios::binary);
@@ -342,7 +343,7 @@ TEST(LaunchArtifacts, HardwareCommandInterfacesAndWorldParentFrameReachTheRunFil
             written.launch_arguments.end());
   contribution.world_parent_frame = "not a frame";
   EXPECT_THROW(static_cast<void>(write_launch_artifacts(row, contribution, instance)),
-               ControllerLaunchArtifactError);
+               core::ProblemError);
 }
 
 /// The vendor contribution of a robot controller whose arm is deactivated (the xArm
@@ -401,17 +402,17 @@ TEST(LaunchArtifacts, ArmDeactivatedRobotControllerProcessLoadsNoArmController) 
   // An arm controller in the contribution, controller values or no arm
   // joints are refused.
   EXPECT_THROW(static_cast<void>(write_launch_artifacts(row, vendor_contribution(), instance)),
-               ControllerLaunchArtifactError);
+               core::ProblemError);
   auto with_stop = instance;
   with_stop.max_deceleration_on_cancel_rad_s2 = decelerations(8.0);
   EXPECT_THROW(static_cast<void>(
                    write_launch_artifacts(row, armless_vendor_contribution(), with_stop)),
-               ControllerLaunchArtifactError);
+               core::ProblemError);
   auto jointless = instance;
   jointless.arm_joint_names.clear();
   EXPECT_THROW(static_cast<void>(
                    write_launch_artifacts(row, armless_vendor_contribution(), jointless)),
-               ControllerLaunchArtifactError);
+               core::ProblemError);
 }
 
 // A lane's own `lock_memory` (Isaac's `false`) is kept as written: the
@@ -448,23 +449,23 @@ TEST(LaunchArtifacts, MissingInstanceValuesFailClosed) {
   auto instance = lite6_instance(root, urdf);
   instance.initial_joint_positions_rad.clear();
   EXPECT_THROW(static_cast<void>(write_launch_artifacts(row, vendor_contribution(), instance)),
-               ControllerLaunchArtifactError);  // no address
+               core::ProblemError);  // no address
   instance.address = "192.168.1.150";
   instance.max_deceleration_on_cancel_rad_s2.erase("joint4");
   EXPECT_THROW(static_cast<void>(write_launch_artifacts(row, vendor_contribution(), instance)),
-               ControllerLaunchArtifactError);  // no Stop deceleration
+               core::ProblemError);  // no Stop deceleration
   instance.max_deceleration_on_cancel_rad_s2 = decelerations(8.0);
   auto unknown = vendor_contribution();
   unknown.controllers_yaml += "/**/__unknown__:\n  ros__parameters: {}\n";
   EXPECT_THROW(static_cast<void>(write_launch_artifacts(row, unknown, instance)),
-               ControllerLaunchArtifactError);  // a placeholder nobody fills
+               core::ProblemError);  // a placeholder nobody fills
   row.arrival_tolerance_rad.reset();
   EXPECT_THROW(static_cast<void>(write_launch_artifacts(row, vendor_contribution(), instance)),
-               ControllerLaunchArtifactError);  // a robot row without its arrival tolerance
+               core::ProblemError);  // a robot row without its arrival tolerance
   row.arrival_tolerance_rad = 0.01;
   row.runtime_scale_supported.reset();
   EXPECT_THROW(static_cast<void>(write_launch_artifacts(row, vendor_contribution(), instance)),
-               ControllerLaunchArtifactError);  // a robot row without its runtime_scale
+               core::ProblemError);  // a robot row without its runtime_scale
 }
 
 /// The written arm controller must match the row's declared `runtime_scale`
@@ -561,7 +562,7 @@ TEST(LaunchArtifacts, TheResetPositionWriterJoinsTheManagerBlock) {
             "\n/**/__reset_writer__:\n  ros__parameters:\n    joints: [__joint__]\n"
             "    interface_name: position\n");
   EXPECT_THROW(static_cast<void>(with_reset_position_writer("/**/arm:\n")),
-               ControllerLaunchArtifactError);
+               core::ProblemError);
 }
 
 // The Mock lane folder documents exactly the values its contribution uses.

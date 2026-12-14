@@ -96,15 +96,16 @@ TEST(PacketFraming, TheMessageBoundHoldsAndTheRestIsDropped) {
   EXPECT_TRUE(Packets(pair.b).empty());
 }
 
-TEST(PacketFraming, APacketWithoutAMarkerFailsTheRead) {
+TEST(PacketFraming, APacketWithoutAMarkerIsMalformed) {
   Pair pair;
-  // Today's unmarked one-packet JSON (the former framing) is refused.
+  // Today's unmarked one-packet JSON (the former framing) is refused as a
+  // malformed packet, not a socket error (OD-518 G-9).
   const std::string unmarked = "{\"ok\":true}";
   ASSERT_EQ(::send(pair.a, unmarked.data(), unmarked.size(), MSG_NOSIGNAL),
             static_cast<ssize_t>(unmarked.size()));
   std::string out;
   bool over = false;
-  EXPECT_EQ(ps::ReadMessage(pair.b, -1, out, 1U << 20U, over, std::nullopt), ps::PacketRead::kFailed);
+  EXPECT_EQ(ps::ReadMessage(pair.b, -1, out, 1U << 20U, over, std::nullopt), ps::PacketRead::kMalformed);
   EXPECT_TRUE(out.empty());
   EXPECT_TRUE(Packets(pair.b).empty());  // dequeued
 }

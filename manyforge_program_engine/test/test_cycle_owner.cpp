@@ -20,11 +20,12 @@
 #include "manyforge_program_engine/stored_value_commands.hpp"
 
 #include <manyforge_content_identity/content_identity.hpp>
+#include <manyforge_core/types/cell_admission.hpp>
+#include <manyforge_core/types/request_key.hpp>
 
 #include <unistd.h>
 
 #include <algorithm>
-#include <array>
 #include <filesystem>
 #include <set>
 
@@ -83,13 +84,13 @@ TEST(CycleOwner, ARunStartNotReadyIsRefusedWithItsFirstReasonAndClaimsNothing) {
   rig.AnswerSelection();
   rig.AnswerManager(CycleRig::Environment());
   rig.AnswerManager(CycleRig::Readiness(
-      false, {Obj({{"code", Text("cell_latched")}, {"message", Text("latched")}})}));
+      false, {Obj({{"code", Text("cell_latched")}})}));
   EXPECT_EQ(rig.Last("cell_admission_acquire"), nullptr);
   EXPECT_EQ(rig.owner.state(), CycleState::kIdleAfterReset);
   const Object frame = FrameOf(rig.owner);
   const auto &ended = Member(Member(frame, "runner_commands").as_object(), "ended");
   ASSERT_FALSE(ended.as_array().empty());
-  EXPECT_EQ(Member(Member(ended.as_array()[0].as_object(), "end").as_object(), "code"), Text("cell_latched"));
+  EXPECT_EQ(EndMember(Member(ended.as_array()[0].as_object(), "end").as_object(), "code"), Text("cell_latched"));
 }
 
 // B-run-1: a robot without an end-effector TCP refuses Execute before the claim.
@@ -175,7 +176,7 @@ TEST(CycleOwner, ACellFactOfANewerPublicationRefusesTheStartBeforeTheClaim) {
   const Object frame = FrameOf(rig.owner);
   const auto &ended = Member(Member(frame, "runner_commands").as_object(), "ended").as_array();
   ASSERT_EQ(ended.size(), 1U);
-  EXPECT_EQ(Member(Member(ended[0].as_object(), "end").as_object(), "code"), Text("program_run_applied_selection_stale"));
+  EXPECT_EQ(EndMember(Member(ended[0].as_object(), "end").as_object(), "code"), Text("program_run_applied_selection_stale"));
 }
 
 // R1 / RP-14: the Reset's phases with its options, then idle_after_reset.
@@ -212,11 +213,16 @@ TEST(CycleOwner, APositionResetWithoutItsCapabilityIsRefusedBeforeAnyEffect) {
            "k-reset");
   ASSERT_FALSE(rig.replies.refused.empty());
   EXPECT_EQ(rig.replies.refused.back().second.code(), "program_cycle_reset_position_unavailable");
+  EXPECT_EQ(rig.replies.refused.back().second.reason(),
+            std::optional<ErrorReason>(ErrorReason::capability_not_pushed));
   rig.Capability(false);
   rig.Post(3U, "reset_cycle", {{"reset_robot_position", CanonicalValue(true)}},
            "k-reset-2");
   EXPECT_EQ(rig.replies.refused.back().second.code(), "program_cycle_reset_position_unavailable");
-  EXPECT_EQ(rig.replies.refused.back().second.message(), "program_reset_position_disk_full");
+  EXPECT_EQ(rig.replies.refused.back().second.reason(),
+            std::optional<ErrorReason>(ErrorReason::capability_unavailable));
+  EXPECT_EQ(Member(PresentedDetails(rig.replies.refused.back().second), "capability_reason"),
+            Text("program_reset_position_disk_full"));
   EXPECT_EQ(rig.engine.host.sent.size(), sent);
   EXPECT_EQ(rig.owner.state(), CycleState::kRunning);
 }
@@ -308,7 +314,7 @@ TEST(CycleOwner, AResetAfterAFailedPositionStepDoesNotCloseTheRunAgain) {
   rig.AnswerHost("close_run", {});
   const SentRequest *position = rig.Last("reset_robot_position");
   ASSERT_NE(position, nullptr);
-  rig.RefuseHost("reset_robot_position", "position_refused", {{"effect_disposition", Text("known_no_effect")}});
+  rig.RefuseResetPosition(true);
   ASSERT_EQ(rig.owner.state(), CycleState::kTerminalAwaitingReset);
   rig.Post(3U, "reset_cycle", {{"reset_robot_position", CanonicalValue(true)}}, "k-reset-2");
   EXPECT_EQ(rig.Sent("close_run").size(), 1U);
@@ -883,8 +889,7 @@ TEST(CycleHistory, ACellLatchSavesTheRunsFlightRecorderOncePerRise) {
               {"causes", CanonicalValue(CanonicalValue::Array{CanonicalValue(Object{
                              {"component_id", Text("arm")},
                              {"kind", Text("fault")},
-                             {"reason", CanonicalValue(Object{{"code", Text("component_fault")},
-                                                              {"message", Text("driver lost")}})}})})},
+                             {"reason", CanonicalValue(Object{{"code", Text("component_fault")}})}})})},
               {"latched", CanonicalValue(latched)}})}});
     rig.engine.Settle();
   };
@@ -1013,15 +1018,15 @@ TEST(CycleStatus, TheFrameRunAndRuntimeControlsCarryExactlyTheirConsumersMembers
   EXPECT_EQ(KeysOf(start), (std::set<std::string>{"kind", "request_key", "step", "accepted_at_ns", "end"}));
   EXPECT_EQ(Member(start, "kind"), Text("start"));
   EXPECT_EQ(KeysOf(Member(start, "end").as_object()),
-            (std::set<std::string>{"outcome", "code", "details", "finished_at_ns"}));
-  EXPECT_TRUE(Member(Member(start, "end").as_object(), "code").is_null());
+            (std::set<std::string>{"outcome", "error", "finished_at_ns"}));
+  EXPECT_TRUE(Member(Member(start, "end").as_object(), "error").is_null());
 
   // manyforge_headless_api/service.py:2277-2300 (expected_fields) with
   // :2339 (+ operation_failures; run_end optional, always sent), and
   // values_revision (W13, OD-470 (ao)).
   const Object &run = Member(running, "run").as_object();
   EXPECT_EQ(KeysOf(run),
-            (std::set<std::string>{"active_operation_count", "capture", "details", "halt", "look_ahead", "message",
+            (std::set<std::string>{"active_operation_count", "capture", "error", "halt", "look_ahead",
                                    "motion_marks", "node_running_since_utc_ns", "node_status_revision",
                                    "node_statuses", "node_wait_values", "operation_failures", "origin", "owner_id",
                                    "reason_code", "run_revision", "run_end", "schema_version", "state",
@@ -1232,16 +1237,18 @@ namespace {
 TEST(CycleOwner, AFailureAfterTheClaimIsAStartThatFailedAndNeedsAReset) {
   CycleRig rig;
   rig.starter.build_refusal =
-      TypedError::Plain("program_run_admission_failed", "query_model has no retained assistant projection");
+      TypedError::Make("program_run_admission_failed", ErrorReason::assistant_projection_missing);
   rig.Start();
   EXPECT_EQ(rig.owner.state(), CycleState::kTerminalAwaitingReset);
   const Object frame = FrameOf(rig.owner);
   const auto &failure = Member(frame, "failure").as_object();
   EXPECT_EQ(Member(failure, "code"), Text("program_run_started_then_failed"));
   const auto &details = Member(failure, "details").as_object();
-  EXPECT_EQ(Member(details, "cause_code"), Text("program_run_admission_failed"));
   EXPECT_EQ(Member(details, "needs_reset"), CanonicalValue(true));
   EXPECT_EQ(Member(details, "claim_generation"), IntegerValue(5));
+  const auto &cause = Member(failure, "cause").as_object();
+  EXPECT_EQ(Member(cause, "code"), Text("program_run_admission_failed"));
+  EXPECT_EQ(Member(cause, "reason"), Text("assistant_projection_missing"));
   // OD-470 (bd) C-264 (before: no reference, so the Reset's evidence was
   // null): 0.4.0's `proven_no_effect` settlement of the start is the
   // cycle's terminal reference, the Reset's settlement evidence.
@@ -1259,27 +1266,29 @@ TEST(CycleOwner, AFailureAfterTheClaimIsAStartThatFailedAndNeedsAReset) {
 }
 
 // A cause whose details already name a member the start adds: each member
-// once, the start's value (before: a duplicate member, so the frame could
-// not be encoded and the turn ended in the engine's internal error).
+// once, the start's value (before: a duplicate member, so the frame could not
+// be encoded and the turn ended in the engine's internal error). The cause
+// carries its code, not its details (OD-547 (3)).
 TEST(CycleOwner, AStartedThenFailedCauseWithTheSameDetailNamesKeepsEachMemberOnce) {
   CycleRig rig;
-  // The cause's details as the fallback arm's text members (typed errors,
-  // OD-491; before: JSON details).
-  const std::array<link::ExecutionErrorDetailEntryIn, 2> members{
-      link::ExecutionErrorDetailEntryIn{"cause_code", "other"},
-      link::ExecutionErrorDetailEntryIn{"program_run_id", "99"}};
-  rig.starter.build_refusal = TypedError::Plain("program_run_admission_failed", "no projection", {},
-                                                {members.data(), members.size()});
+  link::ErrorDetailsProgramRunIn cause_details;
+  cause_details.program_run_id = 99;
+  rig.starter.build_refusal = TypedError::Encode(
+      "program_run_admission_failed", ErrorReason::assistant_projection_missing, cause_details);
   rig.Start();
   const Object frame = FrameOf(rig.owner);  // canonical_json of it must not throw
   EXPECT_NO_THROW(static_cast<void>(content_identity::canonical_json(CanonicalValue(frame))));
-  const auto &details = Member(Member(frame, "failure").as_object(), "details").as_object();
+  const auto &failure = Member(frame, "failure").as_object();
+  const auto &details = Member(failure, "details").as_object();
   std::size_t runs = 0U;
   for (const auto &[name, value] : details)
     runs += name == "program_run_id" ? 1U : 0U;
   EXPECT_EQ(runs, 1U);
   EXPECT_EQ(Member(details, "program_run_id"), IntegerValue(1));
-  EXPECT_EQ(Member(details, "cause_code"), Text("program_run_admission_failed"));
+  const auto &cause = Member(failure, "cause").as_object();
+  EXPECT_EQ(Member(cause, "code"), Text("program_run_admission_failed"));
+  for (const auto &[name, value] : cause)
+    EXPECT_NE(name, "details");
 }
 
 /// The row's end shown in the frame (the newest ended row).
@@ -1315,7 +1324,7 @@ TEST(CycleOwner, AMismatchedClaimReceiptEndsTheStartTerminalKeepingTheClaim) {
   EXPECT_EQ(Member(frame, "cycle_claim_generation"), IntegerValue(5));
   EXPECT_EQ(Member(Member(frame, "failure").as_object(), "code"), Text("program_cycle_reconciliation_required"));
   EXPECT_TRUE(Member(frame, "terminal_or_settlement_reference").is_string());
-  EXPECT_EQ(Member(LastEnd(rig.owner), "code"), Text("program_cycle_reconciliation_required"));
+  EXPECT_EQ(EndMember(LastEnd(rig.owner), "code"), Text("program_cycle_reconciliation_required"));
 }
 
 // OD-470 (ay): the node-availability join moved from the Manager's start
@@ -1329,8 +1338,8 @@ TEST(CycleOwner, AStartWhoseSelectionIsNotTheActiveEnvironmentIsRefusedStale) {
   EXPECT_EQ(rig.owner.state(), CycleState::kIdleAfterReset);
   EXPECT_EQ(rig.manager.sent.back().command, "node_environment");  // nothing after it
   const Object end = LastEnd(rig.owner);
-  EXPECT_EQ(Member(end, "code"), Text("program_node_availability_stale"));
-  EXPECT_EQ(Member(Member(end, "details").as_object(), "mismatched_fields"),
+  EXPECT_EQ(EndMember(end, "code"), Text("program_node_availability_stale"));
+  EXPECT_EQ(Member(EndMember(end, "details").as_object(), "mismatched_fields"),
             CanonicalValue(CanonicalValue::Array{Text("graph_revision")}));
 }
 
@@ -1344,10 +1353,11 @@ TEST(CycleOwner, AStaleAvailabilityNamesItsFieldsAndBothEnvironmentDigests) {
   rig.AnswerManager(CycleRig::Environment("graph", "bundle-other", "sha256:active"));
   EXPECT_EQ(rig.owner.state(), CycleState::kIdleAfterReset);
   const Object end = LastEnd(rig.owner);
-  EXPECT_EQ(Member(end, "code"), Text("program_node_availability_stale"));
-  const Object &details = Member(end, "details").as_object();
-  EXPECT_EQ(Member(details, "mismatched_fields"),
-            CanonicalValue(CanonicalValue::Array{Text("node_environment_digest"), Text("retained_bundle_id")}));
+  EXPECT_EQ(EndMember(end, "code"), Text("program_node_availability_stale"));
+  const Object &details = EndMember(end, "details").as_object();
+  // A list keeps its first item plus its total on the carriers (OD-547 (2)).
+  EXPECT_EQ(Member(details, "mismatched_fields"), CanonicalValue(CanonicalValue::Array{Text("node_environment_digest")}));
+  EXPECT_EQ(Member(details, "mismatched_fields_total"), IntegerValue(2));
   EXPECT_EQ(Member(details, "node_environment_digest"),
             Obj({{"active", Text("sha256:active")}, {"applied", Text("sha256:environment")}}));
 }
@@ -1361,18 +1371,19 @@ TEST(CycleOwner, ARuleHoldReadinessRefusalCarriesItsComponentIdsTyped) {
   rig.AnswerManager(CycleRig::Environment());
   rig.AnswerManager(CycleRig::Readiness(
       false, {Obj({{"code", Text("rule_holds")},
-                   {"message", Text("door open")},
                    {"rule_id", Text("door")},
-                   {"scope", Text("cell")},
+                   {"scope", Text("everything")},
                    {"component_ids", Arr({Text("arm"), Text("gripper")})}})}));
   EXPECT_EQ(rig.Last("cell_admission_acquire"), nullptr);
   EXPECT_EQ(rig.owner.state(), CycleState::kIdleAfterReset);
   const Object end = LastEnd(rig.owner);
-  EXPECT_EQ(Member(end, "code"), Text("rule_holds"));
-  const Object &details = Member(end, "details").as_object();
-  EXPECT_EQ(Member(details, "component_ids"), Arr({Text("arm"), Text("gripper")}));
+  EXPECT_EQ(EndMember(end, "code"), Text("rule_holds"));
+  const Object &details = EndMember(end, "details").as_object();
+  // The first component plus the total (lean_cut, OD-547 (2)).
+  EXPECT_EQ(Member(details, "component_ids"), Arr({Text("arm")}));
+  EXPECT_EQ(Member(details, "component_ids_total"), IntegerValue(2));
   EXPECT_EQ(Member(details, "rule_id"), Text("door"));
-  EXPECT_EQ(Member(details, "scope"), Text("cell"));
+  EXPECT_EQ(Member(details, "scope"), Text("everything"));
 }
 
 TEST(CycleOwner, AStartWhoseInstalledPaletteIsNotTheActiveEnvironmentIsRefusedStale) {
@@ -1389,7 +1400,7 @@ TEST(CycleOwner, AStartWhoseInstalledPaletteIsNotTheActiveEnvironmentIsRefusedSt
   rig.AnswerManager(environment);
   EXPECT_EQ(rig.owner.state(), CycleState::kIdleAfterReset);
   const Object end = LastEnd(rig.owner);
-  EXPECT_EQ(Member(end, "code"), Text("program_node_availability_stale"));
+  EXPECT_EQ(EndMember(end, "code"), Text("program_node_availability_stale"));
 }
 
 // OD-470 (ap): the candidate's capacity read is a read, not a row; with no
@@ -1408,10 +1419,14 @@ TEST(CycleOwner, ACandidateCapacityReadIsAnsweredAtOnceWithoutARow) {
 /// Records the link faults the cycle owner latches.
 class LinkFaults final : public PublicationFaultLatch {
  public:
-  std::optional<std::string> LatchPublicationFault(std::string) override { return std::nullopt; }
+  std::optional<std::string> LatchPublicationFault(const TypedError &) override { return std::nullopt; }
   bool ClearPublicationFault(std::string_view) override { return false; }
-  void LatchLinkFault(const LinkId link, std::string) override { codes.emplace_back(LinkConnectionLostCode(link)); }
+  void LatchLinkFault(const LinkId link, const TypedError &fault) override {
+    codes.emplace_back(LinkConnectionLostCode(link));
+    faults.push_back(fault);
+  }
   std::vector<std::string> codes;
+  std::vector<TypedError> faults;
 };
 
 // OD-470 (bd) (before: a lost link failed the runs and latched nothing): a
@@ -1425,6 +1440,39 @@ TEST(CycleOwner, ALostEngineLinkLatchesTheFaultWithItsConnectionLostCode) {
   closed.cause = engine_link::CloseCause::kPeerClosed;
   rig.engine.loop.LinkClosed(LinkId::kManager, closed);
   EXPECT_EQ(faults.codes, (std::vector<std::string>{"manager_connection_lost"}));
+}
+
+// C18, C19 (OD-517 E-5): a link the peer closed with its error frame
+// latches the link's error whole: producer the engine, reason the close
+// cause, the peer's typed error as cause; logged once. Before: the bare
+// code (no producer, no reason) and the peer's error frame dropped.
+TEST(CycleOwner, ALinkClosedWithThePeersErrorLatchesItAsTheCause) {
+  CycleRig rig;
+  LinkFaults faults;
+  rig.owner.SetFaultLatch(&faults);
+  const auto peer = engine_link::CodeError(engine_link::kExecutionHostReceiver.own_frame_invalid_code,
+                                           link::ErrorReason::fact_not_encoded_for_edges,
+                                           engine_link::kExecutionHostReceiver.producer);
+  engine_link::LinkClosed closed;
+  closed.code = "execution_owner_connection_lost";
+  closed.cause = engine_link::CloseCause::kPeerError;
+  closed.error_frame = engine_link::EncodeErrorFrame(engine_link::Link::kL1, peer).value_or(std::string());
+  ASSERT_FALSE(closed.error_frame.empty());
+  const std::size_t logged = rig.engine.log.lines.size();
+  rig.engine.loop.LinkClosed(LinkId::kExecutionHost, closed);
+  ASSERT_EQ(faults.faults.size(), 1U);
+  const TypedError &fault = faults.faults[0];
+  EXPECT_EQ(fault.code(), "execution_owner_connection_lost");
+  EXPECT_EQ(fault.producer(), kEngineProducer);
+  EXPECT_EQ(fault.reason(), std::optional(link::ErrorReason::peer_error));
+  const link::ErrorCause *cause = fault.cause();
+  ASSERT_NE(cause, nullptr);
+  EXPECT_EQ(cause->code()->string_view(), engine_link::kExecutionHostReceiver.own_frame_invalid_code);
+  EXPECT_EQ(cause->reason(), std::optional(link::ErrorReason::fact_not_encoded_for_edges));
+  EXPECT_EQ(cause->producer()->string_view(), engine_link::kExecutionHostReceiver.producer);
+  ASSERT_EQ(rig.engine.log.lines.size(), logged + 1U);
+  EXPECT_EQ(rig.engine.log.lines.back().first, "execution_owner_connection_lost");
+  EXPECT_NE(rig.engine.log.lines.back().second.find("fact_not_encoded_for_edges"), std::string::npos);
 }
 
 /// F3 of run 1: a Program Stop (`program_end`), with the leaf `a` still
@@ -1477,7 +1525,10 @@ TEST(CycleOwner, ALinkLostWhileTheStopsOutcomeIsUnknownFailsTheRunWithTheLinkCod
   rig.engine.loop.LinkClosed(LinkId::kExecutionHost, closed);
   ASSERT_NE(rig.owner.run_owner(), nullptr);
   EXPECT_EQ(rig.owner.run_owner()->state(), RunState::kFailed);
-  EXPECT_EQ(Member(rig.owner.run_owner()->StatusObject(), "reason_code"), Text("execution_owner_connection_lost"));
+  // OD-520 (4): the failure is the status's `error`; `reason_code` is null.
+  const Object status = rig.owner.run_owner()->StatusObject();
+  EXPECT_TRUE(Member(status, "reason_code").is_null());
+  EXPECT_EQ(Member(Member(status, "error").as_object(), "code"), Text("execution_owner_connection_lost"));
   EXPECT_EQ(faults.codes, (std::vector<std::string>{"execution_owner_connection_lost"}));
 }
 
@@ -1896,6 +1947,266 @@ TEST(CycleOwner, OneRuleResetInFlightAndTheNewerOneGoesAtItsAnswer_OD497_29b) {
   }
   EXPECT_EQ(rig.Sent("reset_rule_activation").size(), 2U);
   EXPECT_EQ(rig.owner.state(), CycleState::kIdleAfterReset);
+}
+
+
+// ---------------------------------------------------------------------------
+// OD-563 (S3): an idle Reset publishes only states every peer accepts
+// (C24): the core validator (cell_admission.cpp ValidateProgramCycleStatus,
+// which the Manager and the Kernel run), and the headless and browser
+// shape rules (program_cycle.py ProgramCycleStatusDTO.exact_state_shape,
+// programRuntime.ts parseProgramCycleStatus).
+// ---------------------------------------------------------------------------
+
+/// The published Kernel cycle status as the Manager reads it into the core
+/// DTO (manager_program_state_internal.cpp), then the core validator.
+[[nodiscard]] std::string CoreProblem(const Object &kernel) {
+  core::ProgramCycleStatusDTO status;
+  status.cycle_generation = static_cast<std::uint64_t>(Member(kernel, "cycle_generation").as_number());
+  static const std::map<std::string, core::ProgramCycleStateDTO> kStates{
+      {"idle_after_reset", core::ProgramCycleStateDTO::kIdleAfterReset},
+      {"starting", core::ProgramCycleStateDTO::kStarting},
+      {"running", core::ProgramCycleStateDTO::kRunning},
+      {"resetting", core::ProgramCycleStateDTO::kResetting},
+      {"terminal_awaiting_reset", core::ProgramCycleStateDTO::kTerminalAwaitingReset}};
+  const auto state = kStates.find(Member(kernel, "state").as_string());
+  if (state == kStates.end())
+    return "state " + Member(kernel, "state").as_string();
+  status.state = state->second;
+  const auto count = [&kernel](const char *name) {
+    const CanonicalValue &value = Member(kernel, name);
+    return value.is_number() ? std::optional<std::uint64_t>(static_cast<std::uint64_t>(value.as_number()))
+                             : std::nullopt;
+  };
+  if (const auto run = count("program_run_id"))
+    status.program_run_id = core::ProgramRunNumber(*run);
+  if (const auto claim = count("cycle_claim_generation"))
+    status.cycle_claim_generation = core::CellAdmissionClaimGeneration(*claim);
+  if (const CanonicalValue &terminal = Member(kernel, "terminal_or_settlement_reference"); terminal.is_string())
+    status.terminal_or_settlement_reference = core::ContentDigest(terminal.as_string());
+  if (const CanonicalValue &reset = Member(kernel, "accepted_reset"); reset.is_object()) {
+    const Object &accepted = reset.as_object();
+    const auto key = core::ParseRequestKey(Member(accepted, "request_key").as_string());
+    if (!key.has_value())
+      return "accepted_reset.request_key";
+    const CanonicalValue &claim = Member(accepted, "reset_claim_generation");
+    status.accepted_reset = core::AcceptedProgramResetDTO{
+        *key, core::ContentDigest(Member(accepted, "request_payload_digest").as_string()),
+        Member(accepted, "reload_initial_scene").as_bool(), Member(accepted, "reset_robot_position").as_bool(),
+        claim.is_number() ? std::optional<core::CellAdmissionClaimGeneration>(
+                                core::CellAdmissionClaimGeneration(static_cast<std::uint64_t>(claim.as_number())))
+                          : std::nullopt};
+  }
+  return core::ValidateProgramCycleStatus(status).ok() ? std::string() : std::string("core validator refused");
+}
+
+/// The frame's state shape as program_cycle.py:389-431 and
+/// programRuntime.ts:212-234 check it (the members a Reset touches).
+[[nodiscard]] std::string PeerShapeProblem(const Object &frame) {
+  const std::string state = Member(frame, "state").as_string();
+  const bool run = !Member(frame, "program_run_id").is_null();
+  const bool claim = !Member(frame, "cycle_claim_generation").is_null();
+  const bool terminal = !Member(frame, "terminal_or_settlement_reference").is_null();
+  const CanonicalValue &phase_value = Member(frame, "reset_phase");
+  const std::string phase = phase_value.is_string() ? phase_value.as_string() : std::string();
+  const CanonicalValue &options = Member(frame, "reset_options");
+  const CanonicalValue &kind = Member(frame, "current_command_kind");
+  const bool reset_kind = kind.is_string() && kind.as_string() == "program_reset";
+  const bool reload = options.is_object() && Member(options.as_object(), "reload_initial_scene").as_bool();
+  const bool position = options.is_object() && Member(options.as_object(), "reset_robot_position").as_bool();
+  if (state == "idle_after_reset" && (run || claim || terminal))
+    return "Idle shape";
+  if (state != "idle_after_reset" && !run) {
+    if (state == "starting") {
+      if (claim)
+        return "starting with a claim and no run";
+    } else if (state != "resetting") {
+      return "active cycle without its run";
+    }
+    if ((state == "resetting" || !options.is_null()) &&
+        !(!claim && !terminal &&
+          (phase == "restoring_scene" || phase == "restoring_position" || phase == "releasing") && reset_kind &&
+          (reload || position)))
+      return "no-run Reset shape (phase '" + phase + "')";
+  }
+  if (state == "terminal_awaiting_reset" && !terminal)
+    return "terminal without its reference";
+  if (state == "resetting" && (phase.empty() || options.is_null()))
+    return "Resetting without its phase or options";
+  if (!options.is_null() && (state != "resetting" || !reset_kind))
+    return "Reset options without an active Reset";
+  if ((phase == "restoring_scene" && !reload) || (phase == "restoring_position" && !position))
+    return "phase without its selected effect";
+  return {};
+}
+
+/// Every frame published from `from` on, and the frame now, pass all peers;
+/// none of them shows a Stop phase.
+void ExpectEveryFrameValidForPeers(const CycleRig &rig, const std::size_t from) {
+  ASSERT_EQ(rig.frames.frames.size(), rig.frames.kernels.size());
+  for (std::size_t at = from; at < rig.frames.frames.size(); ++at) {
+    const Object &frame = rig.frames.frames[at];
+    EXPECT_EQ(CoreProblem(rig.frames.kernels[at]), "") << "frame " << at;
+    EXPECT_EQ(PeerShapeProblem(frame), "") << "frame " << at;
+    const CanonicalValue &phase = Member(frame, "reset_phase");
+    EXPECT_FALSE(phase.is_string() && (phase.as_string() == "stopping" || phase.as_string() == "settling"))
+        << "frame " << at;
+  }
+  const CycleFrame now = rig.owner.Frame();
+  EXPECT_EQ(CoreProblem(now.kernel_cycle_status), "");
+  EXPECT_EQ(PeerShapeProblem(now.program_cycle.as_object()), "");
+}
+
+/// The states the published frames went through, in order, each once.
+[[nodiscard]] std::vector<std::string> PublishedStates(const CycleRig &rig, const std::size_t from) {
+  std::vector<std::string> states;
+  for (std::size_t at = from; at < rig.frames.frames.size(); ++at) {
+    const Object &frame = rig.frames.frames[at];
+    const CanonicalValue &phase = Member(frame, "reset_phase");
+    std::string state = Member(frame, "state").as_string() + (phase.is_string() ? "/" + phase.as_string() : "");
+    if (states.empty() || states.back() != state)
+      states.push_back(std::move(state));
+  }
+  return states;
+}
+
+const std::string kIdleResetKey = "40000000000000070000000000000007";
+
+// OD-563 (1), runtime.py `_reset_idle_cycle` 7129-7147 (`publish_idle_reset`):
+// the stored values alone never leave Idle; the row is `admitting`
+// throughout; at the end only the generation moves.
+TEST(IdleResetPublication, StoredValuesAloneStayIdleAndOnlyTheGenerationMoves) {
+  CycleRig rig;
+  const std::size_t from = rig.frames.frames.size();
+  rig.Post(1U, "reset_cycle", {{"reset_stored_values", CanonicalValue(true)}}, kIdleResetKey);
+  ASSERT_EQ(rig.replies.accepted.size(), 1U);
+  EXPECT_EQ(Member(rig.replies.accepted.back().second, "step"), Text("admitting"));
+  EXPECT_EQ(rig.owner.state(), CycleState::kIdleAfterReset);
+  const Object during = FrameOf(rig.owner);
+  EXPECT_TRUE(Member(during, "reset_phase").is_null());
+  EXPECT_TRUE(Member(during, "reset_options").is_null());
+  EXPECT_EQ(Member(Member(Member(during, "runner_commands").as_object(), "in_progress").as_object(), "step"),
+            Text("admitting"));
+  rig.AnswerAppliedArtifacts();
+  EXPECT_EQ(rig.starter.stored_value_resets, 1);
+  EXPECT_EQ(rig.owner.state(), CycleState::kIdleAfterReset);
+  EXPECT_EQ(rig.owner.cycle_generation(), 2U);
+  const Object after = FrameOf(rig.owner);
+  EXPECT_TRUE(Member(after, "current_command_kind").is_null());  // left as it was
+  const auto &ended = Member(Member(after, "runner_commands").as_object(), "ended").as_array();
+  ASSERT_FALSE(ended.empty());
+  EXPECT_EQ(Member(ended[0].as_object(), "step"), Text("admitting"));
+  EXPECT_EQ(Member(Member(ended[0].as_object(), "end").as_object(), "outcome"), Text("succeeded"));
+  EXPECT_EQ(PublishedStates(rig, from), std::vector<std::string>{"idle_after_reset"});
+  ExpectEveryFrameValidForPeers(rig, from);
+}
+
+// OD-563 (2), cycle_journal.py `begin_idle_resetting`: a reload stays Idle
+// through its Applied-selection check, then enters `resetting` in
+// `restoring_scene` (never `stopping` or `settling`), acquires its claim
+// there, reads the stored values' Applied Program, reloads, releases and
+// ends Idle at the next generation.
+TEST(IdleResetPublication, AReloadStaysIdleThroughItsChecksThenRestoresTheSceneDirectly) {
+  CycleRig rig;
+  const std::size_t from = rig.frames.frames.size();
+  rig.Post(1U, "reset_cycle",
+           {{"reload_initial_scene", CanonicalValue(true)}, {"reset_stored_values", CanonicalValue(true)}},
+           kIdleResetKey);
+  EXPECT_EQ(rig.owner.state(), CycleState::kIdleAfterReset);  // the Applied selection check
+  EXPECT_TRUE(Member(FrameOf(rig.owner), "current_command_kind").is_null());
+  ASSERT_EQ(rig.manager.sent.back().command, "applied_selection");
+  rig.AnswerManager(CycleRig::Applied());
+  EXPECT_EQ(rig.owner.state(), CycleState::kResetting);
+  const Object begun = FrameOf(rig.owner);
+  EXPECT_EQ(Member(begun, "reset_phase"), Text("restoring_scene"));
+  EXPECT_EQ(Member(begun, "current_command_kind"), Text("program_reset"));
+  const SentRequest *acquire = rig.Last("cell_admission_acquire");
+  ASSERT_NE(acquire, nullptr);
+  // The Kernel proves the claim from this status (OD-139): the core validator
+  // accepts it.
+  EXPECT_EQ(CoreProblem(Member(acquire->members, "program_cycle_status").as_object()), "");
+  const Object intent = Member(acquire->members, "request").as_object();
+  rig.AnswerHost("cell_admission_acquire",
+                 {{"claim", CanonicalValue(Object{{"claim_generation", IntegerValue(8)},
+                                                  {"acquired_admission_generation", IntegerValue(41)},
+                                                  {"intent", CanonicalValue(intent)}})}});
+  rig.AnswerAppliedArtifacts();  // the stored values' Applied Program
+  EXPECT_EQ(rig.starter.stored_value_resets, 1);
+  rig.AnswerSceneReload();
+  rig.AnswerRelease();
+  EXPECT_EQ(rig.owner.state(), CycleState::kIdleAfterReset);
+  EXPECT_EQ(rig.owner.cycle_generation(), 2U);
+  EXPECT_EQ(PublishedStates(rig, from),
+            (std::vector<std::string>{"idle_after_reset", "resetting/restoring_scene", "resetting/releasing",
+                                      "idle_after_reset"}));
+  ExpectEveryFrameValidForPeers(rig, from);
+}
+
+// OD-563 (2): a position-only idle Reset enters `resetting` in
+// `restoring_position` (nothing to check first), acquires its claim there,
+// resets the position, releases and ends Idle.
+TEST(IdleResetPublication, APositionResetEntersRestoringPositionDirectly) {
+  CycleRig rig;
+  rig.Capability(true);
+  const std::size_t from = rig.frames.frames.size();
+  rig.Post(1U, "reset_cycle", {{"reset_robot_position", CanonicalValue(true)}}, kIdleResetKey);
+  EXPECT_EQ(rig.owner.state(), CycleState::kResetting);
+  EXPECT_EQ(Member(FrameOf(rig.owner), "reset_phase"), Text("restoring_position"));
+  const SentRequest *acquire = rig.Last("cell_admission_acquire");
+  ASSERT_NE(acquire, nullptr);
+  EXPECT_EQ(rig.Last("reset_robot_position"), nullptr);  // the claim first
+  const Object intent = Member(acquire->members, "request").as_object();
+  rig.AnswerHost("cell_admission_acquire",
+                 {{"claim", CanonicalValue(Object{{"claim_generation", IntegerValue(8)},
+                                                  {"acquired_admission_generation", IntegerValue(41)},
+                                                  {"intent", CanonicalValue(intent)}})}});
+  ASSERT_NE(rig.Last("reset_robot_position"), nullptr);
+  rig.AnswerHost("reset_robot_position", {});
+  rig.AnswerRelease();
+  EXPECT_EQ(rig.owner.state(), CycleState::kIdleAfterReset);
+  EXPECT_EQ(rig.owner.cycle_generation(), 2U);
+  // The acceptance reply shows the row `admitting` while the cycle is still
+  // Idle (runtime.py `_command_accepted("admitting")`), then the Reset begins.
+  EXPECT_EQ(PublishedStates(rig, from),
+            (std::vector<std::string>{"idle_after_reset", "resetting/restoring_position", "resetting/releasing",
+                                      "idle_after_reset"}));
+  ExpectEveryFrameValidForPeers(rig, from);
+}
+
+// C24 (one typed settlement per failed command), runtime.py 7088-7101: an
+// idle Reload whose check is refused (no Applied Scenario) ends once, with
+// the typed refusal; the cycle never left Idle, its generation, command and
+// key are unchanged, no claim was asked for, and History records it once.
+TEST(IdleResetPublication, ARefusedCheckSettlesOnceWithItsTypedErrorAndTheCycleStaysIdle) {
+  CycleRig rig;
+  rig.WithHistory();
+  const std::size_t from = rig.frames.frames.size();
+  const Object before = FrameOf(rig.owner);
+  rig.Post(1U, "reset_cycle", {{"reload_initial_scene", CanonicalValue(true)}}, kIdleResetKey);
+  ASSERT_EQ(rig.replies.accepted.size(), 1U);  // accepted at once (OD-214)
+  rig.RefuseManager("program_applied_selection_not_found");
+  EXPECT_EQ(rig.owner.state(), CycleState::kIdleAfterReset);
+  EXPECT_EQ(rig.owner.cycle_generation(), 1U);
+  EXPECT_EQ(rig.Last("cell_admission_acquire"), nullptr);
+  const Object after = FrameOf(rig.owner);
+  EXPECT_EQ(Member(after, "current_command_kind"), Member(before, "current_command_kind"));
+  EXPECT_EQ(Member(after, "causal_request_key"), Member(before, "causal_request_key"));
+  EXPECT_TRUE(Member(after, "failure").is_null());
+  const auto &commands = Member(after, "runner_commands").as_object();
+  EXPECT_TRUE(Member(commands, "in_progress").is_null());
+  std::size_t settlements = 0U;
+  for (const CanonicalValue &row : Member(commands, "ended").as_array())
+    if (Member(row.as_object(), "request_key") == Text(kIdleResetKey)) {
+      ++settlements;
+      const Object &end = Member(row.as_object(), "end").as_object();
+      EXPECT_EQ(Member(end, "outcome"), Text("refused"));
+      EXPECT_EQ(Member(Member(end, "error").as_object(), "code"), Text("program_applied_selection_not_found"));
+    }
+  EXPECT_EQ(settlements, 1U);
+  ASSERT_EQ(rig.ResetRecords().size(), 1U);
+  EXPECT_EQ(Member(rig.ResetRecords()[0].as_object(), "outcome"), Text("refused"));
+  EXPECT_EQ(PublishedStates(rig, from), std::vector<std::string>{"idle_after_reset"});
+  ExpectEveryFrameValidForPeers(rig, from);
 }
 
 }  // namespace

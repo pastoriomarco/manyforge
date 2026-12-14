@@ -13,6 +13,7 @@ import type { HeadlessStateSource } from '../hooks/useHeadlessState';
 import {
   ageText,
   codedErrorText,
+  typedErrorText,
   SIGNAL_SOURCE_LABELS,
   signalValueText,
 } from '../state/componentPresentation';
@@ -102,7 +103,7 @@ function writeText(write: OutputWriteState): { text: string; severity: 'info' | 
     return { text: `Write ${value}: no response, the outcome is unknown. It is not resent.`, severity: 'warning' };
   }
   return {
-    text: write.result.error === undefined ? `Write ${value} failed.` : `Write ${value} failed: ${codedErrorText(write.result.error)}`,
+    text: write.result.error === undefined ? `Write ${value} failed.` : `Write ${value} failed: ${typedErrorText(write.result.error)}`,
     severity: 'error',
   };
 }
@@ -227,10 +228,8 @@ export function ToolIoPanelView(props: ToolIoPanelViewProps) {
   );
 }
 
-const LATCH_REASON = codedErrorText({ code: 'cell_latched', message: 'The cell is latched.' });
-const EXECUTING_REASON = codedErrorText({
-  code: 'io_manual_write_motion_executing', message: 'Motion is executing.',
-});
+const LATCH_REASON = codedErrorText({ code: 'cell_latched' });
+const EXECUTING_REASON = codedErrorText({ code: 'io_manual_write_motion_executing' });
 
 /**
  * True while motion executes in the cell: an arm or gripper component is

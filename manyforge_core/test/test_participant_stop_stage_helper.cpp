@@ -1,18 +1,21 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <functional>
 #include <future>
-#include <atomic>
 #include <iomanip>
-#include <sstream>
+#include <manyforge_core/motion_interrupt/soft_on_path_stop_planner.hpp>
 #include <manyforge_core/motion_interrupt/stop_profile_mapper.hpp>
 #include <manyforge_core/participant_stop_stage_helper.hpp>
 #include <manyforge_core/testing/fake_execution_port.hpp>
 #include <manyforge_core/time/fake_clock.hpp>
 #include <manyforge_core/trajectory/trajectory_sampler.hpp>
+#include <manyforge_core/types/typed_error.hpp>
 #include <memory>
+#include <optional>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <variant>
@@ -26,6 +29,44 @@ namespace manyforge::core {
 namespace {
 
 using testing::FakeExecutionPort;
+using StopFailed = link::ErrorDetailsStopFailureT;
+using FallbackAttempt = link::ErrorDetailsStopFailureFallbackAttemptsItemT;
+using AttemptMode = decltype(FallbackAttempt::mode);
+using RecommendedDisposition = decltype(StopFailed::recommended_disposition)::value_type;
+using StopDisposition = decltype(StopFailed::stop_disposition)::value_type;
+using HardStopLevel = decltype(StopFailed::hard_stop_level)::value_type;
+
+// The stage error's own typed members (empty when it carries none).
+const StopFailed& StopDetails(const ErrorDTO& error) {
+  static const StopFailed kNone;
+  const auto* details = DetailsOf<StopFailed>(error);
+  return details != nullptr ? *details : kNone;
+}
+
+// The reason of the failing step's error a stage error wraps (its cause).
+std::optional<ErrorReason> CauseReason(const ErrorDTO& error) {
+  if (error.cause == nullptr || !error.cause->reason.has_value()) return std::nullopt;
+  return *error.cause->reason;
+}
+
+// CHANGED-BY: error-text slice (OD-516/518): a wrapped planner refusal keeps
+// its recommendation in its own members; the stage error carries no cause
+// details (OD-547 (3)), so the planner's choice shows as its stop_disposition
+// (planner_failed).
+bool RecommendsHardStop(const ErrorDTO& error) {
+  const auto& details = StopDetails(error);
+  return details.recommended_disposition == RecommendedDisposition::hard_stop ||
+         details.stop_disposition == StopDisposition::planner_selected_hard_stop;
+}
+
+// Refused attempt `index` of the stage error is `mode` with `reason`.
+bool AttemptIs(const ErrorDTO& error, std::size_t index, AttemptMode mode,
+               std::optional<ErrorReason> reason = std::nullopt) {
+  const auto& attempts = StopDetails(error).fallback_attempts;
+  if (index >= attempts.size() || attempts[index] == nullptr || attempts[index]->mode != mode)
+    return false;
+  return !reason.has_value() || attempts[index]->reason == reason;
+}
 
 constexpr Duration kTick = 10'000'000;  // one controller_state sample per tick
 const ControllerGoalId kOriginal{OperationNumber(901U), 1U, 1U};
@@ -697,28 +738,28 @@ TEST(ParticipantStopStageHelperTest, RefusesBeforeEffectWithoutExactMembershipOr
   const auto stage = Stage(0U);
   auto result = world.helper->TranslateStopStage(stage, Budget(stage), {});
   EXPECT_EQ(result.attempt_disposition, StopStageAttemptDispositionDTO::kNotDispatched);
-  EXPECT_EQ(result.error->details.at("reason"),
-            "resolved_stop_stage_dispatch_membership_unavailable");
+  EXPECT_TRUE(
+      HasReason(*result.error, ErrorReason::resolved_stop_stage_dispatch_membership_unavailable));
 
   world.Dispatch(stage);
   auto other_generation = stage;
   other_generation.controller_goal_id.generation = 2U;
-  EXPECT_EQ(world.helper->TranslateStopStage(other_generation, Budget(other_generation), {})
-                .error->details.at("reason"),
-            "resolved_stop_stage_dispatch_membership_unavailable");
+  EXPECT_TRUE(HasReason(
+      *world.helper->TranslateStopStage(other_generation, Budget(other_generation), {}).error,
+      ErrorReason::resolved_stop_stage_dispatch_membership_unavailable));
   auto other_operation = stage;
   other_operation.operation_id = OperationNumber(1001U);
-  EXPECT_EQ(world.helper->TranslateStopStage(other_operation, Budget(other_operation), {})
-                .error->details.at("reason"),
-            "resolved_stop_stage_dispatch_membership_mismatch");
+  EXPECT_TRUE(HasReason(
+      *world.helper->TranslateStopStage(other_operation, Budget(other_operation), {}).error,
+      ErrorReason::resolved_stop_stage_dispatch_membership_mismatch));
   auto expired = Budget(stage);
   expired.remaining_controlled_deadline_ns = 0;
-  EXPECT_EQ(world.helper->TranslateStopStage(stage, expired, {}).error->details.at("reason"),
-            "resolved_stop_stage_budget_invalid");
+  EXPECT_TRUE(HasReason(*world.helper->TranslateStopStage(stage, expired, {}).error,
+                        ErrorReason::resolved_stop_stage_budget_invalid));
   auto foreign = Budget(stage);
   foreign.stop_event_id = StopEventId(1001U);
-  EXPECT_EQ(world.helper->TranslateStopStage(stage, foreign, {}).error->details.at("reason"),
-            "resolved_stop_stage_budget_invalid");
+  EXPECT_TRUE(HasReason(*world.helper->TranslateStopStage(stage, foreign, {}).error,
+                        ErrorReason::resolved_stop_stage_budget_invalid));
   EXPECT_TRUE(world.port.commands().empty());
   ASSERT_EQ(result.evidence_items.size(), 1U);
   EXPECT_EQ(result.evidence_items.front().state, StopEvidenceItemStateDTO::kMissing);
@@ -748,7 +789,7 @@ TEST(ParticipantStopStageHelperTest, ScaleFreezeDeadlineDoesNotFabricateStopEvid
   const auto result = world.helper->TranslateStopStage(stage, Budget(stage), {});
   EXPECT_EQ(result.outcome, ParticipantStopStageOutcomeDTO::kFailed);
   ASSERT_TRUE(result.error);
-  EXPECT_EQ(result.error->details.at("reason"), "stop_evidence_phase_expired");
+  EXPECT_TRUE(HasReason(*result.error, ErrorReason::stop_evidence_phase_expired));
   EXPECT_TRUE(Replaces(world.port).empty());
 }
 
@@ -761,7 +802,7 @@ TEST(ParticipantStopStageHelperTest, StopReplacementWithoutExecutionIdentityIsNo
   world.Sample(0.5, 0.5, 1.0);
   const auto result = world.helper->TranslateStopStage(stage, Budget(stage), {});
   ASSERT_TRUE(result.error.has_value());
-  EXPECT_EQ(result.error->details.at("reason"), "stop_execution_identity_missing");
+  EXPECT_TRUE(HasReason(*result.error, ErrorReason::stop_execution_identity_missing));
   EXPECT_TRUE(Replaces(world.port).empty());
 }
 
@@ -772,8 +813,7 @@ TEST(ParticipantStopStageHelperTest, SoftStopReplacesThroughThePastPointJoinAndF
   world.Sample(0.5, 0.5, 1.0);
   ScriptReplacement(world, kSecond, 5U, ExecutionGoalResult::kSucceeded);
   const auto result = world.helper->TranslateStopStage(stage, Budget(stage), {});
-  ASSERT_EQ(result.outcome, ParticipantStopStageOutcomeDTO::kSucceeded)
-      << result.error->message << " " << result.error->details.at("reason");
+  ASSERT_EQ(result.outcome, ParticipantStopStageOutcomeDTO::kSucceeded) << ErrorJson(*result.error);
   EXPECT_EQ(result.attempt_disposition, StopStageAttemptDispositionDTO::kDispatched);
   EXPECT_EQ(result.actual_provider_contract_mode, MotionControlledStopMode::kSoftOnPath);
   EXPECT_EQ(world.freezes, 1U);
@@ -873,31 +913,32 @@ TEST(ParticipantStopStageHelperTest, UnusableStopInputsRefuseTheRampSoTheKernelH
   struct Case {
     const char* name;
     std::function<void(World&)> setup;
-    const char* reason;
+    ErrorReason reason;
   };
   const std::vector<Case> cases{
-      {"no sample", [](World&) {}, "controlled_stop_no_observed_state"},
+      {"no sample", [](World&) {}, ErrorReason::controlled_stop_no_observed_state},
       {"factor not applied", [](World& w) { w.Sample(0.5, 0.5, 1.0, 0.7); },
-       "controlled_stop_no_observed_state"},
+       ErrorReason::controlled_stop_no_observed_state},
       {"no applied factor", [](World& w) { w.Sample(0.5, 0.5, 1.0, std::nullopt); },
-       "controlled_stop_no_observed_state"},
-      {"non-finite sample",
-       [](World& w) { w.Sample(0.5, std::nan(""), 1.0); }, "controlled_stop_no_observed_state"},
+       ErrorReason::controlled_stop_no_observed_state},
+      {"non-finite sample", [](World& w) { w.Sample(0.5, std::nan(""), 1.0); },
+       ErrorReason::controlled_stop_no_observed_state},
       {"sample before the goal's feedback",
        [](World& w) {
          w.Sample(0.5, 0.5, 1.0);
          w.clock.advance(5);
          w.Executing(kOriginal);
        },
-       "controlled_stop_no_observed_state"},
+       ErrorReason::controlled_stop_no_observed_state},
       {"frozen at zero while the applied factor is not yet zero (ramp-down)",
        [](World& w) {
          w.frozen = 0.0;
          w.Sample(0.5, 0.5, 1.0, 0.2);
        },
-       "controlled_stop_frozen_factor_unusable"},
-      {"goal ended", [](World& w) { w.Finish(kOriginal, ExecutionGoalResult::kAbortedPathTolerance); },
-       "prepared_goal_not_active"},
+       ErrorReason::controlled_stop_frozen_factor_unusable},
+      {"goal ended",
+       [](World& w) { w.Finish(kOriginal, ExecutionGoalResult::kAbortedPathTolerance); },
+       ErrorReason::prepared_goal_not_active},
   };
   for (const auto& test : cases) {
     SCOPED_TRACE(test.name);
@@ -908,8 +949,8 @@ TEST(ParticipantStopStageHelperTest, UnusableStopInputsRefuseTheRampSoTheKernelH
     const auto result = world.helper->TranslateStopStage(stage, Budget(stage), {});
     EXPECT_EQ(result.attempt_disposition, StopStageAttemptDispositionDTO::kNotDispatched);
     EXPECT_EQ(result.outcome, ParticipantStopStageOutcomeDTO::kFailed);
-    EXPECT_EQ(result.error->details.at("reason"), test.reason);
-    EXPECT_FALSE(result.error->details.contains("stop_disposition"));
+    EXPECT_TRUE(HasReason(*result.error, test.reason));
+    EXPECT_FALSE(StopDetails(*result.error).stop_disposition.has_value());
     EXPECT_TRUE(Replaces(world.port).empty());
   }
 }
@@ -922,8 +963,8 @@ TEST(ParticipantStopStageHelperTest, StaleTripSampleCannotStartTheReplacementAft
   world.clock.advance(40'000'000);  // 40 ms + 20 ms allowance > 50 ms lead-in
   const auto result = world.helper->TranslateStopStage(stage, Budget(stage), {});
   EXPECT_EQ(result.attempt_disposition, StopStageAttemptDispositionDTO::kNotDispatched);
-  EXPECT_EQ(result.error->details.at("reason"), "soft_on_path_stop_delta_budget_exceeded");
-  EXPECT_EQ(result.error->details.at("recommended_disposition"), "hard_stop");
+  EXPECT_TRUE(HasReason(*result.error, ErrorReason::soft_on_path_stop_delta_budget_exceeded));
+  EXPECT_EQ(StopDetails(*result.error).recommended_disposition, RecommendedDisposition::hard_stop);
   EXPECT_TRUE(Replaces(world.port).empty());
 }
 
@@ -1162,7 +1203,7 @@ TEST(ParticipantStopStageHelperTest, ReleaseHoldIsCancellableAndNeverCrossesTheS
       EXPECT_EQ(result.outcome, ParticipantStopStageOutcomeDTO::kFailed);
       EXPECT_TRUE(replacements.empty());
       ASSERT_TRUE(result.error);
-      EXPECT_EQ(result.error->details.at("reason"), "soft_on_path_stop_delta_budget_exceeded");
+      EXPECT_TRUE(HasReason(*result.error, ErrorReason::soft_on_path_stop_delta_budget_exceeded));
     }
   }
 }
@@ -1190,7 +1231,7 @@ TEST(ParticipantStopStageHelperTest, ReleaseHoldOversleepPastHalfAPeriodSendsNot
   const auto result = world.helper->TranslateStopStage(stage, Budget(stage), {});
   EXPECT_EQ(result.outcome, ParticipantStopStageOutcomeDTO::kFailed);
   ASSERT_TRUE(result.error);
-  EXPECT_EQ(result.error->details.at("reason"), "soft_on_path_stop_delta_budget_exceeded");
+  EXPECT_TRUE(HasReason(*result.error, ErrorReason::soft_on_path_stop_delta_budget_exceeded));
   EXPECT_TRUE(Replaces(world.port).empty());
   EXPECT_EQ(world.ticks, 1U);
 }
@@ -1213,7 +1254,7 @@ TEST(ParticipantStopStageHelperTest, ScheduledFastSpringBackSendsTheV0ShapeOnAFu
     ScriptReplacement(world, kSecond, 5U, ExecutionGoalResult::kSucceeded);
     const auto result = world.helper->TranslateStopStage(stage, Budget(stage), {});
     ASSERT_EQ(result.outcome, ParticipantStopStageOutcomeDTO::kSucceeded)
-        << result.error->message << " " << result.error->details.at("reason");
+        << ErrorJson(*result.error);
     EXPECT_EQ(result.actual_provider_contract_mode, MotionControlledStopMode::kSpringBackFast);
     const auto replaces = Replaces(world.port);
     ASSERT_EQ(replaces.size(), 1U);
@@ -1288,7 +1329,7 @@ TEST(ParticipantStopStageHelperTest, ReplacementNotAcceptedWithinTheLeadInIsCanc
   const auto result = world.helper->TranslateStopStage(stage, Budget(stage), {});
   EXPECT_EQ(result.attempt_disposition, StopStageAttemptDispositionDTO::kDispatched);
   EXPECT_EQ(result.actual_provider_contract_mode, MotionControlledStopMode::kSoftOnPath);
-  EXPECT_EQ(result.error->details.at("reason"), "soft_on_path_stop_delta_budget_exceeded");
+  EXPECT_TRUE(HasReason(*result.error, ErrorReason::soft_on_path_stop_delta_budget_exceeded));
   EXPECT_EQ(Cancels(world.port), std::vector<ControllerGoalId>{kSecond});
 }
 
@@ -1302,7 +1343,7 @@ TEST(ParticipantStopStageHelperTest, RefusedOrRejectedReplacementFailsTheStage) 
                                    ExecutionPortRefusal::kNotReady, std::nullopt});
     const auto result = world.helper->TranslateStopStage(stage, Budget(stage), {});
     EXPECT_EQ(result.attempt_disposition, StopStageAttemptDispositionDTO::kNotDispatched);
-    EXPECT_EQ(result.error->details.at("reason"), "soft_on_path_path_ramp_dispatch_failed");
+    EXPECT_TRUE(HasReason(*result.error, ErrorReason::soft_on_path_path_ramp_dispatch_failed));
   }
   World world;
   const auto stage = Stage(0U);
@@ -1313,7 +1354,7 @@ TEST(ParticipantStopStageHelperTest, RefusedOrRejectedReplacementFailsTheStage) 
   };
   const auto result = world.helper->TranslateStopStage(stage, Budget(stage), {});
   EXPECT_EQ(result.attempt_disposition, StopStageAttemptDispositionDTO::kDispatched);
-  EXPECT_EQ(result.error->details.at("reason"), "soft_on_path_path_ramp_dispatch_failed");
+  EXPECT_TRUE(HasReason(*result.error, ErrorReason::soft_on_path_path_ramp_dispatch_failed));
   // The later hard stage still cancels the original, which keeps running.
   world.on_tick = {};
   world.Sample(0.6, 0.6, 1.0);
@@ -1366,16 +1407,16 @@ TEST(ParticipantStopStageHelperTest, SentStopTrajectoryFinishesLikeANormalMotion
     ASSERT_TRUE(sent_seen.has_value());
     if (ended == ExecutionGoalResult::kSucceeded) {
       ASSERT_EQ(result.outcome, ParticipantStopStageOutcomeDTO::kSucceeded)
-          << result.error->details.at("reason");
+          << ErrorJson(*result.error);
       continue;
     }
     EXPECT_EQ(result.outcome, ParticipantStopStageOutcomeDTO::kFailed);
     ASSERT_TRUE(result.error.has_value());
     if (ended) {
-      EXPECT_EQ(result.error->details.at("reason"), "stop_goal_tolerance_violated");
+      EXPECT_TRUE(HasReason(*result.error, ErrorReason::stop_goal_tolerance_violated));
       continue;
     }
-    EXPECT_EQ(result.error->details.at("reason"), "backend_stop_not_confirmed");
+    EXPECT_TRUE(HasReason(*result.error, ErrorReason::backend_stop_not_confirmed));
     // max(10 s, 1.5 x duration + 2 s) from the send (one tick before seen).
     EXPECT_GE(world.clock.now(), *sent_seen - kTick + 10'000'000'000);
     EXPECT_LE(world.clock.now(), *sent_seen + 10'000'000'000);
@@ -1396,7 +1437,7 @@ TEST(ParticipantStopStageHelperTest, AConsumedPlanningLeadCanSelectAnEnabledImme
   });
   ScriptReplacement(world, kSecond, 5U, ExecutionGoalResult::kSucceeded);
   const auto result = world.helper->TranslateStopStage(stage, Budget(stage), {});
-  ASSERT_EQ(result.outcome, ParticipantStopStageOutcomeDTO::kSucceeded) << result.error->message;
+  ASSERT_EQ(result.outcome, ParticipantStopStageOutcomeDTO::kSucceeded) << ErrorJson(*result.error);
   EXPECT_EQ(result.actual_provider_contract_mode, MotionControlledStopMode::kSpringBackFast);
   EXPECT_EQ(result.recoverable_substitution_reason, "soft_on_path_stop_delta_budget_exceeded");
   ASSERT_EQ(Replaces(world.port).size(), 1U);
@@ -1423,9 +1464,9 @@ TEST(ParticipantStopStageHelperTest, OrderedFallbacksKeepTheOriginalAbsoluteDead
   const auto result = world.helper->TranslateStopStage(stage, Budget(stage), {});
   ASSERT_EQ(result.outcome, ParticipantStopStageOutcomeDTO::kFailed);
   ASSERT_TRUE(result.error);
-  EXPECT_EQ(result.error->details.at("reason"), "controlled_stop_deadline_exceeded");
-  EXPECT_TRUE(result.error->details.at("fallback_attempt_1")
-                  .starts_with("soft_on_path:soft_on_path_stop_delta_budget_exceeded"));
+  EXPECT_TRUE(HasReason(*result.error, ErrorReason::controlled_stop_deadline_exceeded));
+  EXPECT_TRUE(AttemptIs(*result.error, 0U, AttemptMode::soft_on_path,
+                        ErrorReason::soft_on_path_stop_delta_budget_exceeded));
   EXPECT_EQ(world.clock.now(), started + 1'600'000'000);
   EXPECT_TRUE(Replaces(world.port).empty());
   EXPECT_EQ(world.freezes, 1U);
@@ -1464,7 +1505,7 @@ TEST(ParticipantStopStageHelperTest, GoalCompletedBeforeTheStageIsNaturalComplet
     if (allowed) {
       EXPECT_EQ(result.outcome, ParticipantStopStageOutcomeDTO::kSucceeded);
     } else {
-      EXPECT_EQ(result.error->details.at("reason"), "prepared_goal_not_active");
+      EXPECT_TRUE(HasReason(*result.error, ErrorReason::prepared_goal_not_active));
       EXPECT_EQ(result.attempt_disposition, StopStageAttemptDispositionDTO::kNotDispatched);
     }
   }
@@ -1478,8 +1519,7 @@ TEST(ParticipantStopStageHelperTest, SpringBackSubstitutionUsesTheSameReplaceTim
   world.Sample(1.8, 1.8, 1.0);
   ScriptReplacement(world, kSecond, 5U, ExecutionGoalResult::kSucceeded);
   const auto result = world.helper->TranslateStopStage(stage, Budget(stage), {});
-  ASSERT_EQ(result.outcome, ParticipantStopStageOutcomeDTO::kSucceeded)
-      << result.error->details.at("reason");
+  ASSERT_EQ(result.outcome, ParticipantStopStageOutcomeDTO::kSucceeded) << ErrorJson(*result.error);
   EXPECT_EQ(result.actual_provider_contract_mode, MotionControlledStopMode::kSpringBackHold);
   EXPECT_EQ(result.recoverable_substitution_reason, "soft_on_path_remaining_time_short");
   const auto replaces = Replaces(world.port);
@@ -1523,7 +1563,8 @@ TEST(ParticipantStopStageHelperTest, OrderedFallbacksAdvanceOnlyThroughEnabledRe
     world.Sample(row.cursor, row.cursor, 1.0);
     ScriptReplacement(world, kSecond, 5U, ExecutionGoalResult::kSucceeded);
     const auto result = world.helper->TranslateStopStage(stage, Budget(stage), {});
-    ASSERT_EQ(result.outcome, ParticipantStopStageOutcomeDTO::kSucceeded) << result.error->message;
+    ASSERT_EQ(result.outcome, ParticipantStopStageOutcomeDTO::kSucceeded)
+        << ErrorJson(*result.error);
     EXPECT_EQ(result.actual_provider_contract_mode, row.expected);
     EXPECT_EQ(Replaces(world.port).size(), 1U);
     EXPECT_EQ(world.freezes, 1U);
@@ -1546,7 +1587,10 @@ TEST(ParticipantStopStageHelperTest, FallbacksNeverMaskDriftOrAnEffectfulExecuti
     world.Sample(0.5, 0.5, 1.0, 0.5, -0.5);
     const auto result = world.helper->TranslateStopStage(stage, Budget(stage), {});
     ASSERT_TRUE(result.error);
-    EXPECT_EQ(result.error->details.at("reason"), "initial_path_deviation_exceeds_limit");
+    // CHANGED-BY: error-text slice (OD-516/518): the planner refusal is the
+    // stage error's cause; the stage names controlled_stop_planner_failed.
+    EXPECT_TRUE(HasReason(*result.error, ErrorReason::controlled_stop_planner_failed));
+    EXPECT_EQ(CauseReason(*result.error), ErrorReason::initial_path_deviation_exceeds_limit);
     EXPECT_TRUE(Replaces(world.port).empty());
   }
   for (const unsigned failure : {0U, 1U, 2U}) {
@@ -1558,8 +1602,8 @@ TEST(ParticipantStopStageHelperTest, FallbacksNeverMaskDriftOrAnEffectfulExecuti
     world.Dispatch(stage);
     world.Sample(0.5, 0.5, 1.0);
     if (failure == 1U) {
-      world.port.QueueCommandResult({ExecutionPortDispatch::kEffectUncertain, std::nullopt,
-                                     ErrorDTO{"send_unknown", "effect unknown", {}}});
+      world.port.QueueCommandResult(
+          {ExecutionPortDispatch::kEffectUncertain, std::nullopt, MakeError("send_unknown")});
     } else if (failure == 2U) {
       world.port.QueueCommandResult(
           {ExecutionPortDispatch::kNotDispatched, ExecutionPortRefusal::kStaleKey, std::nullopt});
@@ -1613,7 +1657,7 @@ TEST(ParticipantStopStageHelperTest,
     const auto result =
         world.helper->TranslateStopStageForTakeover(stage, Budget(stage), {}, observer);
     ASSERT_EQ(result.outcome, ParticipantStopStageOutcomeDTO::kSucceeded)
-        << result.error->details.at("reason");
+        << ErrorJson(*result.error);
     EXPECT_EQ(result.actual_provider_contract_mode, MotionControlledStopMode::kSpringBackHold);
     EXPECT_EQ(observer.calls, 1U);
     EXPECT_TRUE(observer.after_replace);
@@ -1646,7 +1690,7 @@ TEST(ParticipantStopStageHelperTest, TakeoverHoldRefusalPublishesOnlyTheAccepted
   SpringPointObserver observer(world);
   const auto result =
       world.helper->TranslateStopStageForTakeover(stage, Budget(stage), {}, observer);
-  ASSERT_EQ(result.outcome, ParticipantStopStageOutcomeDTO::kSucceeded) << result.error->message;
+  ASSERT_EQ(result.outcome, ParticipantStopStageOutcomeDTO::kSucceeded) << ErrorJson(*result.error);
   EXPECT_EQ(result.actual_provider_contract_mode, MotionControlledStopMode::kSpringBackFast);
   EXPECT_EQ(observer.calls, 1U);
   EXPECT_TRUE(observer.after_replace);
@@ -1713,8 +1757,7 @@ TEST(ParticipantStopStageHelperTest, DirectSpringBackProfileUsesTheSameReplaceTi
   world.Sample(0.5, 0.5, 1.0);
   ScriptReplacement(world, kSecond, 5U, ExecutionGoalResult::kSucceeded);
   const auto result = world.helper->TranslateStopStage(stage, Budget(stage), {});
-  ASSERT_EQ(result.outcome, ParticipantStopStageOutcomeDTO::kSucceeded)
-      << result.error->details.at("reason");
+  ASSERT_EQ(result.outcome, ParticipantStopStageOutcomeDTO::kSucceeded) << ErrorJson(*result.error);
   EXPECT_EQ(result.actual_provider_contract_mode, MotionControlledStopMode::kSpringBackHold);
   EXPECT_FALSE(result.recoverable_substitution_reason.has_value());
   const auto replaces = Replaces(world.port);
@@ -1731,8 +1774,7 @@ TEST(ParticipantStopStageHelperTest, FastSpringBackSendsPassedPointsAndOneTripPo
   world.Sample(0.5, 0.5, 1.0);
   ScriptReplacement(world, kSecond, 5U, ExecutionGoalResult::kSucceeded);
   const auto result = world.helper->TranslateStopStage(stage, Budget(stage), {});
-  ASSERT_EQ(result.outcome, ParticipantStopStageOutcomeDTO::kSucceeded)
-      << result.error->message << " " << result.error->details.at("reason");
+  ASSERT_EQ(result.outcome, ParticipantStopStageOutcomeDTO::kSucceeded) << ErrorJson(*result.error);
   EXPECT_EQ(result.actual_provider_contract_mode, MotionControlledStopMode::kSpringBackFast);
   const auto replaces = Replaces(world.port);
   ASSERT_EQ(replaces.size(), 1U);
@@ -1768,8 +1810,7 @@ TEST(ParticipantStopStageHelperTest, FastSpringBackBeforeAnyPassedPointStartsNow
   world.Sample(0.0, 0.0, 1.0);
   ScriptReplacement(world, kSecond, 5U, ExecutionGoalResult::kSucceeded);
   const auto result = world.helper->TranslateStopStage(stage, Budget(stage), {});
-  ASSERT_EQ(result.outcome, ParticipantStopStageOutcomeDTO::kSucceeded)
-      << result.error->message << " " << result.error->details.at("reason");
+  ASSERT_EQ(result.outcome, ParticipantStopStageOutcomeDTO::kSucceeded) << ErrorJson(*result.error);
   const auto& evidence = EvidenceObject(result);
   const auto& diagnostics = std::get<JsonObjectDTO>(evidence.at("provider_diagnostics").value);
   EXPECT_EQ(std::get<double>(diagnostics.at("passed_points").value), 0.0);
@@ -1824,7 +1865,7 @@ TEST(ParticipantStopStageHelperTest, ReplacementCursorMapsToTheOriginalPathAndFr
     };
     const auto result = world.helper->TranslateStopStage(stage, Budget(stage), {});
     ASSERT_EQ(result.outcome, ParticipantStopStageOutcomeDTO::kSucceeded)
-        << result.error->details.at("reason");
+        << ErrorJson(*result.error);
     ASSERT_GE(mapped.size(), 10U);
     // Before the trip point the replacement carries the original's own time.
     EXPECT_NEAR(mapped.front(), 0.51 + 0.01, 1e-9);
@@ -1865,16 +1906,19 @@ TEST(ParticipantStopStageHelperTest, InexactContractScopeOrCoordinateRefusesBefo
           .value)
       .insert_or_assign("coordinate_kind", JsonValueDTO{std::string("linear_m_s2")});
   for (const auto& [parameters, reason] :
-       {std::pair{wrong_resource, "motion_controlled_stop_resource_limit_invalid"},
-        std::pair{linear, "motion_controlled_stop_deceleration_invalid"}}) {
-    SCOPED_TRACE(reason);
+       {std::pair{wrong_resource, ErrorReason::motion_controlled_stop_resource_limit_invalid},
+        std::pair{linear, ErrorReason::motion_controlled_stop_deceleration_invalid}}) {
+    SCOPED_TRACE(link::EnumNameErrorReason(reason));
     World world;
     const auto stage = Stage(0U, Nominal::kControlled, parameters);
     world.Dispatch(stage);
     world.Sample(0.5, 0.5, 1.0);
     const auto result = world.helper->TranslateStopStage(stage, Budget(stage), {});
     EXPECT_EQ(result.attempt_disposition, StopStageAttemptDispositionDTO::kNotDispatched);
-    EXPECT_EQ(result.error->details.at("reason"), reason);
+    // CHANGED-BY: error-text slice (OD-516/518): the contract decode refusal is
+    // the stage error's cause; the stage names motion_controlled_stop_contract_invalid.
+    EXPECT_TRUE(HasReason(*result.error, ErrorReason::motion_controlled_stop_contract_invalid));
+    EXPECT_EQ(CauseReason(*result.error), reason);
     EXPECT_TRUE(world.port.commands().empty());
     EXPECT_EQ(world.freezes, 0U);
   }
@@ -1891,8 +1935,9 @@ TEST(ParticipantStopStageHelperTest, PlannerChosenHardStopIsTaggedForTheKernel) 
     world.Sample(0.5, 0.5, 1.0);
     const auto result = world.helper->TranslateStopStage(stage, Budget(stage), {});
     EXPECT_EQ(result.attempt_disposition, StopStageAttemptDispositionDTO::kNotDispatched);
-    EXPECT_EQ(result.error->details.at("stop_disposition"), "planner_selected_hard_stop");
-    EXPECT_EQ(result.error->details.at("recommended_disposition"), "hard_stop");
+    EXPECT_EQ(StopDetails(*result.error).stop_disposition,
+              StopDisposition::planner_selected_hard_stop);
+    EXPECT_TRUE(RecommendsHardStop(*result.error));
     EXPECT_TRUE(world.port.commands().empty());
   }
   World world(false);
@@ -1903,8 +1948,12 @@ TEST(ParticipantStopStageHelperTest, PlannerChosenHardStopIsTaggedForTheKernel) 
   world.Dispatch(stage);
   world.Sample(0.5, 0.5, 1.0, 0.5, -0.5);  // measured 0.5 rad before the path start
   const auto result = world.helper->TranslateStopStage(stage, Budget(stage), {});
-  EXPECT_EQ(result.error->details.at("reason"), "initial_path_deviation_exceeds_limit");
-  EXPECT_EQ(result.error->details.at("stop_disposition"), "planner_selected_hard_stop");
+  // CHANGED-BY: error-text slice (OD-516/518): the planner refusal is the
+  // stage error's cause; the stage names controlled_stop_planner_failed.
+  EXPECT_TRUE(HasReason(*result.error, ErrorReason::controlled_stop_planner_failed));
+  EXPECT_EQ(CauseReason(*result.error), ErrorReason::initial_path_deviation_exceeds_limit);
+  EXPECT_EQ(StopDetails(*result.error).stop_disposition,
+            StopDisposition::planner_selected_hard_stop);
 }
 
 // Real Lite 6: the measured position trails the
@@ -1945,10 +1994,17 @@ TEST(ParticipantStopStageHelperTest, MeasuredLaneLeadInAnchorSelectsTheSeam) {
       EXPECT_TRUE(Replaces(world.port).empty());
       EXPECT_EQ(result.attempt_disposition, StopStageAttemptDispositionDTO::kNotDispatched);
       ASSERT_TRUE(result.error);
-      const auto& details = result.error->details;
-      EXPECT_TRUE(std::any_of(details.begin(), details.end(), [](const auto& row) {
-        return row.second.find("stop_delta_budget_exceeded") != std::string::npos;
-      })) << result.error->message;
+      // CHANGED-BY: error-text slice (OD-516/518): the budget refusal is the
+      // stage reason or a refused attempt's reason, not a detail string.
+      const auto budget = [](const std::optional<ErrorReason>& reason) {
+        return reason.has_value() && std::string_view(link::EnumNameErrorReason(*reason))
+                                         .ends_with("stop_delta_budget_exceeded");
+      };
+      const auto& attempts = StopDetails(*result.error).fallback_attempts;
+      EXPECT_TRUE(budget(result.error->reason) ||
+                  std::any_of(attempts.begin(), attempts.end(),
+                              [&](const auto& attempt) { return budget(attempt->reason); }))
+          << ErrorJson(*result.error);
     }
   }
 }
@@ -1969,10 +2025,10 @@ TEST(ParticipantStopStageHelperTest, RealLaneGoalToleranceViolationIsMainsUnsett
     // The Kernel maps this reason to InterventionRequired with no second
     // Stop command; only a lane that keeps goal tolerances (every ros2_control
     // lane, merge 6 arrival) reports it.
-    EXPECT_EQ(result.error->details.at("reason"),
-              tolerance == ExecutionGoalTolerancePolicy::kKept
-                  ? "stop_goal_tolerance_violated"
-                  : "controller_terminal_result_unsuccessful");
+    EXPECT_TRUE(
+        HasReason(*result.error, tolerance == ExecutionGoalTolerancePolicy::kKept
+                                     ? ErrorReason::stop_goal_tolerance_violated
+                                     : ErrorReason::controller_terminal_result_unsuccessful));
     EXPECT_TRUE(Cancels(world.port).empty());
   }
 }
@@ -2000,12 +2056,12 @@ TEST(ParticipantStopStageHelperTest, StopTrajectoriesTakeTheLaneArrivalCheckLike
       EXPECT_TRUE(Cancels(world.port).empty());
       if (ended == ExecutionGoalResult::kSucceeded) {
         ASSERT_EQ(result.outcome, ParticipantStopStageOutcomeDTO::kSucceeded)
-            << result.error->details.at("reason");
+            << ErrorJson(*result.error);
         continue;
       }
       EXPECT_EQ(result.outcome, ParticipantStopStageOutcomeDTO::kFailed);
       ASSERT_TRUE(result.error.has_value());
-      EXPECT_EQ(result.error->details.at("reason"), "stop_goal_tolerance_violated");
+      EXPECT_TRUE(HasReason(*result.error, ErrorReason::stop_goal_tolerance_violated));
     }
   }
 }
@@ -2074,10 +2130,10 @@ TEST(ParticipantStopStageHelperTest, ExhaustedControlledFallbacksLeaveTheExistin
   ASSERT_EQ(result.outcome, ParticipantStopStageOutcomeDTO::kFailed);
   EXPECT_EQ(result.attempt_disposition, StopStageAttemptDispositionDTO::kNotDispatched);
   ASSERT_TRUE(result.error);
-  EXPECT_EQ(result.error->details.at("recommended_disposition"), "hard_stop");
-  EXPECT_TRUE(result.error->details.at("fallback_attempt_1").starts_with("soft_on_path:"));
-  EXPECT_TRUE(result.error->details.at("fallback_attempt_2").starts_with("spring_back_hold:"));
-  EXPECT_TRUE(result.error->details.at("fallback_attempt_3").starts_with("spring_back_fast:"));
+  EXPECT_TRUE(RecommendsHardStop(*result.error));
+  EXPECT_TRUE(AttemptIs(*result.error, 0U, AttemptMode::soft_on_path));
+  EXPECT_TRUE(AttemptIs(*result.error, 1U, AttemptMode::spring_back_hold));
+  EXPECT_TRUE(AttemptIs(*result.error, 2U, AttemptMode::spring_back_fast));
   EXPECT_EQ(Replaces(world.port).size(), 1U);
   EXPECT_EQ(world.freezes, 1U);
   EXPECT_EQ(stage.participant_stop_plan->stage_commands[1].resolved_stage.stage_kind,
@@ -2089,7 +2145,7 @@ TEST(ParticipantStopStageHelperTest, ExhaustedControlledFallbacksLeaveTheExistin
   ScriptBrake(world, kSecond);
   const auto contained = world.helper->TranslateStopStage(hard, Budget(hard), {});
   ASSERT_EQ(contained.outcome, ParticipantStopStageOutcomeDTO::kSucceeded)
-      << contained.error->message;
+      << ErrorJson(*contained.error);
   ASSERT_EQ(Replaces(world.port).size(), 2U);
   EXPECT_EQ(Replaces(world.port).back().next_key, kSecond);
   EXPECT_TRUE(Cancels(world.port).empty());
@@ -2102,8 +2158,7 @@ TEST(ParticipantStopStageHelperTest, ControlledHardStopBrakesFromTheLatestComman
   world.Sample(0.5, 0.5, 1.0);
   ScriptBrake(world, kSecond);
   const auto result = world.helper->TranslateStopStage(stage, Budget(stage, 1'800'000'000), {});
-  ASSERT_EQ(result.outcome, ParticipantStopStageOutcomeDTO::kSucceeded)
-      << result.error->details.at("reason");
+  ASSERT_EQ(result.outcome, ParticipantStopStageOutcomeDTO::kSucceeded) << ErrorJson(*result.error);
   EXPECT_FALSE(result.actual_provider_contract_mode.has_value());
   EXPECT_EQ(Scales(world.port), std::vector<double>{0.5});  // factor pin, once
   EXPECT_TRUE(Cancels(world.port).empty());
@@ -2177,8 +2232,7 @@ TEST(ParticipantStopStageHelperTest, ControlledHardStopFinishesOnItsSuccessThenT
     }
   };
   const auto result = world.helper->TranslateStopStage(stage, Budget(stage, 1'800'000'000), {});
-  ASSERT_EQ(result.outcome, ParticipantStopStageOutcomeDTO::kSucceeded)
-      << result.error->details.at("reason");
+  ASSERT_EQ(result.outcome, ParticipantStopStageOutcomeDTO::kSucceeded) << ErrorJson(*result.error);
   ASSERT_GT(succeeded_at, 0U);
   EXPECT_GT(world.ticks, succeeded_at);
   const auto& evidence = EvidenceObject(result);
@@ -2205,7 +2259,7 @@ TEST(ParticipantStopStageHelperTest, ControlledHardStopFinishesOnItsSuccessThenT
   const auto started_at = held.clock.now();
   const auto failed = held.helper->TranslateStopStage(again, Budget(again, 0), {});
   EXPECT_EQ(failed.outcome, ParticipantStopStageOutcomeDTO::kFailed);
-  EXPECT_EQ(failed.error->details.at("reason"), "stop_evidence_phase_expired");
+  EXPECT_TRUE(HasReason(*failed.error, ErrorReason::stop_evidence_phase_expired));
   EXPECT_GE(held.clock.now() - started_at, 10'000'000'000);
   EXPECT_LE(held.clock.now() - started_at, 10'000'000'000 + kTick);
 }
@@ -2225,7 +2279,7 @@ TEST(ParticipantStopStageHelperTest, BrakeWithoutFinishReportStillSendsCancel) {
   };
   const auto failed = held.helper->TranslateStopStage(stage, Budget(stage, 0), {});
   EXPECT_EQ(failed.outcome, ParticipantStopStageOutcomeDTO::kFailed);
-  EXPECT_EQ(failed.error->details.at("reason"), "stop_evidence_phase_expired");
+  EXPECT_TRUE(HasReason(*failed.error, ErrorReason::stop_evidence_phase_expired));
   EXPECT_FALSE(Cancels(held.port).empty());
 }
 
@@ -2266,7 +2320,7 @@ TEST(ParticipantStopStageHelperTest, BrakeFinishesOnTheControllerReportPastTheHa
     };
     const auto result = world.helper->TranslateStopStage(stage, Budget(stage, 1'800'000'000), {});
     ASSERT_EQ(result.outcome, ParticipantStopStageOutcomeDTO::kSucceeded)
-        << result.error->details.at("reason");
+        << ErrorJson(*result.error);
     ASSERT_TRUE(ended_at.has_value());
     EXPECT_GT(world.clock.now() - t0, world.config.hard_stop_completion_timeout_ns);
     EXPECT_TRUE(Cancels(world.port).empty());
@@ -2313,7 +2367,7 @@ TEST(ParticipantStopStageHelperTest, BrakeEndingOtherwiseThanSucceededFallsToThe
     };
     const auto result = world.helper->TranslateStopStage(stage, Budget(stage, 1'800'000'000), {});
     ASSERT_EQ(result.outcome, ParticipantStopStageOutcomeDTO::kSucceeded)
-        << result.error->details.at("reason");
+        << ErrorJson(*result.error);
     const auto& evidence = EvidenceObject(result);
     EXPECT_EQ(Text(evidence, "hard_stop_level"), "goal_already_terminal");
     EXPECT_EQ(Text(evidence, "hard_stop_fallback_reason"),
@@ -2340,7 +2394,7 @@ TEST(ParticipantStopStageHelperTest, RefusedOrUninstalledBrakeFallsBackToTheCanc
     };
     const auto result = world.helper->TranslateStopStage(stage, Budget(stage, 1'800'000'000), {});
     ASSERT_EQ(result.outcome, ParticipantStopStageOutcomeDTO::kSucceeded)
-        << result.error->details.at("reason");
+        << ErrorJson(*result.error);
     EXPECT_EQ(Cancels(world.port), std::vector<ControllerGoalId>{kOriginal});
     const auto& evidence = EvidenceObject(result);
     EXPECT_EQ(Text(evidence, "hard_stop_level"), "jtc_cancel_decelerate_on_cancel");
@@ -2360,8 +2414,7 @@ TEST(ParticipantStopStageHelperTest, RefusedOrUninstalledBrakeFallsBackToTheCanc
     world.Cancelled(kSecond);
   };
   const auto result = world.helper->TranslateStopStage(stage, Budget(stage, 1'800'000'000), {});
-  ASSERT_EQ(result.outcome, ParticipantStopStageOutcomeDTO::kSucceeded)
-      << result.error->details.at("reason");
+  ASSERT_EQ(result.outcome, ParticipantStopStageOutcomeDTO::kSucceeded) << ErrorJson(*result.error);
   // Both goals that may run are cancelled, newest first.
   EXPECT_EQ(Cancels(world.port), (std::vector<ControllerGoalId>{kSecond, kOriginal}));
   EXPECT_EQ(Text(EvidenceObject(result), "hard_stop_fallback_reason"),
@@ -2407,8 +2460,7 @@ TEST(ParticipantStopStageHelperTest, BrakeRecognisedWithinTheLeadInNeedsNoFallba
     }
   };
   const auto result = world.helper->TranslateStopStage(stage, Budget(stage, 1'800'000'000), {});
-  ASSERT_EQ(result.outcome, ParticipantStopStageOutcomeDTO::kSucceeded)
-      << result.error->details.at("reason");
+  ASSERT_EQ(result.outcome, ParticipantStopStageOutcomeDTO::kSucceeded) << ErrorJson(*result.error);
   const auto& evidence = EvidenceObject(result);
   EXPECT_EQ(Text(evidence, "hard_stop_level"), "controlled_hard_stop");
   EXPECT_FALSE(evidence.contains("hard_stop_fallback_reason"));
@@ -2442,8 +2494,7 @@ TEST(ParticipantStopStageHelperTest, BrakeWithoutOwnFeedbackWithinTheLeadInFalls
     world.Cancelled(kSecond);
   };
   const auto result = world.helper->TranslateStopStage(stage, Budget(stage, 1'800'000'000), {});
-  ASSERT_EQ(result.outcome, ParticipantStopStageOutcomeDTO::kSucceeded)
-      << result.error->details.at("reason");
+  ASSERT_EQ(result.outcome, ParticipantStopStageOutcomeDTO::kSucceeded) << ErrorJson(*result.error);
   EXPECT_EQ(Cancels(world.port), (std::vector<ControllerGoalId>{kSecond, kOriginal}));
   EXPECT_EQ(Text(EvidenceObject(result), "hard_stop_fallback_reason"),
             "controlled_hard_stop_not_installed");
@@ -2513,8 +2564,7 @@ TEST(ParticipantStopStageHelperTest, BrakeFeedbackReceivedAfterTheLeadInFallsBac
   world.Sample(0.5, 0.5, 1.0);
   ScriptLateWakeBrake(world, 110'000'000, 110'000'000, false);
   const auto result = world.helper->TranslateStopStage(stage, Budget(stage, 1'800'000'000), {});
-  ASSERT_EQ(result.outcome, ParticipantStopStageOutcomeDTO::kSucceeded)
-      << result.error->details.at("reason");
+  ASSERT_EQ(result.outcome, ParticipantStopStageOutcomeDTO::kSucceeded) << ErrorJson(*result.error);
   EXPECT_EQ(Text(EvidenceObject(result), "hard_stop_fallback_reason"),
             "controlled_hard_stop_not_installed");
   EXPECT_EQ(Cancels(world.port), (std::vector<ControllerGoalId>{kSecond, kOriginal}));
@@ -2531,8 +2581,7 @@ TEST(ParticipantStopStageHelperTest, BrakeFeedbackReceivedInsideTheLeadInCountsW
   world.Sample(0.5, 0.5, 1.0);
   ScriptLateWakeBrake(world, 90'000'000, 110'000'000);
   const auto result = world.helper->TranslateStopStage(stage, Budget(stage, 1'800'000'000), {});
-  ASSERT_EQ(result.outcome, ParticipantStopStageOutcomeDTO::kSucceeded)
-      << result.error->details.at("reason");
+  ASSERT_EQ(result.outcome, ParticipantStopStageOutcomeDTO::kSucceeded) << ErrorJson(*result.error);
   const auto& evidence = EvidenceObject(result);
   EXPECT_EQ(Text(evidence, "hard_stop_level"), "controlled_hard_stop");
   EXPECT_FALSE(evidence.contains("hard_stop_fallback_reason"));
@@ -2564,10 +2613,11 @@ TEST(ParticipantStopStageHelperTest, BrakeProofCountsOnlyInsideTheStageCappedRec
       ASSERT_EQ(result.outcome, ParticipantStopStageOutcomeDTO::kFailed);
       ASSERT_TRUE(result.error.has_value());
       EXPECT_FALSE(Cancels(world.port).empty());  // not eligible: level 4 follows
-      EXPECT_EQ(result.error->details.at("hard_stop_level"), "jtc_cancel_decelerate_on_cancel");
+      EXPECT_EQ(StopDetails(*result.error).hard_stop_level,
+                HardStopLevel::jtc_cancel_decelerate_on_cancel);
     } else {
       ASSERT_EQ(result.outcome, ParticipantStopStageOutcomeDTO::kSucceeded)
-          << result.error->details.at("reason");
+          << ErrorJson(*result.error);
       EXPECT_TRUE(Cancels(world.port).empty());  // eligible: the brake took over
       EXPECT_EQ(Text(EvidenceObject(result), "hard_stop_level"), "controlled_hard_stop");
     }
@@ -2613,11 +2663,11 @@ TEST(ParticipantStopStageHelperTest, ReplacementFeedbackReceivedAfterTheLeadInIs
     const auto result = world.helper->TranslateStopStage(stage, Budget(stage), {});
     if (receipt_after > 100'000'000) {
       ASSERT_EQ(result.outcome, ParticipantStopStageOutcomeDTO::kFailed);
-      EXPECT_EQ(result.error->details.at("reason"), "soft_on_path_stop_delta_budget_exceeded");
+      EXPECT_TRUE(HasReason(*result.error, ErrorReason::soft_on_path_stop_delta_budget_exceeded));
       EXPECT_EQ(Cancels(world.port), std::vector<ControllerGoalId>{kSecond});
     } else {
       ASSERT_EQ(result.outcome, ParticipantStopStageOutcomeDTO::kSucceeded)
-          << result.error->details.at("reason");
+          << ErrorJson(*result.error);
     }
   }
 }
@@ -2640,7 +2690,7 @@ TEST(ParticipantStopStageHelperTest, StaleControllerStateDuringAStopIsAFault) {
   const auto result = world.helper->TranslateStopStage(stage, Budget(stage, 1'800'000'000), {});
   EXPECT_EQ(result.outcome, ParticipantStopStageOutcomeDTO::kFailed);
   ASSERT_TRUE(result.error.has_value());
-  EXPECT_EQ(result.error->details.at("reason"), "stale_controller_state");
+  EXPECT_TRUE(HasReason(*result.error, ErrorReason::stale_controller_state));
   EXPECT_LE(world.clock.now() - t0, 250'000'000 + 2 * kTick);
   EXPECT_LT(world.clock.now() - t0, world.config.hard_stop_completion_timeout_ns);
 }
@@ -2670,7 +2720,7 @@ TEST(ParticipantStopStageHelperTest, WithoutReportsTheWaitEndsWhenTheSampleGoesS
   const auto result = world.helper->TranslateStopStage(stage, Budget(stage, 1'800'000'000), {});
   EXPECT_EQ(result.outcome, ParticipantStopStageOutcomeDTO::kFailed);
   ASSERT_TRUE(result.error.has_value());
-  EXPECT_EQ(result.error->details.at("reason"), "stale_controller_state");
+  EXPECT_TRUE(HasReason(*result.error, ErrorReason::stale_controller_state));
   EXPECT_LE(world.clock.now() - receipt, 250'000'000 + 1);
 }
 
@@ -2712,8 +2762,7 @@ TEST(ParticipantStopStageHelperTest, SampleReceivedBetweenTheClockAndSampleReads
   };
   const auto result = world.helper->TranslateStopStage(stage, Budget(stage, 1'800'000'000), {});
   world.port.SetOnReadSample(nullptr);
-  ASSERT_EQ(result.outcome, ParticipantStopStageOutcomeDTO::kSucceeded)
-      << result.error->details.at("reason");
+  ASSERT_EQ(result.outcome, ParticipantStopStageOutcomeDTO::kSucceeded) << ErrorJson(*result.error);
   EXPECT_TRUE(Cancels(world.port).empty());
 }
 
@@ -2757,8 +2806,9 @@ TEST(ParticipantStopStageHelperTest, CancelFinishIgnoresSamplesNotAssociatedWith
   };
   const auto result = world.helper->TranslateStopStage(stage, Budget(stage, 1'800'000'000), {});
   EXPECT_EQ(result.attempt_disposition, StopStageAttemptDispositionDTO::kDispatched);
-  EXPECT_EQ(result.error->details.at("reason"), "stop_evidence_phase_expired");
-  EXPECT_EQ(result.error->details.at("hard_stop_level"), "jtc_cancel_decelerate_on_cancel");
+  EXPECT_TRUE(HasReason(*result.error, ErrorReason::stop_evidence_phase_expired));
+  EXPECT_EQ(StopDetails(*result.error).hard_stop_level,
+            HardStopLevel::jtc_cancel_decelerate_on_cancel);
 
   World moving;
   const auto again = Stage(1U);
@@ -2771,7 +2821,7 @@ TEST(ParticipantStopStageHelperTest, CancelFinishIgnoresSamplesNotAssociatedWith
     moving.Cancelled(kOriginal);
   };
   const auto stuck = moving.helper->TranslateStopStage(again, Budget(again, 1'800'000'000), {});
-  EXPECT_EQ(stuck.error->details.at("reason"), "stop_evidence_phase_expired");
+  EXPECT_TRUE(HasReason(*stuck.error, ErrorReason::stop_evidence_phase_expired));
 }
 
 TEST(ParticipantStopStageHelperTest, ProfileSelectedHardDecelerationIsTheCancelDirectly) {
@@ -2786,8 +2836,7 @@ TEST(ParticipantStopStageHelperTest, ProfileSelectedHardDecelerationIsTheCancelD
     world.Cancelled(kOriginal);
   };
   const auto result = world.helper->TranslateStopStage(stage, Budget(stage), {});
-  ASSERT_EQ(result.outcome, ParticipantStopStageOutcomeDTO::kSucceeded)
-      << result.error->details.at("reason");
+  ASSERT_EQ(result.outcome, ParticipantStopStageOutcomeDTO::kSucceeded) << ErrorJson(*result.error);
   EXPECT_TRUE(Replaces(world.port).empty());
   EXPECT_EQ(result.actual_provider_contract_mode, MotionControlledStopMode::kHardDeceleration);
   EXPECT_EQ(Text(EvidenceObject(result), "stop_command_source"),
@@ -2801,14 +2850,13 @@ TEST(ParticipantStopStageHelperTest, HardStageAfterASoftReplacementBrakesTheRepl
   world.Sample(0.5, 0.5, 1.0);
   ScriptReplacement(world, kSecond, 1000U, std::nullopt);  // never finishes
   const auto first = world.helper->TranslateStopStage(soft, Budget(soft), {});
-  ASSERT_EQ(first.error->details.at("reason"), "backend_stop_not_confirmed");
+  ASSERT_TRUE(HasReason(*first.error, ErrorReason::backend_stop_not_confirmed));
   const auto elapsed = world.clock.now() - 1'000'000'000;
   world.Sample(0.3, 0.6, 0.5);
   ScriptBrake(world, kThird);
   const auto hard = Stage(1U);
   const auto result = world.helper->TranslateStopStage(hard, Budget(hard, elapsed), {});
-  ASSERT_EQ(result.outcome, ParticipantStopStageOutcomeDTO::kSucceeded)
-      << result.error->details.at("reason");
+  ASSERT_EQ(result.outcome, ParticipantStopStageOutcomeDTO::kSucceeded) << ErrorJson(*result.error);
   const auto replaces = Replaces(world.port);
   ASSERT_EQ(replaces.size(), 2U);
   EXPECT_EQ(replaces.back().active_key, kSecond);
@@ -2906,7 +2954,7 @@ TEST(ParticipantStopStageHelperTest, OldTerminalFactDoesNotMakeAStaleControllerF
   const auto result = world.helper->TranslateStopStage(stage, Budget(stage), {});
   ASSERT_EQ(result.outcome, ParticipantStopStageOutcomeDTO::kFailed);
   ASSERT_TRUE(result.error.has_value());
-  EXPECT_EQ(result.error->details.at("reason"), "stale_controller_state");
+  EXPECT_TRUE(HasReason(*result.error, ErrorReason::stale_controller_state));
   EXPECT_EQ(world.clock.now(), started);
   EXPECT_TRUE(world.port.commands().empty());
   EXPECT_EQ(world.port.ReadGoal(kOriginal), original_goal);
@@ -2952,7 +3000,7 @@ TEST(ParticipantStopStageHelperTest, CurrentTerminalEvidenceRequiresTheExactGoal
     const auto result = world.helper->TranslateStopStage(stage, Budget(stage), {});
     ASSERT_EQ(result.outcome, ParticipantStopStageOutcomeDTO::kFailed);
     ASSERT_TRUE(result.error.has_value());
-    EXPECT_EQ(result.error->details.at("reason"), "stop_evidence_source_mismatch");
+    EXPECT_TRUE(HasReason(*result.error, ErrorReason::stop_evidence_source_mismatch));
     EXPECT_EQ(world.ticks, 1U);
     EXPECT_TRUE(world.port.commands().empty());
     EXPECT_EQ(world.port.ReadGoal(kOriginal), original_goal);
@@ -2985,7 +3033,7 @@ TEST(ParticipantStopStageHelperTest, CurrentTerminalEvidenceCannotUseAnAbsentOrE
     const auto result = world.helper->TranslateStopStage(stage, Budget(stage), {});
     ASSERT_EQ(result.outcome, ParticipantStopStageOutcomeDTO::kFailed);
     ASSERT_TRUE(result.error.has_value());
-    EXPECT_EQ(result.error->details.at("reason"), "stop_goal_terminal_state_mismatch");
+    EXPECT_TRUE(HasReason(*result.error, ErrorReason::stop_goal_terminal_state_mismatch));
     EXPECT_EQ(world.clock.now() - started, world.config.hard_stop_completion_timeout_ns);
     EXPECT_TRUE(world.port.commands().empty());
     EXPECT_EQ(world.port.ReadGoal(kOriginal), original_goal);
@@ -3005,8 +3053,7 @@ TEST(ParticipantStopStageHelperTest, NominalGoalCancelRequiresTheCancelFinishAnd
     if (world.ticks == 6U) world.Finish(kOriginal, ExecutionGoalResult::kCanceled);
   };
   const auto result = world.helper->TranslateStopStage(stage, Budget(stage), {});
-  ASSERT_EQ(result.outcome, ParticipantStopStageOutcomeDTO::kSucceeded)
-      << result.error->details.at("reason");
+  ASSERT_EQ(result.outcome, ParticipantStopStageOutcomeDTO::kSucceeded) << ErrorJson(*result.error);
   EXPECT_TRUE(Replaces(world.port).empty());  // a goal cancel is level 4 itself
   EXPECT_GE(world.ticks, 6U);
   EXPECT_TRUE(result.controller_acknowledgement_sequence.has_value());
@@ -3028,8 +3075,9 @@ TEST(ParticipantStopStageHelperTest, AppliedFactorZeroAtTheStopRequestSelectsThe
     world.Sample(0.5, 0.5, 0.0, 0.0);
     const auto result = world.helper->TranslateStopStage(stage, Budget(stage), {});
     EXPECT_EQ(result.attempt_disposition, StopStageAttemptDispositionDTO::kNotDispatched);
-    EXPECT_EQ(result.error->details.at("reason"), "controlled_stop_applied_factor_zero");
-    EXPECT_EQ(result.error->details.at("stop_disposition"), "applied_factor_zero_hard_stop");
+    EXPECT_TRUE(HasReason(*result.error, ErrorReason::controlled_stop_applied_factor_zero));
+    EXPECT_EQ(StopDetails(*result.error).stop_disposition,
+              StopDisposition::applied_factor_zero_hard_stop);
     EXPECT_TRUE(world.port.commands().empty());
   }
   // A sample not associated with the goal (received before its feedback,
@@ -3040,7 +3088,7 @@ TEST(ParticipantStopStageHelperTest, AppliedFactorZeroAtTheStopRequestSelectsThe
   world.clock.advance(5);
   world.Dispatch(stage);
   const auto result = world.helper->TranslateStopStage(stage, Budget(stage), {});
-  EXPECT_FALSE(result.error->details.contains("stop_disposition"));
+  EXPECT_FALSE(StopDetails(*result.error).stop_disposition.has_value());
 }
 
 // --- Controller evidence association (counterexamples) ------------------------
@@ -3152,8 +3200,7 @@ TEST(ParticipantStopStageHelperTest, DelayedOldZeroSampleAfterTheBrakeResultIsRe
     }
   };
   const auto result = world.helper->TranslateStopStage(stage, Budget(stage, 1'800'000'000), {});
-  ASSERT_EQ(result.outcome, ParticipantStopStageOutcomeDTO::kSucceeded)
-      << result.error->details.at("reason");
+  ASSERT_EQ(result.outcome, ParticipantStopStageOutcomeDTO::kSucceeded) << ErrorJson(*result.error);
   EXPECT_GE(world.ticks, started + kGenuineTick - 1U);
   EXPECT_EQ(Text(EvidenceObject(result), "hard_stop_level"), "controlled_hard_stop");
   EXPECT_TRUE(EvidenceObject(result).contains("goal_recognition_delay_ns"));
@@ -3171,7 +3218,7 @@ TEST(ParticipantStopStageHelperTest, DelayedOldZeroSampleAfterTheBrakeResultIsRe
     away.Sample(0.0, away.BrakeEnd() + 1e-6, 0.0);
   };
   const auto failed = away.helper->TranslateStopStage(again, Budget(again, 1'800'000'000), {});
-  EXPECT_EQ(failed.error->details.at("reason"), "stop_evidence_phase_expired");
+  EXPECT_TRUE(HasReason(*failed.error, ErrorReason::stop_evidence_phase_expired));
 }
 
 TEST(ParticipantStopStageHelperTest, BrakeFeedbackReadInTheFinishPollCountsBeforeTheHold) {
@@ -3214,8 +3261,7 @@ TEST(ParticipantStopStageHelperTest, BrakeFeedbackReadInTheFinishPollCountsBefor
     }
   };
   const auto result = world.helper->TranslateStopStage(stage, Budget(stage, 1'800'000'000), {});
-  ASSERT_EQ(result.outcome, ParticipantStopStageOutcomeDTO::kSucceeded)
-      << result.error->details.at("reason");
+  ASSERT_EQ(result.outcome, ParticipantStopStageOutcomeDTO::kSucceeded) << ErrorJson(*result.error);
   ASSERT_GT(counterexample_tick, 0U);
   EXPECT_GE(world.ticks, started + kGenuineTick - 1U);
   const auto& evidence = EvidenceObject(result);
@@ -3246,8 +3292,7 @@ TEST(ParticipantStopStageHelperTest, ShortBrakeFinishedBeforeAnyFeedbackFinishes
     }
   };
   const auto result = world.helper->TranslateStopStage(stage, Budget(stage, 1'800'000'000), {});
-  ASSERT_EQ(result.outcome, ParticipantStopStageOutcomeDTO::kSucceeded)
-      << result.error->details.at("reason");
+  ASSERT_EQ(result.outcome, ParticipantStopStageOutcomeDTO::kSucceeded) << ErrorJson(*result.error);
   const auto& evidence = EvidenceObject(result);
   EXPECT_EQ(Text(evidence, "hard_stop_level"), "controlled_hard_stop");
   EXPECT_EQ(Text(std::get<JsonObjectDTO>(evidence.at("post_command_sample").value),
@@ -3274,8 +3319,7 @@ TEST(ParticipantStopStageHelperTest, CancelledGoalThatSucceededTakesTheNaturalCo
     world.Sample(0.0, 2.0, 0.0);  // JTC's success hold
   };
   const auto result = world.helper->TranslateStopStage(stage, Budget(stage, 1'800'000'000), {});
-  ASSERT_EQ(result.outcome, ParticipantStopStageOutcomeDTO::kSucceeded)
-      << result.error->details.at("reason");
+  ASSERT_EQ(result.outcome, ParticipantStopStageOutcomeDTO::kSucceeded) << ErrorJson(*result.error);
   const auto& evidence = EvidenceObject(result);
   EXPECT_EQ(Text(evidence, "hard_stop_level"), "goal_already_terminal");
   EXPECT_EQ(Text(std::get<JsonObjectDTO>(evidence.at("post_command_sample").value),
@@ -3306,8 +3350,7 @@ TEST(ParticipantStopStageHelperTest, EndedGoalHoldNeedsANewerSourceStampThanTheG
     }
   };
   const auto result = world.helper->TranslateStopStage(stage, Budget(stage, 1'800'000'000), {});
-  ASSERT_EQ(result.outcome, ParticipantStopStageOutcomeDTO::kSucceeded)
-      << result.error->details.at("reason");
+  ASSERT_EQ(result.outcome, ParticipantStopStageOutcomeDTO::kSucceeded) << ErrorJson(*result.error);
   EXPECT_EQ(Text(EvidenceObject(result), "hard_stop_level"), "goal_already_terminal");
   ASSERT_EQ(genuine_tick, 5U);
   EXPECT_EQ(world.ticks, genuine_tick);  // not finished on the older zero sample
@@ -3348,7 +3391,7 @@ TEST(ParticipantStopStageHelperTest, CancelBaselineMustBeAttributedToTheCancelle
   ASSERT_NE(result.outcome, ParticipantStopStageOutcomeDTO::kSucceeded)
       << "false finish on the original goal's start sample";
   ASSERT_TRUE(result.error.has_value());
-  EXPECT_EQ(result.error->details.at("reason"), "stop_evidence_phase_expired");
+  EXPECT_TRUE(HasReason(*result.error, ErrorReason::stop_evidence_phase_expired));
 }
 
 TEST(ParticipantStopStageHelperTest,
@@ -3402,8 +3445,7 @@ TEST(ParticipantStopStageHelperTest,
     }
   };
   const auto result = world.helper->TranslateStopStage(stage, Budget(stage, 1'800'000'000), {});
-  ASSERT_EQ(result.outcome, ParticipantStopStageOutcomeDTO::kSucceeded)
-      << result.error->details.at("reason");
+  ASSERT_EQ(result.outcome, ParticipantStopStageOutcomeDTO::kSucceeded) << ErrorJson(*result.error);
   const auto& evidence = EvidenceObject(result);
   EXPECT_EQ(Text(evidence, "hard_stop_fallback_reason"), "controlled_hard_stop_not_installed");
   EXPECT_EQ(Text(evidence, "hard_stop_level"), "jtc_cancel_decelerate_on_cancel");
@@ -3589,8 +3631,9 @@ TEST(ParticipantStopStageHelperTest, FirstCycleStopCancelsAtOnceWhileOnlyTheComp
   // Completion evidence: never proven; the stage fails only at the deadline.
   EXPECT_EQ(result.attempt_disposition, StopStageAttemptDispositionDTO::kDispatched);
   ASSERT_TRUE(result.error.has_value());
-  EXPECT_EQ(result.error->details.at("reason"), "stop_evidence_phase_expired");
-  EXPECT_EQ(result.error->details.at("hard_stop_level"), "jtc_cancel_decelerate_on_cancel");
+  EXPECT_TRUE(HasReason(*result.error, ErrorReason::stop_evidence_phase_expired));
+  EXPECT_EQ(StopDetails(*result.error).hard_stop_level,
+            HardStopLevel::jtc_cancel_decelerate_on_cancel);
   // The wait runs to the stage's terminal deadline (here the budget's 0.9 s
   // evidence phase, inside the 1 s hard-stop bound), long after the brake
   // genuinely ended (4 samples, about 40 ms after the cancel).
@@ -3687,7 +3730,7 @@ TEST(ParticipantStopStageHelperTest, ProductionTimingMatrixExportsActualCorePayl
       // The C-lead bound includes one unscaled P: UR/.1 soft/hold no longer fall through.
       const bool falls_through = result.outcome == ParticipantStopStageOutcomeDTO::kFailed;
       ASSERT_EQ(result.outcome, ParticipantStopStageOutcomeDTO::kSucceeded)
-          << (result.error ? result.error->message : "");
+          << (result.error ? ErrorJson(*result.error) : std::string());
       const auto calls = Replaces(world.port);
       ASSERT_EQ(calls.size(), 1U);
       const auto& call = calls.front();
@@ -3747,14 +3790,17 @@ TEST(ParticipantStopStageHelperTest, SoftAndHoldCLeadBoundAddsOneUnscaledPeriod)
         auto result = world.helper->TranslateStopStage(stage, Budget(stage), {});
         ASSERT_EQ(result.outcome, ParticipantStopStageOutcomeDTO::kFailed);
         ASSERT_TRUE(result.error);
-        EXPECT_EQ(result.error->details.at("reason"), std::string(mode == std::string("soft_on_path")
-            ? "soft_on_path" : "spring_back") + "_stop_delta_budget_exceeded");
-        EXPECT_EQ(result.error->details.at("recommended_disposition"), "hard_stop");
+        EXPECT_TRUE(
+            HasReason(*result.error, mode == std::string("soft_on_path")
+                                         ? ErrorReason::soft_on_path_stop_delta_budget_exceeded
+                                         : ErrorReason::spring_back_stop_delta_budget_exceeded));
+        EXPECT_EQ(StopDetails(*result.error).recommended_disposition,
+                  RecommendedDisposition::hard_stop);
         EXPECT_TRUE(Replaces(world.port).empty());
         stage.stage_index = 1U;  // existing Kernel fallback owner selects the hard stage
         result = world.helper->TranslateStopStage(stage, Budget(stage), {});
         ASSERT_EQ(result.outcome, ParticipantStopStageOutcomeDTO::kSucceeded)
-            << (result.error ? result.error->message : "");
+            << (result.error ? ErrorJson(*result.error) : std::string());
         const auto brakes = Replaces(world.port);
         ASSERT_EQ(brakes.size(), 1U);
         EXPECT_GE(brakes.front().trajectory.waypoints.front().positions_rad[0],
@@ -3764,7 +3810,7 @@ TEST(ParticipantStopStageHelperTest, SoftAndHoldCLeadBoundAddsOneUnscaledPeriod)
       ScriptReplacement(world, kSecond, 5U, ExecutionGoalResult::kSucceeded);
       const auto result = world.helper->TranslateStopStage(stage, Budget(stage), {});
       ASSERT_EQ(result.outcome, ParticipantStopStageOutcomeDTO::kSucceeded)
-          << (result.error ? result.error->message : "");
+          << (result.error ? ErrorJson(*result.error) : std::string());
       const auto calls = Replaces(world.port);
       ASSERT_EQ(calls.size(), 1U);
       ASSERT_TRUE(calls.front().start);
@@ -3835,18 +3881,24 @@ JsonObjectDTO ActualCParameters(const char* mode, double deceleration, double du
   return parameters;
 }
 
-void ExpectHardTakesOver(ActualCRun& run, const std::string& reason) {
+// `reason` is the stage error's own reason; a planner refusal is its cause
+// (`cause`) under controlled_stop_planner_failed.
+void ExpectHardTakesOver(ActualCRun& run, const ErrorReason reason,
+                         const std::optional<ErrorReason> cause = std::nullopt) {
   ASSERT_EQ(run.result->outcome, ParticipantStopStageOutcomeDTO::kFailed);
   ASSERT_TRUE(run.result->error);
-  EXPECT_EQ(run.result->error->details.at("reason"), reason);
-  EXPECT_EQ(run.result->error->details.at("recommended_disposition"), "hard_stop");
+  EXPECT_TRUE(HasReason(*run.result->error, reason));
+  if (cause.has_value()) {
+    EXPECT_EQ(CauseReason(*run.result->error), cause);
+  }
+  EXPECT_TRUE(RecommendsHardStop(*run.result->error));
   EXPECT_TRUE(Replaces(run.world->port).empty());
   auto& world = *run.world;
   ScriptBrake(world, kSecond, 4U, world.frozen);
   run.stage.stage_index = 1U;  // existing Kernel fallback owner selects the hard stage
   const auto hard = world.helper->TranslateStopStage(run.stage, Budget(run.stage), {});
   ASSERT_EQ(hard.outcome, ParticipantStopStageOutcomeDTO::kSucceeded)
-      << (hard.error ? hard.error->message : "");
+      << (hard.error ? ErrorJson(*hard.error) : std::string());
   const auto brakes = Replaces(world.port);
   ASSERT_EQ(brakes.size(), 1U);
   EXPECT_NEAR(brakes.front().trajectory.waypoints.front().positions_rad[0], run.c, 1e-10);
@@ -3875,7 +3927,7 @@ TEST(ParticipantStopStageHelperTest, ActualCReplansSoftAndHoldFromSourceAtTakeov
         auto run = RunActualC(rate, factor, lead,
                               ActualCParameters(mode, kDeceleration, kDuration));
         ASSERT_EQ(run.result->outcome, ParticipantStopStageOutcomeDTO::kSucceeded)
-            << (run.result->error ? run.result->error->message : "");
+            << (run.result->error ? ErrorJson(*run.result->error) : std::string());
         const auto calls = Replaces(run.world->port);
         ASSERT_EQ(calls.size(), 1U);
         const auto& sent = calls.front().trajectory;
@@ -3938,7 +3990,7 @@ TEST(ParticipantStopStageHelperTest, ActualCReplanKeepsAuthoredJerkLimits) {
     auto run = RunActualC(rate, 0.1, advance + 0.55 * period,
                           ActualCParameters(mode, 10.0, 1.0, kJerk));
     ASSERT_EQ(run.result->outcome, ParticipantStopStageOutcomeDTO::kSucceeded)
-        << (run.result->error ? run.result->error->message : "");
+        << (run.result->error ? ErrorJson(*run.result->error) : std::string());
     ASSERT_GT(run.c, run.lead_end);
     const auto calls = Replaces(run.world->port);
     ASSERT_EQ(calls.size(), 1U);
@@ -3968,7 +4020,9 @@ TEST(ParticipantStopStageHelperTest, ActualCReplanOutsideTheRemainingBudgetFalls
     auto run = RunActualC(kRate, kFactor, lead,
                           ActualCParameters("soft_on_path", 5.0, 0.14));
     ASSERT_GT(run.c, run.lead_end);
-    ExpectHardTakesOver(run, "soft_on_path_acceleration_limit_exceeded");
+    // CHANGED-BY: error-text slice (OD-516/518): the planner token is the cause.
+    ExpectHardTakesOver(run, ErrorReason::controlled_stop_planner_failed,
+                        ErrorReason::soft_on_path_acceleration_limit_exceeded);
   }
   // (2) Hold forward half: just below / above the re-planned lead-in.
   for (const double half : {replanned_lead - 0.001, replanned_lead + 0.002}) {
@@ -3976,11 +4030,13 @@ TEST(ParticipantStopStageHelperTest, ActualCReplanOutsideTheRemainingBudgetFalls
     auto run = RunActualC(kRate, kFactor, lead,
                           ActualCParameters("spring_back_hold", 1000.0, 2.0 * half));
     if (half < replanned_lead) {
-      ExpectHardTakesOver(run, "spring_back_phase_time_not_larger_than_handoff");
+      // CHANGED-BY: error-text slice (OD-516/518): the planner token is the cause.
+      ExpectHardTakesOver(run, ErrorReason::controlled_stop_planner_failed,
+                          ErrorReason::spring_back_phase_time_not_larger_than_handoff);
       continue;
     }
     ASSERT_EQ(run.result->outcome, ParticipantStopStageOutcomeDTO::kSucceeded)
-        << (run.result->error ? run.result->error->message : "");
+        << (run.result->error ? ErrorJson(*run.result->error) : std::string());
     const auto calls = Replaces(run.world->port);
     ASSERT_EQ(calls.size(), 1U);
     const auto& sent = calls.front().trajectory;
@@ -3994,13 +4050,13 @@ TEST(ParticipantStopStageHelperTest, ActualCReplanOutsideTheRemainingBudgetFalls
     auto run = RunActualC(kRate, kFactor, lead, ActualCParameters(mode, 10.0, 1.0),
                           need + slack);
     if (slack < 0) {
-      ExpectHardTakesOver(run, std::string(mode == std::string("soft_on_path") ? "soft_on_path"
-                                                                               : "spring_back") +
-                                   "_stop_delta_budget_exceeded");
+      ExpectHardTakesOver(run, mode == std::string("soft_on_path")
+                                   ? ErrorReason::soft_on_path_stop_delta_budget_exceeded
+                                   : ErrorReason::spring_back_stop_delta_budget_exceeded);
       continue;
     }
     ASSERT_EQ(run.result->outcome, ParticipantStopStageOutcomeDTO::kSucceeded)
-        << (run.result->error ? run.result->error->message : "");
+        << (run.result->error ? ErrorJson(*run.result->error) : std::string());
   }
 }
 
@@ -4072,7 +4128,7 @@ TEST(ParticipantStopStageHelperTest, EarlierRefusalDoesNotConvertHardHoldTermina
     const auto refused = world.helper->TranslateStopStage(stage, Budget(stage), {});
     ASSERT_EQ(refused.outcome, ParticipantStopStageOutcomeDTO::kFailed);
     ASSERT_TRUE(refused.error);
-    EXPECT_EQ(refused.error->details.at("recommended_disposition"), "hard_stop");
+    EXPECT_TRUE(RecommendsHardStop(*refused.error));
     std::stop_source cancellation;
     world.on_tick = [&] { if (cancel) cancellation.request_stop(); };
     stage.stage_index = 1U;
@@ -4081,7 +4137,7 @@ TEST(ParticipantStopStageHelperTest, EarlierRefusalDoesNotConvertHardHoldTermina
                                     : ParticipantStopStageOutcomeDTO::kFailed);
     if (!cancel) {
       ASSERT_TRUE(result.error);
-      EXPECT_EQ(result.error->details.at("reason"), "stale_controller_state");
+      EXPECT_TRUE(HasReason(*result.error, ErrorReason::stale_controller_state));
     }
     EXPECT_TRUE(Replaces(world.port).empty());
     EXPECT_TRUE(Cancels(world.port).empty());
@@ -4117,7 +4173,7 @@ TEST(ParticipantStopStageHelperTest, SourceOffsetSurvivesBindingRecordingAndAdop
     ScriptBrake(world, adopted ? kThird : kSecond);
     const auto result = world.helper->TranslateStopStage(stage, Budget(stage), {});
     ASSERT_EQ(result.outcome, ParticipantStopStageOutcomeDTO::kSucceeded)
-        << (result.error ? result.error->message : "");
+        << (result.error ? ErrorJson(*result.error) : std::string());
     EXPECT_NEAR(Replaces(world.port).front().trajectory.waypoints.front().positions_rad[0],
                 0.001 + 0.5 * 0.020 + 0.004, 1e-12);
   }
@@ -4163,7 +4219,7 @@ TEST(ParticipantStopStageHelperTest, SpringReturnTargetsOriginalIngressAcrossRat
           const auto result = world.helper->TranslateStopStageForTakeover(
               stage, budget, {}, observer);
           ASSERT_EQ(result.outcome, ParticipantStopStageOutcomeDTO::kSucceeded)
-              << (result.error ? result.error->message : "");
+              << (result.error ? ErrorJson(*result.error) : std::string());
           const auto calls = Replaces(world.port);
           ASSERT_EQ(calls.size(), 1U);
           EXPECT_NEAR(calls.front().trajectory.waypoints.back().positions_rad[0], expected, 2e-8);
@@ -4219,7 +4275,7 @@ TEST(ParticipantStopStageHelperTest, FastSpringNearEndFollowsNaturalCompletionSe
     }
     const auto result = world.helper->TranslateStopStage(stage, budget, {});
     ASSERT_EQ(result.outcome, ParticipantStopStageOutcomeDTO::kSucceeded)
-        << (result.error ? result.error->message : "");
+        << (result.error ? ErrorJson(*result.error) : std::string());
     const auto calls = Replaces(world.port);
     if (natural) {
       EXPECT_TRUE(calls.empty());
@@ -4246,7 +4302,7 @@ TEST(ParticipantStopStageHelperTest, InvalidIngressAgeRejectsBeforeAnyControlled
     const auto result = world.helper->TranslateStopStage(stage, budget, {});
     EXPECT_EQ(result.outcome, ParticipantStopStageOutcomeDTO::kFailed);
     ASSERT_TRUE(result.error);
-    EXPECT_EQ(result.error->details.at("reason"), "resolved_stop_stage_budget_invalid");
+    EXPECT_TRUE(HasReason(*result.error, ErrorReason::resolved_stop_stage_budget_invalid));
     EXPECT_EQ(world.CommandCount(), commands);
     EXPECT_EQ(world.freezes, 0U);
   }
@@ -4286,7 +4342,7 @@ TEST(ParticipantStopStageHelperTest, ScheduledNearEndSpringRespectsSettingAndExi
           // work must neither bypass that check nor fabricate a successful return.
           EXPECT_EQ(result.outcome, ParticipantStopStageOutcomeDTO::kFailed);
           ASSERT_TRUE(result.error);
-          EXPECT_EQ(result.error->details.at("recommended_disposition"), "hard_stop");
+          EXPECT_TRUE(RecommendsHardStop(*result.error));
           EXPECT_TRUE(calls.empty());
         } else if (natural) {
           ASSERT_EQ(result.outcome, ParticipantStopStageOutcomeDTO::kSucceeded);
@@ -4294,7 +4350,7 @@ TEST(ParticipantStopStageHelperTest, ScheduledNearEndSpringRespectsSettingAndExi
           EXPECT_TRUE(std::get<bool>(EvidenceObject(result).at("completed_by_natural_completion").value));
         } else {
           ASSERT_EQ(result.outcome, ParticipantStopStageOutcomeDTO::kSucceeded)
-              << (result.error ? result.error->message : "");
+              << (result.error ? ErrorJson(*result.error) : std::string());
           ASSERT_EQ(calls.size(), 1U);
           EXPECT_NEAR(calls.front().trajectory.waypoints.back().positions_rad[0], 1.89 + period, 2e-8);
           EXPECT_FALSE(std::get<bool>(EvidenceObject(result).at("completed_by_natural_completion").value));
@@ -4324,7 +4380,7 @@ TEST(ParticipantStopStageHelperTest, SpringArrivalTargetSubtractsDeliveryOffsetO
     budget.stop_ingress_age_ns = 5'000'000;
     const auto result = world.helper->TranslateStopStageForTakeover(stage, budget, {}, observer);
     ASSERT_EQ(result.outcome, ParticipantStopStageOutcomeDTO::kSucceeded)
-        << (result.error ? result.error->message : "");
+        << (result.error ? ErrorJson(*result.error) : std::string());
     ASSERT_TRUE(observer.point);
     EXPECT_NEAR(observer.point->initial.spring_back_return_path_time_s.value(), 0.5075, 2e-8);
     const auto calls = Replaces(world.port);

@@ -1,4 +1,5 @@
 #include <gtest/gtest.h>
+#include <manyforge_core/types/typed_error.hpp>
 
 #include <cstddef>
 #include <manyforge_core/types/control_interface_contract.hpp>
@@ -109,6 +110,19 @@ void expect_semantic_rejection(const std::vector<Claim>& command_interfaces,
                ControlInterfaceContractCodecError);
 }
 
+/// Run `call` and assert it refuses with one typed problem.
+template <typename Call>
+void ExpectProblem(Call call, std::string_view path,
+                   const manyforge::core::ProblemKind kind) {
+  try {
+    call();
+    ADD_FAILURE() << "accepted; expected a refusal at " << path;
+  } catch (const manyforge::core::ProblemError &error) {
+    EXPECT_EQ(error.problem().path, std::string(path));
+    EXPECT_EQ(error.problem().problem, kind);
+  }
+}
+
 TEST(ControlInterfaceContractCodec, QualifiesArbitraryAuthoredContractAndPreservesEveryOrder) {
   const std::vector<Claim> command{
       {core::ResourceRoleId("arm"), "position"},
@@ -196,26 +210,24 @@ TEST(ControlInterfaceContractCodec, AcceptsAndRejectsExactArrayBoundaries) {
   }
   const auto too_many_command =
       contract_document("too_many_command", too_many_claims, {}, {core::ResourceRoleId("role")});
-  EXPECT_THROW(resolve_and_qualify_control_interface_contract(
+  ExpectProblem([&] { (void)resolve_and_qualify_control_interface_contract(
                    reference_for("too_many_command", too_many_command, store_key), store_key,
-                   too_many_command),
-               ClosedSchemaError);
+                   too_many_command); },
+                "manyforge.control_interface_contract.v1.command_interfaces", core::ProblemKind::too_large);
 
   const auto too_many_state =
       contract_document("too_many_state", {}, too_many_claims, {core::ResourceRoleId("role")});
-  EXPECT_THROW(
-      resolve_and_qualify_control_interface_contract(
-          reference_for("too_many_state", too_many_state, store_key), store_key, too_many_state),
-      ClosedSchemaError);
+  ExpectProblem([&] { (void)resolve_and_qualify_control_interface_contract(
+          reference_for("too_many_state", too_many_state, store_key), store_key, too_many_state); },
+                "manyforge.control_interface_contract.v1.state_interfaces", core::ProblemKind::too_large);
 
   auto too_many_ordering = exact_ordering;
   too_many_ordering.emplace_back("overflow");
   const auto too_many_order =
       contract_document("too_many_order", {exact_claims.front()}, {}, too_many_ordering);
-  EXPECT_THROW(
-      resolve_and_qualify_control_interface_contract(
-          reference_for("too_many_order", too_many_order, store_key), store_key, too_many_order),
-      ClosedSchemaError);
+  ExpectProblem([&] { (void)resolve_and_qualify_control_interface_contract(
+          reference_for("too_many_order", too_many_order, store_key), store_key, too_many_order); },
+                "manyforge.control_interface_contract.v1.ordering", core::ProblemKind::too_large);
 }
 
 TEST(ControlInterfaceContractCodec, RejectsInvalidTokensOpenShapeAndStaleSemanticIdentity) {
@@ -225,10 +237,9 @@ TEST(ControlInterfaceContractCodec, RejectsInvalidTokensOpenShapeAndStaleSemanti
 
   const auto invalid_token =
       contract_document("invalid_token", {{core::ResourceRoleId("arm"), "bad/name"}}, {}, ordering);
-  EXPECT_THROW(
-      resolve_and_qualify_control_interface_contract(
-          reference_for("invalid_token", invalid_token, store_key), store_key, invalid_token),
-      ClosedSchemaError);
+  ExpectProblem([&] { (void)resolve_and_qualify_control_interface_contract(
+          reference_for("invalid_token", invalid_token, store_key), store_key, invalid_token); },
+                "manyforge.control_interface_contract.v1.command_interfaces[0].interface_name", core::ProblemKind::invalid_identifier);
 
   const auto valid_document = contract_document("open_shape", valid, {}, ordering);
   auto open_shape = valid_document;
@@ -237,9 +248,8 @@ TEST(ControlInterfaceContractCodec, RejectsInvalidTokensOpenShapeAndStaleSemanti
   open_shape.insert(closing, ",\"unexpected\":true");
   auto open_reference = reference_for("open_shape", valid_document, store_key);
   open_reference.content_digest = core::ContentDigest(sha256_digest(open_shape));
-  EXPECT_THROW(
-      resolve_and_qualify_control_interface_contract(open_reference, store_key, open_shape),
-      ClosedSchemaError);
+  ExpectProblem([&] { (void)resolve_and_qualify_control_interface_contract(open_reference, store_key, open_shape); },
+                "manyforge.control_interface_contract.v1.unexpected", core::ProblemKind::unknown_member);
 
   auto stale = valid_document;
   const auto digest = stale.find("sha256:");

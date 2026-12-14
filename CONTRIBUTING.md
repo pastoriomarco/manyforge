@@ -54,7 +54,8 @@ GitHub Actions runs in two tiers. Superseded runs on the same ref are cancelled.
   filters so unrelated changes skip jobs, about 10–12 min per job:
   `bash-syntax`, `version-sync`, `private-spec-boundary`, `generated-checks`
   (error catalog, `scripts/regen.py --check`), `frontend-build`
-  (`tsc -b --force`, vitest, bundle), `python-tests` (one parallel job per
+  (`scripts/frontend-check.sh` in the reference ROS image: generated link
+  TypeScript, `tsc -b --force`, vitest, bundle), `python-tests` (one parallel job per
   package, `pytest -n auto` where tests are independent) and `cpp-unit`
   (ROS-free C++ packages, Release; `manyforge_core` is built once and its
   tests run in four shards). `python-tests` and `cpp-unit` also run nightly on

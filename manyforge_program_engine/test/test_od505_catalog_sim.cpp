@@ -61,7 +61,7 @@ using Reference = std::tuple<std::string, std::string, std::string>;
         return CanonicalValue(std::move(out));
       });
   auto read = CatalogParameterRules::FromCatalog(catalog);
-  EXPECT_TRUE(std::holds_alternative<CatalogParameterRules>(read)) << std::get<TypedError>(read).message();
+  EXPECT_TRUE(std::holds_alternative<CatalogParameterRules>(read)) << ErrorJson(std::get<TypedError>(read));
   return std::get<CatalogParameterRules>(std::move(read));
 }
 
@@ -94,7 +94,7 @@ using Reference = std::tuple<std::string, std::string, std::string>;
 
 [[nodiscard]] SimulationNeeds NeedsOf(const CatalogParameterRules &rules, const OwnedTable &program) {
   auto read = SimulationNeedsOf(rules, *program.as<link::ProgramDocument>());
-  EXPECT_TRUE(std::holds_alternative<SimulationNeeds>(read)) << std::get<TypedError>(read).message();
+  EXPECT_TRUE(std::holds_alternative<SimulationNeeds>(read)) << ErrorJson(std::get<TypedError>(read));
   return std::holds_alternative<SimulationNeeds>(read) ? std::get<SimulationNeeds>(std::move(read))
                                                        : SimulationNeeds{};
 }
@@ -141,8 +141,14 @@ TEST(OD505SimulationNeeds, ATargetBoundRequirementWithoutItsReferenceIsRefused) 
                 {Requirement("simulator.control.reset", "target_binding")});
   auto read = SimulationNeedsOf(rules, *ProgramOf(Node("reset", "simulation.reset")).as<link::ProgramDocument>());
   ASSERT_TRUE(std::holds_alternative<TypedError>(read));
-  EXPECT_EQ(std::get<TypedError>(read).code(), codes::kProgramRunAdmissionFailed);
-  EXPECT_EQ(std::get<TypedError>(read).message(), "Program simulation dependency has no exact reference");
+  const TypedError &error = std::get<TypedError>(read);
+  EXPECT_EQ(error.code(), codes::kProgramRunAdmissionFailed);
+  EXPECT_EQ(error.reason(), std::optional<ErrorReason>(ErrorReason::simulation_dependency_invalid));
+  const auto *details = error.error().details_as_program_run();
+  ASSERT_NE(details, nullptr);
+  ASSERT_NE(details->problem(), nullptr);
+  EXPECT_EQ(details->problem()->path()->string_view(), "target");
+  EXPECT_EQ(details->problem()->problem(), link::ProblemKind::wrong_type);
 }
 
 }  // namespace

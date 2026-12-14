@@ -21,9 +21,9 @@ namespace manyforge::roboplan_backend::host_detail {
 
 [[nodiscard]] CanonicalValue ErrorValue(const core::ErrorDTO &error);
 
-[[nodiscard]] CanonicalValue
-ErrorResponse(std::string code, std::string message,
-              std::map<std::string, std::string> details = {});
+/// This host's RPC refusal: `api_version`, `ok:false` and the error's
+/// canonical LinkError form (H-4 (d)).
+[[nodiscard]] CanonicalValue ErrorResponse(core::ErrorDTO error);
 
 [[nodiscard]] core::ErrorDTO
 ExecutionCommandExceptionError(const std::exception &error);

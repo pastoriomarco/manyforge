@@ -43,10 +43,10 @@ using Object = CanonicalValue::Object;
   return Member(request.members, name);
 }
 
-/// A refusal of `ref` carrying its reason (kernel_client.py's refusal
-/// details, `{"reason": ...}`).
-[[nodiscard]] HeldEvent RefusedWith(const RequestRef ref, std::string code, std::string reason) {
-  return RefusalFrame(ref.link, ref.request_id, std::move(code), {{"reason", Text(std::move(reason))}});
+/// A refusal of `ref` carrying its typed `reason`.
+[[nodiscard]] HeldEvent RefusedWith(const RequestRef ref, std::string code,
+                                    const std::optional<link::ErrorReason> reason) {
+  return RefusalFrame(ref.link, ref.request_id, std::move(code), {}, reason);
 }
 
 // KEEP-AS-REFERENCE test_kernel_client.py::test_recovery_result_must_have_its_shape
@@ -123,8 +123,8 @@ TEST(ActionSpanRequest, ProgramActionSpanRequiresExactAttemptIdentity) {
 }
 
 // KEEP-AS-REFERENCE test_kernel_client.py::test_execute_preserves_explicit_rejection_and_unknown_transport_failure
-// Partial: the explicit rejection keeps its code (the reason is the host's
-// detail and is not compared). The lost acceptance reply raises in the
+// Partial: the explicit rejection is the node's cause whole, its code and
+// its reason. The lost acceptance reply raises in the
 // Python client; the engine has no exception there, the node keeps RUNNING
 // until its answer, so that half has no equivalent and is not run.
 TEST(ExecuteRequest, AnExplicitRejectionKeepsItsCode) {
@@ -132,21 +132,26 @@ TEST(ExecuteRequest, AnExplicitRejectionKeepsItsCode) {
   auto action = rig.Make("motion.move_to_pose", MoveTo());
   auto context = rig.Context();
   ASSERT_TRUE(action->Enter(context).running());
-  const LeafStep step = JudgeAct(*action,
-      context, RefusedWith(context.LastRef(), "invalid_state_transition", "program_execution_capture_stale"));
+  const LeafStep step = JudgeAct(*action, context,
+      RefusedWith(context.LastRef(), "invalid_state_transition", ErrorReason::program_execution_capture_stale));
   ASSERT_TRUE(step.failed());
   // The rejection reaches the node as the runner records it: kernel_client.py
   // 652 raises it with its code and details, production_ports.py 2663-2675
-  // re-raises it, v2_owner.py 1729-1730 records `owner_request_failed` with
-  // the rejection's details unchanged (299-306, failure_details.py 144).
+  // re-raises it, v2_owner.py 1729-1730 records `owner_request_failed` caused
+  // by the rejection whole (299-306, failure_details.py 144).
   EXPECT_EQ(step.failure()->code(), "owner_request_failed");
-  EXPECT_EQ(PresentedDetails(*step.failure()), (Object{{"reason", Text("program_execution_capture_stale")}}));
+  EXPECT_EQ(step.failure()->reason(), std::optional<ErrorReason>(ErrorReason::owner_refused));
+  // The rejection travels whole as the cause: its code and its reason.
+  ASSERT_NE(step.failure()->cause(), nullptr);
+  EXPECT_EQ(step.failure()->cause()->code()->string_view(), "invalid_state_transition");
+  EXPECT_EQ(step.failure()->cause()->reason(),
+            std::optional<ErrorReason>(ErrorReason::program_execution_capture_stale));
 }
 
 // OD-448: a Stop fence's refusal of the operation carries the fence's typed
-// code, the Kernel's hold revision in its details (typed: a long, error_details.fbs
-// HistErrorDetailsProgram*StopFenceActive): the node is not
-// started, its cause the fence with the hold revision as a number; never
+// code, the Kernel's hold revision in its details (typed: a long,
+// error_details.fbs ErrorDetailsPreemption): the node is not started, its
+// cause the fence with the hold revision as a number; never
 // `owner_request_failed`.
 TEST(ExecuteRequest, AStopFenceRefusalLeavesTheNodeNotStarted) {
   for (const std::string code : {"program_run_stop_fence_active", "program_node_stop_fence_active"}) {
@@ -156,11 +161,13 @@ TEST(ExecuteRequest, AStopFenceRefusalLeavesTheNodeNotStarted) {
     ASSERT_TRUE(action->Enter(context).running());
     const LeafStep step = JudgeAct(*action, context,
                                    RefusalFrame(context.LastRef().link, context.LastRef().request_id, code,
-                                                {{"hold_revision", IntegerValue(4)}}, "held by an accepted Program Stop"));
+                                                {{"hold_revision", IntegerValue(4)}}, std::nullopt));
     ASSERT_TRUE(step.not_started()) << code;
     ASSERT_TRUE(step.failure().has_value()) << code;
     EXPECT_EQ(step.failure()->code(), code);
-    EXPECT_EQ(PresentedDetails(*step.failure()), (Object{{"hold_revision", IntegerValue(4)}})) << code;
+    const auto *details = step.failure()->error().details_as_preemption();
+    ASSERT_NE(details, nullptr) << code;
+    EXPECT_EQ(details->hold_revision(), std::optional<std::int64_t>(4)) << code;
   }
 }
 
@@ -173,8 +180,8 @@ TEST(ExecuteRequest, GatewayFailuresPropagateUnchanged) {
     auto action = rig.Make("motion.move_to_pose", MoveTo());
     auto context = rig.Context();
     ASSERT_TRUE(action->Enter(context).running());
-    const LeafStep step =
-        JudgeAct(*action, context, RefusedWith(context.LastRef(), "execution_owner_unavailable", "limit_expired"));
+    const LeafStep step = JudgeAct(
+        *action, context, RefusedWith(context.LastRef(), "execution_owner_unavailable", ErrorReason::limit_expired));
     ASSERT_TRUE(step.failed());
     // A transport failure is raised as is (kernel_client.py `execute`,
     // EXECUTION_TRANSPORT_FAILURE_CODES) and the port records the start as a
@@ -187,8 +194,8 @@ TEST(ExecuteRequest, GatewayFailuresPropagateUnchanged) {
     auto action = rig.Make("rules.set_active", {{"rule_id", Text("door")}, {"active", Flag(true)}});
     auto context = rig.Context();
     ASSERT_TRUE(action->Enter(context).running());
-    const LeafStep step =
-        JudgeAct(*action, context, RefusedWith(context.LastRef(), "execution_owner_unavailable", "limit_expired"));
+    const LeafStep step = JudgeAct(
+        *action, context, RefusedWith(context.LastRef(), "execution_owner_unavailable", ErrorReason::limit_expired));
     ASSERT_TRUE(step.failed());
     EXPECT_EQ(step.failure()->code(), "execution_owner_unavailable");
   }
@@ -299,7 +306,7 @@ TEST(PlanningRequest, PlanPickIsForwardedWithItsIntentAndItsRefusalKeepsTheCode)
   EXPECT_EQ(context.Last().command, "plan_pick");
   EXPECT_FALSE(Member(M(context.Last(), "intent").as_object(), "sequence_id").as_string().empty());
   const LeafStep step =
-      JudgeAct(*action, context, RefusedWith(context.LastRef(), "planning_job_exists", "a job of this id exists"));
+      JudgeAct(*action, context, RefusedWith(context.LastRef(), "planning_job_exists", std::nullopt));
   ASSERT_TRUE(step.failed());
   EXPECT_EQ(step.failure()->code(), "planning_job_exists");
 }

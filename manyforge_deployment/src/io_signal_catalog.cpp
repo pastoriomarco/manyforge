@@ -8,9 +8,9 @@
 #include <manyforge_content_identity/content_identity.hpp>
 #include <manyforge_core/io_signal_descriptor.hpp>
 #include <manyforge_core/types/component_lifecycle.hpp>
+#include <manyforge_core/types/typed_error.hpp>
 #include <map>
 #include <set>
-#include <stdexcept>
 #include <tuple>
 #include <type_traits>
 #include <variant>
@@ -18,9 +18,11 @@
 namespace manyforge::deployment {
 namespace {
 
-struct InvalidConfiguration final : std::runtime_error {
-  using std::runtime_error::runtime_error;
-};
+/// A configuration refusal of this catalog: `invalid_request` with its reason
+/// (OD-516 (3.1), OD-518 D1); the token carries the meaning, not text.
+[[noreturn]] void fail(const core::ErrorReason reason) {
+  throw core::TypedError(core::MakeError("invalid_request", reason));
+}
 
 using Object = core::JsonValueDTO::Object;
 using Array = core::JsonValueDTO::Array;
@@ -28,14 +30,14 @@ using Array = core::JsonValueDTO::Array;
 const core::JsonValueDTO &member(const Object &object, std::string_view key) {
   const auto found = object.find(key);
   if (found == object.end())
-    throw InvalidConfiguration("io_signal_configuration_invalid");
+    fail(core::ErrorReason::io_signal_configuration_invalid);
   return found->second;
 }
 
 template <class T> const T &value(const core::JsonValueDTO &input) {
   const auto *result = std::get_if<T>(&input.value);
   if (!result)
-    throw InvalidConfiguration("io_signal_configuration_invalid");
+    fail(core::ErrorReason::io_signal_configuration_invalid);
   return *result;
 }
 
@@ -48,7 +50,7 @@ void fields(const Object &object,
     (void)unused;
     if (std::find(required.begin(), required.end(), key) == required.end() &&
         std::find(optional.begin(), optional.end(), key) == optional.end())
-      throw InvalidConfiguration("io_signal_configuration_invalid");
+      fail(core::ErrorReason::io_signal_configuration_invalid);
   }
 }
 
@@ -71,7 +73,7 @@ std::string text(const Object &object, std::string_view key,
   if (result.empty() || result.size() > (identity ? 128U : 4096U) ||
       result.find('\0') != std::string::npos ||
       (identity && !identity_token(result)))
-    throw InvalidConfiguration("io_signal_configuration_invalid");
+    fail(core::ErrorReason::io_signal_configuration_invalid);
   return result;
 }
 
@@ -80,7 +82,7 @@ std::uint64_t counter(const Object &object, std::string_view key,
   const auto number = value<double>(member(object, key));
   if (!std::isfinite(number) || number < 0.0 || std::trunc(number) != number ||
       number > static_cast<double>(maximum))
-    throw InvalidConfiguration("io_signal_configuration_invalid");
+    fail(core::ErrorReason::io_signal_configuration_invalid);
   return static_cast<std::uint64_t>(number);
 }
 
@@ -89,19 +91,19 @@ std::string absolute_address(const Object &provider, std::string_view field) {
   // ROS tokens are absolute and already resolved: no private names,
   // substitutions, empty tokens or namespace-dependent aliases survive.
   if (result.front() != '/' || result.size() == 1U || result.back() == '/')
-    throw InvalidConfiguration("io_signal_provider_address_invalid");
+    fail(core::ErrorReason::io_signal_provider_address_invalid);
   bool token_start = true;
   for (const unsigned char c : std::string_view(result).substr(1U)) {
     if (c == '/') {
       if (token_start)
-        throw InvalidConfiguration("io_signal_provider_address_invalid");
+        fail(core::ErrorReason::io_signal_provider_address_invalid);
       token_start = true;
       continue;
     }
     const bool alpha =
         (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_';
     if (!alpha && (token_start || c < '0' || c > '9'))
-      throw InvalidConfiguration("io_signal_provider_address_invalid");
+      fail(core::ErrorReason::io_signal_provider_address_invalid);
     token_start = false;
   }
   return result;
@@ -114,7 +116,7 @@ std::vector<core::CollisionRuleSelectionDTO> contact_selections(const Object &pr
                                                                 std::string_view key) {
   const auto &rows = value<Array>(member(provider, key));
   if (rows.empty() || rows.size() > core::kMaxCollisionRuleSelections)
-    throw InvalidConfiguration("io_signal_configuration_invalid");
+    fail(core::ErrorReason::io_signal_configuration_invalid);
   std::vector<core::CollisionRuleSelectionDTO> result;
   for (const auto &row_value : rows) {
     const auto &row = value<Object>(row_value);
@@ -149,7 +151,7 @@ std::vector<core::CollisionRuleSelectionDTO> contact_selections(const Object &pr
       result.push_back(core::CollisionRuleSceneObjectSelection{
           core::SceneResourceId(text(row, "scene_resource_id", false))});
     } else {
-      throw InvalidConfiguration("io_signal_provider_unsupported");
+      fail(core::ErrorReason::io_signal_provider_unsupported);
     }
   }
   return result;
@@ -158,7 +160,7 @@ std::vector<core::CollisionRuleSelectionDTO> contact_selections(const Object &pr
 std::string provider_selector(const Object &provider, std::string_view field) {
   const auto result = text(provider, field, false);
   if (!content_identity::is_utf8_nfc(result))
-    throw InvalidConfiguration("io_signal_provider_selector_invalid");
+    fail(core::ErrorReason::io_signal_provider_selector_invalid);
   return result;
 }
 
@@ -203,6 +205,15 @@ typed_output_resource(const IoSignalProviderConfiguration &address) {
     key.emplace_back("topic", CanonicalValue(*address.topic));
     key.emplace_back("group", CanonicalValue(*address.group));
     key.emplace_back("interface_name", CanonicalValue(*address.interface_name));
+    // A changed read-back link is a different resource (OD-495 (7)).
+    if (address.state)
+      key.emplace_back(
+          "state",
+          CanonicalValue(CanonicalValue::Object{
+              {"topic", CanonicalValue(address.state->topic)},
+              {"group", CanonicalValue(address.state->group)},
+              {"interface_name", CanonicalValue(address.state->interface_name)},
+              {"rate_hz", CanonicalValue(address.state->rate_hz)}}));
   } else {
     // An adapter output: its whole provider object is its channel.
     key.emplace_back("adapter_fields",
@@ -253,13 +264,13 @@ ResolveRetainedIoSignalCatalog(
         continue;
       const auto &rows = value<Array>(declared->second);
       if (rows.size() > 4096U - result.size())
-        throw InvalidConfiguration("io_signal_configuration_invalid");
+        fail(core::ErrorReason::io_signal_configuration_invalid);
       for (const auto &item : rows) {
         const auto &row = value<Object>(item);
         const auto direction = text(row, "direction");
         const bool output = direction == "output";
         if (direction != "input" && !output)
-          throw InvalidConfiguration("io_signal_direction_mismatch");
+          fail(core::ErrorReason::io_signal_direction_mismatch);
         if (output)
           fields(row, {"controllable_component_id", "command_target_id",
                        "resource_role_id", "signal_name", "source_id",
@@ -284,12 +295,12 @@ ResolveRetainedIoSignalCatalog(
                       component->runtime_unit_ids.end(),
                       unit.runtime_unit_id) ==
                 component->runtime_unit_ids.end())
-          throw InvalidConfiguration("io_signal_owner_mismatch");
+          fail(core::ErrorReason::io_signal_owner_mismatch);
         if (text(row, "value_type") != "bool")
-          throw InvalidConfiguration("io_signal_type_mismatch");
+          fail(core::ErrorReason::io_signal_type_mismatch);
         // `<output>.changed_outside` names the core-held signal.
         if (text(row, "signal_name").ends_with(core::kChangedOutsideSignalSuffix))
-          throw InvalidConfiguration("io_system_signal_conflict");
+          fail(core::ErrorReason::io_system_signal_conflict);
         if (output) {
           const auto &provider = value<Object>(member(row, "provider"));
           IoSignalProviderConfiguration address{
@@ -304,18 +315,32 @@ ResolveRetainedIoSignalCatalog(
             address.channel = text(provider, "channel");
             channel = *address.channel;
           } else if (address.profile == "ros2_control_gpio") {
-            fields(provider, {"profile", "topic", "group", "interface_name"});
+            fields(provider, {"profile", "topic", "group", "interface_name"},
+                   {"state"});
             address.topic = absolute_address(provider, "topic");
             address.group = provider_selector(provider, "group");
             address.interface_name =
                 provider_selector(provider, "interface_name");
+            // Its read-back (OD-495 (7)): the state interface that shows it
+            // on the gpio_controllers state topic, published at `rate_hz`.
+            if (const auto state = provider.find("state"); state != provider.end()) {
+              const auto &link = value<Object>(state->second);
+              fields(link, {"topic", "group", "interface_name", "rate_hz"});
+              const auto rate_hz = value<double>(member(link, "rate_hz"));
+              if (!std::isfinite(rate_hz) || rate_hz <= 0.0 || rate_hz > 1000.0)
+                fail(core::ErrorReason::io_signal_configuration_invalid);
+              address.state = IoGpioOutputState{
+                  absolute_address(link, "topic"),
+                  provider_selector(link, "group"),
+                  provider_selector(link, "interface_name"), rate_hz};
+            }
           } else if (!IsGenericIoProviderProfile(address.profile)) {
             // An output has no ingress queue.
             if (provider.contains("ingress_depth"))
-              throw InvalidConfiguration("io_signal_configuration_invalid");
+              fail(core::ErrorReason::io_signal_configuration_invalid);
             address.adapter_fields = adapter_fields(provider);
           } else {
-            throw InvalidConfiguration("io_signal_provider_unsupported");
+            fail(core::ErrorReason::io_signal_provider_unsupported);
           }
           // A robot controller's I/O bank output: one channel per
           // signal of its component.
@@ -336,15 +361,17 @@ ResolveRetainedIoSignalCatalog(
                   ? typed_output_resource(address)
                   : output_resource(address.profile, channel)};
           // `controller_owned` is authored, default false.
-          // Read-back: a robot controller's I/O bank reports its outputs, and Mock
-          // outputs report the written value back; ros_set_bool and
-          // ros2_control_gpio outputs have none.
-          descriptor.readback =
-              component_adapter || address.profile == "mock_output";
+          // Read-back: a robot controller's I/O bank reports its outputs, Mock
+          // outputs report the written value back, and a ros2_control_gpio
+          // output linked to its state interface reads it there; ros_set_bool
+          // outputs have none.
+          descriptor.readback = component_adapter ||
+                                address.profile == "mock_output" ||
+                                address.state.has_value();
           if (const auto owned = row.find("controller_owned"); owned != row.end())
             descriptor.controller_owned = value<bool>(owned->second);
           if (!core::ComputeIoSignalDescriptorDigest(descriptor).ok())
-            throw InvalidConfiguration("io_signal_descriptor_invalid");
+            fail(core::ErrorReason::io_signal_descriptor_invalid);
           const auto owner = std::tuple{
               unit.runtime_unit_id,  address.profile, address.topic,
               address.ingress_depth, address.service, address.channel,
@@ -355,17 +382,17 @@ ResolveRetainedIoSignalCatalog(
           if ((!inserted && source->second != owner) ||
               !identities.insert(descriptor.signal_id).second ||
               !roles.emplace(component_id, target_id, role_id).second)
-            throw InvalidConfiguration("io_signal_unbound");
+            fail(core::ErrorReason::io_signal_unbound);
           result.push_back({unit.runtime_unit_id, target_id, role_id,
                             std::move(descriptor), std::move(address)});
           continue;
         }
         const auto update = text(row, "update_mode");
         if (update != "sampled" && update != "change_only")
-          throw InvalidConfiguration("io_signal_configuration_invalid");
+          fail(core::ErrorReason::io_signal_configuration_invalid);
         const auto transition = text(row, "transition_capability");
         if (transition != "sampled_only" && transition != "captured")
-          throw InvalidConfiguration("io_signal_transition_unsupported");
+          fail(core::ErrorReason::io_signal_transition_unsupported);
         const auto &freshness = value<Object>(member(row, "freshness"));
         const auto freshness_mode = text(freshness, "mode");
         std::optional<core::Duration> maximum_age;
@@ -374,12 +401,12 @@ ResolveRetainedIoSignalCatalog(
           const auto age =
               counter(freshness, "maximum_age_ns", 9007199254740991ULL);
           if (age == 0U)
-            throw InvalidConfiguration("io_signal_freshness_unsupported");
+            fail(core::ErrorReason::io_signal_freshness_unsupported);
           maximum_age = static_cast<core::Duration>(age);
         } else if (freshness_mode == "provider_validity") {
           fields(freshness, {"mode"});
         } else {
-          throw InvalidConfiguration("io_signal_freshness_unsupported");
+          fail(core::ErrorReason::io_signal_freshness_unsupported);
         }
         core::IoSignalDescriptorDTO descriptor{
             {component_id, text(row, "signal_name")},
@@ -419,7 +446,7 @@ ResolveRetainedIoSignalCatalog(
               descriptor.update_mode != core::IoSignalUpdateMode::kChangeOnly ||
               descriptor.transition_capability !=
                   core::IoTransitionCapability::kSampledOnly)
-            throw InvalidConfiguration("io_signal_provider_unsupported");
+            fail(core::ErrorReason::io_signal_provider_unsupported);
         } else if (address.profile == "ros_bool") {
           fields(provider, {"profile", "topic", "ingress_depth", "liveness"});
           address.topic = text(provider, "topic", false);
@@ -431,7 +458,7 @@ ResolveRetainedIoSignalCatalog(
           else if (mode == "change_only")
             descriptor.liveness = core::IoSignalLivenessMode::kChangeOnly;
           else
-            throw InvalidConfiguration("io_signal_liveness_unsupported");
+            fail(core::ErrorReason::io_signal_liveness_unsupported);
         } else if (address.profile == "ros2_control_gpio") {
           fields(provider, {"profile", "topic", "group", "interface_name",
                             "ingress_depth"});
@@ -461,18 +488,18 @@ ResolveRetainedIoSignalCatalog(
           if (provider.contains("trip_depth_m")) {
             const auto depth = value<double>(member(provider, "trip_depth_m"));
             if (!std::isfinite(depth) || depth < 0.0 || depth > 1.0)
-              throw InvalidConfiguration("io_signal_configuration_invalid");
+              fail(core::ErrorReason::io_signal_configuration_invalid);
             address.trip_depth_m = depth;
           }
           if (provider.contains("release_depth_m")) {
             const auto release = value<double>(member(provider, "release_depth_m"));
             if (!address.trip_depth_m || !std::isfinite(release) || release <= 0.0 ||
                 release >= *address.trip_depth_m)
-              throw InvalidConfiguration("io_signal_configuration_invalid");
+              fail(core::ErrorReason::io_signal_configuration_invalid);
             address.release_depth_m = release;
           }
           if (freshness_mode != "sample_age")
-            throw InvalidConfiguration("io_signal_provider_unsupported");
+            fail(core::ErrorReason::io_signal_provider_unsupported);
           descriptor.liveness = core::IoSignalLivenessMode::kPeriodic;
         } else if (!IsGenericIoProviderProfile(address.profile)) {
           // An adapter input, a robot controller's I/O bank included: sampled
@@ -480,11 +507,11 @@ ResolveRetainedIoSignalCatalog(
           address.adapter_fields = adapter_fields(provider);
           descriptor.liveness = core::IoSignalLivenessMode::kPeriodic;
         } else {
-          throw InvalidConfiguration("io_signal_provider_unsupported");
+          fail(core::ErrorReason::io_signal_provider_unsupported);
         }
         const auto depth = counter(provider, "ingress_depth", kMaximumIoIngressDepth);
         if (depth == 0U)
-          throw InvalidConfiguration("io_signal_configuration_invalid");
+          fail(core::ErrorReason::io_signal_configuration_invalid);
         address.ingress_depth = static_cast<std::size_t>(depth);
         if (address.profile != "mock" &&
             (descriptor.direction != core::IoSignalDirection::kInput ||
@@ -492,14 +519,14 @@ ResolveRetainedIoSignalCatalog(
                  core::IoTransitionCapability::kSampledOnly ||
              (address.profile != "ros_bool" &&
               descriptor.update_mode != core::IoSignalUpdateMode::kSampled)))
-          throw InvalidConfiguration("io_signal_transition_unsupported");
+          fail(core::ErrorReason::io_signal_transition_unsupported);
         if (address.profile == "geometric_contact" &&
             (descriptor.freshness.mode !=
                  core::IoFreshnessMode::kSampleAge ||
              descriptor.update_mode != core::IoSignalUpdateMode::kSampled))
-          throw InvalidConfiguration("io_signal_provider_unsupported");
+          fail(core::ErrorReason::io_signal_provider_unsupported);
         if (!core::ComputeIoSignalDescriptorDigest(descriptor).ok())
-          throw InvalidConfiguration("io_signal_liveness_freshness_mismatch");
+          fail(core::ErrorReason::io_signal_liveness_freshness_mismatch);
         const auto owner = std::tuple{
             unit.runtime_unit_id,  address.profile, address.topic,
             address.ingress_depth, address.service, address.channel,
@@ -510,10 +537,36 @@ ResolveRetainedIoSignalCatalog(
         if ((!inserted && source->second != owner) ||
             !identities.insert(descriptor.signal_id).second ||
             !roles.emplace(component_id, target_id, role_id).second)
-          throw InvalidConfiguration("io_signal_unbound");
+          fail(core::ErrorReason::io_signal_unbound);
         result.push_back({unit.runtime_unit_id, target_id, role_id,
                           std::move(descriptor), std::move(address)});
       }
+    }
+    // The outputs of one device on one GPIO command topic share its
+    // controller's state topic and publish rate (OD-495 (7)).
+    std::map<std::pair<core::ControllableComponentId, std::string>,
+             std::pair<std::string, double>>
+        gpio_states;
+    for (const auto &row : result) {
+      if (!row.provider.state)
+        continue;
+      const auto state = std::pair{row.provider.state->topic, row.provider.state->rate_hz};
+      const auto [found, inserted] = gpio_states.emplace(
+          std::pair{row.descriptor.signal_id.controllable_component_id, *row.provider.topic},
+          state);
+      if (!inserted && found->second != state)
+        fail(core::ErrorReason::io_signal_configuration_invalid);
+    }
+    // One SetBool service serves the outputs of one component only: its
+    // server leaving the ROS graph is that component's loss (OD-497 (32) B10).
+    std::map<std::string, core::ControllableComponentId> set_bool_services;
+    for (const auto &row : result) {
+      if (row.provider.profile != "ros_set_bool" || !row.provider.service)
+        continue;
+      const auto [found, inserted] = set_bool_services.emplace(
+          *row.provider.service, row.descriptor.signal_id.controllable_component_id);
+      if (!inserted && found->second != row.descriptor.signal_id.controllable_component_id)
+        fail(core::ErrorReason::io_output_service_shared);
     }
     for (const auto &row : result) {
       if (!row.provider.echo_output_signal_name)
@@ -528,7 +581,7 @@ ResolveRetainedIoSignalCatalog(
                    candidate.provider.profile == "mock_output";
           });
       if (found == result.end())
-        throw InvalidConfiguration("io_mock_echo_output_not_found");
+        fail(core::ErrorReason::io_mock_echo_output_not_found);
     }
     std::sort(result.begin(), result.end(), [](const auto &a, const auto &b) {
       return std::tie(a.descriptor.signal_id.controllable_component_id, a.command_target_id,
@@ -537,10 +590,8 @@ ResolveRetainedIoSignalCatalog(
                       b.resource_role_id);
     });
     return Reply::Ok(std::move(result));
-  } catch (const InvalidConfiguration &error) {
-    return Reply::Err({"invalid_request",
-                       "Retained I/O signal configuration is invalid",
-                       {{"reason", error.what()}}});
+  } catch (const core::TypedError &error) {
+    return Reply::Err(error.error());
   }
 }
 
@@ -551,10 +602,8 @@ bool IsGenericIoProviderProfile(const std::string_view profile) noexcept {
          profile == kSystemCarriedObjectProfile;
 }
 
-bool IsAcknowledgedIoOutputProfile(const std::string_view profile) noexcept {
-  return profile == "ros_set_bool" ||
-         (!IsGenericIoProviderProfile(profile) &&
-          profile != kComponentAdapterIoProfile);
+bool IsSetBoolIoOutputProfile(const std::string_view profile) noexcept {
+  return profile == "ros_set_bool";
 }
 
 std::string CarriedObjectLostSignalName(const std::string_view command_target_id) {
@@ -634,9 +683,8 @@ ResolveCompiledIoSignalCatalog(const core::CellGraphDTO &graph) {
                       kCarriedObjectLostResourceRole);
         });
     if (conflict || !core::ComputeIoSignalDescriptorDigest(descriptor).ok())
-      return Reply::Err({"invalid_request",
-                         "Retained I/O signal configuration is invalid",
-                         {{"reason", "io_system_signal_conflict"}}});
+      return Reply::Err(core::MakeError("invalid_request",
+                                        core::ErrorReason::io_system_signal_conflict));
     result.push_back(
         {binding.provider_runtime_unit_id, binding.command_target_id,
          core::ResourceRoleId(std::string(kCarriedObjectLostResourceRole)),
@@ -668,8 +716,7 @@ core::Result<void> MaterializeRetainedIoProviderDevices(
       if (signals != unit.configuration.end()) {
         const auto &rows = value<Array>(signals->second);
         if (rows.size() > 4096U)
-          throw InvalidConfiguration(
-              "io_provider_device_configuration_invalid");
+          fail(core::ErrorReason::io_provider_device_configuration_invalid);
         for (const auto &item : rows) {
           const auto &row = value<Object>(item);
           const auto &provider = value<Object>(member(row, "provider"));
@@ -686,43 +733,40 @@ core::Result<void> MaterializeRetainedIoProviderDevices(
                            candidate.runtime_unit_ids.end();
               });
           if (owner == graph.controllable_components.end())
-            throw InvalidConfiguration("io_signal_owner_mismatch");
+            fail(core::ErrorReason::io_signal_owner_mismatch);
           generic_devices.insert(component);
-          if (IsAcknowledgedIoOutputProfile(profile) &&
+          if (IsSetBoolIoOutputProfile(profile) &&
               text(row, "direction") == "output")
             ros_output_devices.insert(component);
         }
       }
       if (generic_devices.size() > 4096U - total_devices)
-        throw InvalidConfiguration("io_provider_device_configuration_invalid");
+        fail(core::ErrorReason::io_provider_device_configuration_invalid);
       total_devices += generic_devices.size();
       std::map<core::ControllableComponentId, Object> devices;
       const auto declared = unit.configuration.find("io_provider_devices");
       if (declared != unit.configuration.end()) {
         const auto &rows = value<Array>(declared->second);
         if (rows.size() > 4096U)
-          throw InvalidConfiguration(
-              "io_provider_device_configuration_invalid");
+          fail(core::ErrorReason::io_provider_device_configuration_invalid);
         for (const auto &item : rows) {
           auto row = value<Object>(item);
           fields(
               row, {"controllable_component_id"},
-              {"lifecycle_command_timeout_s", "member_role",
-               "output_source_ack_timeout_s", "owner_component_id"});
+              {"device_settings", "lifecycle_command_timeout_s", "member_role",
+               "output_service_lost_after_s", "owner_component_id",
+               "real_lane_row"});
           const core::ControllableComponentId component(
               text(row, "controllable_component_id"));
           if (!generic_devices.contains(component))
-            throw InvalidConfiguration(
-                "io_provider_device_configuration_invalid");
-          if (row.contains("output_source_ack_timeout_s") &&
+            fail(core::ErrorReason::io_provider_device_configuration_invalid);
+          if (row.contains("output_service_lost_after_s") &&
               !ros_output_devices.contains(component))
-            throw InvalidConfiguration(
-                "io_provider_device_output_budget_unused");
+            fail(core::ErrorReason::io_provider_device_output_budget_unused);
           row.try_emplace("lifecycle_command_timeout_s",
                           core::JsonValueDTO{core::kDefaultLifecycleCommandTimeoutS});
           if (!devices.emplace(component, std::move(row)).second)
-            throw InvalidConfiguration(
-                "io_provider_device_configuration_invalid");
+            fail(core::ErrorReason::io_provider_device_configuration_invalid);
         }
       }
       for (const auto &component : generic_devices)
@@ -735,8 +779,8 @@ core::Result<void> MaterializeRetainedIoProviderDevices(
         Array normalized;
         for (auto &[component, row] : devices) {
           if (ros_output_devices.contains(component))
-            row.try_emplace("output_source_ack_timeout_s",
-                            core::JsonValueDTO{0.5});
+            row.try_emplace("output_service_lost_after_s",
+                            core::JsonValueDTO{kDefaultOutputServiceLostAfterS});
           normalized.push_back(core::JsonValueDTO{std::move(row)});
         }
         unit.configuration["io_provider_devices"] =
@@ -744,10 +788,8 @@ core::Result<void> MaterializeRetainedIoProviderDevices(
       }
     }
     return core::Result<void>::Ok();
-  } catch (const InvalidConfiguration &error) {
-    return core::Result<void>::Err({"invalid_request",
-                                    "Retained I/O device defaults are invalid",
-                                    {{"reason", error.what()}}});
+  } catch (const core::TypedError &error) {
+    return core::Result<void>::Err(error.error());
   }
 }
 
@@ -778,14 +820,14 @@ ResolveRetainedIoProviderDevices(
         continue;
       const auto &rows = value<Array>(declared->second);
       if (rows.size() > 4096U - result.size())
-        throw InvalidConfiguration("io_provider_device_configuration_invalid");
+        fail(core::ErrorReason::io_provider_device_configuration_invalid);
       std::set<core::ControllableComponentId> components;
       for (const auto &item : rows) {
         const auto &row = value<Object>(item);
         fields(row,
                {"controllable_component_id", "lifecycle_command_timeout_s"},
-               {"member_role", "output_source_ack_timeout_s",
-                "owner_component_id"});
+               {"device_settings", "member_role", "output_service_lost_after_s",
+                "owner_component_id", "real_lane_row"});
         const core::ControllableComponentId component(
             text(row, "controllable_component_id"));
         const bool configured = std::any_of(
@@ -795,18 +837,15 @@ ResolveRetainedIoProviderDevices(
                      signal.descriptor.signal_id.controllable_component_id == component;
             });
         if (!configured || !components.insert(component).second)
-          throw InvalidConfiguration(
-              "io_provider_device_configuration_invalid");
+          fail(core::ErrorReason::io_provider_device_configuration_invalid);
         const auto seconds =
             value<double>(member(row, "lifecycle_command_timeout_s"));
         if (!std::isfinite(seconds) || seconds <= 0.0)
-          throw InvalidConfiguration(
-              "io_provider_device_configuration_invalid");
+          fail(core::ErrorReason::io_provider_device_configuration_invalid);
         const auto ns =
             std::ceil(static_cast<long double>(seconds) * 1'000'000'000.0L);
         if (ns < 1.0L || ns > core::kMaxLifecycleTransactionTimeoutNs)
-          throw InvalidConfiguration(
-              "io_provider_device_configuration_invalid");
+          fail(core::ErrorReason::io_provider_device_configuration_invalid);
         const bool ros_output = std::any_of(
             catalog.value().begin(), catalog.value().end(),
             [&](const auto &signal) {
@@ -814,35 +853,48 @@ ResolveRetainedIoProviderDevices(
                      signal.descriptor.signal_id.controllable_component_id == component &&
                      signal.descriptor.direction ==
                          core::IoSignalDirection::kOutput &&
-                     IsAcknowledgedIoOutputProfile(signal.provider.profile);
+                     IsSetBoolIoOutputProfile(signal.provider.profile);
             });
-        const auto output_budget = row.find("output_source_ack_timeout_s");
+        const auto output_budget = row.find("output_service_lost_after_s");
         if (ros_output != (output_budget != row.end()))
-          throw InvalidConfiguration(
-              "io_provider_device_output_budget_missing_or_unused");
+          fail(core::ErrorReason::io_provider_device_output_budget_missing_or_unused);
         std::optional<core::Duration> output_budget_ns;
         if (output_budget != row.end()) {
           const auto output_seconds = value<double>(output_budget->second);
           if (!std::isfinite(output_seconds) || output_seconds <= 0.0)
-            throw InvalidConfiguration(
-                "io_provider_device_output_budget_invalid");
+            fail(core::ErrorReason::io_provider_device_output_budget_invalid);
           const auto output_ns = std::ceil(
               static_cast<long double>(output_seconds) * 1'000'000'000.0L);
           if (output_ns < 1.0L ||
               output_ns > static_cast<long double>(
                               std::numeric_limits<core::Duration>::max()))
-            throw InvalidConfiguration(
-                "io_provider_device_output_budget_invalid");
+            fail(core::ErrorReason::io_provider_device_output_budget_invalid);
           output_budget_ns = static_cast<core::Duration>(output_ns);
         }
         // A robot controller member's owner and role.
         const auto optional_text = [&](std::string_view key) {
           return row.contains(key) ? std::optional(text(row, key)) : std::nullopt;
         };
+        // The device settings and, on Mock and Isaac, the real device's
+        // lane row: opaque here, checked by the device's adapter family.
+        const auto optional_object =
+            [&](std::string_view key) -> std::optional<content_identity::CanonicalValue> {
+          const auto found = row.find(key);
+          if (found == row.end()) return std::nullopt;
+          return canonical(core::JsonValueDTO{value<Object>(found->second)});
+        };
+        auto real_lane_row = optional_object("real_lane_row");
+        if (real_lane_row) {
+          const auto *adapter = real_lane_row->find_object_member("adapter");
+          if (adapter == nullptr || !adapter->is_string())
+            fail(core::ErrorReason::io_provider_device_configuration_invalid);
+        }
         result.push_back({unit.runtime_unit_id, component,
                           static_cast<core::Duration>(ns), output_budget_ns,
                           optional_text("owner_component_id"),
-                          optional_text("member_role")});
+                          optional_text("member_role"),
+                          optional_object("device_settings"),
+                          std::move(real_lane_row)});
       }
     }
     std::sort(result.begin(), result.end(), [](const auto &a, const auto &b) {
@@ -850,10 +902,8 @@ ResolveRetainedIoProviderDevices(
              std::tie(b.runtime_unit_id, b.controllable_component_id);
     });
     return Reply::Ok(std::move(result));
-  } catch (const InvalidConfiguration &error) {
-    return Reply::Err({"invalid_request",
-                       "Retained I/O device configuration is invalid",
-                       {{"reason", error.what()}}});
+  } catch (const core::TypedError &error) {
+    return Reply::Err(error.error());
   }
 }
 
@@ -869,9 +919,6 @@ ResolveRetainedPoseSources(
     const core::CellGraphDTO &graph,
     const std::optional<core::RuntimeUnitId> &runtime_unit_id) {
   using Reply = core::Result<std::vector<RetainedPoseSourceConfiguration>>;
-  const auto invalid = [](const char *reason) {
-    return InvalidConfiguration(reason);
-  };
   const auto binding_id = [&](const Object &binding, std::string_view key) {
     const auto *id = std::get_if<std::string>(&member(binding, key).value);
     if (!id || id->empty() ||
@@ -879,7 +926,7 @@ ResolveRetainedPoseSources(
           return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
                  c == '_' || c == '.' || c == '-';
         }))
-      throw invalid("pose_source_binding_id_invalid");
+      fail(core::ErrorReason::pose_source_binding_id_invalid);
     return *id;
   };
   try {
@@ -904,7 +951,7 @@ ResolveRetainedPoseSources(
                          candidate.runtime_unit_ids.end();
             });
         if (owner == graph.controllable_components.end())
-          throw invalid("pose_source_owner_mismatch");
+          fail(core::ErrorReason::pose_source_owner_mismatch);
         std::vector<const Object *> bindings;
         if (const auto joint = row.find("joint_state"); joint != row.end()) {
           const auto &joint_state = value<Object>(joint->second);
@@ -912,34 +959,32 @@ ResolveRetainedPoseSources(
           for (const auto &name :
                value<Array>(member(joint_state, "required_joint_names")))
             if (!names.insert(value<std::string>(name)).second)
-              throw invalid("pose_source_joint_names_duplicate");
+              fail(core::ErrorReason::pose_source_joint_names_duplicate);
           bindings.push_back(&joint_state);
         }
         for (const auto key : {"simulation_entities", "detection3d_sources"})
           for (const auto &binding : value<Array>(member(row, key)))
             bindings.push_back(&value<Object>(binding));
         if (bindings.empty())
-          throw invalid("pose_source_bindings_empty");
+          fail(core::ErrorReason::pose_source_bindings_empty);
         std::vector<std::string> streams;
         for (const auto *binding : bindings) {
           auto stream = PoseSourceStreamId(binding_id(*binding, "object_id"),
                                            binding_id(*binding, "policy_id"));
           if (stream.size() > 64U)
-            throw invalid("pose_source_binding_id_invalid");
+            fail(core::ErrorReason::pose_source_binding_id_invalid);
           streams.push_back(std::move(stream));
         }
         std::sort(streams.begin(), streams.end());
         if (std::adjacent_find(streams.begin(), streams.end()) != streams.end())
-          throw invalid("pose_source_binding_duplicate");
+          fail(core::ErrorReason::pose_source_binding_duplicate);
         result.push_back({unit.runtime_unit_id, component, std::move(streams),
                           item});
       }
     }
     return Reply::Ok(std::move(result));
-  } catch (const InvalidConfiguration &error) {
-    return Reply::Err({"invalid_request",
-                       "Retained pose-source configuration is invalid",
-                       {{"reason", error.what()}}});
+  } catch (const core::TypedError &error) {
+    return Reply::Err(error.error());
   }
 }
 
@@ -969,7 +1014,7 @@ ResolveRetainedAiModels(
                                    unit.runtime_unit_id) !=
                              owner.runtime_unit_ids.end();
                 }))
-          throw InvalidConfiguration("ai_model_owner_mismatch");
+          fail(core::ErrorReason::ai_model_owner_mismatch);
         const auto api_key_env = row.find("api_key_env");
         result.push_back(
             {unit.runtime_unit_id, component,
@@ -983,13 +1028,11 @@ ResolveRetainedAiModels(
       }
     }
     return Reply::Ok(std::move(result));
-  } catch (const InvalidConfiguration &error) {
-    const std::string reason = error.what();
-    return Reply::Err({"invalid_request",
-                       "Retained AI model configuration is invalid",
-                       {{"reason", reason == "io_signal_configuration_invalid"
-                                       ? std::string("ai_model_configuration_invalid")
-                                       : reason}}});
+  } catch (const core::TypedError &error) {
+    auto refusal = error.error();
+    if (core::HasReason(refusal, core::ErrorReason::io_signal_configuration_invalid))
+      refusal.reason = core::ErrorReason::ai_model_configuration_invalid;
+    return Reply::Err(std::move(refusal));
   }
 }
 
@@ -997,11 +1040,8 @@ core::Result<void> ValidateNonCoordinateProviderTarget(
     const core::CellGraphDTO &graph,
     const core::CapabilityProviderBindingDTO &provider) {
   const auto invalid = [] {
-    return core::Result<void>::Err(
-        {"invalid_request",
-         "Non-coordinate provider target is not bound to its sealed signal "
-         "owners",
-         {{"reason", "io_signal_provider_target_mismatch"}}});
+    return core::Result<void>::Err(core::MakeError(
+        "invalid_request", core::ErrorReason::io_signal_provider_target_mismatch));
   };
   const auto *target =
       std::get_if<core::ComponentTargetCapabilityProviderTargetDTO>(

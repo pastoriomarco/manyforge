@@ -45,7 +45,7 @@ class Replies final : public CommandReplies {
 /// P2: nothing is subscribed (the run start's claim publishes nothing here).
 class NoStatus final : public StatusPublisher {
  public:
-  std::optional<link::P2EventClass> Prepare() override { return std::nullopt; }
+  std::optional<StatusChange> Prepare() override { return std::nullopt; }
   void Publish() override {}
 };
 

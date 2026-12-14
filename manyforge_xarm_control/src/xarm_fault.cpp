@@ -14,6 +14,8 @@
 
 #include <manyforge_xarm_control/xarm_fault.hpp>
 
+#include <manyforge_link_schema/external_text.hpp>
+
 namespace manyforge::xarm_control {
 
 using core::FaultCode;
@@ -64,6 +66,14 @@ std::string_view xarm_error_text(const int code) noexcept {
 
 std::string xarm_vendor_code(const int code) { return "C" + std::to_string(code); }
 
+core::ExternalText xarm_vendor_text(const int code) {
+  const auto kept = link::CutToCeiling(xarm_error_text(code), link::kControllerTextBytes);
+  core::ExternalText text;
+  text.text = std::string(kept.text);
+  text.cut = kept.cut;
+  return text;
+}
+
 bool xarm_drive_error(const int code) noexcept { return code >= 10 && code <= 17; }
 
 std::optional<core::Fault> xarm_fault(const int code, const std::int64_t since_ns) {
@@ -90,9 +100,14 @@ std::optional<core::Fault> xarm_fault(const int code, const std::int64_t since_n
     }
     break;
   }
-  const auto text = std::string(xarm_error_text(code));
-  return core::Fault{fault, xarm_vendor_code(code) + ": " + text, clearable, action,
-                     xarm_vendor_code(code), text, {}, since_ns};
+  core::Fault out;
+  out.code = fault;
+  out.clearable = clearable;
+  out.operator_action = action;
+  out.vendor_code = xarm_vendor_code(code);
+  out.external_text = xarm_vendor_text(code);
+  out.since_ns = since_ns;
+  return out;
 }
 
 XArmFaultScope xarm_fault_scope(const int code) noexcept {
@@ -114,16 +129,14 @@ XArmFaultScope xarm_fault_scope(const int code) noexcept {
 
 core::Fault xarm_external_control_fault(const int mode, const int state,
                                         const std::int64_t since_ns) {
-  const auto vendor = "mode=" + std::to_string(mode) + " state=" + std::to_string(state);
-  return core::Fault{FaultCode::kExternalControl,
-                     "the robot was taken over outside ManyForge (" + vendor +
-                         "): Recover the robot controller, then Enable the arm",
-                     true,
-                     FaultOperatorAction::kRecover,
-                     vendor,
-                     "mode or state changed outside ManyForge",
-                     {},
-                     since_ns};
+  core::Fault out;
+  out.code = FaultCode::kExternalControl;
+  out.clearable = true;
+  out.operator_action = FaultOperatorAction::kRecover;
+  // The controller's mode and state as it reported them.
+  out.vendor_code = "mode=" + std::to_string(mode) + " state=" + std::to_string(state);
+  out.since_ns = since_ns;
+  return out;
 }
 
 } // namespace manyforge::xarm_control

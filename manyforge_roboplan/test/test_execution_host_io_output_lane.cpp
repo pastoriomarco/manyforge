@@ -354,9 +354,11 @@ TEST_F(ExecutionHostIoOutputLaneTest,
   faulted.component_id = "plc";
   faulted.lifecycle = core::ComponentLifecycle::kFault;
   faulted.activity = core::ComponentActivity::kIdle;
-  faulted.fault = core::Fault{core::FaultCode::kProtectiveStop, "protective stop", true,
-                              core::FaultOperatorAction::kRecover, std::nullopt,
-                              std::nullopt, {}, 0};
+  core::Fault protective_stop;
+  protective_stop.code = core::FaultCode::kProtectiveStop;
+  protective_stop.clearable = true;
+  protective_stop.operator_action = core::FaultOperatorAction::kRecover;
+  faulted.fault = std::make_shared<const core::Fault>(std::move(protective_stop));
   kernel.observe_component_states({faulted});
   ASSERT_FALSE(kernel.get_cell_latch().latched);
   static_cast<void>(kernel.halt(core::FullStopIntentDTO{

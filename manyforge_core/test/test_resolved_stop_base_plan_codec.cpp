@@ -9,9 +9,11 @@
 #include <manyforge_core/motion_interrupt/stop_profile_mapper.hpp>
 #include <manyforge_core/prepared_participant_stop_plan_codec.hpp>
 #include <manyforge_core/resolved_stop_base_plan_codec.hpp>
-#include "resolved_stop_base_plan_fixture.hpp"
+#include <manyforge_core/types/typed_error.hpp>
 #include <string>
 #include <utility>
+
+#include "resolved_stop_base_plan_fixture.hpp"
 
 namespace manyforge::core {
 namespace {
@@ -106,7 +108,7 @@ using namespace stop_base_plan_fixture;
 
 [[nodiscard]] ResolvedStopBasePlanDTO Plan() {
   auto made = MakeResolvedStopBasePlan(Candidate());
-  EXPECT_TRUE(made.ok()) << (made.ok() ? "" : made.error().details.at("reason"));
+  EXPECT_TRUE(made.ok()) << (made.ok() ? std::string() : ErrorJson(made.error()));
   return made.value();
 }
 
@@ -138,7 +140,7 @@ using namespace stop_base_plan_fixture;
        JsonValueDTO{JsonValueDTO::Array{JsonValueDTO{std::string("spring_back_hold")}}}},
   };
   auto made = MakeResolvedStopBasePlan(std::move(candidate));
-  EXPECT_TRUE(made.ok()) << (made.ok() ? "" : made.error().details.at("reason"));
+  EXPECT_TRUE(made.ok()) << (made.ok() ? std::string() : ErrorJson(made.error()));
   return made.value();
 }
 
@@ -390,7 +392,7 @@ TEST(PreparedParticipantStopPlanCodec, FreezesProfileMappingAndDeploymentDefault
   const auto defaults = DefaultLimits();
   const auto made = MakePreparedParticipantStopPlan(base, PreparedContext(), resources, defaults);
 
-  ASSERT_TRUE(made.ok()) << (made.ok() ? "" : made.error().details.at("reason"));
+  ASSERT_TRUE(made.ok()) << (made.ok() ? std::string() : ErrorJson(made.error()));
   const auto& plan = *made.value();
   EXPECT_EQ(plan.resolved_stop_base_plan_id, base.resolved_stop_base_plan_id);
   ASSERT_EQ(plan.stage_commands.size(), base.escalation_stages.size());
@@ -422,7 +424,7 @@ TEST(PreparedParticipantStopPlanCodec, AcceptsFastFaultProfileAndPreservesClosed
   context.participant_stop_profile_purpose = ParticipantStopProfilePurposeDTO::kFault;
   context.motion_interrupt_scope_id.reset();
   const auto made = MakePreparedParticipantStopPlan(base, context, Resources(), DefaultLimits());
-  ASSERT_TRUE(made.ok()) << made.error().message;
+  ASSERT_TRUE(made.ok()) << ErrorJson(made.error());
   EXPECT_EQ(made.value()->participant_stop_profile, context.participant_stop_profile);
   EXPECT_EQ(made.value()->participant_stop_profile_purpose,
             ParticipantStopProfilePurposeDTO::kFault);
@@ -477,7 +479,7 @@ TEST(PreparedParticipantStopPlanCodec, FreezesJerkPolicyInProfileContractAndIden
   auto context = PreparedContext();
   context.participant_stop_profile->jerk_limits_enabled = true;
   const auto on = MakePreparedParticipantStopPlan(base, context, resources, defaults);
-  ASSERT_TRUE(on.ok()) << on.error().message;
+  ASSERT_TRUE(on.ok()) << ErrorJson(on.error());
   // Only authored jerk is frozen; the default is derived per Stop phase.
   EXPECT_TRUE(on.value()->participant_stop_profile->per_joint_max_jerk.empty());
   context.participant_stop_profile->jerk_limits_enabled = false;
@@ -500,7 +502,7 @@ TEST(PreparedParticipantStopPlanCodec, DeploymentDefaultFreezesTheJerkChoiceButN
   context.motion_interrupt_scope_id.reset();
   const auto prepared =
       MakePreparedParticipantStopPlan(base.value(), context, Resources(), DefaultLimits());
-  ASSERT_TRUE(prepared.ok()) << prepared.error().message;
+  ASSERT_TRUE(prepared.ok()) << ErrorJson(prepared.error());
   const auto& stage = prepared.value()->stage_commands.front();
   EXPECT_EQ(stage.parameter_source, StopStageParameterSourceDTO::kDeploymentDefault);
   const auto decoded = map_motion_controlled_stop_contract_parameters_to_profile(
@@ -560,7 +562,7 @@ TEST(ResolvedStopBasePlanCodec, PneumaticFactSealsZeroFloorWithoutChangingAbsent
                                     candidate.escalation_stages.end());
   candidate.containment_granularity = candidate.escalation_stages.back().containment_granularity;
   const auto made = MakeResolvedStopBasePlan(candidate);
-  ASSERT_TRUE(made.ok()) << made.error().message;
+  ASSERT_TRUE(made.ok()) << ErrorJson(made.error());
   const auto encoded = EncodeResolvedStopBasePlan(made.value());
   ASSERT_TRUE(encoded.ok());
   EXPECT_NE(encoded.value().find("\"gripper_actuation_kind\":\"pneumatic\""), std::string::npos);
@@ -593,7 +595,7 @@ TEST(ResolvedStopBasePlanCodec, ActuationKindIsSealedAndPositionKeepsHardFloor) 
   auto position = Candidate();
   position.gripper_actuation_kind = GripperActuationKind::kPositionCommanded;
   const auto made = MakeResolvedStopBasePlan(position);
-  ASSERT_TRUE(made.ok()) << made.error().message;
+  ASSERT_TRUE(made.ok()) << ErrorJson(made.error());
   EXPECT_NE(made.value().resolved_stop_base_plan_id, Plan().resolved_stop_base_plan_id);
   const auto bytes = EncodeResolvedStopBasePlan(made.value());
   ASSERT_TRUE(bytes.ok());
@@ -619,7 +621,7 @@ TEST(PreparedParticipantStopPlanCodec, OrderedFallbacksKeepNewBaseAndInvocationR
       MotionInterruptStopMode::kSpringBackHold, MotionInterruptStopMode::kSpringBackFast};
   const auto plan =
       MakePreparedParticipantStopPlan(base.value(), context, Resources(), DefaultLimits());
-  ASSERT_TRUE(plan.ok()) << plan.error().message;
+  ASSERT_TRUE(plan.ok()) << ErrorJson(plan.error());
   EXPECT_EQ(plan.value()->resolved_stop_base_plan_id, base.value().resolved_stop_base_plan_id);
   EXPECT_NE(plan.value().canonical_json().find("\"fallback_stop_modes\":[\"spring_back_hold\",\"spring_back_fast\"]"),
             std::string::npos);

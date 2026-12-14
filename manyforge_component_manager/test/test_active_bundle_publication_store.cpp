@@ -427,7 +427,11 @@ TEST(
       bootstrap.publication_generation);
   ASSERT_FALSE(old_read.ok());
   EXPECT_EQ(old_read.error().code, "stale_generation");
-  EXPECT_EQ(old_read.error().details.at("current_generation"), "2");
+  const auto* stale_details = core::DetailsOf<link::ErrorDetailsStateMismatchT>(
+      old_read.error());
+  ASSERT_NE(stale_details, nullptr);
+  ASSERT_TRUE(stale_details->current_generation.has_value());
+  EXPECT_EQ(*stale_details->current_generation, 2U);
 
   const auto current_read =
       store.ReadActiveBundlePublication(apply.publication_generation);
@@ -758,10 +762,9 @@ TEST(
       action();
       ADD_FAILURE() << "corrupted receipt was not detected";
     } catch (const ActiveBundlePublicationIntegrityError& error) {
-      EXPECT_NE(
-          std::string_view(error.what()).find("digest is inconsistent"),
-          std::string_view::npos)
-          << error.what();
+      EXPECT_EQ(error.problem().path,
+                "manager_apply_publication_receipts.digest");
+      EXPECT_EQ(error.problem().problem, core::ProblemKind::mismatch);
     }
   };
   expect_digest_mismatch([&] {
@@ -932,7 +935,7 @@ TEST(ActiveBundlePublicationStoreBound, PublishingPastTheLimitEvictsOldest) {
     EXPECT_EQ(report.current_generation.value(), kPublications);
     const auto head = store.ReadActiveBundlePublication(
         ActiveBundlePublicationGeneration{kPublications});
-    ASSERT_TRUE(head.ok()) << head.error().message;
+    ASSERT_TRUE(head.ok()) << head.error().code;
     EXPECT_EQ(head.value(), *last);
     const auto evicted =
         store.ReadActiveBundlePublication(ActiveBundlePublicationGeneration{1U});

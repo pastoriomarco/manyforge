@@ -1,5 +1,7 @@
 #include <gtest/gtest.h>
 
+#include <manyforge_core/types/typed_error.hpp>
+
 #include <latch>
 #include <manyforge_core/io_condition_evaluator.hpp>
 #include <manyforge_core/io_signal_ingress.hpp>
@@ -32,7 +34,7 @@ std::unique_ptr<IoSignalSubsystem> signals(FakeClock& clock, bool same_source = 
                                            std::size_t registrations = 8, std::size_t records = 8) {
   auto created = IoSignalSubsystem::Create(
       {1, {descriptor("a", kA), descriptor("b", same_source ? kA : kB)}},
-      {2, 2, records, registrations, 128, 1024}, clock);
+      {2, 2, records, registrations, 128}, clock);
   if (!created.ok()) return {};
   auto service = std::move(created.value());
   if (!service->InstallSource(kA, kIncarnation, std::nullopt).ok()) return {};
@@ -170,7 +172,7 @@ TEST(IoSignalRuleTest, RequiredSourceLossSurvivesRecoveryAndCannotManufactureTri
   rule.required_sources = {kA, kB};
   const auto registration = service->ArmRule(rule);
   ASSERT_TRUE(registration.ok());
-  const ErrorDTO disconnected{"offline", "source lost", {}};
+  const ErrorDTO disconnected = MakeError("offline");
   ASSERT_TRUE(service->MarkSourceUnavailable(kB, kIncarnation, 1, disconnected).ok());
   ASSERT_TRUE(service->Publish(frame(2, 0, true)).ok());
   ASSERT_TRUE(service->Publish(frame(2, 0, false, kB, "b")).ok());
@@ -245,7 +247,7 @@ TEST(IoSignalRuleTest, SequenceGapLatchesBeforeSameEnvelopeRecoveryAndHistoryOve
   const auto registration = service->ArmRule(request());
   ASSERT_TRUE(registration.ok());
   ASSERT_TRUE(service->Publish(frame(3, 0, true)).ok());
-  ASSERT_TRUE(service->ReportIngressOverflow(kA, kIncarnation, {"overflow", "", {}}).ok());
+  ASSERT_TRUE(service->ReportIngressOverflow(kA, kIncarnation, MakeError("overflow")).ok());
   ASSERT_TRUE(service->Publish(frame(4, 0, false)).ok());
   const auto evidence = service->ReadRuleEvidence(registration.value()).value();
   EXPECT_FALSE(evidence.trip);
@@ -326,7 +328,7 @@ TEST(IoSignalRuleTest, UnsupportedModesInputsUnknownBaselineAndRequiredSourceMis
   const auto missing_baseline = service->ArmRule(bb_request);
   ASSERT_FALSE(missing_baseline.ok());
   EXPECT_EQ(missing_baseline.error().code, kErrorMotionInterruptArmFailed);
-  EXPECT_EQ(missing_baseline.error().details.at("reason"), "io_rule_baseline_unavailable");
+  EXPECT_TRUE(HasReason(missing_baseline.error(), ErrorReason::io_rule_baseline_unavailable));
   const auto accepted = service->ArmRule(request());
   ASSERT_TRUE(accepted.ok());
   EXPECT_EQ(accepted.value().registration_id, 1U);  // refusals consume no registration
@@ -476,7 +478,7 @@ TEST(IoSignalRuleTest,
   synthetic.freshness = {IoFreshnessMode::kProviderValidity, std::nullopt};
   synthetic.liveness = IoSignalLivenessMode::kInProcess;
   auto created = IoSignalSubsystem::Create({2, {synthetic}, {kA}},
-                                           {1, 1, 8, 8, 128, 1024}, clock);
+                                           {1, 1, 8, 8, 128}, clock);
   ASSERT_TRUE(created.ok());
   auto stable = std::move(created.value());
   ASSERT_TRUE(stable->InstallSource(kA, kIncarnation, std::nullopt).ok());
@@ -646,10 +648,10 @@ TEST(IoSignalRuleTest, LargestProductGrammarConditionRetainsEveryAcquiredSourceS
   definition.nodes.emplace_back(std::in_place_type<IoConditionAllDTO>, std::move(children));
   auto checked = CheckIoCondition(std::move(definition),
       {maximum_inputs, maximum_nodes, maximum_nodes - 1U, 8U, 128U, 1024U});
-  ASSERT_TRUE(checked.ok()) << checked.error().message;
+  ASSERT_TRUE(checked.ok()) << ErrorJson(checked.error());
   auto created = IoSignalSubsystem::Create({1U, descriptors},
-      {maximum_inputs, maximum_inputs, 4U, 1U, 128U, 1024U}, clock);
-  ASSERT_TRUE(created.ok()) << created.error().message;
+      {maximum_inputs, maximum_inputs, 4U, 1U, 128U}, clock);
+  ASSERT_TRUE(created.ok()) << ErrorJson(created.error());
   auto service = std::move(created.value());
   for (std::size_t index = 0; index < maximum_inputs; ++index) {
     ASSERT_TRUE(service->InstallSource(sources[index], kIncarnation, std::nullopt).ok());
@@ -659,7 +661,7 @@ TEST(IoSignalRuleTest, LargestProductGrammarConditionRetainsEveryAcquiredSourceS
   const auto token = service->ArmRule({InterruptPolicyId("largest_product_condition"), activation_scope(),
       std::make_shared<const CheckedIoCondition>(std::move(checked.value())),
       MotionInterruptActivationMode::kRequireInactiveAtArm, sources});
-  ASSERT_TRUE(token.ok()) << token.error().message;
+  ASSERT_TRUE(token.ok()) << ErrorJson(token.error());
   for (std::size_t index = 0; index + 1U < maximum_inputs; ++index) {
     ASSERT_TRUE(service->Publish({sources[index], kIncarnation, 2U, clock.now(),
         {{descriptors[index].signal_id, IoSampleValidity::kValid, true, std::nullopt}}}).ok());
@@ -728,10 +730,10 @@ TEST(IoSignalRuleTest, RuleStateInputReadsTheHandedOverSlotAndTripsOnItsChange) 
   const auto early = service->ArmRule(rule_state_request());
   ASSERT_FALSE(early.ok());
   EXPECT_EQ(early.error().code, kErrorMotionInterruptArmFailed);
-  EXPECT_EQ(early.error().details.at("reason"), "io_rule_baseline_unavailable");
+  EXPECT_TRUE(HasReason(early.error(), ErrorReason::io_rule_baseline_unavailable));
   ASSERT_TRUE(hand_over(*service, IoGlobalRuleState::kClear, 0U).ok());
   const auto registration = service->ArmRule(rule_state_request());
-  ASSERT_TRUE(registration.ok()) << registration.error().message;
+  ASSERT_TRUE(registration.ok()) << ErrorJson(registration.error());
   ASSERT_TRUE(service->EvaluateRules().ok());
   EXPECT_FALSE(service->ReadRuleEvidence(registration.value()).value().trip);
   ASSERT_TRUE(hand_over(*service, IoGlobalRuleState::kTripped, 1U).ok());
@@ -756,7 +758,7 @@ TEST(IoSignalRuleTest, RuleStateInputReadsTheHandedOverSlotAndTripsOnItsChange) 
   foreign.condition = std::make_shared<const CheckedIoCondition>(std::move(checked.value()));
   const auto absent = service->ArmRule(foreign);
   ASSERT_FALSE(absent.ok());
-  EXPECT_EQ(absent.error().details.at("reason"), "io_rule_baseline_unavailable");
+  EXPECT_TRUE(HasReason(absent.error(), ErrorReason::io_rule_baseline_unavailable));
 }
 
 TEST(IoSignalRuleTest, UnknownRuleStateFailsTheEvaluationWithTheRulesOwnCause) {
@@ -765,9 +767,9 @@ TEST(IoSignalRuleTest, UnknownRuleStateFailsTheEvaluationWithTheRulesOwnCause) {
   ASSERT_TRUE(service);
   ASSERT_TRUE(hand_over(*service, IoGlobalRuleState::kClear, 2U).ok());
   const auto registration = service->ArmRule(rule_state_request());
-  ASSERT_TRUE(registration.ok()) << registration.error().message;
-  const ErrorDTO reason{kErrorMotionInterruptArmFailed, "Input source is intentionally disabled",
-                        {{"reason", "io_rule_source_disabled"}}};
+  ASSERT_TRUE(registration.ok()) << ErrorJson(registration.error());
+  const ErrorDTO reason =
+      MakeError(kErrorMotionInterruptArmFailed, ErrorReason::io_rule_source_disabled);
   // An unknown state needs its typed cause; refused before any mutation.
   EXPECT_FALSE(hand_over(*service, IoGlobalRuleState::kUnknown, 3U).ok());
   std::vector<IoRuleStateSlotDTO> out_of_table{{2U, IoGlobalRuleState::kClear, 9U, std::nullopt}};
@@ -778,7 +780,7 @@ TEST(IoSignalRuleTest, UnknownRuleStateFailsTheEvaluationWithTheRulesOwnCause) {
   // An unknown state at arm refuses the arm, as an unpublished key did.
   const auto unknown_at_arm = service->ArmRule(rule_state_request("clear"));
   ASSERT_FALSE(unknown_at_arm.ok());
-  EXPECT_EQ(unknown_at_arm.error().details.at("reason"), "io_rule_baseline_unavailable");
+  EXPECT_TRUE(HasReason(unknown_at_arm.error(), ErrorReason::io_rule_baseline_unavailable));
   // A later known state does not revive the failed evaluation, nor trip.
   ASSERT_TRUE(hand_over(*service, IoGlobalRuleState::kTripped, 4U).ok());
   ASSERT_TRUE(service->EvaluateRules().ok());
@@ -806,7 +808,7 @@ TEST(IoSignalRuleTest, StaleRuleStateSequenceIsInertAndTheNewerStateWins) {
   ASSERT_TRUE(service);
   ASSERT_TRUE(hand_over(*service, IoGlobalRuleState::kClear, 5U).ok());
   const auto registration = service->ArmRule(rule_state_request());
-  ASSERT_TRUE(registration.ok()) << registration.error().message;
+  ASSERT_TRUE(registration.ok()) << ErrorJson(registration.error());
   // A concurrent older hand-over arriving late, and a repeat of the same
   // sequence, change nothing.
   ASSERT_TRUE(hand_over(*service, IoGlobalRuleState::kTripped, 4U).ok());

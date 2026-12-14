@@ -14,13 +14,10 @@ namespace {
 using namespace std::chrono_literals;
 using Clock = EngineSilence::Clock;
 
-/// The text member `key` of a fallback error's details, else empty.
-[[nodiscard]] std::string TextMemberOf(const LinkError &error, const std::string_view key) {
-  const auto *fallback = error.details.Asfallback();
-  if (fallback == nullptr) return {};
-  for (const auto &entry : fallback->rest_members)
-    if (entry->key == key) return entry->value;
-  return {};
+/// The error's reason: the latch's state, the code's two reasons.
+[[nodiscard]] std::optional<link::ErrorReason>
+ReasonOf(const LinkError &error) {
+  return error.reason;
 }
 
 TEST(EngineSilence, OnlyPendingWorkWithoutProgressForFiveSecondsIsSilent) {
@@ -56,9 +53,8 @@ TEST(EngineSilence, WhileSilentRunCommandsAreRefusedAndReadsPass) {
     const auto refusal = silence.Refusal(command);
     ASSERT_TRUE(refusal.has_value()) << link::EnumNameP1Command(command);
     EXPECT_EQ(refusal->code, "program_engine_silent");
-    EXPECT_EQ(refusal->message, "the Program engine has work waiting but has made no progress for 5 s");
+    EXPECT_EQ(ReasonOf(*refusal), link::ErrorReason::silent);
     EXPECT_EQ(refusal->producer, "manager");
-    EXPECT_EQ(TextMemberOf(*refusal, "engine_answering"), "false");
   }
   for (const auto read : {link::P1Command::cycle_status, link::P1Command::read_run,
                           link::P1Command::health, link::P1Command::node_availability,
@@ -75,8 +71,8 @@ TEST(EngineSilence, AfterItAnswersTheLatchStaysUntilAResetIsAccepted) {
   EXPECT_FALSE(silence.silent());
   const auto latched = silence.Refusal(link::P1Command::start_run);
   ASSERT_TRUE(latched.has_value());
-  EXPECT_EQ(latched->message, "the Program engine was not answering; a Reset clears this");
-  EXPECT_EQ(TextMemberOf(*latched, "engine_answering"), "true");
+  EXPECT_EQ(latched->code, "program_engine_silent");
+  EXPECT_EQ(ReasonOf(*latched), link::ErrorReason::latched);
   EXPECT_FALSE(silence.Refusal(link::P1Command::reset_cycle).has_value());  // the clearing operation passes
   silence.Relayed(link::P1Command::reset_cycle, false);  // refused by the engine: still latched
   EXPECT_TRUE(silence.latched());

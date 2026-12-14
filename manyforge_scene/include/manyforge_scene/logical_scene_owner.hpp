@@ -9,7 +9,7 @@
 #include <manyforge_core/ports/iscene_candidate_preview.hpp>
 #include <manyforge_core/ports/ikernel_cell_admission_port.hpp>
 #include <manyforge_core/ports/imanager_kernel_apply_fence_port.hpp>
-#include <manyforge_core/types/projection_bootstrap.hpp>
+#include <manyforge_core/types/typed_error.hpp>
 #include <memory>
 #include <optional>
 #include <stdexcept>
@@ -44,12 +44,29 @@ class LogicalSceneOwnerConflictError final
     : public LogicalSceneOwnerError {
 public:
   using LogicalSceneOwnerError::LogicalSceneOwnerError;
+  /// The typed reason of a scene conflict raised by the owner's own
+  /// validators; a conflict relayed from a peer carries none.
+  explicit LogicalSceneOwnerConflictError(core::ErrorReason reason)
+      : LogicalSceneOwnerError("scene object state conflict"),
+        reason_(reason) {}
+  [[nodiscard]] std::optional<core::ErrorReason> reason() const noexcept {
+    return reason_;
+  }
+
+private:
+  std::optional<core::ErrorReason> reason_;
 };
 
 class LogicalSceneOwnerIntegrityError final
     : public LogicalSceneOwnerError {
 public:
-  using LogicalSceneOwnerError::LogicalSceneOwnerError;
+  explicit LogicalSceneOwnerIntegrityError(core::ErrorReason reason)
+      : LogicalSceneOwnerError("scene integrity invariant violated"),
+        reason_(reason) {}
+  [[nodiscard]] core::ErrorReason reason() const noexcept { return reason_; }
+
+private:
+  core::ErrorReason reason_;
 };
 
 class LogicalSceneOwnerLimitError final

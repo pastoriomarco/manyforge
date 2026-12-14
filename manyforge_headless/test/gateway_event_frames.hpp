@@ -9,6 +9,7 @@
 #include <flatbuffers/flatbuffers.h>
 #include <manyforge_link_schema/execution_events_generated.h>
 #include <manyforge_link_schema/link_catalog.generated.hpp>
+#include <memory>
 
 #include <cstdint>
 #include <optional>
@@ -77,8 +78,8 @@ inline flatbuffers::Offset<link::ExecutionEventState> WriteState(Builder &fbb,
   const auto lost = Empty<link::CarriedObjectLostSignal>(fbb);
   const auto latch = link::CreateCellLatch(fbb, Empty<link::CellLatchCause>(fbb));
   const auto components = Empty<link::ComponentState>(fbb);
-  const auto blocks = Empty<link::ExecutionError>(fbb);
-  const auto holds = Empty<link::ExecutionError>(fbb);
+  const auto blocks = Empty<link::LinkError>(fbb);
+  const auto holds = Empty<link::LinkError>(fbb);
   const auto faults = link::CreateRuntimeFaults(fbb);
   const auto samples = Empty<link::SignalSample>(fbb);
   const auto staging = link::CreateStagingProjection(fbb, facts.health_revision);
@@ -169,21 +170,30 @@ inline std::string HeartbeatFrame(const std::uint64_t cursor) {
                 link::CreateExecutionEventHeartbeatFrame(fbb, cursor).Union());
 }
 
-/// The host's error frame (its fallback details), as ErrorFrame() writes it.
-inline std::string ErrorFrame(const std::string_view code, const std::string_view message,
-                              const bool truncated = false,
+/// The host's error frame (OD-516 typed LinkError), as ErrorFrame() writes it:
+/// the code's own (empty) arm, produced by the Kernel, with its outside text
+/// when given. The two codes the tests send: `execution_event_stream_failed`
+/// (validation_problem arm) and `execution_event_subscribers_full` (none).
+inline std::string ErrorFrame(const std::string_view code, const std::string_view external_text,
+                              const bool cut = false,
                               const std::string_view history_event_id = {}) {
   Builder fbb;
-  const auto code_offset = fbb.CreateString(code);
-  const auto message_offset = fbb.CreateString(message);
-  const auto producer = fbb.CreateString("kernel");
-  const auto kept = history_event_id.empty() ? flatbuffers::Offset<flatbuffers::String>()
-                                             : fbb.CreateString(history_event_id);
-  const auto details = link::CreateHistErrorDetailsFallback(fbb);
-  const auto error = link::CreateLinkError(
-      fbb, code_offset, message_offset, link::HistErrorDetails::fallback, details.Union(), producer,
-      truncated ? flatbuffers::Optional<bool>(true) : flatbuffers::nullopt, kept);
-  return Finish(fbb, link::ExecutionEventMessage::error, link::CreateErrorFrame(fbb, error).Union());
+  link::LinkErrorT error;
+  error.code = std::string(code);
+  if (code == "execution_event_stream_failed")
+    error.details.Set(link::ErrorDetailsValidationProblemT{});
+  else
+    error.details.Set(link::ErrorDetailsNoneT{});
+  error.producer = "kernel";
+  if (!external_text.empty() || cut || !history_event_id.empty()) {
+    error.external_text = std::make_unique<link::ExternalTextT>();
+    error.external_text->text = std::string(external_text);
+    error.external_text->cut = cut;
+    if (!history_event_id.empty())
+      error.external_text->history_event_id = std::string(history_event_id);
+  }
+  const auto packed = link::LinkError::Pack(fbb, &error);
+  return Finish(fbb, link::ExecutionEventMessage::error, link::CreateErrorFrame(fbb, packed).Union());
 }
 
 }  // namespace manyforge::headless::gateway::test_frames

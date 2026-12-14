@@ -45,7 +45,7 @@ namespace {
   const auto *document = flatbuffers::GetRoot<link::ProgramDocument>(builder.GetBufferPointer());
   auto compiled = CompileCapturedProgram(*document, CatalogParameterRules::Build());
   if (const auto *refused = std::get_if<TypedError>(&compiled))
-    ADD_FAILURE() << refused->code() << " " << refused->message();
+    ADD_FAILURE() << ErrorJson(*refused);
   return std::get<CapturedProgram>(std::move(compiled));
 }
 

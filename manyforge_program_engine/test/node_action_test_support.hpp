@@ -153,7 +153,7 @@ class PermissiveBinding final : public CapturedBinding {
   std::uint64_t claim_generation() const override { return 3U; }
   std::variant<TargetBinding, NodeFailure> Target(const std::optional<params::TargetReference> &reference) const override {
     if (!reference.has_value())
-      return TypedError::Plain("owner_request_failed", "Program Binding has no exact target");
+      return TypedError::Make("owner_request_failed");
     TargetBinding target;
     target.component_id = reference->component_id;
     target.command_target_id = reference->command_target_id;
@@ -221,17 +221,17 @@ class PermissiveBinding final : public CapturedBinding {
   }
   /// The pose in the cell frame (the scene view's cell).
   std::variant<SceneCommitPose, NodeFailure> ScenePose(const std::optional<params::StoredPose> &pose,
-                                                       std::string_view field) const override {
+                                                       std::string_view /*field*/) const override {
     if (!pose.has_value())
-      return TypedError::Plain("owner_request_failed", std::string(field) + " must be a mapping");
+      return TypedError::Make("owner_request_failed");
     auto parts = StoredPoseParts(*pose);
-    if (auto *problem = std::get_if<std::string>(&parts))
-      return TypedError::Plain("owner_request_failed", *problem);
+    if (std::holds_alternative<std::string>(parts))
+      return TypedError::Make("owner_request_failed");
     return SceneCommitPose{IntentPose(std::get<PoseParts>(parts)), SceneCommitCellFrame{"cell"}};
   }
   std::variant<SceneCommitShape, NodeFailure> SceneShape(const std::optional<params::ProgramShape> &shape) const override {
     if (!shape.has_value())
-      return TypedError::Plain("owner_request_failed", "shape must be a mapping");
+      return TypedError::Make("owner_request_failed");
     if (const auto *box = std::get_if<params::ProgramBoxShape>(&shape->value))
       return SceneCommitShape(SceneCommitBox{{box->box_dimensions_m[0], box->box_dimensions_m[1], box->box_dimensions_m[2]}});
     if (const auto *sphere = std::get_if<params::SphereShape>(&shape->value))

@@ -99,7 +99,7 @@ TEST(XArmLaunchContribution, EverySupportedModelGeneratesItsTemplate) {
     EXPECT_EQ(row.adapter_keys.at("vendor_model"), model);
     const auto share = vendor_share(model, row.controller);
     const auto made = make_xarm_launch_contribution(row, kVendor, in(share), true);
-    ASSERT_TRUE(made.ok()) << model << ": " << made.error().message;
+    ASSERT_TRUE(made.ok()) << model << ": " << made.error().code;
     const auto &contribution = made.value();
 
     EXPECT_EQ(contribution.hardware.plugin, "uf_robot_hardware/UFRobotSystemHardware");
@@ -182,7 +182,7 @@ TEST(XArmLaunchContribution, MockAndIsaacRowsTakeTheVendorControllersWithoutTheR
     const auto real_row = lane_row(lanes["real"]);
     const auto share = vendor_share(model, real_row.controller);
     const auto real = make_xarm_launch_contribution(real_row, kVendor, in(share), true);
-    ASSERT_TRUE(real.ok()) << real.error().message;
+    ASSERT_TRUE(real.ok()) << real.error().code;
     for (const std::string lane : {"mock", "isaac"}) {
       if (!lanes[lane]) continue;
       const auto row = lane_row(lanes[lane]);
@@ -190,7 +190,7 @@ TEST(XArmLaunchContribution, MockAndIsaacRowsTakeTheVendorControllersWithoutTheR
       EXPECT_EQ(row.controller, real_row.controller) << model << " " << lane;
       EXPECT_FALSE(row.controllers_file.has_value());
       const auto made = make_xarm_controllers(row, kVendor, in(share));
-      ASSERT_TRUE(made.ok()) << model << " " << lane << ": " << made.error().message;
+      ASSERT_TRUE(made.ok()) << model << " " << lane << ": " << made.error().code;
       // The real lane's controllers, less only its hardware's inactive start.
       auto expected = YAML::Load(real.value().controllers_yaml);
       expected["/**/controller_manager"]["ros__parameters"]["hardware_components_initial_state"]
@@ -232,7 +232,7 @@ TEST(XArmLaunchContribution, ArmDeactivatedProcessHasNoArmController) {
 
 TEST(XArmLaunchContribution, SettingsGiveTheStreamAndRebootValues) {
   const auto settings = load_xarm_vendor_settings(kVendor);
-  ASSERT_TRUE(settings.ok()) << settings.error().message;
+  ASSERT_TRUE(settings.ok()) << settings.error().code;
   EXPECT_DOUBLE_EQ(settings.value().io.rate_hz, 100.0);
   EXPECT_DOUBLE_EQ(settings.value().io.tgpio_monitor_frequency_hz, 100.0);
   EXPECT_EQ(xarm_io_stale_after_ns(settings.value().io), 100'000'000);
@@ -246,7 +246,7 @@ TEST(XArmLaunchContribution, SettingsGiveTheStreamAndRebootValues) {
 TEST(XArmLaunchContribution, AnIoRowGivesItsBankAndTheBitOfEachDeclaredSignal) {
   const auto tool = parse_xarm_io_row(
       R"({"adapter": "xarm", "bank": "tool", "inputs": ["TI0"], "outputs": ["TO0", "TO1"]})");
-  ASSERT_TRUE(tool.ok()) << tool.error().message;
+  ASSERT_TRUE(tool.ok()) << tool.error().code;
   EXPECT_EQ(tool.value().bank, XArmIoBank::kTool);
   std::vector<std::pair<std::string, int>> outputs;
   for (const auto &signal : tool.value().signals)
@@ -255,7 +255,7 @@ TEST(XArmLaunchContribution, AnIoRowGivesItsBankAndTheBitOfEachDeclaredSignal) {
   EXPECT_EQ(outputs, (std::vector<std::pair<std::string, int>>{{"TO0", 0}, {"TO1", 1}}));
   const auto controller =
       parse_xarm_io_row("{adapter: xarm, bank: controller, inputs: [CI0], outputs: [CO1, DO2]}");
-  ASSERT_TRUE(controller.ok()) << controller.error().message;
+  ASSERT_TRUE(controller.ok()) << controller.error().code;
   EXPECT_EQ(controller.value().bank, XArmIoBank::kController);
   ASSERT_EQ(controller.value().signals.size(), 3U);
   EXPECT_EQ(controller.value().signals[1].pin, 1);
@@ -274,7 +274,9 @@ TEST(XArmLaunchContribution, InvalidRowsAreRefusedTyped) {
        {"{adapter: other, bank: tool}", "{adapter: xarm, bank: arm}",
         "{adapter: xarm, bank: tool, outputs: [TO7]}",
         "{adapter: xarm, bank: controller, inputs: [CO1]}",
-        "{adapter: xarm, bank: tool, outputs: [CO1]}"}) {
+        "{adapter: xarm, bank: tool, outputs: [CO1]}",
+        // OD-494 (9): the xArm sends once per I/O stream period.
+        "{adapter: xarm, bank: tool, outputs: [TO0], send_period_factor: 2}"}) {
     const auto row = parse_xarm_io_row(text);
     ASSERT_FALSE(row.ok()) << text;
     EXPECT_EQ(row.error().code, "adapter_configuration_invalid");
@@ -302,14 +304,9 @@ TEST(XArmLaunchContribution, ArmControllerClaimingMoreThanPositionIsRefusedTyped
     const auto made = make_xarm_launch_contribution(row, vendor, in(share), true);
     ASSERT_FALSE(made.ok()) << claim;
     EXPECT_EQ(made.error().code, "adapter_configuration_invalid") << claim;
-    ASSERT_TRUE(made.error().details.contains("reason")) << claim;
-    EXPECT_EQ(made.error().details.at("reason"), "xarm_arm_controller_command_interfaces_refused")
-        << claim;
     const auto controllers = make_xarm_controllers(row, vendor, in(share));
     ASSERT_FALSE(controllers.ok()) << claim;
-    EXPECT_EQ(controllers.error().details.at("reason"),
-              "xarm_arm_controller_command_interfaces_refused")
-        << claim;
+    EXPECT_EQ(controllers.error().code, "adapter_configuration_invalid") << claim;
     std::filesystem::remove_all(vendor);
   }
   std::filesystem::remove_all(share);

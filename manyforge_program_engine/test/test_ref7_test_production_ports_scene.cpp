@@ -281,21 +281,23 @@ struct SceneRig final : SceneTargetSource, ScenePreparationSink, LoopClient {
     engine.Settle();
   }
 
-  /// The Manager's refusal of the last request: `code`, `message`, its
+  /// The Manager's refusal of the last request: `code`, its reason and its
   /// typed details (error_details.fbs, by `code`).
-  void Refuse(std::string code, std::string message, Object details = {}) {
+  void Refuse(std::string code, std::optional<ErrorReason> reason, Object details = {}) {
     Deliver(engine.loop, RefusalFrame(LinkId::kManager, Last().request_id, std::move(code), std::move(details),
-                                      std::move(message), "manager"));
+                                      reason, "manager"));
     engine.Settle();
   }
   /// The scene owner's failed commit of the last request (OD-499 (47)): its
   /// result with the owner's typed `error` and typed `projection_status`.
-  void FailCommit(std::string code, std::string message, Object details, std::string projection_status) {
+  void FailCommit(std::string code, std::optional<ErrorReason> reason, Object details, std::string projection_status) {
+    Object error{{"code", SceneText(std::move(code))},
+                 {"details", SceneObjectValue(std::move(details))},
+                 {"producer", SceneText("manager")}};
+    if (reason.has_value())
+      error.emplace_back("reason", SceneText(std::string(link::EnumNameErrorReason(*reason))));
     Reply({{"committed_projection_revision", CanonicalValue()},
-           {"error", SceneObjectValue({{"code", SceneText(std::move(code))},
-                                       {"message", SceneText(std::move(message))},
-                                       {"details", SceneObjectValue(std::move(details))},
-                                       {"producer", SceneText("manager")}})},
+           {"error", SceneObjectValue(std::move(error))},
            {"projection_status", SceneText(std::move(projection_status))},
            {"replay_status", SceneText("accepted_new")},
            {"request_key", SceneText("key")},
@@ -322,7 +324,6 @@ struct SceneRig final : SceneTargetSource, ScenePreparationSink, LoopClient {
     Reply(Read("applied_status", {{"deployment_revision", SceneText("deployment")},
                                   {"executable", CanonicalValue(false)},
                                   {"graph_revision", SceneText("graph")},
-                                  {"message", CanonicalValue()},
                                   {"non_executable", CanonicalValue()},
                                   {"program", CanonicalValue()},
                                   {"program_binding_id", CanonicalValue()},
@@ -455,7 +456,7 @@ TEST(ProductionSceneClearReference, UnavailableSelectionKeepsTheObservedResource
       rig.Committed("r2");
       rig.Reply(View("r2", {"old-part", "old-part-2", "old-support"}, {second}));
     }
-    rig.Refuse("manager_command_unavailable", "Applied selection unavailable", {{"reason", SceneText("limit_expired")}});
+    rig.Refuse("manager_command_unavailable", ErrorReason::limit_expired);
     EXPECT_EQ(rig.Transactions().size(), completed_write ? 1U : 0U);
     const auto *outcome = rig.ClearOutcome();
     ASSERT_NE(outcome, nullptr);
@@ -476,18 +477,20 @@ TEST(ProductionSceneClearReference, UnknownCommitKeepsItsTypedCauseAndSendsOnce)
   SceneRig rig(ClearOptions());
   rig.OpenClear(PopulatedScene());
   rig.Activation();
-  // The Manager's typed cause of a request it could not confirm
-  // (error_details.fbs HistErrorDetailsManagerCommandUnavailable: `reason`
-  // only, `limit_expired`; gateway_owner_link.cpp:364).
-  const Object cause{{"reason", SceneText("limit_expired")}};
-  rig.Refuse("manager_command_unavailable", "Manager request timed out", cause);
+  // The Manager's typed cause of a request it could not confirm (code and
+  // its closed reason `limit_expired`).
+  rig.Refuse("manager_command_unavailable", ErrorReason::limit_expired);
   EXPECT_EQ(rig.Transactions().size(), 1U);
   const auto *outcome = rig.ClearOutcome();
   ASSERT_NE(outcome, nullptr);
   EXPECT_EQ(*outcome->find_object_member("state"), SceneText("unknown"));
   EXPECT_EQ(*outcome->find_object_member("reason"), SceneText("scene_outcome_unknown"));
-  EXPECT_EQ(*outcome->find_object_member("cause_code"), SceneText("manager_command_unavailable"));
-  EXPECT_EQ(*outcome->find_object_member("cause_details"), SceneObjectValue(cause));
+  const auto *cause = outcome->find_object_member("cause");
+  ASSERT_NE(cause, nullptr);
+  EXPECT_EQ(*cause, SceneObjectValue({{"code", SceneText("manager_command_unavailable")},
+                                      {"reason", SceneText("limit_expired")},
+                                      {"details", SceneObjectValue({})},
+                                      {"producer", SceneText("manager")}}));
   EXPECT_EQ(*outcome->find_object_member("last_observed_remaining"),
             SceneArrayValue({SceneText("old-part"), SceneText("old-support")}));
 }
@@ -499,7 +502,7 @@ TEST(ProductionSceneClearReference, RefusedDetachKeepsTheCarriedPart) {
   rig.OpenClear(PopulatedScene());
   rig.Activation();
   // OD-499 (47): the owner's no-effect failure is the commit's typed result.
-  rig.FailCommit("missing_reference", "carrier unavailable", {}, "not_attempted");
+  rig.FailCommit("missing_reference", std::nullopt, {}, "not_attempted");
   rig.Activation();
   const auto writes = rig.Transactions();
   ASSERT_EQ(writes.size(), 2U);
@@ -513,9 +516,11 @@ TEST(ProductionSceneClearReference, RefusedDetachKeepsTheCarriedPart) {
   EXPECT_EQ(*outcome->find_object_member("state"), SceneText("partial"));
   EXPECT_EQ(*outcome->find_object_member("last_observed_remaining"), SceneArrayValue({SceneText("old-part")}));
   EXPECT_EQ(*outcome->find_object_member("refused"),
-            SceneArrayValue({SceneObjectValue({{"resource_id", SceneText("old-part")},
-                                               {"code", SceneText("missing_reference")},
-                                               {"message", SceneText("carrier unavailable")}})}));
+            SceneArrayValue({SceneObjectValue(
+                {{"resource_id", SceneText("old-part")},
+                 {"error", SceneObjectValue({{"code", SceneText("missing_reference")},
+                                             {"details", SceneObjectValue({})},
+                                             {"producer", SceneText("manager")}})}})}));
 }
 
 // KEEP-AS-REFERENCE test_production_ports.py::test_scene_initialization_does_not_retry_unknown_authoring_error
@@ -529,11 +534,11 @@ TEST(ProductionScenePreparationReference, UnknownAuthoringOutcomeCannotRetry) {
     rig.Reply(View("r1", {}));
     // OD-499 (47): a refusal (the Manager answered without the owner's
     // outcome) or the owner's failure with an uncertain projection.
-    Object details{{"reason", SceneText("delivery_unknown")}};
     if (uncertain_projection)
-      rig.FailCommit("authoring_not_ready", "outcome unconfirmed", std::move(details), "failed_projection_uncertain");
+      rig.FailCommit("authoring_not_ready", ErrorReason::authoring_generation_unknown, {},
+                     "failed_projection_uncertain");
     else
-      rig.Refuse("authoring_not_ready", "outcome unconfirmed", std::move(details));
+      rig.Refuse("authoring_not_ready", ErrorReason::authoring_generation_unknown);
     rig.engine.PostFact("cell", {}, CellValue(42));
     rig.engine.Settle();
     EXPECT_EQ(rig.Transactions().size(), 1U);
@@ -541,13 +546,10 @@ TEST(ProductionScenePreparationReference, UnknownAuthoringOutcomeCannotRetry) {
     const auto *failure = std::get_if<TypedError>(&*rig.outcome);
     ASSERT_NE(failure, nullptr);
     EXPECT_EQ(failure->code(), "program_scene_preparation_failed");
-    const Object presented = PresentedDetails(*failure);
-    const auto *cause = FindMember(presented, "cause_code");
-    ASSERT_NE(cause, nullptr);
-    EXPECT_EQ(*cause, SceneText("authoring_not_ready"));
-    const auto *cause_details = FindMember(presented, "cause_details");
-    ASSERT_NE(cause_details, nullptr);
-    EXPECT_EQ(*cause_details->find_object_member("reason"), SceneText("delivery_unknown"));
+    EXPECT_TRUE(failure->has_reason(ErrorReason::owner_refused));
+    // The refusal is the failure's typed cause (no details, OD-547 (3)).
+    ASSERT_NE(failure->cause(), nullptr);
+    EXPECT_EQ(failure->cause()->code()->string_view(), "authoring_not_ready");
   }
 }
 
@@ -722,7 +724,8 @@ TEST(ProductionScenePreparationReference, ProofAcceptsANewRevisionAndRejectsDiff
       ASSERT_TRUE(rig.outcome.has_value());
       const auto *failure = std::get_if<TypedError>(&*rig.outcome);
       ASSERT_NE(failure, nullptr);
-      EXPECT_NE(failure->message().find("changed before Program capture"), std::string::npos);
+      EXPECT_EQ(failure->code(), "program_scene_preparation_failed");
+      EXPECT_TRUE(failure->has_reason(ErrorReason::prepared_scene_changed));
     }
     EXPECT_TRUE(rig.Transactions().empty());
   }
@@ -730,25 +733,25 @@ TEST(ProductionScenePreparationReference, ProofAcceptsANewRevisionAndRejectsDiff
 
 // KEEP-AS-REFERENCE test_production_ports.py::test_scene_rejected_by_stop_stays_unstarted_until_a_newer_release
 // The Manager's no-effect refusal for a Stop fence carries the fence's typed
-// code (OD-448), the Kernel's hold revision as text in its details.
+// code (OD-448), its reason and the Kernel's hold revision, typed.
 TEST(ProductionSceneNodeReference, StopFenceRefusalKeepsSceneAttemptUnstarted) {
   Rig rig;
   auto action = rig.Make("scene.remove_object", {{"scene_resource_id", SceneText("graspable")}}, "remove");
   auto context = rig.Context("remove");
   SceneFacts(context, Projection("r1"), 41);
   ASSERT_TRUE(action->Enter(context).running());
-  // The fence's hold revision is typed (error_details.fbs
-  // HistErrorDetailsProgramNodeStopFenceActive.hold_revision: long).
+  // The fence's hold revision is typed (the preemption arm's
+  // `hold_revision`, unsigned).
   const auto result = JudgeAct(*action, context,
-                               RefusalFrame(LinkId::kManager, context.LastRef().request_id,
-                                            "program_node_stop_fence_active",
-                                            {{"hold_revision", IntegerValue(1)}},
-                                            "held by Stop", "manager"));
+                              RefusalFrame(LinkId::kManager, context.LastRef().request_id,
+                                           "program_node_stop_fence_active",
+                                           {{"hold_revision", IntegerValue(1)}},
+                                           ErrorReason::held_before_admission, "manager"));
   ASSERT_TRUE(result.not_started());
   // OD-440: the cause is the Stop that held it, typed, with its hold revision.
   ASSERT_TRUE(result.failure().has_value());
   EXPECT_EQ(result.failure()->code(), "program_node_stop_fence_active");
-  EXPECT_EQ(PresentedDetails(*result.failure()), (Object{{"hold_revision", IntegerValue(1)}}));
+  EXPECT_EQ(PresentedDetails(*result.failure()), (Object{{"by", CanonicalValue()}, {"hold_revision", IntegerValue(1)}}));
   ASSERT_EQ(context.sent.size(), 1U);
   const auto *first_transaction = FindMember(context.Last().members, "transaction");
   const Object &first = first_transaction != nullptr ? first_transaction->as_object() : context.Last().members;
@@ -780,7 +783,8 @@ TEST(ProductionSceneNodeReference, StaleDeploymentFailsBeforeSendingACommit) {
   const auto result = action->Enter(context);
   EXPECT_TRUE(context.sent.empty());
   ASSERT_TRUE(result.failed());
-  EXPECT_NE(result.failure()->message().find("captured Program deployment"), std::string::npos);
+  EXPECT_EQ(result.failure()->code(), "scene_program_request_failed");
+  EXPECT_TRUE(result.failure()->has_reason(ErrorReason::deployment_mismatch));
 }
 
 // KEEP-AS-REFERENCE test_production_ports.py::test_runner_scene_transactions_are_the_wire_form_headless_sent

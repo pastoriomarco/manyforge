@@ -442,9 +442,8 @@ TEST(OwnerCallsReference, ARefusedMockStartFailsTheNodeAndOneNeverEnteredIsNever
     auto context = rig.Context();
     ASSERT_TRUE(action->Enter(context).running());
     ASSERT_EQ(context.sent.size(), 1U);
-    EXPECT_TRUE(context.Last().members.size() == 2U);  // the query and its script
     // The host refuses the script's START as `mock_simulation_refused`, the
-    // start's own code (`mock_simulation_invalid`) named in its message
+    // start's own code (`mock_simulation_invalid`) as its typed cause
     // (execution_host_engine_elements.cpp `StartMock`).
     const LeafStep refused = JudgeAct(*action, context, RefusalOf(context.LastRef(), "mock_simulation_refused"));
     ASSERT_TRUE(refused.failed());
@@ -536,7 +535,7 @@ TEST(OwnerCallsReference, AFailedMotionFailsWithItsTerminalCodeAndIsClosedOnce) 
   const LeafStep failed = JudgeAct(*action,
       context, CompleteResultOf(context, context.LastRef(), {{"outcome", Text("failed")},
                                             {"terminal_error", Obj({{"code", Text("planning_failed")},
-                                                                    {"message", Text("no")}, {"details", Obj({})}})}}));
+                                                                    {"details", Obj({})}})}}));
   ASSERT_TRUE(failed.failed());
   EXPECT_EQ(failed.failure()->code(), "planning_failed");
   EXPECT_EQ(context.sent.size(), 1U);

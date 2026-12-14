@@ -39,12 +39,14 @@ from manyforge_behavior.scene_selection import (
     validate_scene_selection,
 )
 from manyforge_behavior.program import Program, ProgramTreeNode
+from manyforge_model_receiver.audit import ModelAttemptAuditCommitError, cause_of
 from manyforge_model_receiver.receiver import ModelReceiver
 from manyforge_model_receiver.service import (
     CapturedDeployment,
     ModelCall,
     ModelNodeFailure,
     ModelNodeService,
+    _record_error,
     authored_failure_policy,
 )
 
@@ -462,15 +464,21 @@ class _SnapshotSource:
 
 
 class _AuditSink:
-    def __init__(self, *, failures: int = 0) -> None:
+    def __init__(self, *, failures: int = 0, refusal: dict[str, Any] | None = None) -> None:
         self.records: list[dict[str, Any]] = []
         self.attempted_records: list[dict[str, Any]] = []
         self.failures = failures
+        # The History owner's typed refusal the commit raises instead.
+        self.refusal = refusal
 
     def commit(self, record: Mapping[str, Any]) -> str:
         self.attempted_records.append(deepcopy(dict(record)))
         if self.failures:
             self.failures -= 1
+            if self.refusal is not None:
+                raise ModelAttemptAuditCommitError(
+                    "historian_owner_unavailable", cause_of(self.refusal)
+                )
             raise RuntimeError("historian unavailable")
         self.records.append(deepcopy(dict(record)))
         # The History record's event id, as the receipt names it.
@@ -484,8 +492,11 @@ class _Link:
         self.answers: dict[int, tuple[str, Any]] = {}
         # The request command each result names (its L3Result value, B14).
         self.commands: dict[int, str] = {}
-        # The History record each refusal names (OD-501 (3)).
+        # The History record each refusal's outside text names (OD-501 (3)),
+        # and the outside text itself.
         self.history_event_ids: dict[int, str | None] = {}
+        self.external_texts: dict[int, dict[str, Any] | None] = {}
+        self.causes: dict[int, dict[str, Any] | None] = {}
         self.answered = Event()
 
     def next_request(self, timeout_s: float) -> None:
@@ -502,13 +513,18 @@ class _Link:
         request_id: int,
         command: str,
         code: str,
-        message: str,
+        reason: str | None,
         details: dict[str, Any],
-        history_event_id: str | None = None,
+        external_text: dict[str, Any] | None = None,
+        cause: dict[str, Any] | None = None,
     ) -> bool:
         self.commands.setdefault(request_id, command)
-        self.history_event_ids.setdefault(request_id, history_event_id)
-        self.answers.setdefault(request_id, ("refusal", (code, message, deepcopy(details))))
+        self.causes[request_id] = deepcopy(cause)
+        self.external_texts.setdefault(request_id, deepcopy(external_text))
+        self.history_event_ids.setdefault(
+            request_id, None if external_text is None else external_text.get("history_event_id")
+        )
+        self.answers.setdefault(request_id, ("refusal", (code, reason, deepcopy(details))))
         self.answered.set()
         return True
 
@@ -886,6 +902,46 @@ def test_snapshot_source_failure_stays_typed_and_never_calls_the_model() -> None
     assert audit.records == []
 
 
+def test_snapshot_source_failure_carries_the_peers_typed_cause() -> None:
+    cause = {"code": "snapshot_observer_unavailable", "producer": "composer"}
+    source = _SnapshotSource(
+        failure=ProgramSnapshotSourceError(
+            "model_snapshot_observer_unavailable", "no snapshot", cause
+        )
+    )
+    failure = _failure(_service(_ModelTransport(), audit=_AuditSink(), snapshot=source), _vision("observer-cause"))
+
+    assert failure.reason_code == "model_snapshot_observer_unavailable"
+    assert failure.cause == cause
+    assert not failure.outside_text
+
+
+def test_attempt_record_error_carries_the_cause_whole() -> None:
+    cause = {"code": "historian_owner_unavailable", "producer": "historian"}
+    error = _record_error(ModelNodeFailure("model_audit_commit_failed", "x", cause=cause))
+    assert error["cause"] == cause
+    assert "external_text" not in error
+    assert "cause" not in _record_error(ModelNodeFailure("model_timeout_invalid", "x"))
+
+
+def test_audit_commit_refusal_is_the_cause_not_text() -> None:
+    refusal = {
+        "code": "historian_owner_unavailable",
+        "details": {},
+        "producer": "historian",
+        "reason": "history_unavailable",
+        "reference": {"writer_epoch": 1, "sequence": 2},
+    }
+    audit = _AuditSink(failures=1, refusal=refusal)
+    failure = _failure(
+        _service(_ModelTransport([_selected_response()]), audit=audit),
+        _query(_query_parameters(_sphere_context()), attempt="audit-cause"),
+    )
+    assert failure.reason_code == "model_audit_commit_failed"
+    assert not failure.outside_text
+    assert failure.cause == {k: v for k, v in refusal.items() if k != "details"}
+
+
 def test_model_pose_output_rejects_a_non_unit_quaternion_before_blackboard() -> None:
     def pose(quaternion: list[float]) -> dict[str, Any]:
         return {
@@ -1156,6 +1212,9 @@ def test_settled_selection_failures_can_reuse_one_task_slot() -> None:
             kind, (code, _message, _details) = link.wait(attempt + 1)
             assert kind == "refusal"
             assert code == "assistant_task_invalid"
+            # The validator's text is text from outside the link: it travels as
+            # the refusal's external text.
+            assert link.external_texts[attempt + 1]["text"]
         assert receiver._open == {}
     finally:
         receiver.close()
@@ -1188,7 +1247,12 @@ def test_unbind_retries_durable_cancellation_before_releasing_a_model_task() -> 
     node's typed failure `model_audit_commit_failed`; it is not retried."""
 
     transport = _LateModelTransport(_selected_response())
-    audit = _AuditSink(failures=1)
+    refusal = {
+        "code": "historian_owner_unavailable",
+        "details": {},
+        "producer": "historian",
+    }
+    audit = _AuditSink(failures=1, refusal=refusal)
     link = _Link()
     receiver = ModelReceiver(link, _service(transport, audit=audit))
     try:
@@ -1199,7 +1263,12 @@ def test_unbind_retries_durable_cancellation_before_releasing_a_model_task() -> 
         kind, (code, _message, details) = link.wait(1)
         assert kind == "refusal"
         assert code == "model_audit_commit_failed"
-        assert details["authored_failure_policy"] == "pause_for_operator"
+        # The History owner's typed refusal is the cause (C18), not text.
+        assert link.external_texts[1] is None
+        assert link.causes[1] == {
+            "code": "historian_owner_unavailable",
+            "producer": "historian",
+        }
         assert link.wait(2) == ("result", {})
         assert [record["outcome"] for record in audit.attempted_records] == ["cancelled"]
         assert audit.records == []
@@ -1290,10 +1359,18 @@ def test_an_attempt_failure_refusal_names_the_record_keeping_its_whole_text() ->
     try:
         call = _query(_query_parameters(_sphere_context()), attempt="long-failure-1")
         receiver.dispatch(_request(call, 1))
-        kind, (code, message, _details) = link.wait(1)
+        kind, (code, _reason, _details) = link.wait(1)
         assert (kind, code) == ("refusal", "model_request_failed")
-        assert message == "x" * 6_000
-        assert [record["error_message"] for record in audit.records] == ["x" * 6_000]
+        assert link.external_texts[1]["text"] == "x" * 6_000
+        assert [record["error"] for record in audit.records] == [
+            {
+                "code": "model_request_failed",
+                "details": {},
+                "producer": "model_receiver",
+                "external_text": {"text": "x" * 6_000, "cut": False},
+            }
+        ]
+        assert [record["error_code"] for record in audit.records] == ["model_request_failed"]
         assert link.history_event_ids[1] == f"event-{1:032x}"
         assert link.commands[1] == "assistant.query_model"
     finally:
@@ -1346,11 +1423,7 @@ def test_cancelled_task_suppresses_a_transport_that_returns_late() -> None:
         receiver.dispatch({"request_id": 2, "command": "cancel", "members": {"target_request_id": 1}})
         assert link.wait(1) == (
             "result",
-            {
-                "message": "assistant task was cancelled",
-                "outcome": "interrupted",
-                "reason_code": "assistant_task_cancelled",
-            },
+            {"outcome": "interrupted", "reason_code": "assistant_task_cancelled"},
         )
         transport.release.set()
         time.sleep(0.01)
@@ -1447,7 +1520,7 @@ class _ManagerGateway:
                 "read": "component_frame_lookup",
                 "value": self.scene.lookup_component_frame(members or {}),
             }
-        return {"ok": False, "error": {"code": "manager_command_invalid", "message": command}}
+        return {"ok": False, "error": {"code": "manager_command_invalid", "details": {}, "producer": "component_manager"}}
 
 
 def test_selection_reads_the_scene_owner_at_the_manager_with_the_ports_checks() -> None:

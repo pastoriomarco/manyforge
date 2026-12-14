@@ -39,9 +39,11 @@ constexpr std::string_view kStart = "00000000000000c3";
 
 class FakeLatch final : public PublicationFaultLatch {
  public:
-  std::optional<std::string> LatchPublicationFault(std::string) override { return std::nullopt; }
+  std::optional<std::string> LatchPublicationFault(const TypedError &) override { return std::nullopt; }
   bool ClearPublicationFault(std::string_view) override { return false; }
-  void LatchLinkFault(const LinkId link, std::string) override { codes.emplace_back(LinkConnectionLostCode(link)); }
+  void LatchLinkFault(const LinkId link, const TypedError &) override {
+    codes.emplace_back(LinkConnectionLostCode(link));
+  }
   std::vector<std::string> codes;
 };
 
@@ -218,7 +220,9 @@ TEST(StatusPort, APublicationPointsDeltaContinuesTheSequence) {
   ASSERT_NE(delta, nullptr);
   ASSERT_NE(delta->message_as_delta(), nullptr);
   EXPECT_EQ(delta->message_as_delta()->sequence(), 2U);
-  EXPECT_EQ(delta->message_as_delta()->event_class(), *change);
+  // A cycle change: sent at once, critical (OD-467 (f)).
+  EXPECT_EQ(*change, StatusChange::kTransition);
+  EXPECT_EQ(delta->message_as_delta()->event_class(), link::P2EventClass::critical);
   EXPECT_EQ(rig.status.last_sent(), 2U);
   EXPECT_FALSE(rig.status.Prepare().has_value()) << "a delta left a difference behind";
 }

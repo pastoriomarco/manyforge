@@ -337,9 +337,11 @@ def test_component_type_qualification_rejects_unresolved_capability_closure():
     document = _component_type_document([capability])
     reference, store_key = _component_type_reference(document)
 
+    # A typed problem since OD-518; the producers no longer raise the
+    # per-codec classes (they stay registered), so the refusal is ValueError.
     with pytest.raises(
-        core.ComponentTypeCodecError,
-        match="missing qualified capability definition",
+        ValueError,
+        match=r'\{"path":"manyforge\.component_type\.v1\.command_targets\[0\]\.capabilities\[0\]\.capability_id","problem":"unknown_reference"\}',
     ):
         core.resolve_and_qualify_component_type(reference, store_key, document, [])
 

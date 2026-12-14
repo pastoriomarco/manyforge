@@ -19,8 +19,9 @@ namespace {
   return CompleteResultOf(context, ref, {{"outcome", Text("succeeded")}});
 }
 
-[[nodiscard]] HeldEvent Refused(const RequestRef ref, std::string code, std::string message) {
-  return RefusalFrame(ref.link, ref.request_id, std::move(code), {}, std::move(message), "execution_host");
+[[nodiscard]] HeldEvent Refused(const RequestRef ref, std::string code,
+                                const std::optional<ErrorReason> reason = std::nullopt) {
+  return RefusalFrame(ref.link, ref.request_id, std::move(code), {}, reason, "execution_host");
 }
 
 [[nodiscard]] CanonicalValue::Object Identity() {
@@ -126,13 +127,18 @@ TEST(SimulationReset, AFailedTcpResetFailsTheNodeWithoutTheLatch) {
   auto context = sim.rig.Context();
   LeafStep step = LeafStep::Succeeded();
   ResetSucceeded(context, *action, step);
-  // The typed details of execution_owner_unavailable (error_details.fbs:72-75).
+  // The host's refusal of the Active TCP reset: `limit_expired` is the
+  // error's typed reason; `active_tcp_reset_failed` carries the refusal whole
+  // as its cause (node_actions.cpp OnResult).
   step = JudgeAct(*action, context,
-                  RefusalFrame(context.LastRef().link, context.LastRef().request_id, "execution_owner_unavailable",
-                               {{"reason", Text("limit_expired")}}, "reset reply lost", "execution_host"));
+                  RefusalOf(context.LastRef(), "execution_owner_unavailable", {}, ErrorReason::limit_expired));
   ASSERT_TRUE(step.failed());
   EXPECT_EQ(step.failure()->code(), "active_tcp_reset_failed");
-  EXPECT_NE(step.failure()->message().find("reset reply lost"), std::string::npos);
+  EXPECT_FALSE(step.failure()->reason().has_value());
+  ASSERT_NE(step.failure()->cause(), nullptr);
+  EXPECT_EQ(step.failure()->cause()->code()->string_view(), "execution_owner_unavailable");
+  EXPECT_EQ(step.failure()->cause()->reason(),
+            std::optional<ErrorReason>(ErrorReason::limit_expired));
   EXPECT_EQ(context.sent.size(), 2U);
 }
 
@@ -145,12 +151,18 @@ TEST(SimulationReset, OnlyAKnownResetSuccessHasFollowUps) {
   const LeafStep step = JudgeAct(*failed,
       context, CompleteResultOf(context, context.LastRef(),
                         {{"outcome", Text("failed")},
-                         {"terminal_error", Obj({{"code", Text("simulation_control_failed")},
-                                                 {"message", Text("ResetSimulation service not available")},
-                                                 {"details", Obj({})}})}}));
+                         {"terminal_error",
+                          Obj({{"code", Text("simulation_control_failed")},
+                               {"details", Obj({})},
+                               {"producer", Text("execution_host")},
+                               {"external_text", Obj({{"text", Text("ResetSimulation service not available")},
+                                                      {"cut", Flag(false)}})}})}}));
   ASSERT_TRUE(step.failed());
   EXPECT_EQ(step.failure()->code(), "simulation_control_failed");
-  EXPECT_EQ(step.failure()->message(), "ResetSimulation service not available");
+  // The host's own words are the error's outside text (C19, OD-516 (3.2)).
+  ASSERT_NE(step.failure()->external_text(), nullptr);
+  EXPECT_EQ(step.failure()->external_text()->text()->string_view(), "ResetSimulation service not available");
+  EXPECT_FALSE(step.failure()->external_text()->cut());
   EXPECT_EQ(context.sent.size(), 1U);
   // Another simulator node never resets the TCP.
   auto stepped = sim.rig.Make("simulation.step", {{"steps", Int(2)}}, "n2");
@@ -173,8 +185,8 @@ TEST(SimulationReset, ACancelledResetHasNoFollowUps) {
       context, CompleteResultOf(context, reset, {{"outcome", Text("interrupted")},
                                 {"terminal_error",
                                  Obj({{"code", Text("simulation_request_cancelled")},
-                                      {"message", Text("request result was fenced after Program cancellation")},
-                                      {"details", Obj({})}})}}));
+                                      {"details", Obj({})},
+                                      {"producer", Text("execution_host")}})}}));
   ASSERT_TRUE(step.interrupted());
   EXPECT_EQ(step.failure()->code(), "simulation_request_cancelled");
   EXPECT_EQ(context.sent.size(), 2U);  // the reset and its cancel
@@ -192,8 +204,8 @@ TEST(SimulationReset, AnEndDuringTheFollowUpsWaitsForThem) {
   EXPECT_EQ(context.Last().command, "reset_active_tcp");  // no cancel sent
 }
 
-// production_ports.py `latch_between_nodes`: the Manager's refusal is
-// `pose_source_apply_failed` with its code as the reason.
+// production_ports.py `latch_between_nodes`: the Manager's refusal becomes
+// `pose_source_apply_failed`, its error whole as the cause (E-1).
 TEST(SimulationReset, ARefusedLatchIsAPoseSourceApplyFailure) {
   SimulationRig sim;
   auto action = sim.rig.Make("simulation.reset", {});
@@ -202,11 +214,17 @@ TEST(SimulationReset, ARefusedLatchIsAPoseSourceApplyFailure) {
   ResetSucceeded(context, *action, step);
   step = JudgeAct(*action, context, CompleteResultOf(context, context.LastRef(), {{"robots", Arr({})}}));
   step = JudgeAct(*action, context, CompleteResultOf(context, context.LastRef(), {{"runtime_identity", Obj(Identity())}}));
-  step = JudgeAct(*action, context, Refused(context.LastRef(), "scene_runtime_identity_stale", "stale"));
+  step = JudgeAct(*action, context, Refused(context.LastRef(), "scene_runtime_identity_stale"));
   ASSERT_TRUE(step.failed());
   EXPECT_EQ(step.failure()->code(), "pose_source_apply_failed");
-  EXPECT_EQ(step.failure()->message(), "between-nodes latch was refused (scene_runtime_identity_stale): stale");
-  EXPECT_EQ(Member(PresentedDetails(*step.failure()), "reason"), Text("scene_runtime_identity_stale"));
+  EXPECT_EQ(step.failure()->reason(), std::optional<ErrorReason>(ErrorReason::latch_refused));
+  const auto *details = step.failure()->error().details_as_apply();
+  ASSERT_NE(details, nullptr);
+  ASSERT_TRUE(details->phase().has_value());
+  EXPECT_EQ(*details->phase(), link::ErrorDetailsApplyPhase::latch);
+  // The Manager's refusal whole as the cause (C18), named by its code.
+  ASSERT_NE(step.failure()->cause(), nullptr);
+  EXPECT_EQ(step.failure()->cause()->code()->string_view(), "scene_runtime_identity_stale");
 }
 
 TEST(SimulationReset, AnOwnerOfAnotherDeploymentIsAPoseSourceApplyFailure) {
@@ -221,10 +239,14 @@ TEST(SimulationReset, AnOwnerOfAnotherDeploymentIsAPoseSourceApplyFailure) {
   step = JudgeAct(*action, context, CompleteResultOf(context, context.LastRef(), {{"runtime_identity", Obj(other)}}));
   ASSERT_TRUE(step.failed());
   EXPECT_EQ(step.failure()->code(), "pose_source_apply_failed");
-  EXPECT_EQ(step.failure()->message(),
-            "between-nodes pose-source apply failed: scene-runtime owner and captured Program deployment "
-            "disagree (scene_runtime_latch_failed)");
-  EXPECT_EQ(Member(PresentedDetails(*step.failure()), "reason"), Text("scene_runtime_latch_failed"));
+  EXPECT_EQ(step.failure()->reason(), std::optional<ErrorReason>(ErrorReason::scene_runtime_latch_failed));
+  const auto *details = step.failure()->error().details_as_apply();
+  ASSERT_NE(details, nullptr);
+  ASSERT_TRUE(details->phase().has_value());
+  EXPECT_EQ(*details->phase(), link::ErrorDetailsApplyPhase::latch);
+  ASSERT_NE(details->problem(), nullptr);
+  EXPECT_EQ(details->problem()->path()->string_view(), "deployment");
+  EXPECT_EQ(details->problem()->problem(), link::ProblemKind::mismatch);
 }
 
 // --- The port's `_prepare` (test_program_simulation_port.py). ---
@@ -239,7 +261,8 @@ TEST(SimulationNodes, SetStateAndStepCarryThePortsMembers) {
   // OD-493: literals are typed when the Program is read; `stop` is not a
   // SimulationStateRequest (shared.fbs:2425) and a fractional step is not a
   // ulong, so the reader refuses them. The engine's own refusal remains for
-  // a node whose state or steps is unbound (node_actions.cpp:5802-5811).
+  // a node whose state or steps is unbound (node_actions.cpp
+  // SimulationAction::Begin).
   {
     params::Parameters typed;
     const auto stop_literal = params::FromCanonicalValue(*params::KindOf("simulation.set_state"),
@@ -256,11 +279,24 @@ TEST(SimulationNodes, SetStateAndStepCarryThePortsMembers) {
   const LeafStep step = stop->Enter(refused);
   ASSERT_TRUE(step.failed());
   EXPECT_EQ(step.failure()->code(), "owner_request_failed");
-  EXPECT_EQ(step.failure()->message(), "simulation.set_state requires play or pause");
+  EXPECT_EQ(step.failure()->reason(), std::optional<ErrorReason>(ErrorReason::binding_invalid));
+  const auto *details = step.failure()->error().details_as_owner_state();
+  ASSERT_NE(details, nullptr);
+  ASSERT_NE(details->problem(), nullptr);
+  EXPECT_EQ(details->problem()->path()->string_view(), "state");
+  EXPECT_EQ(details->problem()->problem(), link::ProblemKind::missing);
   EXPECT_TRUE(refused.sent.empty());
   auto fractional = sim.rig.Make("simulation.step", {}, "n3");
   auto steps = sim.rig.Context("n3");
-  EXPECT_EQ(fractional->Enter(steps).failure()->message(), "simulation.step requires one exact integer");
+  const LeafStep fractional_step = fractional->Enter(steps);
+  ASSERT_TRUE(fractional_step.failed());
+  EXPECT_EQ(fractional_step.failure()->code(), "owner_request_failed");
+  EXPECT_EQ(fractional_step.failure()->reason(), std::optional<ErrorReason>(ErrorReason::binding_invalid));
+  const auto *fractional_details = fractional_step.failure()->error().details_as_owner_state();
+  ASSERT_NE(fractional_details, nullptr);
+  ASSERT_NE(fractional_details->problem(), nullptr);
+  EXPECT_EQ(fractional_details->problem()->path()->string_view(), "steps");
+  EXPECT_EQ(fractional_details->problem()->problem(), link::ProblemKind::missing);
 }
 
 TEST(SimulationNodes, AnEntityPoseIsResolvedToTheSimulatorsEntityAndFrame) {
@@ -303,16 +339,22 @@ TEST(SimulationNodes, AnEntityPoseRefusesWhatThePortRefused) {
   // An object the Deployment links no entity for.
   auto unmapped = refused({{"pose", Pose()}, {"scene_resource_id", Text("cup")}}, "n1");
   EXPECT_EQ(unmapped.code(), "owner_request_failed");
-  EXPECT_EQ(unmapped.message(), "scene resource 'cup' has no simulator entity mapping");
+  EXPECT_EQ(unmapped.reason(), std::optional<ErrorReason>(ErrorReason::simulator_entity_unmapped));
   // An undeclared object.
-  EXPECT_EQ(refused({{"pose", Pose()}, {"scene_resource_id", Text("bin")}}, "n2").message(),
-            "scene_resource_id is not declared by the Program");
+  const auto undeclared = refused({{"pose", Pose()}, {"scene_resource_id", Text("bin")}}, "n2");
+  EXPECT_EQ(undeclared.code(), "owner_request_failed");
+  EXPECT_EQ(undeclared.reason(), std::optional<ErrorReason>(ErrorReason::binding_invalid));
+  const auto *undeclared_details = undeclared.error().details_as_owner_state();
+  ASSERT_NE(undeclared_details, nullptr);
+  ASSERT_NE(undeclared_details->problem(), nullptr);
+  EXPECT_EQ(undeclared_details->problem()->path()->string_view(), "scene_resource_id");
+  EXPECT_EQ(undeclared_details->problem()->problem(), link::ProblemKind::unknown_reference);
   // A cell frame without the Deployment's object links.
   sim.context.cell_frame_id.reset();
   auto cell = refused({{"pose", Pose()}, {"scene_resource_id", Text("box")}}, "n3");
   EXPECT_EQ(cell.code(), "simulation_cell_frame_unavailable");
-  EXPECT_EQ(cell.message(),
-            "the active Deployment links no simulation entity, so the simulator cell frame is unknown");
+  EXPECT_FALSE(cell.reason().has_value());
+  EXPECT_EQ(cell.details_type(), link::ErrorDetails::none);
 }
 
 }  // namespace

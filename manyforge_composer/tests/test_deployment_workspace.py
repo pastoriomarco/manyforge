@@ -1046,7 +1046,7 @@ def test_deployment_preview_and_apply_are_orchestrated_server_side(
     # A refusal at once keeps its reply and is a refused row.
     refused_row = state.apply_commands.rows.find("1" * 32)
     assert refused_row["accepted_at_ns"] is None
-    assert refused_row["end"]["code"] == "apply_refused_run_in_progress"
+    assert refused_row["end"]["error"]["code"] == "apply_refused_run_in_progress"
     assert actions == [] and submitted == []
 
     cycle["state"] = "idle_after_reset"
@@ -1072,15 +1072,16 @@ def test_deployment_preview_and_apply_are_orchestrated_server_side(
     assert submitted[-1]["expected_admission_generation"] == 3
     assert submitted[-1]["scene_initialization"] == "preserve"
     assert ended["end"]["outcome"] == "succeeded"
-    # A succeeded Apply-level row keeps its component rows (OD-214 contract
-    # §3.1): the panel's success text is built from them.
-    assert ended["end"]["details"] == {"components": [
+    # A succeeded Apply-level row keeps its component rows as a row member
+    # (OD-214 contract §3.1): the panel's success text is built from them.
+    assert ended["end"]["error"] is None
+    assert ended["components"] == [
         {"component_id": "lite6_robot", "disposition": "replace",
          "lifecycle_after": "prepared"},
         {"component_id": "lite_gripper", "disposition": "remove"},
         {"component_id": "camera", "disposition": "retain",
          "lifecycle_after": "enabled"},
-    ]}
+    ]
     # The workspace document publishes the row (v2).
     workspace = client.get("/api/deployment/workspace").json()
     assert workspace["schemaVersion"] == "manyforge.composer_deployment_workspace.v2"
@@ -1361,7 +1362,7 @@ def test_scenario_revert_partial_contained_install_keeps_the_claim(
     assert response.status_code == 200, response.text
     end = _ended(state)["end"]
     assert end["outcome"] == "failed"
-    assert end["code"] == "composer_workspace_install_failed"
+    assert end["error"]["code"] == "composer_workspace_install_failed"
     assert state.authoring_workspace.failed_closed is not None
     assert effects == []
     # Never settled as proven no effect: the claim is retained, admission blocked.
@@ -2206,7 +2207,7 @@ def _configuration_preparation(tmp_path: Path):
                     "request_key": request["request_key"],
                     "captured_input_digest": request["captured_input_digest"],
                     "step": "preparing", "accepted_at_ns": "1",
-                    "end": {"outcome": "succeeded", "code": None, "details": None,
+                    "end": {"outcome": "succeeded", "error": None,
                             "finished_at_ns": "2"},
                 },
             }
@@ -2331,7 +2332,7 @@ def test_a_preparation_is_followed_to_its_end_in_the_status(tmp_path: Path) -> N
     state, intent, _preview = _configuration_preparation(tmp_path)
     statuses: list[Any] = []
     replies = _preparation_follow(state, statuses)
-    succeeded = {"outcome": "succeeded", "code": None, "details": None, "finished_at_ns": "2"}
+    succeeded = {"outcome": "succeeded", "error": None, "finished_at_ns": "2"}
 
     def fill(request_key: str) -> None:
         digest = intent["captured_input_digest"]
@@ -2365,8 +2366,10 @@ def test_a_preparation_that_did_not_succeed_raises_its_code(
     statuses: list[Any] = []
     _preparation_follow(state, statuses)
     original = state.headless_client.prepare_activation
-    end = {"outcome": outcome, "code": "activation_preparation_failed",
-           "details": {"preparer_detail": "x"}, "finished_at_ns": "2"}
+    end = {"outcome": outcome, "finished_at_ns": "2", "error": {
+        "code": "activation_preparation_failed", "details": {"preparer_detail": "x"},
+        "producer": "headless_api",
+        "cause": {"code": "invalid_request", "details": {}, "producer": "deployment"}}}
 
     def prepare(request):
         statuses.append({"activation_preparation": _preparation_rows(
@@ -2382,7 +2385,9 @@ def test_a_preparation_that_did_not_succeed_raises_its_code(
         assert raised.value.status_code == 409
         assert raised.value.detail["code"] == "activation_preparation_failed"
         assert raised.value.detail["details"] == {"preparer_detail": "x"}
+        assert raised.value.detail["cause"]["code"] == "invalid_request"
     else:
+        assert raised.value.cause["code"] == "invalid_request"
         assert raised.value.code == "activation_preparation_failed"
         assert raised.value.status_code is None
 

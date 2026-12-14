@@ -14,8 +14,11 @@
 
 #pragma once
 
+#include <cstdint>
 #include <functional>
 #include <mutex>
+#include <optional>
+#include <utility>
 #include <string>
 #include <vector>
 
@@ -53,7 +56,8 @@ public:
   /// Answers from `err_warn_reads` in order while any are left, then `err_warn`.
   [[nodiscard]] XArmErrWarnRead GetErrWarnCode(std::chrono::nanoseconds,
                                                std::stop_token) const override {
-    static_cast<void>(Record("get_err_warn_code", {XArmServiceCallOutcome::kSucceeded, "", 0}));
+    static_cast<void>(
+        Record("get_err_warn_code", {XArmServiceCallOutcome::kSucceeded, std::nullopt, 0}));
     std::lock_guard lock(mutex);
     if (reads_answered < err_warn_reads.size()) return err_warn_reads[reads_answered++];
     return err_warn;
@@ -72,13 +76,44 @@ public:
                                                  std::stop_token) const override {
     return Record("set_tcp_load", ok);
   }
-  [[nodiscard]] XArmServiceCallResult SetDigitalOutput(XArmIoBank bank, int ionum, bool value,
-                                                       std::chrono::nanoseconds,
-                                                       std::stop_token) const override {
-    return Record(std::string(bank == XArmIoBank::kTool ? "set_tgpio_digital("
-                                                        : "set_cgpio_digital(") +
-                      std::to_string(ionum) + "," + (value ? "1" : "0") + ")",
-                  set_digital);
+  /// Records the call and keeps its answer callback; a test answers with
+  /// `Answer` (or never). `send_digital = false`: not sent.
+  [[nodiscard]] std::optional<std::int64_t>
+  SendDigitalOutput(XArmIoBank bank, int ionum, bool value,
+                    std::function<void(std::int32_t)> answered) const override {
+    static_cast<void>(Record(std::string(bank == XArmIoBank::kTool ? "set_tgpio_digital("
+                                                                   : "set_cgpio_digital(") +
+                                 std::to_string(ionum) + "," + (value ? "1" : "0") + ")",
+                             ok));
+    std::lock_guard lock(mutex);
+    if (!send_digital) return std::nullopt;
+    pending.push_back({next_request, std::move(answered)});
+    return next_request++;
+  }
+  void ForgetDigitalOutput(XArmIoBank, std::int64_t request) const override {
+    std::lock_guard lock(mutex);
+    forgotten.push_back(request);
+    std::erase_if(pending, [&](const auto &call) { return call.first == request; });
+  }
+  /// Answers the oldest pending output call (false: none pending).
+  bool Answer(std::int32_t vendor_return) const {
+    std::function<void(std::int32_t)> answered;
+    {
+      std::lock_guard lock(mutex);
+      if (pending.empty()) return false;
+      answered = std::move(pending.front().second);
+      pending.erase(pending.begin());
+    }
+    answered(vendor_return);
+    return true;
+  }
+  [[nodiscard]] std::size_t Pending() const {
+    std::lock_guard lock(mutex);
+    return pending.size();
+  }
+  [[nodiscard]] std::vector<std::int64_t> Forgotten() const {
+    std::lock_guard lock(mutex);
+    return forgotten;
   }
   [[nodiscard]] XArmServiceCallResult SystemControl(int value, std::chrono::nanoseconds,
                                                     std::stop_token) const override {
@@ -90,14 +125,14 @@ public:
     return calls;
   }
 
-  static inline const XArmServiceCallResult ok{XArmServiceCallOutcome::kSucceeded, "", 0};
+  static inline const XArmServiceCallResult ok{XArmServiceCallOutcome::kSucceeded, std::nullopt, 0};
   XArmServiceCallResult clean_error{ok};
   XArmErrWarnRead err_warn{ok, 0, 0};
   std::vector<XArmErrWarnRead> err_warn_reads;
   XArmServiceCallResult clean_warn{ok};
   XArmServiceCallResult set_state{ok};
   XArmServiceCallResult set_tcp_offset{ok};
-  XArmServiceCallResult set_digital{ok};
+  bool send_digital{true};
   XArmServiceCallResult system_control{ok};
 
 private:
@@ -109,6 +144,9 @@ private:
   mutable std::mutex mutex;
   mutable std::vector<std::string> calls;
   mutable std::size_t reads_answered{0};
+  mutable std::vector<std::pair<std::int64_t, std::function<void(std::int32_t)>>> pending;
+  mutable std::vector<std::int64_t> forgotten;
+  mutable std::int64_t next_request{1};
 };
 
 /// A ros2_control lane (or a member adapter): records its actions, answers
@@ -127,7 +165,7 @@ public:
     made.action = action;
     made.outcome = outcome;
     if (outcome != core::ActionOutcome::kSucceeded)
-      made.error = core::ActionError{"lane_failed", "the lane failed", {}, {}};
+      made.error = core::ActionError{"lane_failed", {}, {}, {}, {}};
     if (outcome == core::ActionOutcome::kSucceeded && action == core::ComponentAction::kEnable)
       state.lifecycle = core::ComponentLifecycle::kEnabled;
     // The arm controller switched off.

@@ -18,14 +18,17 @@
 #include "manyforge_program_engine/run_event.hpp"
 
 #include <manyforge_link_schema/encoder.hpp>
+#include <manyforge_link_schema/external_text.hpp>
 #include <manyforge_link_schema/link_catalog.generated.hpp>
 #include <manyforge_link_schema/l1_encode.generated.hpp>
 #include <manyforge_link_schema/l2_link_encode.generated.hpp>
 #include <manyforge_link_schema/l3_link_encode.generated.hpp>
+#include <manyforge_link_schema/schema_json.hpp>
 #include <manyforge_private_stream/engine_link.hpp>
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <optional>
 #include <span>
@@ -240,19 +243,58 @@ inline HeldEvent ResultOf(const RequestRef ref, const std::string_view arm, Cano
   return ResultFrame(ref.link, ref.request_id, arm, std::move(value));
 }
 
+/// `details` of `code`'s arm with each absent nullable member set to null:
+/// the canonical form of what a binary producer sends (an unset nullable
+/// member reads as null; the JSON reader needs it present).
+inline CanonicalValue::Object WithNullableArmMembers(const std::string_view code, CanonicalValue::Object details) {
+  namespace sj = link::schema_json;
+  const auto arm = static_cast<std::int64_t>(engine_link::ArmOf(code));
+  const sj::Catalog &catalog = sj::Descriptors();
+  const sj::EnumDesc &arms = catalog.enums[sj::EnumIndex("ErrorDetails")];
+  for (std::size_t v = 0; v < arms.count; ++v) {
+    if (arms.values[v].value != arm || arms.values[v].table < 0)
+      continue;
+    const sj::TableDesc &table = catalog.tables[arms.values[v].table];
+    for (std::size_t f = 0; f < table.count; ++f) {
+      const sj::FieldDesc &field = table.fields[f];
+      if (field.presence != sj::Presence::kNullable)
+        continue;
+      const bool present = std::any_of(details.begin(), details.end(),
+                                       [&](const auto &member) { return member.first == field.json; });
+      if (!present)
+        details.emplace_back(field.json, CanonicalValue());
+    }
+  }
+  return details;
+}
+
 /// The refusal that answers request `request_id` of `link`: error `code`
-/// (`message`, `producer`; its details `details`).
+/// (its `reason`, `producer`, the arm's `details`, a peer's `external_text`).
+/// The arm's absent nullable members are null (WithNullableArmMembers).
 inline HeldEvent RefusalFrame(const LinkId link, const std::uint64_t request_id, std::string code,
-                              CanonicalValue::Object details = {}, std::string message = "refused",
-                              std::string producer = "kernel") {
-  CanonicalValue::Object error{{"code", Text(std::move(code))}, {"message", Text(std::move(message))},
-                               {"details", Obj(std::move(details))}, {"producer", Text(std::move(producer))}};
+                              CanonicalValue::Object details = {},
+                              const std::optional<link::ErrorReason> reason = std::nullopt,
+                              std::string producer = "kernel", const std::string_view external_text = {}) {
+  details = WithNullableArmMembers(code, std::move(details));
+  CanonicalValue::Object error{{"code", Text(std::move(code))},
+                               {"details", Obj(std::move(details))},
+                               {"producer", Text(std::move(producer))}};
+  if (reason.has_value())
+    error.emplace_back("reason", Text(std::string(link::EnumNameErrorReason(*reason))));
+  if (!external_text.empty()) {
+    const auto kept = link::CutToCeiling(external_text, link::kExternalTextBytes);
+    error.emplace_back("external_text",
+                       Obj({{"text", Text(std::string(kept.text))},
+                            {"cut", CanonicalValue(kept.cut)}}));
+  }
   return FrameOf(link, {{"type", Text("result")},
                         {"request_id", IntegerValue(static_cast<std::int64_t>(request_id))},
                         {"ok", CanonicalValue(false)}, {"error", Obj(std::move(error))}});
 }
-inline HeldEvent RefusalOf(const RequestRef ref, std::string code, CanonicalValue::Object details = {}) {
-  return RefusalFrame(ref.link, ref.request_id, std::move(code), std::move(details));
+inline HeldEvent RefusalOf(const RequestRef ref, std::string code, CanonicalValue::Object details = {},
+                           const std::optional<link::ErrorReason> reason = std::nullopt,
+                           const std::string_view external_text = {}) {
+  return RefusalFrame(ref.link, ref.request_id, std::move(code), std::move(details), reason, "kernel", external_text);
 }
 
 /// The `accepted` frame of `ref` (L1 only), whose request's arm is `arm`.
@@ -283,7 +325,8 @@ inline HeldEvent FactOf(const RequestRef ref, const std::string_view fact, Canon
 /// the test's failure (the port would close the link).
 inline void Deliver(EventLoop &loop, const HeldEvent &frame) {
   if (const auto broken = loop.Admit(frame.frame()); broken.has_value()) {
-    ADD_FAILURE() << "the frame breaks a link rule: " << *broken;
+    ADD_FAILURE() << "the frame breaks a link rule: " << broken->path << " "
+                  << link::EnumNameProblemKind(broken->problem);
     return;
   }
   loop.Arrive(frame.frame());
@@ -386,7 +429,7 @@ inline Object Completed(const int table, Object partial) {
   Object out;
   for (std::size_t i = 0U; i < desc.count; ++i) {
     const auto &field = desc.fields[i];
-    if ((field.flags & (jv::kInline | jv::kOuterTag | jv::kRest)) != 0U)
+    if ((field.flags & (jv::kInline | jv::kOuterTag)) != 0U)
       return partial;  // an inline or spread shape: left as the test wrote it
     auto *named = const_cast<CanonicalValue *>(jv::FindMember(partial, field.json));
     if (named != nullptr)

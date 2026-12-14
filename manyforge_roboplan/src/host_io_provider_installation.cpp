@@ -5,6 +5,11 @@
 #include "io_provider_lifecycle_product.hpp"
 
 #include <algorithm>
+#include <manyforge_core/types/typed_error.hpp>
+#include <map>
+#include <manyforge_roboplan/host_component_stream_health.hpp>
+#include <manyforge_roboplan/io_loop_back_device.hpp>
+#include <manyforge_roboplan/ros_boolean_io_device.hpp>
 #include <manyforge_deployment/runtime_program_binding.hpp>
 #include <manyforge_deployment/verified_retained_bundle.hpp>
 #include <set>
@@ -13,39 +18,23 @@
 
 namespace manyforge::roboplan_backend::host_detail {
 namespace {
-struct MissingModelStateSource final : std::runtime_error {
-  MissingModelStateSource(const core::ControllableComponentId &robot,
-                          const std::vector<std::string> &known_names)
-      : std::runtime_error("a joint in the cell model has no state source (robot " +
-                           robot.value() + ")") {
-    constexpr std::size_t kMaxDetailBytes = 1024U;
-    for (const auto &name : known_names) {
-      const auto separator = known.empty() ? std::string{} : std::string(", ");
-      if (known.size() + separator.size() + name.size() > kMaxDetailBytes) {
-        truncated = true;
-        break;
-      }
-      known += separator + name;
-    }
-  }
-  std::string known;
-  bool truncated{};
-};
-
-void require(bool value, const char *message) {
+/// A ManyForge precondition of the installation: it throws its typed problem
+/// (the boundary reports it as `io_provider_installation_failed`).
+void require(const bool value, const std::string_view path,
+             const core::ProblemKind kind) {
   if (!value)
-    throw std::runtime_error(message);
+    throw core::ProblemError(std::string(path), kind);
 }
 std::vector<Composition *> views(Composition &root) {
   std::vector<Composition *> result{&root};
   for (const auto &part : root.participant_compositions) {
-    require(part != nullptr, "I/O component view is absent");
+    require(part != nullptr, "io_composition.component_view", core::ProblemKind::missing);
     result.push_back(part.get());
   }
   std::set<std::pair<core::ControllableComponentId, std::string>> owners;
   for (const auto *view : result)
     require(owners.insert(view->owner_key()).second,
-            "I/O component view is repeated");
+            "io_composition.component_view", core::ProblemKind::duplicate);
   return result;
 }
 std::shared_ptr<IoProviderDriverRecord>
@@ -59,7 +48,7 @@ driver_for(const Composition &root,
       return;
     for (const auto &driver : *view.io_provider_drivers) {
       require(driver && driver->domain().provider(),
-              "I/O actual driver is absent");
+              "io_composition.signal_driver", core::ProblemKind::missing);
       const auto &domain = driver->domain().provider()->provider;
       if (domain.controllable_component_id ==
               row.descriptor.signal_id.controllable_component_id &&
@@ -67,7 +56,7 @@ driver_for(const Composition &root,
           std::binary_search(domain.signal_names.begin(),
                              domain.signal_names.end(),
                              row.descriptor.signal_id.name)) {
-        require(!result, "I/O signal has multiple actual driver owners");
+        require(!result, "io_composition.signal_driver", core::ProblemKind::ambiguous_reference);
         result = driver;
       }
     }
@@ -76,7 +65,7 @@ driver_for(const Composition &root,
   for (const auto &part : root.participant_compositions)
     include(*part);
   require(result != nullptr,
-          "I/O signal has no actual lifecycle driver adapter");
+          "io_composition.signal_driver", core::ProblemKind::missing);
   return result;
 }
 
@@ -87,7 +76,7 @@ GeometricContactInputBinding geometric_contact_binding(
   require(row.provider.robot_component_id &&
               (row.provider.target_scene_resource_id ||
                (!row.provider.contact_a.empty() && !row.provider.contact_b.empty())),
-          "geometric contact selector is incomplete");
+          "io_signal.geometric_contact_selector", core::ProblemKind::incomplete);
   const auto &robot = *row.provider.robot_component_id;
   Composition *view = nullptr;
   const auto all_views = views(root);
@@ -97,11 +86,11 @@ GeometricContactInputBinding geometric_contact_binding(
   require(view && view->runtime && view->direct_control_motion_binding &&
               view->ros2_control_runtime_handle && view->target_resolver &&
               view->runtime->motion_state_channel && scheduler,
-          "geometric contact robot has no motion runtime observation");
+          "io_signal.geometric_contact_robot.motion_observation", core::ProblemKind::missing);
   const auto collision_model = view->candidate_collision_model
                                    ? view->candidate_collision_model
                                    : view->runtime->collision_shared_model;
-  require(collision_model != nullptr, "geometric contact robot has no collision model");
+  require(collision_model != nullptr, "io_signal.geometric_contact_robot.collision_model", core::ProblemKind::missing);
   auto publisher = view->candidate_collision_publisher
                        ? view->candidate_collision_publisher
                        : view->runtime->collision_publisher;
@@ -109,7 +98,7 @@ GeometricContactInputBinding geometric_contact_binding(
                          ? view->candidate_geometric_contact_scene_cache
                          : view->runtime->geometric_contact_scene_cache;
   require(publisher && scene_cache,
-          "geometric contact robot has no collision scene");
+          "io_signal.geometric_contact_robot.collision_scene", core::ProblemKind::missing);
   std::vector<std::shared_ptr<const core::ObservedRobotStatePublication>> observed_states;
   bool unavailable_coordinate = false;
   for (const auto &source : root.cell_frame_state_sources) {
@@ -124,16 +113,18 @@ GeometricContactInputBinding geometric_contact_binding(
   for (const auto &publication : observed_states)
     for (const auto &name : publication->canonical_joint_names()) {
       require(unique_joint_names.insert(name).second,
-              "geometric contact observed coordinate is repeated");
+              "io_signal.geometric_contact_robot.observed_coordinate", core::ProblemKind::duplicate);
       query_joint_names.push_back(name);
     }
   if (query_joint_names.empty())
-    throw MissingModelStateSource(robot, query_joint_names);
+    require(false, "geometric_contact." + robot.value() + ".observed_state_source",
+            core::ProblemKind::missing);
   require(engine->prepare_runtime_query(query_joint_names) ==
                   core::RuntimeCollisionQueryPrepareStatus::kReady,
-          "geometric contact robot lacks current articulated coordinates");
+          "io_signal.geometric_contact_robot.articulated_coordinates", core::ProblemKind::stale);
   if (!engine->runtime_query_covers_full_configuration())
-    throw MissingModelStateSource(robot, query_joint_names);
+    require(false, "geometric_contact." + robot.value() + ".observed_state_source",
+            core::ProblemKind::incomplete);
   auto read_contact_bodies = [handle = view->ros2_control_runtime_handle,
                               resolver = view->target_resolver,
                               binding = *view->direct_control_motion_binding]() {
@@ -176,12 +167,12 @@ existing_channels(std::span<const CompositionIoResourcePredecessor> roots) {
   for (const auto &root : roots) {
     if (root.channels.empty())
       continue;
-    require(root.bundle != nullptr, "owned output catalog is absent");
+    require(root.bundle != nullptr, "io_output.catalog", core::ProblemKind::missing);
     const auto catalog = deployment::ResolveRetainedIoSignalCatalog(
         root.bundle->value().cell_graph);
-    require(catalog.ok(), "owned output catalog is invalid");
+    require(catalog.ok(), "io_output.catalog", core::ProblemKind::invalid_value);
     for (const auto &entry : root.channels) {
-      require(entry != nullptr, "owned output channel is absent");
+      require(entry != nullptr, "io_output.channel", core::ProblemKind::missing);
       const auto actual = std::visit(
           [](const auto &p) { return p->ReadAliasState(); }, entry->provider);
       if (actual.active_publication_generation != root.publication_generation)
@@ -195,15 +186,15 @@ existing_channels(std::span<const CompositionIoResourcePredecessor> roots) {
         if (row.provider.profile == "ros2_control_gpio") {
           require(row.provider.topic &&
                       (!gpio_topic || gpio_topic == row.provider.topic),
-                  "owned GPIO channel has conflicting sealed command topics");
+                  "io_output.gpio_command_topic", core::ProblemKind::mismatch);
           gpio_topic = row.provider.topic;
         }
         std::shared_ptr<IoProviderDriverRecord> driver;
         for (const auto &group : root.driver_groups) {
-          require(group != nullptr, "owned output driver group is absent");
+          require(group != nullptr, "io_output.driver_group", core::ProblemKind::missing);
           for (const auto &record : *group) {
             require(record && record->domain().provider(),
-                    "owned output driver is absent");
+                    "io_output.driver", core::ProblemKind::missing);
             const auto &domain = record->domain().provider()->provider;
             if (domain.controllable_component_id ==
                     row.descriptor.signal_id.controllable_component_id &&
@@ -211,12 +202,12 @@ existing_channels(std::span<const CompositionIoResourcePredecessor> roots) {
                 std::binary_search(domain.signal_names.begin(),
                                    domain.signal_names.end(),
                                    row.descriptor.signal_id.name)) {
-              require(!driver, "owned output alias repeats an actual driver");
+              require(!driver, "io_output.alias.driver", core::ProblemKind::duplicate);
               driver = record;
             }
           }
         }
-        require(driver != nullptr, "owned output has no exact actual driver");
+        require(driver != nullptr, "io_output.alias.driver", core::ProblemKind::missing);
         expected.push_back(
             {row.descriptor.signal_id, driver->occurrence(), driver});
       }
@@ -226,11 +217,11 @@ existing_channels(std::span<const CompositionIoResourcePredecessor> roots) {
                 });
       require(
           !expected.empty() && same_aliases(expected, actual.aliases),
-          "owned output metadata differs from its exact sealed composition");
+          "io_output.channel", core::ProblemKind::mismatch);
       const auto [found, inserted] =
           result.emplace(entry->resource_id, ExistingChannel{entry, actual, gpio_topic});
       require(inserted || found->second.entry == entry,
-              "one output resource has multiple actual channels");
+              "io_output.channel", core::ProblemKind::duplicate);
     }
   }
   for (const auto &root : roots)
@@ -238,15 +229,128 @@ existing_channels(std::span<const CompositionIoResourcePredecessor> roots) {
       require(
           entry && result.contains(entry->resource_id) &&
               result.at(entry->resource_id).entry == entry,
-          "output channel has no sealed predecessor/original candidate proof");
+          "io_output.channel.predecessor", core::ProblemKind::missing);
   return result;
 }
+// The I/O write models in front of one device's outputs (OD-490), one per
+// declared evidence: its Mock outputs on the loop-back, paced at the send
+// period its real device's adapter family declares for the device row's
+// real lane row plus its device settings (OD-494 (9)), or at the loop-back's
+// own period (OD-496 (16)); its SetBool outputs (answer only, the device's
+// lost-peer bound); its GPIO outputs without a state interface (sent, effect
+// not observed); its GPIO outputs read back, one per command topic
+// (OD-495 (7)), each handing its read-back to this Apply's I/O signal runtime
+// and recording its state stream (OD-497 (32) B7, B8).
+core::Result<std::vector<std::shared_ptr<IoScheduledDevice>>> model_devices(
+    const deployment::RetainedIoProviderDeviceConfiguration *device,
+    const core::ControllableComponentId &component,
+    const std::vector<IoProviderOutputChannelInstallation> &outputs,
+    const ComponentAdapterRegistry *registry, RetainedCellRuntime &cell,
+    const std::shared_ptr<HostIoSignalRuntime> &runtime) {
+  using content_identity::CanonicalValue;
+  using Reply = core::Result<std::vector<std::shared_ptr<IoScheduledDevice>>>;
+  IoAnomalyReactions reactions;
+  if (device != nullptr && device->device_settings)
+    if (const auto *value = device->device_settings->find_object_member("anomaly_reactions"))
+      reactions = io_anomaly_reactions_from_value(*value);
+  std::int64_t loop_back_period_ns = kIoLoopBackSendPeriodNs;
+  if (device != nullptr && device->real_lane_row) {
+    auto row = device->real_lane_row->as_object();
+    const auto &adapter = device->real_lane_row->find_object_member("adapter")->as_string();
+    if (device->device_settings)
+      for (const auto &[key, field] : device->device_settings->as_object())
+        row.emplace_back(key, field);
+    const auto *family = registry == nullptr ? nullptr : registry->Find(adapter);
+    if (family == nullptr || family->io_send_period_ns == nullptr) {
+      link::ErrorDetailsComponentStreamT arm;
+      arm.adapter_family = adapter;
+      return Reply::Err(core::MakeError("component_adapter_unknown", std::move(arm)));
+    }
+    loop_back_period_ns = family->io_send_period_ns(CanonicalValue(std::move(row)));
+  }
+  std::vector<IoLoopBackOutput> loop_back;
+  std::vector<RosBooleanIoOutput> services;
+  std::vector<RosBooleanIoOutput> gpio;
+  std::map<std::string, std::pair<double, std::vector<RosBooleanIoOutput>>> read_back;
+  for (const auto &output : outputs) {
+    for (const auto &signal : output.rows) {
+      const auto id = signal.descriptor.signal_id;
+      if (const auto *mock = std::get_if<std::shared_ptr<MockBooleanOutputProvider>>(&output.provider)) {
+        loop_back.push_back(
+            {id.name,
+             [provider = *mock, id](const bool value) {
+               return provider->WriteOutput(id, value).outcome == core::ActionOutcome::kSucceeded;
+             },
+             [provider = *mock] { return provider->model_value(); }});
+        continue;
+      }
+      const auto &ros = std::get<std::shared_ptr<RosBooleanOutputProvider>>(output.provider);
+      require(device == nullptr || !device->real_lane_row, "io_output.mock_output",
+              core::ProblemKind::not_allowed);
+      const auto *address = std::get_if<RosGpioOutputAddress>(&ros->address());
+      if (address == nullptr)
+        services.push_back({id, ros});
+      else if (!address->state)
+        gpio.push_back({id, ros});
+      else {
+        auto &group = read_back[address->topic];
+        group.first = address->state->rate_hz;
+        group.second.push_back({id, ros});
+      }
+    }
+  }
+  const auto by_name = [](const auto &a, const auto &b) { return a.signal.name < b.signal.name; };
+  std::vector<std::shared_ptr<IoScheduledDevice>> made;
+  const auto &name = component.value();
+  if (!loop_back.empty()) {
+    std::sort(loop_back.begin(), loop_back.end(),
+              [](const auto &a, const auto &b) { return a.name < b.name; });
+    made.push_back(IoLoopBackDevice::Create(name, std::move(loop_back), loop_back_period_ns,
+                                            reactions, *cell.clock(), cell.scheduler()));
+  }
+  if (!services.empty()) {
+    require(device != nullptr && device->output_service_lost_after_ns,
+            "io_output.output_service_lost_after_s", core::ProblemKind::missing);
+    std::sort(services.begin(), services.end(), by_name);
+    made.push_back(RosBooleanIoDevice::Create(
+        name, std::move(services), ros_service_io_capabilities(*device->output_service_lost_after_ns),
+        reactions, *cell.clock(), cell.scheduler()));
+  }
+  if (!gpio.empty()) {
+    std::sort(gpio.begin(), gpio.end(), by_name);
+    made.push_back(RosBooleanIoDevice::Create(name, std::move(gpio), ros_gpio_io_capabilities(),
+                                              reactions, *cell.clock(), cell.scheduler()));
+  }
+  std::size_t stream = 0U;
+  for (auto &[topic, group] : read_back) {
+    static_cast<void>(topic);
+    std::sort(group.second.begin(), group.second.end(), by_name);
+    auto caps = ros_gpio_read_back_capabilities(group.first);
+    // Its stale stream faults the component, as the bank's (B8).
+    auto stream_id = std::string(kIoGpioStateStreamId);
+    if (stream > 0U) stream_id += "." + std::to_string(stream);
+    ++stream;
+    auto declared = host_component_stream_health()->Declare(
+        component, {std::move(stream_id), caps.stale_after_ns, core::StreamSeverityDTO::kFault,
+                    core::StreamTimestampSourceDTO::kArrival});
+    if (!declared.ok()) return Reply::Err(declared.error());
+    RosGpioReadBackHost host{
+        [weak = std::weak_ptr<HostIoSignalRuntime>(runtime)](
+            const std::string &id, const std::vector<core::IoSignalUpdateDTO> &updates,
+            const std::int64_t received_at_ns) {
+          if (const auto held = weak.lock())
+            held->PublishAdapterUpdates(id, updates, received_at_ns);
+        },
+        std::move(declared.value())};
+    made.push_back(RosBooleanIoDevice::Create(name, std::move(group.second), std::move(caps),
+                                              reactions, *cell.clock(), cell.scheduler(), {},
+                                              std::move(host)));
+  }
+  return Reply::Ok(std::move(made));
+}
+
 core::ErrorDTO failure(const std::exception &error) {
-  if (const auto *missing = dynamic_cast<const MissingModelStateSource *>(&error))
-    return {"io_provider_installation_failed", missing->what(),
-            {{"known_source_joint_names", missing->known},
-             {"known_source_joint_names_truncated", missing->truncated ? "true" : "false"}}};
-  return {"io_provider_installation_failed", error.what(), {}};
+  return core::CauseOf(error, "io_provider_installation_failed", "kernel");
 }
 } // namespace
 
@@ -265,7 +369,7 @@ CaptureCompositionIoResourcePredecessors(
     if (root->io_provider_drivers)
       receipt.driver_groups.push_back(root->io_provider_drivers);
     for (const auto &view : root->participant_compositions) {
-      require(view != nullptr, "owned I/O component view is absent");
+      require(view != nullptr, "io_composition.component_view", core::ProblemKind::missing);
       if (view->io_provider_drivers)
         receipt.driver_groups.push_back(view->io_provider_drivers);
     }
@@ -384,8 +488,7 @@ core::Result<void>
 CloseCompositionIoOwnerRecovery(CompositionIoOwnerRecoverySnapshot &snapshot) {
   using Reply = core::Result<void>;
   if (!snapshot.failed || snapshot.closed)
-    return Reply::Err(
-        {"io_owner_recovery_invalid", "I/O recovery snapshot is invalid", {}});
+    return Reply::Err(core::MakeError("io_owner_recovery_invalid"));
   std::optional<core::ErrorDTO> failure;
   for (const auto &candidate : snapshot.candidates) {
     bool affected;
@@ -434,8 +537,7 @@ StageCompositionIoOwnerRecovery(
   using Reply = core::Result<std::shared_ptr<CompositionIoOwnerRecoveryStage>>;
   if (!snapshot || !snapshot->closed || !replacement ||
       replacement == snapshot->failed)
-    return Reply::Err(
-        {"io_owner_recovery_invalid", "I/O recovery stage is invalid", {}});
+    return Reply::Err(core::MakeError("io_owner_recovery_invalid"));
   auto result = std::make_shared<CompositionIoOwnerRecoveryStage>();
   result->snapshot = std::move(snapshot);
   for (const auto &row : result->snapshot->drivers) {
@@ -483,14 +585,10 @@ CommitCompositionIoOwnerRecovery(CompositionIoOwnerRecoveryStage &stage) {
   for (std::size_t i = 0; i < stage.drivers.size(); ++i)
     if (!stage.drivers[i].driver->MatchesRosOwnerRecoveryLocked(
             *stage.snapshot->drivers[i].snapshot))
-      return Reply::Err({"io_owner_recovery_stale",
-                         "I/O driver changed during recovery",
-                         {}});
+      return Reply::Err(core::MakeError("io_owner_recovery_stale"));
   for (const auto &row : stage.snapshot->outputs)
     if (!row.provider->MatchesTransportRecovery(*row.snapshot))
-      return Reply::Err({"io_owner_recovery_stale",
-                         "I/O output changed during recovery",
-                         {}});
+      return Reply::Err(core::MakeError("io_owner_recovery_stale"));
   for (auto &topic : stage.topics)
     RosBooleanOutputProvider::CommitGpioTransportRecovery(*topic);
   for (auto &row : stage.outputs)
@@ -509,7 +607,8 @@ core::Result<void> PrepareCompositionIoProviderResources(
     Composition &candidate, RetainedCellRuntime &cell,
     rclcpp::Node::SharedPtr generic_node,
     std::span<const CompositionIoResourcePredecessor> actual_existing,
-    std::shared_ptr<ros2_control_execution::Ros2TransportResources> owner) {
+    std::shared_ptr<ros2_control_execution::Ros2TransportResources> owner,
+    const ComponentAdapterRegistry *adapter_registry) {
   using Reply = core::Result<void>;
   try {
     // Runtime and driver installation records retain copies of this node.
@@ -520,10 +619,7 @@ core::Result<void> PrepareCompositionIoProviderResources(
             candidate.publication_generation) {
       if (candidate.io_resource_preparation->complete)
         return Reply::Ok();
-      return Reply::Err({"io_resource_preparation_incomplete",
-                         "The original preparation failed after its candidate "
-                         "resources were pinned",
-                         {}});
+      return Reply::Err(core::MakeError("io_resource_preparation_incomplete"));
     }
     const auto catalog = deployment::ResolveCompiledIoSignalCatalog(
         candidate.bundle->value().cell_graph);
@@ -534,11 +630,11 @@ core::Result<void> PrepareCompositionIoProviderResources(
     if (!devices.ok())
       return Reply::Err(devices.error());
     // The authored answer bound of each device's acknowledged outputs.
-    const auto ack_timeout_ns = [&](const deployment::RetainedIoSignalConfiguration &row) {
+    const auto lost_after_ns = [&](const deployment::RetainedIoSignalConfiguration &row) {
       for (const auto &device : devices.value())
         if (device.runtime_unit_id == row.runtime_unit_id &&
             device.controllable_component_id == row.descriptor.signal_id.controllable_component_id)
-          return device.output_source_ack_timeout_ns.value_or(0);
+          return device.output_service_lost_after_ns.value_or(0);
       return core::Duration{0};
     };
     const auto key_capacity = CompiledProgramBlackboardKeyCapacity(candidate);
@@ -570,7 +666,7 @@ core::Result<void> PrepareCompositionIoProviderResources(
           driver->resources_installed())
         require(row.descriptor.output_resource &&
                     existing.contains(*row.descriptor.output_resource),
-                "retained driver has no qualified actual output channel");
+                "io_output.alias_output_channel", core::ProblemKind::missing);
       if (owner &&
           row.descriptor.direction == core::IoSignalDirection::kOutput &&
           driver->resources_installed() &&
@@ -583,18 +679,16 @@ core::Result<void> PrepareCompositionIoProviderResources(
                 &channel->provider);
         if (!leaf || !*leaf || driver->RosOwner() != owner ||
             !(*leaf)->BelongsToTransport(owner))
-          return Reply::Err({"io_ros_owner_mismatch",
-                             "Retained I/O output belongs to another ROS owner",
-                             {}});
+          return Reply::Err(core::MakeError("io_ros_owner_mismatch"));
       }
       const auto [known, inserted] =
           drivers.emplace(driver->domain().control_domain_id, driver);
       require(inserted || known->second == driver,
-              "I/O domain has conflicting actual owners");
+              "io_provider.control_domain", core::ProblemKind::ambiguous_reference);
       if (row.descriptor.direction == core::IoSignalDirection::kInput) {
         auto &source = sources[row.descriptor.source_id];
         require(source.rows.empty() || source.driver == driver,
-                "I/O source spans driver owners");
+                "io_signal.source_driver", core::ProblemKind::mismatch);
         source.driver = driver;
         source.installation_occurrence = driver->runtime_unit_epoch();
         source.node = generic_node;
@@ -614,19 +708,21 @@ core::Result<void> PrepareCompositionIoProviderResources(
                             row.provider.trip_depth_m &&
                         source.rows.front().provider.release_depth_m ==
                             row.provider.release_depth_m,
-                    "geometric contact source changes its selector");
+                    "io_signal.geometric_contact_selector", core::ProblemKind::mismatch);
           source.geometric_contact->signals.push_back(row.descriptor);
         }
       } else {
         require(row.descriptor.output_resource.has_value(),
-                "output has no canonical resource");
+                "io_output.resource", core::ProblemKind::missing);
         auto delivery = driver->AcquireDelivery();
         aliases[*row.descriptor.output_resource].push_back(
             {row, driver->occurrence(),
              driver->driver_observation_generation_locked(), driver,
-             candidate.publication_generation, ack_timeout_ns(row)});
-        // A Mock output reports its written value back.
-        if (row.provider.profile == "mock_output")
+             candidate.publication_generation, lost_after_ns(row)});
+        // A Mock output reports its written value back; a GPIO output
+        // linked to its state interface reads it there (B7).
+        if (row.provider.profile == "mock_output" ||
+            (row.provider.profile == "ros2_control_gpio" && row.provider.state))
           adapter_rows.push_back(row);
       }
     }
@@ -640,7 +736,7 @@ core::Result<void> PrepareCompositionIoProviderResources(
       const auto *provider =
           std::get_if<std::shared_ptr<RosBooleanOutputProvider>>(&channel.entry->provider);
       require(provider && *provider && (*provider)->gpio_topic(),
-              "owned GPIO channel has no actual shared topic pin");
+              "io_output.gpio_topic", core::ProblemKind::missing);
       captured_topics.push_back({*channel.gpio_topic, (*provider)->gpio_topic()});
     }
     std::vector<HostIoOutputAliasInstallation> fresh_aliases;
@@ -679,7 +775,7 @@ core::Result<void> PrepareCompositionIoProviderResources(
         continue;
       const auto *provider = std::get_if<std::shared_ptr<MockBooleanOutputProvider>>(
           &channels.at(*row.descriptor.output_resource)->provider);
-      require(runtime && provider && *provider, "Mock output channel is not synthetic");
+      require(runtime && provider && *provider, "io_output.mock_channel", core::ProblemKind::wrong_type);
       runtime->AddMockOutput(*provider, row.descriptor.signal_id);
     }
     for (const auto &row : catalog.value()) {
@@ -695,12 +791,12 @@ core::Result<void> PrepareCompositionIoProviderResources(
           });
       require(runtime && match != catalog.value().end() &&
                   match->descriptor.output_resource && row.provider.echo_delay_ns,
-              "Mock echo has no qualified input/output");
+              "io_output.echo", core::ProblemKind::missing);
       const auto channel = channels.find(*match->descriptor.output_resource);
-      require(channel != channels.end(), "Mock echo output channel is missing");
+      require(channel != channels.end(), "io_output.echo_channel", core::ProblemKind::missing);
       const auto *provider = std::get_if<std::shared_ptr<MockBooleanOutputProvider>>(
           &channel->second->provider);
-      require(provider && *provider, "Mock echo output is not synthetic");
+      require(provider && *provider, "io_output.echo_channel", core::ProblemKind::wrong_type);
       runtime->AddMockEcho(*provider, row.descriptor.signal_id,
                            *row.provider.echo_delay_ns);
     }
@@ -736,7 +832,7 @@ core::Result<void> PrepareCompositionIoProviderResources(
               require(mock ? profile == "mock_output"
                            : (profile == "ros_set_bool" ||
                               profile == "ros2_control_gpio"),
-                      "retained output channel changed its immutable profile");
+                      "io_output.channel.profile", core::ProblemKind::mismatch);
               installed.push_back({row.row.descriptor.signal_id, row.provider,
                                    row.prepared_driver_generation,
                                    row.actual_driver_owner});
@@ -770,6 +866,16 @@ core::Result<void> PrepareCompositionIoProviderResources(
     // IO-1: the Deployment rows of the devices' optional `inputs` streams.
     const auto stream_rows =
         deployment::ComponentStreamParameterOverrides(*candidate.bundle);
+    // The I/O write models this Apply replaces end after every delivery
+    // barrier is released (their waiting writes end not submitted).
+    std::vector<std::shared_ptr<IoScheduledDevice>> replaced_devices;
+    struct EndReplaced final {
+      std::vector<std::shared_ptr<IoScheduledDevice>> &devices;
+      ~EndReplaced() {
+        for (const auto &device : devices)
+          if (device) device->Shutdown();
+      }
+    } end_replaced{replaced_devices};
     for (const auto &[id, driver] : drivers) {
       std::vector<IoProviderInputSourceInstallation> inputs;
       if (runtime) {
@@ -786,6 +892,20 @@ core::Result<void> PrepareCompositionIoProviderResources(
         if (!own.empty())
           outputs.push_back(
               {resource, std::move(own), channels.at(resource)->provider});
+      }
+      {
+        const auto &membership = driver->domain().provider()->provider;
+        const deployment::RetainedIoProviderDeviceConfiguration *row = nullptr;
+        for (const auto &device : devices.value())
+          if (device.runtime_unit_id == membership.provider_runtime_unit_id &&
+              device.controllable_component_id == membership.controllable_component_id)
+            row = &device;
+        auto made = model_devices(row, membership.controllable_component_id, outputs,
+                                  adapter_registry, cell, runtime);
+        if (!made.ok()) return Reply::Err(made.error());
+        auto delivery = driver->AcquireDelivery();
+        auto replaced = driver->ReplaceModelDevicesLocked(std::move(made.value()));
+        replaced_devices.insert(replaced_devices.end(), replaced.begin(), replaced.end());
       }
       const bool installed = driver->resources_installed();
       if (installed && inputs.empty()) {
@@ -807,7 +927,7 @@ core::Result<void> PrepareCompositionIoProviderResources(
                                         row.descriptor.signal_id.name);
             });
         require(!has_input,
-                "retained input driver has no actual ingress installation");
+                "io_input.ingress", core::ProblemKind::missing);
         continue;
       }
       auto delivery = driver->AcquireDelivery();

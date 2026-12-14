@@ -115,7 +115,7 @@ TEST(Dx4299SetOutput, UnwrapsRealHostResultEnvelopeOnFailure) {
       CompleteResultOf(context, context.LastRef(),
                {{"result", Obj({{"outcome", Text("failed")},
                                 {"error", Obj({{"code", Text("io_device_write_failed")},
-                                               {"message", Text("coil rejected")}})}})}}));
+                                               {"details", Obj({})}})}})}}));
   ASSERT_TRUE(failed.failed());
   EXPECT_EQ(failed.failure()->code(), "io_device_write_failed");
 }

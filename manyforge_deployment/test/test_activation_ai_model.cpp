@@ -97,11 +97,17 @@ template <class Call> std::string TypedCode(Call call) {
   return {};
 }
 
+/// The refusal's typed identity: the code, else its reason token, else the
+/// problem's path (OD-516 (3.1)): tests assert the identity, never text.
 std::string Refusal(const Value &authored) {
   try {
     (void)Materialize(authored);
-  } catch (const std::exception &error) {
-    return error.what();
+  } catch (const c::TypedError &error) {
+    if (error.error().reason)
+      return manyforge::link::EnumNameErrorReason(*error.error().reason);
+    return error.code();
+  } catch (const c::ProblemError &error) {
+    return error.problem().path;
   }
   return {};
 }
@@ -207,7 +213,7 @@ TEST(ActivationAiModel, InvalidComponentsAreRefused) {
       value = Value("pose_source_v0");
   EXPECT_THROW((void)detail::parse_activation_deployment_intent(
                    Intent(Array{Value(std::move(wrong_profile))}), {}),
-               std::invalid_argument);
+               c::ProblemError);
 }
 
 TEST(ActivationAiModel, AssistantComponentCompilesTheChatWithItsAiModel) {
@@ -385,7 +391,7 @@ TEST(ActivationAiModel, LifecycleBudgetCompilesToTheComponentsOwnRow) {
   for (const auto &seconds : {Value(0.0), Value(3601.0), Value("120")})
     EXPECT_THROW((void)detail::parse_activation_deployment_intent(
                      Intent(Array{WithBudget(AiModel("chat_model"), seconds)}), {}),
-                 std::invalid_argument);
+                 c::ProblemError);
 }
 
 TEST(ActivationAiModel, MappingSelectsTheComponentOfEachAlias) {
@@ -436,7 +442,7 @@ TEST(ActivationAiModel, UnresolvedAliasComponentsAreRefused) {
                    Intent(Array{AiModel("assistant_model")}, std::nullopt,
                           Object{{"assistant_model", Value("assistant_model")}}),
                    {}),
-               std::invalid_argument);
+               c::ProblemError);
 }
 
 TEST(ActivationAiModel, AssistantComponentRefusals) {

@@ -53,7 +53,7 @@ describe('manual pneumatic outputs', () => {
     ['unknown', 'Valve write a_io/open_valve outcome unknown (not resent)'],
   ] as const)('stops on a %s write with its code and never resends it', async (outcome, text) => {
     const setOutput = vi.fn(async (): Promise<SetOutputResult> => ({
-      outcome, error: { code: 'io_output_write_failed', message: 'device refused' },
+      outcome, error: { code: 'io_output_write_failed', details: {}, producer: 'execution_host' },
     }));
     const failure = writeManualPneumaticValves(mapped(), 0.04, { checkCurrent: vi.fn(), setOutput });
     await expect(failure).rejects.toThrow(text);

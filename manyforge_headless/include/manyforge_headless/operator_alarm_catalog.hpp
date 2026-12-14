@@ -3,10 +3,11 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
-#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <vector>
+
+#include <manyforge_core/types/typed_error.hpp>
 
 namespace manyforge::headless {
 
@@ -15,9 +16,11 @@ inline constexpr std::string_view kOperatorAlarmCatalogSchemaVersion =
 inline constexpr std::size_t kMaximumOperatorAlarmCatalogBytes = 1024U * 1024U;
 inline constexpr std::size_t kMaximumOperatorAlarmDefinitions = 256U;
 
-class OperatorAlarmCatalogError : public std::invalid_argument {
+/// A refusal of the alarm catalog document: its typed problem only, as a
+/// std::invalid_argument (the boundary names the code it reports).
+class OperatorAlarmCatalogError : public manyforge::core::ProblemError {
 public:
-  using std::invalid_argument::invalid_argument;
+  using manyforge::core::ProblemError::ProblemError;
 };
 
 struct OperatorAlarmDefinition final {

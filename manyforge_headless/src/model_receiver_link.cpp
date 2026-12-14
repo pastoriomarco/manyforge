@@ -14,17 +14,27 @@
 #include <cstring>
 #include <utility>
 
+#include <manyforge_core/types/typed_error.hpp>
+
 namespace manyforge::headless {
 namespace {
 
 namespace el = engine_link;
 constexpr std::string_view kSocketUnavailable = "model_receiver_socket_unavailable";
+constexpr std::string_view kProducer = "model_receiver";
 
-[[noreturn]] void Refuse(const std::string &message) {
-  throw gateway::GatewayError(std::string(kSocketUnavailable), message, {}, "model_receiver");
+[[nodiscard]] gateway::GatewayError Failure(const link::ErrorReason reason) {
+  auto error = core::MakeError(kSocketUnavailable, reason);
+  error.producer = std::string(kProducer);
+  return gateway::GatewayError(std::move(error));
 }
-[[noreturn]] void Fail(const std::string_view what) {
-  Refuse(std::string("cannot ") + std::string(what) + ": " + std::strerror(errno));
+
+[[noreturn]] void Refuse(const link::ErrorReason reason) { throw Failure(reason); }
+[[noreturn]] void Fail(const link::ErrorReason reason) {
+  auto error = core::MakeError(kSocketUnavailable, reason);
+  error.producer = std::string(kProducer);
+  core::SetExternalText(error, std::strerror(errno));
+  throw gateway::GatewayError(std::move(error));
 }
 
 struct Descriptor {
@@ -50,54 +60,54 @@ struct ModelReceiverServer::Bound {
     const std::string leaf(el::kModelReceiverSocketName);
     directory.fd = ::open(root.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
     if (directory.fd < 0)
-      Fail("open the Manager run root");
+      Fail(link::ErrorReason::open);
     struct stat status {};
     if (::fstat(directory.fd, &status) != 0)
-      Fail("inspect the Manager run root");
+      Fail(link::ErrorReason::stat);
     if (!S_ISDIR(status.st_mode) || status.st_uid != ::geteuid() ||
         (status.st_mode & (S_IWGRP | S_IWOTH)) != 0)
-      Refuse("the Manager run root is not a private directory of this user");
+      Refuse(link::ErrorReason::root_unsafe);
     const std::string lock_name = "." + leaf + ".lock";
     lock.fd = ::openat(directory.fd, lock_name.c_str(), O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW,
                        S_IRUSR | S_IWUSR);
     if (lock.fd < 0)
-      Fail("open the model receiver socket lock");
+      Fail(link::ErrorReason::open);
     if (::flock(lock.fd, LOCK_EX | LOCK_NB) != 0) {
       if (errno == EWOULDBLOCK)
-        Refuse("another model receiver already serves " + leaf + " in this root");
-      Fail("acquire the model receiver socket lock");
+        Refuse(link::ErrorReason::server_already_running);
+      Fail(link::ErrorReason::acquire);
     }
     struct stat existing {};
     if (::fstatat(directory.fd, leaf.c_str(), &existing, AT_SYMLINK_NOFOLLOW) == 0) {
       // Under the lock: a socket an ended receiver of this user left.
       if (!S_ISSOCK(existing.st_mode) || existing.st_uid != ::geteuid())
-        Refuse("the model receiver socket path is not a socket");
+        Refuse(link::ErrorReason::path_not_socket);
       if (::unlinkat(directory.fd, leaf.c_str(), 0) != 0)
-        Fail("remove a stale model receiver socket");
+        Fail(link::ErrorReason::remove);
     } else if (errno != ENOENT) {
-      Fail("inspect the model receiver socket path");
+      Fail(link::ErrorReason::stat);
     }
     const std::string path = "/proc/self/fd/" + std::to_string(directory.fd) + "/" + leaf;
     sockaddr_un address{};
     if (path.size() >= sizeof(address.sun_path))
-      Refuse("the model receiver socket path exceeds the AF_UNIX bound");
+      Refuse(link::ErrorReason::filename_invalid);
     address.sun_family = AF_UNIX;
     std::memcpy(address.sun_path, path.c_str(), path.size() + 1U);
     listener.fd = ::socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
     if (listener.fd < 0)
-      Fail("create the model receiver socket");
+      Fail(link::ErrorReason::socket);
     if (::bind(listener.fd, reinterpret_cast<const sockaddr *>(&address), sizeof(address)) != 0)
-      Fail("bind the model receiver socket");
+      Fail(link::ErrorReason::bind);
     struct stat bound_status {};
     if (::fstatat(directory.fd, leaf.c_str(), &bound_status, AT_SYMLINK_NOFOLLOW) != 0)
-      Fail("inspect the bound model receiver socket");
+      Fail(link::ErrorReason::stat);
     device = bound_status.st_dev;
     inode = bound_status.st_ino;
     bound = true;
     if (::fchmodat(directory.fd, leaf.c_str(), S_IRUSR | S_IWUSR, 0) != 0)
-      Fail("restrict the model receiver socket");
+      Fail(link::ErrorReason::chmod);
     if (::listen(listener.fd, 8) != 0)
-      Fail("listen on the model receiver socket");
+      Fail(link::ErrorReason::listen);
   }
   ~Bound() {
     const std::string leaf(el::kModelReceiverSocketName);
@@ -129,9 +139,10 @@ ModelReceiverServer::ModelReceiverServer(const std::filesystem::path &manager_ru
         // element alone and is refused at once.
         const link::L3Element *element = request.l3()->element();
         if (element->component_id() != nullptr || element->command_target_id() != nullptr) {
-          const el::PlainError invalid("model_receiver_request_invalid",
-                                       "the model receiver serves only the model element", "model_receiver");
-          static_cast<void>(receiver_->SendRefusal(request.request_id(), invalid.in()));
+          const auto invalid =
+              el::CodeError("model_receiver_request_invalid",
+                            link::ErrorReason::model_element_only, kProducer);
+          static_cast<void>(receiver_->SendRefusal(request.request_id(), invalid));
           return;
         }
         {
@@ -163,10 +174,11 @@ std::optional<el::ReceivedRequest> ModelReceiverServer::Next(const std::chrono::
 
 bool ModelReceiverServer::SendResult(const std::uint64_t request_id, std::string frame) {
   if (frame.size() > el::kModelReceiverReceiver.maximum_frame_bytes) {
-    const el::PlainError too_large(el::kModelReceiverReceiver.frame_too_large_code,
-                                   "the result exceeds the link's frame bound",
-                                   el::kModelReceiverReceiver.producer);
-    return receiver_->SendRefusal(request_id, too_large.in());
+    const auto too_large =
+        el::CodeError(el::kModelReceiverReceiver.frame_too_large_code,
+                      link::ErrorReason::response_over_bound,
+                      el::kModelReceiverReceiver.producer);
+    return receiver_->SendRefusal(request_id, too_large);
   }
   return receiver_->Send(std::move(frame));
 }

@@ -106,7 +106,7 @@ struct AvailabilityRig {
     Host(std::move(host));
     EXPECT_EQ(replies.answered.size(), answered + 1U);
     for (const auto &[reply, refusal] : replies.refused)
-      ADD_FAILURE() << "refused " << reply << ": " << refusal.code() << " " << refusal.message();
+      ADD_FAILURE() << "refused " << reply << ": " << ErrorJson(refusal);
     return replies.answered.empty() ? CanonicalValue() : replies.answered.back().second;
   }
 

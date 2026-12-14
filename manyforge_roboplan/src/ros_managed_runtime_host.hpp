@@ -9,7 +9,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <exception>
-#include <map>
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -32,17 +32,6 @@ void DeriveResetPositionRuntimeIdentity(Composition &arm);
 [[nodiscard]] std::optional<core::ErrorDTO> ResetPositionTargetRefusal(
     const Composition &arm, const std::optional<MockResetPositionTarget> &target,
     const std::vector<std::string> &controller_joint_names);
-
-/// `text` cut to at most `bytes` bytes on a UTF-8 character boundary.
-[[nodiscard]] inline std::string BoundedUtf8(const std::string_view text,
-                                             const std::size_t bytes) {
-  if (text.size() <= bytes)
-    return std::string(text);
-  auto end = bytes;
-  while (end > 0U && (static_cast<unsigned char>(text[end]) & 0xC0U) == 0x80U)
-    --end;
-  return std::string(text.substr(0U, end));
-}
 
 /// Whether a replaced or removed component keeps
 /// the host Apply from going ahead. An `enabled` one does, unless its latest
@@ -68,67 +57,66 @@ LeavingComponentRefusesApply(const manyforge::core::ComponentState &state) {
 /// OD-370 (B): the typed refusal of an Apply that would re-seal the kept
 /// `component_id` while its Kernel refuses the collision resource
 /// replacement (`kernel_refusal`, e.g. not Idle after a failed operation).
-/// Raised before any effect, so nothing changed.
+/// Raised before any effect, so nothing changed; the Kernel's refusal is the
+/// typed cause.
 [[nodiscard]] inline manyforge::core::ErrorDTO
 KeptOwnerNotIdleApplyRefusal(const std::string &component_id,
                              const manyforge::core::ErrorDTO &kernel_refusal) {
-  const auto reason = kernel_refusal.details.find("reason");
-  return {"apply_requires_idle_kept_component",
-          "Reset the Program before this Apply: " + component_id +
-              " still holds an operation.",
-          {{"component_id", component_id},
-           {"kernel_reason", reason != kernel_refusal.details.end()
-                                 ? reason->second
-                                 : kernel_refusal.code},
-           {"effect", "none"}}};
+  link::ErrorDetailsApplyT details;
+  details.component_id = component_id;
+  details.effect = "none";
+  auto refusal = manyforge::core::MakeError("apply_requires_idle_kept_component",
+                                            std::move(details));
+  manyforge::core::SetCause(refusal, kernel_refusal);
+  return refusal;
 }
 
 /// A component's site address that can't be resolved (no site settings file,
-/// unknown `device_address_ref`): the resolver's typed error, naming the
-/// component in its message and `details.component_id`.
+/// unknown `device_address_ref`): the resolver's typed error, its problem's
+/// path prefixed with the component.
 [[nodiscard]] inline manyforge::core::TypedError
 SiteAddressRefusal(const manyforge::core::ErrorDTO &error,
                    const std::string &component_id) {
-  auto details = error.details;
-  details.insert_or_assign("component_id", component_id);
-  return {error.code, "component " + component_id + ": " + error.message,
-          std::move(details),
-          std::string(manyforge::component_manager::kExecutionHostProducer)};
+  auto refusal = error;
+  if (auto *details =
+          manyforge::core::DetailsOf<link::ErrorDetailsValidationProblemT>(refusal);
+      details != nullptr && details->problem != nullptr) {
+    details->problem = std::make_unique<link::ValidationProblemT>(
+        manyforge::core::ProblemError(*details->problem)
+            .Within(component_id).problem());
+  }
+  return manyforge::core::TypedError(std::move(refusal));
 }
 
 /// The typed refusal of a candidate whose composition found a data or setup
-/// inconsistency. `details.cause` keeps the original message, `cause_code`
-/// a typed cause's code, and `component_id` the component being composed
-/// when known (else the typed cause's own); all fit the Manager's retained
-/// failure bounds.
+/// inconsistency: `scenario_composition_refused`, naming the component being
+/// composed when known and carrying the caught error whole as its typed
+/// cause (a validator's problem stays its typed problem).
 [[nodiscard]] inline manyforge::core::TypedError
 ScenarioCompositionRefusal(const std::exception &error,
                            const std::string &component_id = {}) {
   namespace component_manager = manyforge::component_manager;
-  const std::string cause = error.what();
-  std::map<std::string, std::string> details{
-      {"cause",
-       BoundedUtf8(cause, component_manager::
-                              kMaximumManagerApplyFailureCauseDetailValueBytes)}};
-  const auto *typed = dynamic_cast<const manyforge::core::TypedError *>(&error);
-  std::string component = component_id;
-  if (component.empty() && typed != nullptr) {
-    const auto named = typed->details().find("component_id");
-    if (named != typed->details().end())
-      component = named->second;
+  auto refusal = manyforge::core::MakeError(
+      component_manager::kScenarioCompositionRefusedCode);
+  auto *const details =
+      manyforge::core::DetailsOf<link::ErrorDetailsApplyT>(refusal);
+  if (!component_id.empty() && details != nullptr)
+    details->component_id = component_id;
+  refusal.producer = std::string(component_manager::kExecutionHostProducer);
+  if (const auto *problem = dynamic_cast<const manyforge::core::ProblemError *>(&error);
+      problem != nullptr) {
+    if (details != nullptr)
+      details->problem =
+          std::make_unique<link::ValidationProblemT>(problem->problem());
+    // The problem's one outside text (a parser's or OS's message), as
+    // CauseOf's path carries it.
+    if (!problem->external_text().empty())
+      manyforge::core::SetExternalText(refusal, problem->external_text());
+  } else {
+    manyforge::core::SetCause(
+        refusal, manyforge::core::CauseOf(error, refusal.code, refusal.producer));
   }
-  if (!component.empty())
-    details.emplace("component_id",
-                    BoundedUtf8(component,
-                                component_manager::
-                                    kMaximumManagerApplyFailureCauseDetailValueBytes));
-  if (typed != nullptr)
-    details.emplace("cause_code", typed->code());
-  return {std::string(component_manager::kScenarioCompositionRefusedCode),
-          BoundedUtf8("Scenario refused: " + cause,
-                      component_manager::kMaximumManagerApplyFailureMessageBytes),
-          std::move(details),
-          std::string(component_manager::kExecutionHostProducer)};
+  return manyforge::core::TypedError(std::move(refusal));
 }
 
 /// Whether a stored composition failure is that refusal. It refuses only its
@@ -148,24 +136,40 @@ IsScenarioCompositionRefusal(const std::exception_ptr &failure) {
 }
 
 /// The selected-composition RPC error for one caught exception: the refusal
-/// keeps its typed code and cause; anything else is the generic failure.
+/// keeps its typed code and cause; a direct-control target code is the
+/// generic failure's typed cause; anything else is the generic failure.
 [[nodiscard]] inline manyforge::core::ErrorDTO
 SelectedRuntimeCompositionRpcError(const std::exception &error) {
   if (const auto *typed = dynamic_cast<const manyforge::core::TypedError *>(&error)) {
     if (typed->code() == manyforge::component_manager::kScenarioCompositionRefusedCode)
       return typed->error();
     if (typed->code() == "direct_control_primary_target_missing" ||
-        typed->code() == "direct_control_primary_target_ambiguous")
-      return {"selected_runtime_composition_request_failed", error.what(),
-              {{"code", typed->code()}}};
+        typed->code() == "direct_control_primary_target_ambiguous") {
+      auto failure =
+          manyforge::core::MakeError("selected_runtime_composition_request_failed");
+      manyforge::core::SetCause(failure, typed->error());
+      return failure;
+    }
   }
-  return {"selected_runtime_composition_request_failed", error.what(), {}};
+  if (const auto *problem = dynamic_cast<const manyforge::core::ProblemError *>(&error);
+      problem != nullptr) {
+    return problem->AsError<link::ErrorDetailsApplyT>(
+        "selected_runtime_composition_request_failed", std::nullopt,
+        manyforge::component_manager::kExecutionHostProducer);
+  }
+  auto failure =
+      manyforge::core::MakeError("selected_runtime_composition_request_failed");
+  manyforge::core::SetCause(failure,
+                            manyforge::core::CauseOf(
+                                error, failure.code,
+                                manyforge::component_manager::kExecutionHostProducer));
+  return failure;
 }
 
 /// The failed host Apply result for a failure caught before the Apply
 /// changed anything installed: the RPC error of `failure` with
-/// `details.effect = none`, so the Manager releases the Apply's fence and
-/// claim (the predecessor is still what is installed).
+/// `effect = none`, so the Manager releases the Apply's fence and claim (the
+/// predecessor is still what is installed).
 [[nodiscard]] inline manyforge::core::ErrorDTO
 HostApplyFailureBeforeEffect(const std::exception_ptr &failure) {
   manyforge::core::ErrorDTO error;
@@ -174,12 +178,10 @@ HostApplyFailureBeforeEffect(const std::exception_ptr &failure) {
   } catch (const std::exception &caught) {
     error = SelectedRuntimeCompositionRpcError(caught);
   } catch (...) {
-    error = {"selected_runtime_composition_request_failed",
-             "selected runtime-composition request failed", {}};
+    error = manyforge::core::MakeError("selected_runtime_composition_request_failed");
   }
-  error.message = BoundedUtf8(
-      error.message, manyforge::component_manager::kMaximumManagerApplyFailureMessageBytes);
-  error.details.insert_or_assign("effect", "none");
+  if (auto *details = manyforge::core::DetailsOf<link::ErrorDetailsApplyT>(error))
+    details->effect = "none";
   return error;
 }
 

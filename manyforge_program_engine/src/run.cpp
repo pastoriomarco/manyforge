@@ -53,31 +53,33 @@ constexpr Index kNone = kNoNode;
 }
 
 /// `node_input_unavailable` for a resolved value the composite cannot use
-/// (control_flow.py `_resolve_attempt`; orchestration_values.py
-/// `input_failure_details`, `describe_input_failure`).
+/// (control_flow.py `_resolve_attempt`): the field, its source and the typed
+/// problem the value breaks.
 [[nodiscard]] NodeFailure InvalidInput(const std::string_view parameter,
                                        const std::string &source_kind,
                                        const std::optional<std::string> &reference,
-                                       const std::string &cause) {
-  std::string source = source_kind;
+                                       const ProblemKind problem) {
+  link::HistNullableStringTextIn path_in;
+  path_in.value = parameter;
+  link::HistNullableStringIdentityIn reference_in;
   if (reference.has_value())
-    source += " '" + *reference + "'";
-  link::HistErrorDetailsNodeInputUnavailableIn details;
-  details.input_problem = link::HistErrorDetailsNodeInputUnavailableInputProblem::invalid;
-  details.path = parameter;
+    reference_in.value = *reference;
+  link::ValidationProblemIn finding;
+  finding.path = parameter;
+  finding.problem = problem;
+  link::ErrorDetailsProgramNodeIn details;
+  details.input_problem = link::ErrorDetailsProgramNodeInputProblem::invalid;
+  details.path = &path_in;
   details.source_kind = source_kind;
-  if (reference.has_value())
-    details.source_reference = *reference;
-  return TypedError::Encode(codes::kNodeInputUnavailable,
-                            "invalid input " + std::string(parameter) + " from " + source + ": " + cause, details);
+  details.source_reference = &reference_in;
+  details.problem = &finding;
+  return TypedError::Encode(codes::kNodeInputUnavailable, details);
 }
 
-[[nodiscard]] TypedError CaptureRefused(const std::string_view problem, const std::string &message) {
-  const link::HistNullableStringIdentityIn node_instance_id;  // null
-  link::HistErrorDetailsProgramCaptureResolutionFailedIn details;
-  details.node_instance_id = &node_instance_id;
-  details.problem = problem;
-  return TypedError::Encode(codes::kProgramCaptureResolutionFailed, message, details);
+/// A run the image cannot build: the code this open has always reported,
+/// with the reason the check names.
+[[nodiscard]] TypedError CaptureRefused(const ErrorReason reason) {
+  return TypedError::Make(codes::kProgramCaptureResolutionFailed, reason);
 }
 
 
@@ -209,11 +211,10 @@ struct Run::Impl {
 
   std::optional<TypedError> Build() {
     if (setup.leaves == nullptr)
-      return CaptureRefused("leaf_factory_missing", "the run has no leaf actions");
+      return CaptureRefused(ErrorReason::leaf_factory_missing);
     if (setup.minimum_background_cycle < kMinimumBackgroundCycleLow ||
         setup.minimum_background_cycle > kMinimumBackgroundCycleHigh)
-      return CaptureRefused("minimum_background_cycle_invalid",
-                            "the minimum background cycle must be 1 ms to 1 s");
+      return CaptureRefused(ErrorReason::minimum_background_cycle_invalid);
     auto built = RunImage::Build(setup.root, setup.parameters != nullptr);
     if (auto *refused = std::get_if<TypedError>(&built))
       return std::move(*refused);
@@ -721,10 +722,10 @@ struct Run::Impl {
             Propagate(b, node, false);
             return;
           }
-          const auto count = LoopCount(*value, CompositeParameter(kind));
-          if (const auto *cause = std::get_if<std::string>(&count)) {
+          const auto count = LoopCount(*value);
+          if (const auto *problem = std::get_if<ProblemKind>(&count)) {
             FailComposite(node, InvalidInput(CompositeParameter(kind),
-                                             source_kind, reference, *cause));
+                                             source_kind, reference, *problem));
             Propagate(b, node, false);
             return;
           }
@@ -746,7 +747,7 @@ struct Run::Impl {
           if (!one.has_value()) {
             FailComposite(node,
                           InvalidInput(CompositeParameter(kind), source_kind,
-                                       reference, std::string(kSuccessPolicyCause)));
+                                       reference, ProblemKind::invalid_value));
             Propagate(b, node, false);
             return;
           }
@@ -1452,7 +1453,7 @@ const KeptFact *Run::LatestRunFact(const FactKey &key) const {
 
 void Run::Arrive(RunEvent event) { impl_->Arrive(std::move(event)); }
 
-std::optional<std::string> Run::Admit(const LinkFrame &frame) {
+std::optional<LinkBreach> Run::Admit(const LinkFrame &frame) {
   return impl_->setup.observer != nullptr ? impl_->setup.observer->Admit(frame) : std::nullopt;
 }
 

@@ -1,4 +1,5 @@
 #include <gtest/gtest.h>
+#include <manyforge_core/types/typed_error.hpp>
 
 #include <algorithm>
 #include <manyforge_core/types/provider_manifest.hpp>
@@ -170,6 +171,19 @@ qualify(CanonicalValue identity,
   return resolve_and_qualify_provider_manifest(
       reference_for("xarm_trajectory_provider", document, store_key), store_key,
       document);
+}
+
+/// Run `call` and assert it refuses with one typed problem.
+template <typename Call>
+void ExpectProblem(Call call, std::string_view path,
+                   const manyforge::core::ProblemKind kind) {
+  try {
+    call();
+    ADD_FAILURE() << "accepted; expected a refusal at " << path;
+  } catch (const manyforge::core::ProblemError &error) {
+    EXPECT_EQ(error.problem().path, std::string(path));
+    EXPECT_EQ(error.problem().problem, kind);
+  }
 }
 
 TEST(ProviderManifestCodec,
@@ -374,11 +388,11 @@ TEST(ProviderManifestCodec, RejectsLegacyFieldsAndIntrinsicStopKinds) {
   const auto legacy_document =
       document_from_identity(CanonicalValue(std::move(root)));
   const core::ContentAddressedStoreKey legacy_key{"sha256/legacy-provider"};
-  EXPECT_THROW(resolve_and_qualify_provider_manifest(
+  ExpectProblem([&] { (void)resolve_and_qualify_provider_manifest(
                    reference_for("xarm_trajectory_provider", legacy_document,
                                  legacy_key),
-                   legacy_key, legacy_document),
-               ClosedSchemaError);
+                   legacy_key, legacy_document); },
+                "manyforge.provider_manifest.v1.runtime_dependencies", core::ProblemKind::unknown_member);
 
   auto intrinsic = manifest_identity_value(
       {"execute"},
@@ -388,11 +402,11 @@ TEST(ProviderManifestCodec, RejectsLegacyFieldsAndIntrinsicStopKinds) {
   const auto intrinsic_document = document_from_identity(std::move(intrinsic));
   const core::ContentAddressedStoreKey intrinsic_key{
       "sha256/intrinsic-provider"};
-  EXPECT_THROW(resolve_and_qualify_provider_manifest(
+  ExpectProblem([&] { (void)resolve_and_qualify_provider_manifest(
                    reference_for("xarm_trajectory_provider", intrinsic_document,
                                  intrinsic_key),
-                   intrinsic_key, intrinsic_document),
-               ClosedSchemaError);
+                   intrinsic_key, intrinsic_document); },
+                "manyforge.provider_manifest.v1.provider_contracts[0].stop_command_support.command_kind", core::ProblemKind::out_of_range);
 }
 
 TEST(ProviderManifestCodec, RejectsEveryOuterReferentMismatch) {

@@ -85,8 +85,9 @@ namespace operation_rows {
 [[nodiscard]] inline std::size_t SubmitBytes(const link::catalog::RuntimeCapacities &c) noexcept {
   return link::catalog::SubmitResultMaxWireBytes(c) + link::Encoder::kFinishOverhead;
 }
-/// A pneumatic gripper's `GripperCommandResult`.
-[[nodiscard]] inline std::size_t GripperCommandBytes() noexcept {
+/// A pneumatic gripper's `GripperCommandResult` (a constant: its LinkError's
+/// details are lean, OD-547).
+[[nodiscard]] constexpr std::size_t GripperCommandBytes() noexcept {
   return link::catalog::kGripperCommandResultMaxWireBytes + link::Encoder::kFinishOverhead;
 }
 /// The most offsets pending at once while copying either: the generated
@@ -190,10 +191,14 @@ class OperationRowStore {
 /// The leaf latches' bounds (node_action_base.hpp), shared with the run
 /// owner's admission copies (OD-510 (2)).
 namespace latch_bounds {
-[[nodiscard]] std::size_t RefusalFrameBytes(const link::catalog::RuntimeCapacities &capacities) noexcept;
-[[nodiscard]] std::size_t FrameResultBytes(const link::catalog::RuntimeCapacities &capacities) noexcept;
+[[nodiscard]] std::size_t RefusalFrameBytes() noexcept;
+[[nodiscard]] std::size_t FrameResultBytes() noexcept;
+/// A result's LinkError (a branch's result_error): a constant (OD-547).
+[[nodiscard]] constexpr std::size_t ResultErrorBytes() noexcept {
+  return link::catalog::kLinkErrorMaxWireBytes + link::Encoder::kFinishOverhead;
+}
 /// The most offsets pending at once while copying the publication frame's
-/// result or a result's ExecutionError (their details members included).
+/// result or a result's LinkError (their details members included).
 inline constexpr std::size_t kErrorOffsets = 64U;
 inline constexpr std::size_t kTerminalErrorBytes = 0U;
 }  // namespace latch_bounds

@@ -1,5 +1,7 @@
 #include <gtest/gtest.h>
 
+#include <manyforge_core/types/typed_error.hpp>
+
 #include <manyforge_core/io_condition_evaluator.hpp>
 #include <manyforge_core/io_signal_subsystem.hpp>
 #include <manyforge_core/time/fake_clock.hpp>
@@ -19,7 +21,7 @@ IoProgramBlackboardSourceBindingDTO bb_binding() {
 }
 std::unique_ptr<IoSignalSubsystem> bb_service(FakeClock& clock, std::size_t maximum_keys = 3U) {
   auto result = IoSignalSubsystem::Create({1U, {}},
-                                          {1U, maximum_keys, 8U, 8U, 128U, 1024U}, clock);
+                                          {1U, maximum_keys, 8U, 8U, 128U}, clock);
   if (!result.ok()) return {};
   return std::move(result.value());
 }
@@ -207,7 +209,7 @@ TEST(IoProgramBlackboardTest, SenderLossDeclarationRetainsLossAndDoesNotResumeFr
   ASSERT_TRUE(rule.ok());
   const auto lost = service->PublishProgramBlackboard(bb_lost(binding, 2U));
   ASSERT_FALSE(lost.ok());
-  EXPECT_EQ(lost.error().details.at("reason"), "program_bb_source_lost");
+  EXPECT_TRUE(HasReason(lost.error(), ErrorReason::program_bb_source_lost));
   const auto evidence = service->ReadRuleEvidence(rule.value()).value();
   ASSERT_EQ(evidence.source_losses.size(), 1U);
   ASSERT_TRUE(evidence.source_losses[0].source_loss);
@@ -329,7 +331,7 @@ TEST(IoProgramBlackboardTest, LossBeforeFirstBaselineCannotBeRequalifiedByDelaye
   ASSERT_TRUE(service->InstallProgramBlackboardSource(binding, std::nullopt).ok());
   ASSERT_TRUE(service
                   ->ReportIngressOverflow(binding.source_id, binding.incarnation,
-                                          {"io_loss", "Lost sender frame", {}})
+                                          MakeError("io_loss"))
                   .ok());
   EXPECT_FALSE(service->PublishProgramBlackboard(bb_baseline(binding)).ok());
   auto replacement = binding;
@@ -572,7 +574,7 @@ TEST(IoProgramBlackboardTest, FreshBaselineRestoresSourceWithoutErasingEarlierLo
     ASSERT_TRUE(guard.ok());
     if (overflow) {
       ASSERT_TRUE(service->ReportIngressOverflow(initial.source_id, initial.incarnation,
-          {"ingress_overflow", "actual source overflow", {}}).ok());
+          MakeError("ingress_overflow")).ok());
     } else {
       EXPECT_FALSE(service->PublishProgramBlackboard(bb_lost(initial, 2U)).ok());
     }

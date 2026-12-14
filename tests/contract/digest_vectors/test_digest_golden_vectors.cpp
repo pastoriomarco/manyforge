@@ -61,8 +61,9 @@ TEST(DigestGoldenVectors, TheCppCanonicalFormGivesEachGoldenDigest) {
     // A document carrying its own digest carries the golden one.
     const auto &document = *vector.find_object_member("document");
     if (document.is_object()) {
-      if (const auto *own = document.find_object_member(Text(vector, "digest")))
+      if (const auto *own = document.find_object_member(Text(vector, "digest"))) {
         EXPECT_EQ(own->as_string(), Text(vector, "expected")) << name;
+      }
     }
   }
   EXPECT_EQ(names, (std::set<std::string>{"node_catalog", "alarm_descriptor", "prepared_activation_id",

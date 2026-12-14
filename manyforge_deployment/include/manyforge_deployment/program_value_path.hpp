@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstddef>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -26,15 +27,23 @@ using ValuePath = std::vector<ValuePathSegment>;
 
 class ValuePathError final : public std::invalid_argument {
 public:
-  ValuePathError(std::string code, const std::string &message)
-      : std::invalid_argument(message), code_(std::move(code)) {}
+  /// `position`: the character offset the refusal names, when it names one.
+  ValuePathError(std::string code, const std::string &message,
+                 std::optional<std::size_t> position = std::nullopt)
+      : std::invalid_argument(message), code_(std::move(code)),
+        position_(position) {}
 
   /// path_empty, path_too_long, path_too_deep, path_name_invalid,
   /// path_index_invalid or path_syntax_invalid.
   [[nodiscard]] const std::string &code() const noexcept { return code_; }
 
+  [[nodiscard]] const std::optional<std::size_t> &position() const noexcept {
+    return position_;
+  }
+
 private:
   std::string code_;
+  std::optional<std::size_t> position_;
 };
 
 /// Parse the one canonical spelling; throws ValuePathError otherwise.

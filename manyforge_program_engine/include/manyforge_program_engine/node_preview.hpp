@@ -58,8 +58,9 @@ struct NodePreviewOutcome {
   /// unavailable).
   CanonicalValue target;
   std::optional<intent::OperationIntent> operation;
-  /// {code, message}: the preview cannot be made now.
-  std::optional<std::pair<std::string, std::string>> unavailable;
+  /// The typed error: the preview cannot be made now (its code's own meaning;
+  /// no rendered text).
+  std::optional<TypedError> unavailable;
 };
 
 /// The P1 answer of `preview_node_correction`

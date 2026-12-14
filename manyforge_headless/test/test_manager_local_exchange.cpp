@@ -149,9 +149,14 @@ TEST(ManagerLocalExchange, SendsAndReadsOneRawPacket) {
 
 TEST(ManagerLocalExchange, RefusesARequestLargerThanOnePacket) {
   Pair pair;
-  EXPECT_THROW(static_cast<void>(SendLocalRequest(pair.manager, std::string(65U, 'x'), "test",
-                                                  64U, [] { return false; })),
-               std::runtime_error);
+  try {
+    static_cast<void>(SendLocalRequest(pair.manager, std::string(65U, 'x'), "test", 64U,
+                                       [] { return false; }));
+    FAIL() << "a request larger than one packet was sent";
+  } catch (const core::ProblemError &error) {
+    EXPECT_EQ(error.problem().path, "test");
+    EXPECT_EQ(error.problem().problem, core::ProblemKind::too_large);
+  }
 }
 
 // C21: a host lane at its capacity answers busy and closes with the request

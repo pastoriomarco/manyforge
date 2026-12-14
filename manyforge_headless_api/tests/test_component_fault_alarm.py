@@ -17,24 +17,24 @@ from manyforge_headless_api.tests.test_execution_events import _RecordingCore
 
 _APPLICATION_START_ID = "3f9a0000000000a1"
 
+# The host's FaultValue (execution_host_responses.cpp): no text of
+# ManyForge's own (OD-518 D-C4), the controller's text marked.
 _STALL = {
     "code": "component_owner_stalled",
-    "message": "The component's owner stopped answering",
     "clearable": True,
     "operator_action": "none",
     "since_ns": 11,
+    "since_utc_ns": 12,
 }
 _DRIVE = {
     "code": "fault_drive",
-    "message": "Joint 2 drive fault",
     "clearable": False,
     "operator_action": "none",
     "vendor_code": "C12",
-    "vendor_text": "Joint 2 overcurrent",
+    "external_text": {"text": "Joint 2 overcurrent", "cut": False},
     "concerns": ["lite6_arm", "lite6_io"],
     "since_ns": 5,
     "since_utc_ns": "1795122990477663500",
-    "details": {"output_tail": "driver: joint 2 overcurrent"},
 }
 
 
@@ -65,16 +65,14 @@ def test_faults_are_passed_without_their_times_details_and_simulators() -> None:
     assert core.component_faults == [[
         {"component_id": "lite6", "fault": {
             "code": "fault_drive",
-            "message": "Joint 2 drive fault",
             "clearable": False,
             "operator_action": "none",
             "vendor_code": "C12",
-            "vendor_text": "Joint 2 overcurrent",
+            "external_text": {"text": "Joint 2 overcurrent", "cut": False},
             "concerns": ["lite6_arm", "lite6_io"],
         }},
         {"component_id": "io", "fault": {
             "code": "component_owner_stalled",
-            "message": "The component's owner stopped answering",
             "clearable": True,
             "operator_action": "none",
         }},
@@ -125,7 +123,8 @@ def test_the_running_pump_observes_the_first_model_and_each_change() -> None:
     assert pump.last_error is None
     assert core.component_faults == [
         [{"component_id": "lite6", "fault": {
-            key: value for key, value in _STALL.items() if key != "since_ns"}}],
+            key: value for key, value in _STALL.items()
+            if key not in ("since_ns", "since_utc_ns")}}],
         [],
     ]
 

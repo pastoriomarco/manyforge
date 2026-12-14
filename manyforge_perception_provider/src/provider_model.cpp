@@ -29,6 +29,26 @@ constexpr Nanoseconds kSecond = 1'000'000'000;
 constexpr Nanoseconds kMaxProcessingStamp =
   static_cast<Nanoseconds>(std::numeric_limits<std::int32_t>::max()) * kSecond + kSecond - 1;
 
+// The Instance message's own reason field stays the provider's string
+// vocabulary (outside D4: it also carries instance-only reasons); this is a
+// job failure reason's wire token for the instances the job leaves
+// unattempted.
+[[nodiscard]] const char * ReasonToken(const FailureReason reason)
+{
+  switch (reason) {
+    case FailureReason::kNone: return "";
+    case FailureReason::kBudgetExhausted: return "budget_exhausted";
+    case FailureReason::kRegionFrameMismatch: return "region_frame_mismatch";
+    case FailureReason::kInvalidNativeDetection: return "invalid_native_detection";
+    case FailureReason::kNativePublicationFailed: return "native_publication_failed";
+    case FailureReason::kNoFreshCapture: return "no_fresh_capture";
+    case FailureReason::kDetectionTimeout: return "detection_timeout";
+    case FailureReason::kCompletionGraceExhausted: return "completion_grace_exhausted";
+    case FailureReason::kPreempted: return "preempted";
+  }
+  return "";
+}
+
 bool FiniteBox(const Box & box)
 {
   return std::isfinite(box.x) && std::isfinite(box.y) && std::isfinite(box.width) &&
@@ -490,7 +510,7 @@ Update ProviderModel::Accept(
   const auto work_deadline = Add(accepted_ns, request.work_budget_ns);
   const auto final_deadline = Add(work_deadline, config_.completion_grace_ns);
   if (job_ && !request.preempt) {update.rejection = "busy"; return update;}
-  if (job_) {Finish(Outcome::Cancelled, "preempted", now, update);}
+  if (job_) {Finish(Outcome::Cancelled, FailureReason::kPreempted, now, update);}
   if (config_.warm && !config_.warm->prior_age_enabled &&
     execution_id_ != request.execution_id)
   {
@@ -564,7 +584,7 @@ void ProviderModel::AdmitCapture(
   if (job_->request.region.kind == RegionKind::SpaceBox &&
     job_->request.region.frame_id != capture->frame_id)
   {
-    Finish(Outcome::Failed, "region_frame_mismatch", now, update);
+    Finish(Outcome::Failed, FailureReason::kRegionFrameMismatch, now, update);
     return;
   }
   job_->result.capture = std::move(capture);
@@ -591,7 +611,7 @@ Update ProviderModel::ReceiveDetections(
   std::vector<Detection> filtered;
   for (auto & detection : detections) {
     if (!FiniteBox(detection.box) || !Fraction(detection.score)) {
-      Finish(Outcome::Failed, "invalid_native_detection", now, update);
+      Finish(Outcome::Failed, FailureReason::kInvalidNativeDetection, now, update);
       return update;
     }
     detection.selected = false;
@@ -658,7 +678,8 @@ Update ProviderModel::ReceiveDetections(
   }
   PrepareWarmRoutes(now);
   update.feedback.push_back(FeedbackFor(true));
-  if (count == 0) {Finish(Outcome::ValidEmpty, "", now, update);} else {NextEstimate(now, update);}
+  if (count == 0) {Finish(Outcome::ValidEmpty, FailureReason::kNone, now, update);} else {
+    NextEstimate(now, update);}
   return update;
 }
 
@@ -697,8 +718,8 @@ void ProviderModel::NextEstimate(Nanoseconds now, Update & update)
     return;
   }
   if (job.next_instance == job.result.instances.size()) {
-    Finish(Outcome::Complete, "", now, update);
-  } else {Finish(Outcome::Partial, "budget_exhausted", now, update);}
+    Finish(Outcome::Complete, FailureReason::kNone, now, update);
+  } else {Finish(Outcome::Partial, FailureReason::kBudgetExhausted, now, update);}
 }
 
 Update ProviderModel::ReceivePose(
@@ -751,7 +772,7 @@ Update ProviderModel::ConfirmAdmission(Nanoseconds processing_stamp, Nanoseconds
   if (now >= job.work_deadline) {
     job.awaited_stamp.reset();
     Finish(job.stage == Stage::Detect ? Outcome::Failed : Outcome::Partial,
-      "budget_exhausted", now, update);
+      FailureReason::kBudgetExhausted, now, update);
     return update;
   }
   if (job.stage == Stage::Pose && job.native_work == NativeWork::Refine &&
@@ -772,7 +793,7 @@ Update ProviderModel::ConfirmAdmission(Nanoseconds processing_stamp, Nanoseconds
 }
 
 Update ProviderModel::FailNative(
-  Nanoseconds processing_stamp, std::string reason, bool publication_started, Nanoseconds now)
+  Nanoseconds processing_stamp, FailureReason reason, bool publication_started, Nanoseconds now)
 {
   auto update = Tick(now);
   if (!job_ || job_->awaited_stamp != processing_stamp) {return update;}
@@ -780,12 +801,12 @@ Update ProviderModel::FailNative(
   if (job.stage == Stage::Pose && publication_started) {
     auto & instance = job.result.instances[job.instance_order[job.next_instance]];
     instance.status = InstanceStatus::Failed;
-    instance.reason = reason;
+    instance.reason = ReasonToken(reason);
     instance.estimate_ms += Milliseconds(now - job.admitted_ns);
   }
   job.awaited_stamp.reset();
   Finish(job.stage == Stage::Detect ? Outcome::Failed : Outcome::Partial,
-    std::move(reason), now, update);
+    reason, now, update);
   return update;
 }
 
@@ -945,22 +966,24 @@ void ProviderModel::ClearCache()
   std::vector<CachedViewpoint>().swap(cache_);
 }
 
-void ProviderModel::Finish(Outcome outcome, std::string reason, Nanoseconds now, Update & update)
+void ProviderModel::Finish(
+  Outcome outcome, FailureReason reason, Nanoseconds now, Update & update)
 {
   auto & job = *job_;
   if (job.stage == Stage::Pose && job.awaited_stamp && outcome == Outcome::Cancelled) {
     auto & in_flight = job.result.instances[job.instance_order[job.next_instance]];
     in_flight.status = InstanceStatus::Failed;
-    in_flight.reason = reason;
+    in_flight.reason = ReasonToken(reason);
     in_flight.estimate_ms += Milliseconds(now - job.admitted_ns);
   }
   job.result.outcome = outcome;
-  job.result.reason = std::move(reason);
+  job.result.reason = reason;
   job.result.timing.total_ms = Milliseconds(now - job.accepted_ns);
   job.result.timing.work_ms = Milliseconds(std::min(now, job.work_deadline) - job.accepted_ns);
   job.result.timing.grace_ms = Milliseconds(std::max(Nanoseconds(0), now - job.work_deadline));
   for (auto & instance : job.result.instances) {
-    if (instance.status == InstanceStatus::NotAttempted) {instance.reason = job.result.reason;}
+    if (instance.status == InstanceStatus::NotAttempted) {
+      instance.reason = ReasonToken(job.result.reason);}
   }
   StoreCache(now);
   update.results.push_back(std::move(job.result));
@@ -973,15 +996,15 @@ Update ProviderModel::Tick(Nanoseconds now)
   if (!job_) {return update;}
   if (now < job_->accepted_ns) {throw std::invalid_argument("monotonic clock moved backwards");}
   if (job_->stage == Stage::Capture && now >= job_->work_deadline) {
-    Finish(Outcome::Failed, "no_fresh_capture", now, update);
+    Finish(Outcome::Failed, FailureReason::kNoFreshCapture, now, update);
   } else if (job_->stage != Stage::Capture && now >= job_->final_deadline) {
     if (job_->stage == Stage::Pose) {
       auto & instance = job_->result.instances[job_->instance_order[job_->next_instance]];
       instance.status = InstanceStatus::Failed;
-      instance.reason = "completion_grace_exhausted";
+      instance.reason = ReasonToken(FailureReason::kCompletionGraceExhausted);
       instance.estimate_ms += Milliseconds(now - job_->admitted_ns);
-      Finish(Outcome::Partial, "budget_exhausted", now, update);
-    } else {Finish(Outcome::Failed, "detection_timeout", now, update);}
+      Finish(Outcome::Partial, FailureReason::kBudgetExhausted, now, update);
+    } else {Finish(Outcome::Failed, FailureReason::kDetectionTimeout, now, update);}
   }
   return update;
 }
@@ -989,7 +1012,7 @@ Update ProviderModel::Tick(Nanoseconds now)
 Update ProviderModel::Cancel(Nanoseconds now)
 {
   Update update;
-  if (job_) {Finish(Outcome::Cancelled, "cancelled", now, update);}
+  if (job_) {Finish(Outcome::Cancelled, FailureReason::kNone, now, update);}
   return update;
 }
 

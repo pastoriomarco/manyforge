@@ -34,6 +34,7 @@
 #include <variant>
 #include <vector>
 
+#include <manyforge_core/types/typed_error.hpp>
 #include <manyforge_deployment/artifact_codec.hpp>
 #include <manyforge_deployment/build_manifest.hpp>
 #include <manyforge_deployment/cell_applicability.hpp>
@@ -626,6 +627,19 @@ void expect_no_thread_failures(
 }
 
 }  // namespace
+
+/// Run `call` and assert it refuses with one typed problem.
+template <typename Call>
+void ExpectProblem(Call call, std::string_view path,
+                   const manyforge::core::ProblemKind kind) {
+  try {
+    call();
+    ADD_FAILURE() << "accepted; expected a refusal at " << path;
+  } catch (const manyforge::core::ProblemError &error) {
+    EXPECT_EQ(error.problem().path, std::string(path));
+    EXPECT_EQ(error.problem().problem, kind);
+  }
+}
 
 TEST(FilesystemRawArtifactStoreTest,
      DurablePutReopenAndVerifiedReadUseExactDigestKey) {
@@ -3021,10 +3035,9 @@ TEST(FilesystemRetainedBundleRepositoryTest,
     corrupted[cell] = corrupted[cell] == 'd' ? 'e' : 'd';
     write_file(bundle_path(root.path(), bundle->retained_bundle_id()),
                corrupted);
-    EXPECT_THROW(
-        static_cast<void>(
-            FilesystemRetainedBundleRepository(root.path())),
-        RetainedBundleError);
+    ExpectProblem([&] { static_cast<void>(
+            FilesystemRetainedBundleRepository(root.path())); },
+                  "$.graph_revision", manyforge::core::ProblemKind::stale);
   }
 
   {
@@ -3223,7 +3236,7 @@ TEST(RetainedBundleStore, ZeroReferenceProgramHasNoBindingWithoutAModelMap) {
   detail::RejectingCatalogArtifactStore catalogs;
   EXPECT_THROW(static_cast<void>(compile_program_binding_outcome(
                    *contract, *bundle, std::nullopt, catalogs)),
-               ProgramBindingCompilerError);
+               manyforge::core::ProblemError);
 
   // The sealed canonical-empty package has no map and keeps refusing every
   // Program; its zero-role Program is refused the same way.
@@ -3241,7 +3254,7 @@ TEST(RetainedBundleStore, ZeroReferenceProgramHasNoBindingWithoutAModelMap) {
   const FilesystemVerifiedCatalogArtifactSource sealed_catalogs(package.path());
   EXPECT_THROW(static_cast<void>(compile_program_binding_outcome(
                    *sealed_contract, sealed, std::nullopt, sealed_catalogs)),
-               ProgramBindingCompilerError);
+               manyforge::core::ProblemError);
 }
 
 TEST(RetainedBundleStore, SealedCanonicalEmptyAdmissionRefusesAMapCarryingBundle) {
@@ -3467,9 +3480,16 @@ TEST(RetainedBundleStore,
   std::get<core::ComponentTargetCapabilityProviderTargetDTO>(witness->target)
       .component_type_revision =
       core::ComponentTypeRevision("foreign_revision");
-  EXPECT_THROW(detail::require_symbol_role_map_matches_retained_bundle(
-                   parsed, invalid_witness),
-               RetainedBundleError);
+  try {
+    detail::require_symbol_role_map_matches_retained_bundle(parsed,
+                                                            invalid_witness);
+    ADD_FAILURE() << "a foreign provider witness was accepted";
+  } catch (const core::TypedError &error) {
+    // The I/O catalog's own refusal, unchanged in meaning.
+    EXPECT_EQ(error.code(), "invalid_request");
+    EXPECT_TRUE(core::HasReason(error.error(),
+                                core::ErrorReason::io_signal_provider_target_mismatch));
+  }
 }
 
 

@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Generate the link schemas' encoders, catalog tables and test view.
 
-    python3 manyforge_link_schema/tools/generate_link_schema.py --out DIR | --check
+    python3 manyforge_link_schema/tools/generate_link_schema.py [--out DIR] [--ts-out DIR]
+        [--flatc PATH] [--check]
 
 Reads manyforge_link_schema/schema/*.fbs (FlatBuffers v25.12.19, C7, OD-470)
 and writes, beside flatc's readers and verifiers, at build time (OD-470 (bb):
@@ -25,17 +26,38 @@ CMakeLists.txt runs this into the build folder):
   builder (C2, C3). Field offsets are flatc's `VT_*` constants.
 - DIR/link_schema_descriptors.generated.cpp: the field descriptors of the
   canonical-JSON view: the writer (schema_json.hpp, src/schema_json.cpp)
-  and the reader (src/schema_json_reader.cpp; L2 D6).
+  and the reader (src/schema_json_reader.cpp; L2 D6), with static_asserts
+  that every vtable offset the generator computed is flatc's `VT_*`.
+
+`--ts-out DIR` (the Composer frontend's src/generated/fbs; the workbench
+build, scripts/dev-workbench.py) receives the browser's TypeScript:
+
+- DIR/manyforge/link/*.ts: flatc's TypeScript readers and builders
+  (`flatc --ts --gen-all` of browser_status.fbs, which reaches p2.fbs and its
+  includes; `--flatc`, else $MANYFORGE_FLATC, else the image's pinned flatc).
+  They import the `flatbuffers` runtime: the Lyrical image's pinned 25.12.19
+  `ts/` sources, which scripts/frontend-check.sh compiles into the frontend
+  (OD-562 (3)).
+- DIR/link_descriptors.generated.ts: the same descriptor rows as the C++
+  ones (LINK_TABLES, LINK_ENUMS, LINK_ROOTS), read by
+  src/api/link/linkJson.ts; their vtable offsets are the numbers the C++
+  static_asserts check against flatc.
 
 Every schema/*.fbs is read (the interface roots and the payload files their
-includes reach). `--check` generates in memory and writes nothing (CI and
-regen.py: the generator runs on the current schemas).
+includes reach). `--check` writes nothing: it generates in memory (CI and
+regen.py: the generator runs on the current schemas and checks their
+attributes) and, with `--out` or `--ts-out`, compares every output with the
+file there and exits 1 when one differs or, in `--ts-out`, is extra.
 """
 
 from __future__ import annotations
 
 import argparse
+import os
+import subprocess
 import sys
+import tempfile
+from dataclasses import dataclass
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -295,6 +317,10 @@ def catalog(schema: Schema) -> str:
            "/// optional members present, strings and vectors at their `capacity`, unions",
            "/// at their largest arm. A message adds Encoder::kFinishOverhead.",
            *max_wire_bytes_constants(schema),
+           "",
+           "/// The most canonical JSON bytes of a table (max_json_bytes_tables): strings",
+           "/// at 6 bytes per byte (RFC 8785 escapes), numbers at 24 (OD-547).",
+           *max_json_bytes_constants(schema),
            "",
            "/// The L1 element kinds, in catalog order.",
            "enum class L1Element : std::uint8_t {",
@@ -641,6 +667,56 @@ def cpp_scalar(t: str) -> str:
     return SCALARS[t]
 
 
+# --- lean cut (OD-547 (2), common.fbs `lean_cut`) ------------------------------
+
+def lean_vector(t: Table, f) -> object | None:
+    """The `lean_cut` list whose `<name>_total` `f` is, else None."""
+    if f.vector or not f.name.endswith("_total"):
+        return None
+    v = next((x for x in t.fields if x.name == f.name[:-len("_total")]), None)
+    return v if v is not None and "lean_cut" in v.attrs else None
+
+
+def check_lean(schema: Schema) -> None:
+    """A `lean_cut` list has `capacity: "1"` and an omittable `<name>_total:ulong`;
+    every list an error's details reach (from LinkError, error_details.fbs)
+    over LEAN_WHOLE_ENTRIES entries or sized at run time is `lean_cut`."""
+    for t in schema.tables.values():
+        for f in t.fields:
+            if "lean_cut" not in f.attrs:
+                continue
+            total = next((x for x in t.fields if x.name == f.name + "_total"), None)
+            if not f.vector or f.attrs.get("capacity") != "1" or "json_map" in f.attrs or total is None \
+                    or total.type != "ulong" or total.vector or total.default != "null":
+                raise SystemExit(f"{t.name}.{f.name}: lean_cut needs a list with capacity \"1\" "
+                                 f"and `{f.name}_total:ulong = null (omittable)`")
+    if "LinkError" not in schema.tables:
+        return
+    seen: set[str] = set()
+    todo = ["LinkError"]
+    while todo:
+        n = todo.pop()
+        if n in seen:
+            continue
+        seen.add(n)
+        for f in schema.tables[n].fields:
+            kind = schema.kind(f.type)
+            if kind == "table":
+                todo.append(f.type)
+            elif kind == "union":
+                todo += [v.table for v in schema.enums[f.type].values[1:]]
+            if f.vector and "lean_cut" not in f.attrs:
+                cap = schema.capacity(f)
+                if not isinstance(cap, int) or cap > LEAN_WHOLE_ENTRIES:
+                    raise SystemExit(f"{n}.{f.name}: an error's list over {LEAN_WHOLE_ENTRIES} entries "
+                                     "or sized at run time is lean_cut (OD-547 (2))")
+
+
+# A details list of at most this many entries stays whole (OD-547 (2);
+# generate_history_schema.py LEAN_WHOLE_ENTRIES).
+LEAN_WHOLE_ENTRIES = 4
+
+
 def in_member(schema: Schema, f) -> tuple[str, str]:
     """(C++ type, initializer) of one input member."""
     kind = schema.kind(f.type)
@@ -881,13 +957,13 @@ def poly_cpp(p: Poly) -> str:
 
 
 def max_wire_bytes_tables(schema: Schema) -> list[str]:
-    """The tables that get a maximum: every closed error_details shape (the
-    HistErrorDetails arms) and PlanningJobResult (OD-470 decision 8: S3 sizes
-    the per-run latch arena), every L1/L2 fact and its value (OD-491 F4 and
-    S2-HANDBACK-W2 item 9: each kept-fact buffer reserved at declaration / run
-    open), ExecutionError (OD-491 (157)) and every P2 table (OD-491 (160): the
-    engine's P2 reservation sums them)."""
-    names = [v.table for v in schema.enums["HistErrorDetails"].values[1:]] + ["PlanningJobResult"]
+    """The tables that get a maximum: every error details arm (the ErrorDetails
+    arms) and PlanningJobResult (OD-470 decision 8: S3 sizes the per-run latch
+    arena), every L1/L2 fact and its value (OD-491 F4 and S2-HANDBACK-W2 item
+    9: each kept-fact buffer reserved at declaration / run open), the one
+    LinkError (OD-491 (157), OD-516 (3.4)) and every P2 table (OD-491 (160):
+    the engine's P2 reservation sums them)."""
+    names = [v.table for v in schema.enums["ErrorDetails"].values[1:]] + ["PlanningJobResult"]
     for union in ("L1Fact", "L2Fact"):
         for v in schema.enums[union].values[1:]:
             names.append(v.table)
@@ -898,11 +974,11 @@ def max_wire_bytes_tables(schema: Schema) -> list[str]:
                 names += [a.table for a in schema.enums[value.type].values[1:]]
     # Other values the engine keeps per subject (S2b item 9: re-encoded into the
     # subject's buffer reserved at declaration) and the typed failures.
-    names += ["ExecutionError", "LinkError", "ComponentState", "TargetsReply", "CellAdmissionClaim"]
+    names += ["LinkError", "ComponentState", "TargetsReply", "CellAdmissionClaim"]
     # OD-502 (67): the results a node latches whole for its failure path, so
     # the engine reserves each branch's result latch at run open.
     names += ["SubmitResult", "GripperCommandResult"]
-    # OD-505 (72) C: the other results whose failure carries an ExecutionError.
+    # OD-505 (72) C: the other results whose failure carries a LinkError.
     names += ["StopResult", "ResetResult", "SimulationResult"]
     # OD-505 (72) A: the publication reply a node latches (its frame_result).
     names += ["PublishProgramBbkeysReply"]
@@ -922,12 +998,120 @@ def max_wire_bytes_constants(schema: Schema) -> list[str]:
     out: list[str] = []
     for n in max_wire_bytes_tables(schema):
         bound = max_wire_bytes(schema, n, memo)
+        # OD-547: one error's bound is a constant (lean details, the cause by
+        # reference): no configuration term, never unbounded.
+        if n == "LinkError" and (bound is None or set(bound) - {()}):
+            raise SystemExit("LinkError: no constant wire bound (OD-547)")
         if bound is not None and set(bound) - {()}:
             out.append(f"constexpr std::size_t {n}MaxWireBytes(const RuntimeCapacities &c) "
                        f"{{ return {poly_cpp(bound)}; }}")
         else:
             out.append(f"inline constexpr std::size_t k{n}MaxWireBytes = {(bound or {}).get((), 0)}U;")
         out.append(f"inline constexpr bool k{n}MaxWireBytesUnbounded = {'true' if bound is None else 'false'};")
+    return out
+
+
+# --- canonical JSON bytes (OD-400 amendment 2026-12-10, C16; OD-547) -----------
+# The most bytes a string byte takes in canonical JSON (RFC 8785's `\u00XX`)
+# and the most a number takes (ES6 form, or an integer past 2^53 as decimal
+# text with its quotes: schema_json WriteInteger).
+JSON_STRING_BYTE = 6
+JSON_NUMBER = 24
+
+
+def max_json_bytes(schema: Schema, name: str, memo: dict[tuple, Poly | None],
+                   path: tuple[str, ...] = ()) -> Poly | None:
+    """The most canonical JSON bytes schema_json writes for an instance of a
+    table (CanonicalJson): braces, per member its quoted name, colon, comma
+    and value (a present value or `null`); strings at `capacity` with
+    JSON_STRING_BYTE per byte, numbers at JSON_NUMBER, enums at their longest
+    name, vectors at `capacity` with brackets and commas, unions at their
+    largest arm with their tag members. Recursion as in max_wire_bytes (a
+    `nesting` table down to its depth); None when unbounded. Covers the JSON
+    forms max_json_bytes_tables reach (refuses the others)."""
+    depth = tuple(sorted({(n, path.count(n)) for n in path if "nesting" in schema.tables[n].attrs}))
+    if (name, depth) in memo:
+        return memo[(name, depth)]
+    t = schema.tables[name]
+    if name in path:
+        loop = path[len(path) - 1 - path[::-1].index(name):]
+        if not any("nesting" in schema.tables[n].attrs for n in loop):
+            return None
+        if "nesting" in t.attrs and path.count(name) >= int(t.attrs["nesting"]):
+            return {}
+    sub = (*path, name)
+
+    def quoted(text: str) -> int:
+        return len(text) + 2
+
+    def one(f) -> Poly | None:
+        kind = schema.kind(f.type)
+        if kind == "string":
+            each = schema.capacity(f, "string_capacity" if f.vector else "capacity")
+            return None if each is None else poly_add({(): 2}, poly_mul({(): JSON_STRING_BYTE}, each))
+        if kind == "enum":
+            return {(): max(quoted(v.json) for v in schema.enums[f.type].values)}
+        if kind in ("scalar", "struct"):
+            if kind == "struct":
+                s = schema.tables[f.type]
+                return {(): 2 + sum(quoted(m.json) + 2 + JSON_NUMBER for m in s.fields)}
+            return {(): JSON_NUMBER}
+        if kind == "table":
+            return max_json_bytes(schema, f.type, memo, sub)
+        arms = []
+        for v in schema.enums[f.type].values[1:]:
+            arm = max_json_bytes(schema, v.table, memo, sub)
+            if arm is None:
+                return None
+            tag = f.attrs.get("json_tag", "kind")
+            # A tagged union element or member adds `"tag":"arm"`; a view-only
+            # discriminator (no sibling of that name) adds `"name":"arm"`.
+            extra = quoted(tag) + 2 + quoted(v.json) if tag else 0
+            disc = f.attrs.get("json_discriminator", "")
+            if disc and not any(s.json == disc for s in t.fields):
+                extra += quoted(disc) + 2 + quoted(v.json)
+            arms.append(poly_add(arm, {(): extra}))
+        return poly_max(arms)
+
+    total: Poly | None = {(): 2}
+    for f in t.fields:
+        refused = {"json_inline", "json_map", "json_text", "json_spread", "texts_together"} & set(f.attrs)
+        if refused or "json_tuple" in t.attrs or t.name == "Value":
+            raise SystemExit(f"{name}.{f.name}: max_json_bytes does not cover {sorted(refused) or name}")
+        if f.vector:
+            cap = schema.capacity(f)
+            elem = None if cap is None else {(): 0} if cap == 0 else one(f)
+            if elem is None:
+                return memo.setdefault((name, depth), None)
+            value = poly_add({(): 2}, poly_mul(poly_add(elem, {(): 1}), cap))
+        else:
+            value = one(f)
+            if value is None:
+                return memo.setdefault((name, depth), None)
+        # `null` (4 bytes) for an absent nullable member.
+        value = poly_max([value, {(): 4}])
+        total = poly_add(total, poly_add(value, {(): quoted(f.json) + 2}))
+    memo[(name, depth)] = total
+    return total
+
+
+def max_json_bytes_tables() -> list[str]:
+    """The tables that get a canonical JSON maximum: the LinkError (OD-547:
+    a constant, its lean details and its cause by reference; a carrier's
+    JSON sizes from it, OD-400)."""
+    return ["LinkError"]
+
+
+def max_json_bytes_constants(schema: Schema) -> list[str]:
+    """Per table of max_json_bytes_tables: k<T>MaxJsonBytes (a constant bound;
+    the generator refuses one that depends on configuration or is unbounded)."""
+    memo: dict[tuple, Poly | None] = {}
+    out: list[str] = []
+    for n in max_json_bytes_tables():
+        bound = max_json_bytes(schema, n, memo)
+        if bound is None or set(bound) - {()}:
+            raise SystemExit(f"{n}: no constant canonical JSON bound")
+        out.append(f"inline constexpr std::size_t k{n}MaxJsonBytes = {bound[()]}U;")
     return out
 
 
@@ -1092,6 +1276,24 @@ def encode_field(schema: Schema, t: Table, f, out: list[str], pre: list[str], co
     cap = schema.capacity(f)
     if not isinstance(cap, int):
         cap = None  # a runtime capacity is held by its source (the configuration)
+    lean = "lean_cut" in f.attrs
+    listed = lean_vector(t, f)
+    if listed is not None:
+        # The list's size before the cut (lean_cut): Copy keeps a lean
+        # source's total; present exactly when the list is.
+        v = member(listed.name)
+        list_optional = is_optional(listed)
+        if copy:
+            pre.append(f"  const auto *{var}_list = in.{v}();")
+            given = f"in.{m}()"
+            value = f"({given}.has_value() ? *{given} : static_cast<std::uint64_t>({var}_list->size()))"
+            out.append(f"  if ({var}_list) fbb.AddElement<std::uint64_t>({vt(t, f)}, {value});")
+        elif list_optional:
+            out.append(f"  if (in.{v}) fbb.AddElement<std::uint64_t>({vt(t, f)}, "
+                       f"static_cast<std::uint64_t>(in.{v}->size));")
+        else:
+            out.append(f"  fbb.AddElement<std::uint64_t>({vt(t, f)}, static_cast<std::uint64_t>(in.{v}.size));")
+        return
     if f.vector:
         pre.append(f"  flatbuffers::Offset<void> {var}{{}};")
         if copy:
@@ -1099,6 +1301,8 @@ def encode_field(schema: Schema, t: Table, f, out: list[str], pre: list[str], co
             pre.append(f"  const auto *{src} = {name};")
             guard = f"if ({src}) " if optional else ""
             size = f"{src}->size()" if optional else f"({src} ? {src}->size() : 0U)"
+            if lean:  # lean_cut: the first item only
+                size = f"std::min<std::size_t>({size}, 1U)"
             at = f"{src}->Get(static_cast<flatbuffers::uoffset_t>(i))"
 
             def seq(elem: str) -> str:
@@ -1111,10 +1315,13 @@ def encode_field(schema: Schema, t: Table, f, out: list[str], pre: list[str], co
             guard = f"if ({name}) " if optional else ""
             size = f"{s}.size"
             at = f"{s}.data[i]"
+            if lean:  # lean_cut: the first item only
+                size = f"std::min<std::size_t>({s}.size, 1U)"
 
             def seq(elem: str) -> str:
-                return s
-        cap_check = (f"if ({size} > {cap}U) {refuse('kCapacityExceeded')}\n    " if cap is not None else "")
+                return f"std::remove_cvref_t<decltype({s})>{{{s}.data, {size}}}" if lean else s
+        cap_check = (f"if ({size} > {cap}U) {refuse('kCapacityExceeded')}\n    "
+                     if cap is not None and not lean else "")
         if kind == "scalar":
             pre.append(f"  {guard}{{\n    {cap_check}{var} = e.Scalars({seq(cpp_scalar(f.type))});\n  }}")
         elif kind == "enum":
@@ -1226,6 +1433,106 @@ def encode_field(schema: Schema, t: Table, f, out: list[str], pre: list[str], co
     out.append("  }")
 
 
+ERROR_REASON = "ErrorReason"
+ERROR_DETAILS = "ErrorDetails"
+
+
+def error_shapes(schema: Schema) -> list[str]:
+    """`ErrorShapeAllowed` (common.fbs `error_shape`, OD-516 (3.3)): each code's
+    allowed reasons (the ErrorReason values' `error_codes`) and details arm
+    (the ErrorDetails value whose `json` lists it), as constexpr tables sorted
+    by code, and the check the `error_shape` encoders run; no allocation."""
+    reasons = schema.enums[ERROR_REASON]
+    union = schema.enums[ERROR_DETAILS]
+    rows: dict[str, dict] = {}
+    for v in reasons.values:
+        for code in v.attrs.get("error_codes", "").split():
+            rows.setdefault(code, {"arm": None, "reasons": []})["reasons"].append(v.name)
+    none = None
+    for v in union.values[1:]:
+        codes = v.json.split()
+        if not codes:
+            none = v.name
+        for code in codes:
+            row = rows.setdefault(code, {"arm": None, "reasons": []})
+            if row["arm"] is not None:
+                raise SystemExit(f"{ERROR_DETAILS}: code {code} is listed by two arms")
+            row["arm"] = v.name
+    if none is None:
+        raise SystemExit(f"{ERROR_DETAILS}: no arm with json \"\" (the codes without members)")
+    flat: list[str] = []
+    table: list[str] = []
+    for code in sorted(rows, key=lambda c: c.encode()):
+        row = rows[code]
+        first = len(flat)
+        flat += [f"{ERROR_REASON}::{member(r)}" for r in row["reasons"]]
+        arm = row["arm"] or none
+        table.append(f"    {{{cstr(code)}, {ERROR_DETAILS}::{arm}, {first}U, {len(row['reasons'])}U}},")
+    return [
+        "/// One code's allowed details arm and reasons (common.fbs `error_shape`).",
+        "struct ErrorShapeRow {",
+        "  std::string_view code;",
+        f"  {ERROR_DETAILS} arm;",
+        "  std::uint16_t first_reason;",
+        "  std::uint16_t reason_count;",
+        "};",
+        f"inline constexpr {ERROR_REASON} kErrorShapeReasons[] = {{",
+        *(f"    {r}," for r in flat),
+        "};",
+        "/// Sorted by code (byte order); a code not listed has no members (the",
+        f"/// `{none}` arm) and no reason.",
+        f"inline constexpr ErrorShapeRow kErrorShapes[] = {{",
+        *table,
+        "};",
+        "",
+        "/// Whether `reason` and `arm` are the ones `code` allows (binary search).",
+        "[[nodiscard]] inline bool ErrorShapeAllowed(std::string_view code,",
+        f"                                           std::optional<{ERROR_REASON}> reason,",
+        f"                                           {ERROR_DETAILS} arm) noexcept {{",
+        "  std::size_t low = 0U;",
+        "  std::size_t high = sizeof(kErrorShapes) / sizeof(kErrorShapes[0]);",
+        "  while (low < high) {",
+        "    const std::size_t middle = low + (high - low) / 2U;",
+        "    if (kErrorShapes[middle].code < code) low = middle + 1U;",
+        "    else high = middle;",
+        "  }",
+        "  const bool listed = low < sizeof(kErrorShapes) / sizeof(kErrorShapes[0]) && kErrorShapes[low].code == code;",
+        f"  if (!listed) return arm == {ERROR_DETAILS}::{none} && !reason.has_value();",
+        "  const auto &row = kErrorShapes[low];",
+        "  if (arm != row.arm) return false;",
+        "  if (!reason.has_value()) return true;",
+        "  for (std::uint16_t i = 0U; i < row.reason_count; ++i)",
+        "    if (kErrorShapeReasons[row.first_reason + i] == *reason) return true;",
+        "  return false;",
+        "}",
+        "",
+    ]
+
+
+def error_shape_check(schema: Schema, t: Table, copy: bool) -> list[str]:
+    """The `error_shape` refusal of one encoder (before anything is written)."""
+    if "error_shape" not in t.attrs:
+        return []
+    fields = {f.name: f for f in t.fields}
+    if "code" not in fields or fields.get("reason") is None or \
+            fields["reason"].type != ERROR_REASON or fields["reason"].default != "null":
+        raise SystemExit(f"{t.name}: error_shape needs `code` and `reason:{ERROR_REASON} = null`")
+    details = fields.get("details")
+    if details is not None and details.type != ERROR_DETAILS:
+        raise SystemExit(f"{t.name}: error_shape `details` is no {ERROR_DETAILS}")
+    if copy:
+        code = "(in.code() != nullptr ? in.code()->string_view() : std::string_view())"
+        reason = "(in.reason().has_value() ? std::optional<ErrorReason>(*in.reason()) : std::nullopt)"
+        arm = "in.details_type()" if details is not None else f"{ERROR_DETAILS}::NONE"
+    else:
+        code, reason = "in.code", "in.reason"
+        arm = "in.details.type" if details is not None else f"{ERROR_DETAILS}::NONE"
+    if details is None:  # no details: only the reason is checked
+        return [f"  if (!ErrorReasonAllowed({code}, {reason})) "
+                + refuse("kErrorShapeRefused")]
+    return [f"  if (!ErrorShapeAllowed({code}, {reason}, {arm})) " + refuse("kErrorShapeRefused")]
+
+
 def encoders(schema: Schema, file: str) -> str:
     tables = table_names(schema, file)
     unions = [n for n in schema.order if n in schema.enums and schema.enums[n].is_union
@@ -1238,7 +1545,8 @@ def encoders(schema: Schema, file: str) -> str:
            '#include "manyforge_link_schema/encoder.hpp"']
     for inc in schema.includes.get(file, []):
         out.append(f'#include "manyforge_link_schema/{stem(inc)}_encode.generated.hpp"')
-    out += ["", "#include <cstddef>", "#include <cstdint>", "#include <optional>", "#include <string_view>", "",
+    out += ["", "#include <algorithm>", "#include <cstddef>", "#include <cstdint>", "#include <optional>",
+            "#include <string_view>", "#include <type_traits>", "",
             f"namespace {NS} {{", ""]
     for n in tables:
         out.append(f"struct {n}In;")
@@ -1248,11 +1556,30 @@ def encoders(schema: Schema, file: str) -> str:
         out.append(f"/// The input of {n}.")
         out.append(f"struct {n}In {{")
         for f in t.fields:
+            if lean_vector(t, f) is not None:
+                continue  # set by the encoder from its list (lean_cut)
             ctype, init = in_member(schema, f)
             out.append(f"  {ctype} {member(f.name)}{init};")
         out.append(f"  flatbuffers::Offset<{n}> built{{}};  // encoder.hpp `built`")
         out.append("};")
         out.append("")
+    if ERROR_REASON in schema.enums and schema.enums[ERROR_REASON].file == file:
+        out += error_shapes(schema)
+        out += [
+            "/// Whether `reason` is one `code` allows (a table without details).",
+            "[[nodiscard]] inline bool ErrorReasonAllowed(std::string_view code,",
+            f"                                            std::optional<{ERROR_REASON}> reason) noexcept {{",
+            "  if (!reason.has_value()) return true;",
+            "  for (const auto &row : kErrorShapes)",
+            "    if (row.code == code) {",
+            "      for (std::uint16_t i = 0U; i < row.reason_count; ++i)",
+            "        if (kErrorShapeReasons[row.first_reason + i] == *reason) return true;",
+            "      return false;",
+            "    }",
+            "  return false;",
+            "}",
+            "",
+        ]
     for n in tables:
         out.append(f"inline flatbuffers::Offset<{n}> Encode(Encoder &e, const {n}In &in);")
     for n in unions:
@@ -1299,6 +1626,8 @@ def encoders(schema: Schema, file: str) -> str:
         out += pre
         if pre:
             out.append("  if (e.failed()) return {};")
+        # After the children: their own refusals (a code over its capacity) come first.
+        out += error_shape_check(schema, t, copy=False)
         out.append(f"  if (!e.Reserve({table_bytes(schema, t)}U)) return {{}};")
         out.append("  auto &fbb = e.builder();")
         out.append("  const auto start = fbb.StartTable();")
@@ -1316,6 +1645,7 @@ def encoders(schema: Schema, file: str) -> str:
         out += pre
         if pre:
             out.append("  if (e.failed()) return {};")
+        out += error_shape_check(schema, t, copy=True)
         out.append(f"  if (!e.Reserve({table_bytes(schema, t)}U)) return {{}};")
         out.append("  auto &fbb = e.builder();")
         out.append("  const auto start = fbb.StartTable();")
@@ -1329,11 +1659,150 @@ def encoders(schema: Schema, file: str) -> str:
 
 # --- test view descriptors ---------------------------------------------------
 
-def descriptors(schema: Schema) -> str:
+# schema_json.hpp FieldKind and FieldFlag, as the TypeScript port
+# (frontend src/api/link/linkJson.ts) reads them by number.
+FIELD_KINDS = ["kBool", "kI8", "kU8", "kI16", "kU16", "kI32", "kU32", "kI64", "kU64", "kF32", "kF64",
+               "kString", "kTable", "kEnum", "kUnion", "kStruct"]
+PRESENCES = ["kRequired", "kNullable", "kOmittable"]
+FIELD_FLAGS = {"kInline": 1, "kMap": 2, "kOptionalScalar": 4, "kVector": 8, "kBare": 16,
+               "kJsonText": 32, "kOuterTag": 64, "kLeanCut": 128}
+
+
+@dataclass(frozen=True)
+class FieldRow:
+    """One field's descriptor row (schema_json.hpp FieldDesc): the single
+    model both renderings (C++ and TypeScript) are written from."""
+    json: str
+    kind: str
+    ref: int
+    # flatc's vtable offset (4 + 2 per slot; a union takes two, its type
+    # first), or a struct member's byte offset in the struct.
+    voffset: int
+    # A table field's flatc constants (`T::VT_X`, and a union's type
+    # `T::VT_X_TYPE`); None for a struct member.
+    vt: str | None
+    vt_type: str | None
+    presence: str
+    default: str
+    tag: str
+    flags: tuple[str, ...]
+    discriminator: str
+    spread: str
+    spread_key: str
+    spread_member: str
+    # The numeric capacities the reader refuses past (L2 D6); None for none
+    # or a `runtime:` capacity (held by its source, as Encode).
+    capacity: int | None
+    string_capacity: int | None
+
+
+@dataclass(frozen=True)
+class DescriptorModel:
+    tables: list[str]
+    enums: list[str]
+    tindex: dict[str, int]
+    eindex: dict[str, int]
+    rows: dict[str, list[FieldRow]]
+
+
+def field_row(schema: Schema, t: Table, f, slot: int, tindex: dict[str, int],
+              eindex: dict[str, int]) -> FieldRow:
+    n = t.name
+    kind = schema.kind(f.type)
+    if kind == "scalar":
+        k, ref = KIND[f.type], -1
+    elif kind == "string":
+        k, ref = "kString", -1
+    elif kind == "table":
+        k, ref = "kTable", tindex[f.type]
+    elif kind == "struct":
+        k, ref = "kStruct", tindex[f.type]
+        if set(f.attrs) - {"json", "required", "omittable", "nullable", "capacity"}:
+            raise SystemExit(f"{n}.{f.name}: a vector of structs takes no json_* attribute")
+    elif kind == "enum":
+        k, ref = "kEnum", eindex[f.type]
+    else:
+        k, ref = "kUnion", eindex[f.type]
+    default = "0"
+    if f.default not in (None, "null"):
+        if kind == "enum":
+            default = str(next(v.value for v in schema.enums[f.type].values if v.name == f.default))
+        else:
+            default = {"true": "1", "false": "0"}.get(f.default, f.default)
+    flags = []
+    if "json_inline" in f.attrs:
+        flags.append("kInline")
+    if "json_map" in f.attrs:
+        flags.append("kMap")
+    if f.default == "null":
+        flags.append("kOptionalScalar")
+    if f.vector:
+        flags.append("kVector")
+    if "json_bare" in f.attrs:
+        flags.append("kBare")
+    if "lean_cut" in f.attrs:
+        flags.append("kLeanCut")
+    if "json_text" in f.attrs:
+        if kind != "string" or f.vector:
+            raise SystemExit(f"{n}.{f.name}: json_text is on a string field")
+        flags.append("kJsonText")
+    tag = f.attrs.get("json_tag", "kind")
+    discriminator = f.attrs.get("json_discriminator", "")
+    if discriminator:
+        if kind != "union" or f.vector:
+            raise SystemExit(f"{n}.{f.name}: json_discriminator is on a union field")
+        sibling = [s for s in t.fields if s.json == discriminator]
+        # A sibling field (string or enum), or a view-only member (no
+        # field of that name; common.fbs): then the field is untagged.
+        if sibling and (schema.kind(sibling[0].type) not in ("string", "enum")
+                        or sibling[0].vector):
+            raise SystemExit(f"{n}.{f.name}: json_discriminator names no string/enum sibling")
+        if not sibling and tag != "":
+            raise SystemExit(f"{n}.{f.name}: a view-only json_discriminator needs json_tag \"\"")
+        if not sibling:
+            flags.append("kOuterTag")
+    spread = f.attrs.get("json_spread", "")
+    if spread and (kind != "union" or f.vector or not discriminator
+                   or "json_spread_member" not in f.attrs
+                   or "omittable" not in f.attrs):
+        raise SystemExit(f"{n}.{f.name}: json_spread needs an omittable discriminated "
+                         "union field and json_spread_member")
+    if t.struct:
+        voffset, where, where_type = schema.layout(n).offsets[t.fields.index(f)], None, None
+    else:
+        voffset = 4 + 2 * (slot + 1 if kind == "union" else slot)
+        where = f"::{NS}::{vt(t, f)}"
+        where_type = f"::{NS}::{vt(t, f, type_field=True)}" if kind == "union" else None
+
+    def numeric(attr: str) -> int | None:
+        cap = schema.capacity(f, attr)
+        return cap if isinstance(cap, int) else None
+    return FieldRow(f.json, k, ref, voffset, where, where_type, presence(f), default, tag,
+                    tuple(flags), discriminator, spread, f.attrs.get("json_spread_key", ""),
+                    f.attrs.get("json_spread_member", ""), numeric("capacity"),
+                    numeric("string_capacity"))
+
+
+def descriptor_model(schema: Schema) -> DescriptorModel:
+    """Every table's descriptor rows, with the schema attributes checked."""
     tables = [n for n in schema.order if n in schema.tables]
     enums = [n for n in schema.order if n in schema.enums]
     tindex = {n: i for i, n in enumerate(tables)}
     eindex = {n: i for i, n in enumerate(enums)}
+    rows = {}
+    for n in tables:
+        t = schema.tables[n]
+        if "json_bare" in t.attrs and len(t.fields) != 1:
+            raise SystemExit(f"{n}: a json_bare table has exactly one field")
+        rows[n], slot = [], 0
+        for f in t.fields:
+            rows[n].append(field_row(schema, t, f, slot, tindex, eindex))
+            slot += 2 if schema.kind(f.type) == "union" else 1
+    return DescriptorModel(tables, enums, tindex, eindex, rows)
+
+
+def descriptors(schema: Schema, model: DescriptorModel) -> str:
+    tables, enums, tindex, eindex = model.tables, model.enums, model.tindex, model.eindex
     out = [HEADER, "// The field descriptors of the canonical-JSON view (schema_json.hpp: the",
            "// writer and the reader, L2 D6).\n",
            '#include "manyforge_link_schema/schema_json.hpp"\n']
@@ -1355,89 +1824,18 @@ def descriptors(schema: Schema) -> str:
         out.append(",\n".join(rows))
         out.append("};")
     for n in tables:
-        t = schema.tables[n]
-        if not t.fields:
+        if not model.rows[n]:
             continue
         rows = []
-        for f in t.fields:
-            kind = schema.kind(f.type)
-            if kind == "scalar":
-                k, ref = KIND[f.type], -1
-            elif kind == "string":
-                k, ref = "kString", -1
-            elif kind == "table":
-                k, ref = "kTable", tindex[f.type]
-            elif kind == "struct":
-                k, ref = "kStruct", tindex[f.type]
-                if set(f.attrs) - {"json", "required", "omittable", "nullable", "capacity"}:
-                    raise SystemExit(f"{n}.{f.name}: a vector of structs takes no json_* attribute")
-            elif kind == "enum":
-                k, ref = "kEnum", eindex[f.type]
-            else:
-                k, ref = "kUnion", eindex[f.type]
-            default = "0"
-            if f.default not in (None, "null"):
-                if kind == "enum":
-                    default = str(next(v.value for v in schema.enums[f.type].values if v.name == f.default))
-                else:
-                    default = {"true": "1", "false": "0"}.get(f.default, f.default)
-            flags = []
-            if "json_inline" in f.attrs:
-                flags.append("kInline")
-            if "json_map" in f.attrs:
-                flags.append("kMap")
-            if f.default == "null":
-                flags.append("kOptionalScalar")
-            if f.vector:
-                flags.append("kVector")
-            if "json_bare" in f.attrs:
-                flags.append("kBare")
-            if "json_rest" in f.attrs:
-                if not f.vector or "json_map" not in f.attrs or "omittable" not in f.attrs or any(
-                        "json_inline" in g.attrs for g in t.fields):
-                    raise SystemExit(f"{n}.{f.name}: json_rest is an omittable json_map vector "
-                                     "in a table without inline fields")
-                flags.append("kRest")
-            if "json_text" in f.attrs:
-                if kind != "string" or f.vector:
-                    raise SystemExit(f"{n}.{f.name}: json_text is on a string field")
-                flags.append("kJsonText")
-            tag = f.attrs.get("json_tag", "kind")
-            discriminator = f.attrs.get("json_discriminator", "")
-            if discriminator:
-                if kind != "union" or f.vector:
-                    raise SystemExit(f"{n}.{f.name}: json_discriminator is on a union field")
-                sibling = [s for s in t.fields if s.json == discriminator]
-                # A sibling field (string or enum), or a view-only member (no
-                # field of that name; common.fbs): then the field is untagged.
-                if sibling and (schema.kind(sibling[0].type) not in ("string", "enum")
-                                or sibling[0].vector):
-                    raise SystemExit(f"{n}.{f.name}: json_discriminator names no string/enum sibling")
-                if not sibling and tag != "":
-                    raise SystemExit(f"{n}.{f.name}: a view-only json_discriminator needs json_tag \"\"")
-                if not sibling:
-                    flags.append("kOuterTag")
-            spread = f.attrs.get("json_spread", "")
-            if spread and (kind != "union" or f.vector or not discriminator
-                           or "json_spread_member" not in f.attrs
-                           or "omittable" not in f.attrs):
-                raise SystemExit(f"{n}.{f.name}: json_spread needs an omittable discriminated "
-                                 "union field and json_spread_member")
-            # A struct's member: its byte offset in the struct (flatc's layout).
-            where = (f"{schema.layout(n).offsets[t.fields.index(f)]}U" if t.struct
-                     else f"::{NS}::{vt(t, f)}")
-
-            # The numeric capacities the reader refuses past (L2 D6); a
-            # `runtime:` capacity is held by its source (as Encode).
-            def numeric(attr: str) -> str:
-                cap = schema.capacity(f, attr)
-                return f"{cap}U" if isinstance(cap, int) else "kNoCapacity"
-            rows.append(f"    {{{cstr(f.json)}, FieldKind::{k}, {ref}, {where}, "
-                        f"Presence::{presence(f)}, {default}, {cstr(tag)}, "
-                        f"{' | '.join(flags) if flags else '0'}, {cstr(discriminator)}, "
-                        f"{cstr(spread)}, {cstr(f.attrs.get('json_spread_key', ''))}, "
-                        f"{cstr(f.attrs.get('json_spread_member', ''))}, "
-                        f"{numeric('capacity')}, {numeric('string_capacity')}}}")
+        for r in model.rows[n]:
+            def numeric(cap: int | None) -> str:
+                return "kNoCapacity" if cap is None else f"{cap}U"
+            rows.append(f"    {{{cstr(r.json)}, FieldKind::{r.kind}, {r.ref}, "
+                        f"{r.vt if r.vt is not None else f'{r.voffset}U'}, "
+                        f"Presence::{r.presence}, {r.default}, {cstr(r.tag)}, "
+                        f"{' | '.join(r.flags) if r.flags else '0'}, {cstr(r.discriminator)}, "
+                        f"{cstr(r.spread)}, {cstr(r.spread_key)}, {cstr(r.spread_member)}, "
+                        f"{numeric(r.capacity)}, {numeric(r.string_capacity)}}}")
         out.append(f"constexpr FieldDesc kTable{tindex[n]}[] = {{")
         out.append(",\n".join(rows))
         out.append("};")
@@ -1456,8 +1854,6 @@ def descriptors(schema: Schema) -> str:
     for n in tables:
         t = schema.tables[n]
         fields = f"kTable{tindex[n]}" if t.fields else "nullptr"
-        if "json_bare" in t.attrs and len(t.fields) != 1:
-            raise SystemExit(f"{n}: a json_bare table has exactly one field")
         rows.append(f"    {{{cstr(n)}, {fields}, {len(t.fields)}U, "
                     f"{'true' if 'json_tuple' in t.attrs else 'false'}, "
                     f"{cstr(t.attrs.get('json_api_version', ''))}, "
@@ -1471,6 +1867,14 @@ def descriptors(schema: Schema) -> str:
     out += [f"static_assert(sizeof(::{NS}::{n}) == {schema.layout(n).size}U && "
             f"alignof(::{NS}::{n}) == {schema.layout(n).align}U);"
             for n in tables if schema.tables[n].struct]
+    # The generator's vtable offsets (the TypeScript rendering's numbers)
+    # are flatc's.
+    for n in tables:
+        for r in model.rows[n]:
+            if r.vt is not None:
+                out.append(f"static_assert({r.vt} == {r.voffset}U);")
+            if r.vt_type is not None:
+                out.append(f"static_assert({r.vt_type} == {r.voffset - 2}U);")
     out.append("")
     roots = [schema.roots[f] for f in schema.files if f in schema.roots]
     out.append("constexpr RootDesc kRoots[] = {")
@@ -1490,20 +1894,129 @@ def descriptors(schema: Schema) -> str:
     return "\n".join(out)
 
 
+# --- the frontend's TypeScript -----------------------------------------------
+
+# The browser status stream's root schema: flatc --ts --gen-all of it reaches
+# p2.fbs and every include.
+TS_ROOT_SCHEMA = "browser_status.fbs"
+TS_DESCRIPTORS = "link_descriptors.generated.ts"
+FLATC = "/opt/manyforge/flatbuffers-25.12.19/bin/flatc"
+
+
+def ts_text(value: str) -> str:
+    """A TypeScript string literal."""
+    out = ["'"]
+    for ch in value:
+        out.append({"\\": "\\\\", "'": "\\'", "\n": "\\n"}.get(ch, ch))
+    out.append("'")
+    return "".join(out)
+
+
+def ts_descriptors(schema: Schema, model: DescriptorModel) -> str:
+    """The same rows as descriptors(), as linkJson.ts reads them (numbers for
+    kinds, presences and flags; voffset as a number, checked against flatc
+    by descriptors()' static_asserts)."""
+    tindex = model.tindex
+    out = [HEADER,
+           "// The field descriptors of the canonical-JSON view (schema_json.hpp), read by",
+           "// src/api/link/linkJson.ts.\n",
+           "export interface LinkFieldDesc {",
+           "  json: string; kind: number; ref: number; voffset: number; presence: number;",
+           "  defaultValue: number; tag: string; flags: number; discriminator: string;",
+           "  spread: string; spreadKey: string; spreadMember: string;",
+           "}",
+           "export interface LinkTableDesc {",
+           "  name: string; tuple: boolean; bare: boolean; fields: readonly LinkFieldDesc[];",
+           "}",
+           "export interface LinkEnumDesc {",
+           "  name: string; underlying: number;",
+           "  values: readonly { json: string; value: number; table: number }[];",
+           "}",
+           "export interface LinkRootDesc { name: string; identifier: string; schemaVersion: number }\n"]
+    out.append("export const LINK_ENUMS: readonly LinkEnumDesc[] = [")
+    for n in model.enums:
+        e = schema.enums[n]
+        under = "kU8" if e.is_union else KIND[e.underlying]
+        values = ", ".join(
+            f"{{ json: {ts_text(v.json)}, value: {v.value}, table: {tindex[v.table] if v.table else -1} }}"
+            for v in e.values)
+        out.append(f"  {{ name: {ts_text(n)}, underlying: {FIELD_KINDS.index(under)}, values: [{values}] }},")
+    out.append("];\n")
+    out.append("export const LINK_TABLES: readonly LinkTableDesc[] = [")
+    for n in model.tables:
+        t = schema.tables[n]
+        out.append(f"  {{ name: {ts_text(n)}, tuple: {'true' if 'json_tuple' in t.attrs else 'false'}, "
+                   f"bare: {'true' if 'json_bare' in t.attrs else 'false'}, fields: [")
+        for r in model.rows[n]:
+            out.append(
+                f"    {{ json: {ts_text(r.json)}, kind: {FIELD_KINDS.index(r.kind)}, ref: {r.ref}, "
+                f"voffset: {r.voffset}, presence: {PRESENCES.index(r.presence)}, "
+                f"defaultValue: {r.default}, tag: {ts_text(r.tag)}, "
+                f"flags: {sum(FIELD_FLAGS[flag] for flag in r.flags)}, "
+                f"discriminator: {ts_text(r.discriminator)}, spread: {ts_text(r.spread)}, "
+                f"spreadKey: {ts_text(r.spread_key)}, spreadMember: {ts_text(r.spread_member)} }},")
+        out.append("  ] },")
+    out.append("];\n")
+    out.append("export const LINK_ROOTS: readonly LinkRootDesc[] = [")
+    for f in schema.files:
+        if f in schema.roots:
+            root, ident = schema.roots[f]
+            out.append(f"  {{ name: {ts_text(root)}, identifier: {ts_text(ident)}, "
+                       f"schemaVersion: {int(schema.tables[root].attrs['schema_version'])} }},")
+    out.append("];")
+    out.append("")
+    return "\n".join(out)
+
+
+def ts_outputs(schema: Schema, model: DescriptorModel, flatc: Path) -> dict[Path, str]:
+    """The frontend's src/generated/fbs, relative paths: flatc's TypeScript
+    readers and builders (the pinned flatc) and the descriptors."""
+    with tempfile.TemporaryDirectory() as temp:
+        subprocess.run([str(flatc), "--ts", "--gen-all", "-I", str(SCHEMA_DIR), "-o", temp,
+                        str(SCHEMA_DIR / TS_ROOT_SCHEMA)], check=True)
+        files = {path.relative_to(temp): path.read_text(encoding="utf-8")
+                 for path in Path(temp).rglob("*") if path.is_file()}
+    files[Path(TS_DESCRIPTORS)] = ts_descriptors(schema, model)
+    return files
+
+
 def schema_files() -> list[Path]:
     """Every schema file (interface roots and payload files), the set every
     generator reads (also tests/contract/standins/generate_standins.py)."""
     return sorted(SCHEMA_DIR.glob("*.fbs"))
 
 
-def outputs(schema: Schema, out: Path) -> dict[Path, str]:
+def outputs(schema: Schema, model: DescriptorModel, out: Path) -> dict[Path, str]:
     inc = out / "manyforge_link_schema"
     files = {inc / "link_catalog.generated.hpp": catalog(schema),
              inc / "link_minimal.generated.hpp": minimal_instances(schema),
-             out / "link_schema_descriptors.generated.cpp": descriptors(schema)}
+             out / "link_schema_descriptors.generated.cpp": descriptors(schema, model)}
     for file in schema.files:
         files[inc / f"{stem(file)}_encode.generated.hpp"] = encoders(schema, file)
     return files
+
+
+def stale(files: dict[Path, str], folder: Path | None = None) -> list[str]:
+    """The outputs that differ from the files on disk; with `folder` (owned
+    whole by the outputs), also the files there that no output names."""
+    found = [str(path) for path, text in files.items()
+             if not path.is_file() or path.read_text(encoding="utf-8") != text]
+    if folder is not None and folder.is_dir():
+        found += [str(path) for path in folder.rglob("*") if path.is_file() and path not in files]
+    return sorted(found)
+
+
+def write(files: dict[Path, str], folder: Path | None = None) -> None:
+    for path, text in files.items():
+        # Unchanged outputs keep their time stamps (no needless recompiles).
+        if path.is_file() and path.read_text(encoding="utf-8") == text:
+            continue
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+    if folder is not None:
+        for path in folder.rglob("*"):
+            if path.is_file() and path not in files:
+                path.unlink()
 
 
 def main() -> int:
@@ -1511,20 +2024,36 @@ def main() -> int:
     parser.add_argument("--out", type=Path,
                         help="build folder: headers into OUT/manyforge_link_schema/, the "
                              "test view's descriptors into OUT/")
-    parser.add_argument("--check", action="store_true", help="generate in memory, write nothing")
+    parser.add_argument("--ts-out", type=Path,
+                        help="the frontend's src/generated/fbs: flatc's TypeScript and the "
+                             "descriptors (owned whole: other files there are removed)")
+    parser.add_argument("--flatc", type=Path,
+                        help="the pinned flatc (else $MANYFORGE_FLATC, else the image's)")
+    parser.add_argument("--check", action="store_true",
+                        help="write nothing; exit 1 when an output in --out or --ts-out differs")
     args = parser.parse_args()
-    if args.out is None and not args.check:
-        parser.error("name --out (or --check)")
+    if args.out is None and args.ts_out is None and not args.check:
+        parser.error("name --out or --ts-out (or --check)")
     schema = load(schema_files())
-    files = outputs(schema, args.out or Path("."))
+    check_lean(schema)
+    model = descriptor_model(schema)
+    files = outputs(schema, model, args.out or Path("."))
+    ts_files = {}
+    if args.ts_out is not None:
+        flatc = args.flatc or Path(os.environ.get("MANYFORGE_FLATC", FLATC))
+        ts_files = {args.ts_out / path: text for path, text in ts_outputs(schema, model, flatc).items()}
+    else:
+        ts_descriptors(schema, model)  # the TypeScript rendering also runs on the current schemas
     if args.check:
-        return 0
-    for path, text in files.items():
-        # Unchanged outputs keep their time stamps (no needless recompiles).
-        if path.exists() and path.read_text(encoding="utf-8") == text:
-            continue
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(text, encoding="utf-8")
+        found = (stale(files) if args.out is not None else []) + \
+            (stale(ts_files, args.ts_out) if args.ts_out is not None else [])
+        for path in found:
+            print(f"stale: {path}", file=sys.stderr)
+        return 1 if found else 0
+    if args.out is not None:
+        write(files)
+    if args.ts_out is not None:
+        write(ts_files, args.ts_out)
     return 0
 
 

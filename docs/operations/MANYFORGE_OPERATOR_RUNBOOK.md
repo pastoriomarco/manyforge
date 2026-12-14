@@ -208,7 +208,8 @@ the runtime host with
 | `--remote-target` | Required: your runtime host, as an SSH target (`user@host`). Key login must work without a prompt. |
 | `--advertised-host` | Required: your runtime host's address. Composer is at `http://<advertised-host>:9000/`. |
 | `--simulator-host` | Required: your Isaac host. Recorded in the launch identity. |
-| `--static-peer` | Required, repeatable: your Isaac host and your runtime host. Becomes `ROS_STATIC_PEERS`. |
+| `--site-settings` | Absolute path on the runtime host. Use a v3 site file and list the Isaac host under `ros_discovery.allowed_peers` with the cell interface. |
+| `--static-peer` | Repeatable manual override, required without a site file. List your Isaac host and your runtime host. Becomes `ROS_STATIC_PEERS`. |
 | `--remote-source-root` | Required. Clean checkout on the runtime host, same commit as `--source-root`. |
 | `--remote-container-image-id` | Required. Full `sha256:<64 hex>` ID of the Lyrical image on the runtime host. The launcher neither pulls nor builds images. |
 | `--remote-container-name` | Required. Docker container name. |
@@ -306,9 +307,11 @@ Disk limits: the files under the instance take at most 10 % of the disk, and
 settings file whose optional `disk_max_percent`, `disk_always_free_bytes` and
 `disk_machine_minimum_bytes` change them (see
 [Site settings](DEVELOPMENT_WORKBENCH.md#site-settings); a missing member
-keeps its default). This launcher reads nothing else from that file and does
-not pass it on; `--site-settings` is refused with the `isaac` profile, and an
-invalid file refuses the start with `operator_configuration_invalid`. While either limit is exceeded, the same pass
+keeps its default). The standard profile reads the disk limits from the
+local file. The Isaac profile passes its remote site-file path to the
+container launcher for site configuration and disk limits. Invalid discovery
+settings refuse the Isaac startup with `site_settings_ros_discovery_invalid`.
+While either limit is exceeded, the same pass
 also deletes previous runs and older History files below the five-run and
 2 GiB limits, oldest first, at most eight per pass, with the same
 protections. Then, if the disk that holds the instance (or its `history/`)

@@ -104,7 +104,7 @@ bool ManagerComponentProcessInventoryResultDTO::valid() const noexcept {
                                     ComponentProcessOccurrenceKey(b));
                          }) != process_occurrences.end())
     return false;
-  return !error || (!error->code.empty() && !error->message.empty());
+  return !error || !error->code.empty();
 }
 
 bool HostApplyProgramSelection::valid() const noexcept {

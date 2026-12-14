@@ -2,6 +2,7 @@
 
 #include "ros_host_composition.hpp"
 #include <manyforge_content_identity/content_identity.hpp>
+#include <manyforge_core/types/error_code.hpp>
 #include <manyforge_core/types/retained_product.hpp>
 #include <algorithm>
 #include <array>
@@ -397,10 +398,12 @@ bool RetryPendingCompositionDiscards(
               if (cache) cache->subscriptions.emplace(engine, "internal_error");
               const auto result = owner->release_retired_engine(engine);
               if (!result.ok()) {
-                const auto reason = result.error().details.find("reason");
-                if (result.error().code != "missing_reference" || reason == result.error().details.end() ||
-                    reason->second != "retired_participant_engine_subscription_absent")
-                  code = result.error().code;
+                const auto *const error = &result.error();
+                if (error->code != "missing_reference" ||
+                    !core::HasReason(
+                        *error, core::ErrorReason::
+                                     retired_participant_engine_subscription_absent))
+                  code = error->code;
               }
               if (cache) cache->subscriptions.at(engine) = code;
             }
@@ -561,9 +564,10 @@ core::Result<void> ReleaseDiscardedCompositionSubscriptions(
     const auto released = owner.release_retired_engine(engine);
     if (released.ok()) continue;
     const auto &error = released.error();
-    const auto reason = error.details.find("reason");
-    if (error.code == "missing_reference" && reason != error.details.end() &&
-        reason->second == "retired_participant_engine_subscription_absent")
+    if (error.code == "missing_reference" &&
+        core::HasReason(
+            error,
+            core::ErrorReason::retired_participant_engine_subscription_absent))
       continue;
     return core::Result<void>::Err(error);
   }

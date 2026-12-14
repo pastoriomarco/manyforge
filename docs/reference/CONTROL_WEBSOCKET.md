@@ -300,7 +300,7 @@ WebSocket command, formed from its session and client sequence) and, for a
 Program runner command (Execute, group Run and Resume, handover, Execute after
 Halt, Discard Halt, Reset, Program-value writes, manual results, recovery
 actions), the runner's command row in `command` (else `null`). The row's
-`step` and `end` (`outcome`, typed `code`, `details`) are then read from
+`step` and `end` (`outcome`; `error`, the typed error whole, null when it succeeded) are then read from
 `runner_commands` of the Program cycle in the state stream (or `GET
 /api/cycle/status`), found by `request_key`: `in_progress` is the command
 holding the runner, `ended` the last eight ended rows, newest first. A

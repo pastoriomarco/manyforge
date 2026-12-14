@@ -103,8 +103,9 @@ def test_failed_startup_load_reports_its_failed_step(
         # The Load's ended row (OD-214): a typed code, no text.
         return {"kind": "scenario_load", "request_key": "a" * 32,
                 "step": "applying", "accepted_at_ns": "1", "step_source": None,
-                "end": {"outcome": "failed", "code": "manager_apply_rejected",
-                        "details": {"components": []}, "finished_at_ns": "2"}}
+                "components": [],
+                "end": {"outcome": "failed", "finished_at_ns": "2", "error": {
+                    "code": "manager_apply_rejected", "details": {}, "producer": "composer"}}}
 
     monkeypatch.setattr(routes_scenario_documents, "load_exact_scenario_document", commit_then_fail)
 

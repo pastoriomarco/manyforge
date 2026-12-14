@@ -1,4 +1,5 @@
 #include <gtest/gtest.h>
+#include <manyforge_core/types/typed_error.hpp>
 
 #include <manyforge_content_identity/canonical_value.hpp>
 #include <manyforge_core/tcp_selector_codec.hpp>
@@ -67,19 +68,27 @@ TEST(TcpSelectorCodecTest, TcpRefusalsAreTypedAndNameTheRobot) {
   const auto robot = ControllableComponentId("lite6_robot");
   const auto not_mounted = tcp_tool_not_mounted_error(robot, gripper_tcp());
   EXPECT_EQ(not_mounted.code, "execution_rejected");
-  EXPECT_EQ(not_mounted.details.at("reason"), "tcp_tool_not_mounted");
-  EXPECT_EQ(not_mounted.details.at("robot"), "lite6_robot");
-  EXPECT_EQ(not_mounted.details.at("tool"), "cell.lite_gripper");
+  EXPECT_TRUE(HasReason(not_mounted, ErrorReason::tcp_tool_not_mounted));
+  const auto* not_mounted_details = DetailsOf<manyforge::link::ErrorDetailsKernelRefusalT>(not_mounted);
+  ASSERT_NE(not_mounted_details, nullptr);
+  EXPECT_EQ(not_mounted_details->robot, "lite6_robot");
+  EXPECT_EQ(not_mounted_details->tool, "cell.lite_gripper");
   const auto unknown = active_tcp_unknown_error(robot, gripper_tcp());
-  EXPECT_EQ(unknown.details.at("reason"), "active_tcp_unknown");
-  EXPECT_EQ(unknown.details.at("target_id"), "gripper.main");
+  EXPECT_TRUE(HasReason(unknown, ErrorReason::active_tcp_unknown));
+  const auto* unknown_details = DetailsOf<manyforge::link::ErrorDetailsKernelRefusalT>(unknown);
+  ASSERT_NE(unknown_details, nullptr);
+  EXPECT_EQ(unknown_details->target_id, "gripper.main");
   const auto direct_unknown = active_tcp_unknown_error(robot, mounted_tool_reference());
-  EXPECT_EQ(direct_unknown.details.at("component_id"), "cell.robot");
-  EXPECT_EQ(direct_unknown.details.at("command_target_id"), "arm");
-  EXPECT_EQ(direct_unknown.details.at("frame_component_id"), "cell.lite_gripper");
-  EXPECT_EQ(direct_unknown.details.at("frame_id"), "tcp");
-  EXPECT_EQ(tcp_tool_not_mounted_error(robot, mounted_tool_reference()).details.at("tool"),
-            "cell.lite_gripper");
+  const auto* direct = DetailsOf<manyforge::link::ErrorDetailsKernelRefusalT>(direct_unknown);
+  ASSERT_NE(direct, nullptr);
+  EXPECT_EQ(direct->component_id, "cell.robot");
+  EXPECT_EQ(direct->command_target_id, "arm");
+  EXPECT_EQ(direct->frame_component_id, "cell.lite_gripper");
+  EXPECT_EQ(direct->frame_id, "tcp");
+  const auto direct_not_mounted = tcp_tool_not_mounted_error(robot, mounted_tool_reference());
+  const auto* direct_tool = DetailsOf<manyforge::link::ErrorDetailsKernelRefusalT>(direct_not_mounted);
+  ASSERT_NE(direct_tool, nullptr);
+  EXPECT_EQ(direct_tool->tool, "cell.lite_gripper");
 }
 
 }  // namespace

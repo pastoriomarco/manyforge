@@ -2,6 +2,7 @@
 
 #include "native_projection_transition_internal.hpp"
 
+#include <manyforge_component_manager/manager_problem.hpp>
 #include <manyforge_core/process_diagnostics.hpp>
 #include <manyforge_core/types/error_catalog.generated.hpp>
 #include <manyforge_core/types/typed_error.hpp>
@@ -47,42 +48,112 @@ constexpr std::string_view kApplyProducer = "component_manager";
 constexpr std::string_view kKernelProducer = "kernel";
 constexpr std::string_view kInstalledStateUnknown = "actual_installed_state_unknown";
 
-[[noreturn]] void Fail(const std::string &detail) {
-  throw ManagerNamedApplyCoordinatorError(detail);
+using Error = ManagerNamedApplyCoordinatorError;
+
+[[noreturn]] void Fail(std::string path, const core::ProblemKind kind) {
+  throw Error(std::move(path), kind);
 }
 
-void Require(const bool condition, const std::string &detail) {
-  if (!condition) {
-    Fail(detail);
+void Require(const bool condition, std::string path,
+             const core::ProblemKind kind) {
+  if (!condition) Fail(std::move(path), kind);
+}
+
+/// True when `error`'s arm says `effect: none` (the Apply, component-action
+/// and request arms carry `effect`; a code without the member does not).
+[[nodiscard]] bool EffectIsNone(const core::ErrorDTO &error) {
+  switch (error.details.type) {
+  case link::ErrorDetails::apply: {
+    const auto *details = core::DetailsOf<link::ErrorDetailsApplyT>(error);
+    return details != nullptr && details->effect == "none";
+  }
+  case link::ErrorDetails::component_action: {
+    const auto *details =
+        core::DetailsOf<link::ErrorDetailsComponentActionT>(error);
+    return details != nullptr && details->effect == "none";
+  }
+  case link::ErrorDetails::invalid_request: {
+    const auto *details =
+        core::DetailsOf<link::ErrorDetailsInvalidRequestT>(error);
+    return details != nullptr && details->effect.has_value() &&
+           *details->effect == link::ErrorDetailsControllerCallEffect::none;
+  }
+  case link::ErrorDetails::peer_transport: {
+    const auto *details =
+        core::DetailsOf<link::ErrorDetailsPeerTransportT>(error);
+    return details != nullptr && details->effect.has_value() &&
+          *details->effect == link::ErrorDetailsControllerCallEffect::none;
+  }
+  default:
+    return false;
+  }
+}
+
+/// Clears the `effect` member of the arms that carry it (a refusal after an
+/// earlier release proves no longer "no effect").
+void ClearEffect(core::ErrorDTO &error) {
+  switch (error.details.type) {
+  case link::ErrorDetails::apply:
+    if (auto *details = core::DetailsOf<link::ErrorDetailsApplyT>(error))
+      details->effect.clear();
+    break;
+  case link::ErrorDetails::component_action:
+    if (auto *details =
+            core::DetailsOf<link::ErrorDetailsComponentActionT>(error))
+      details->effect.clear();
+    break;
+  case link::ErrorDetails::invalid_request:
+    if (auto *details = core::DetailsOf<link::ErrorDetailsInvalidRequestT>(error))
+      details->effect = flatbuffers::nullopt;
+    break;
+  case link::ErrorDetails::peer_transport:
+    if (auto *details = core::DetailsOf<link::ErrorDetailsPeerTransportT>(error))
+      details->effect = flatbuffers::nullopt;
+    break;
+  default:
+    break;
   }
 }
 
 [[noreturn]] void FailAcknowledgementUncertain(
     const std::exception &error, const std::string_view stage,
-    const std::string_view producer, const std::string &message) {
-  const auto cause = core::CauseOf(error, "manager_command_rejected", producer);
-  std::map<std::string, std::string> details{
-      {"stage", std::string(stage)}, {"cause_code", cause.error.code},
-      {"cause_message", cause.error.message}, {"cause_producer", cause.producer}};
-  for (const auto &[key, value] : cause.error.details)
-    details.emplace("cause." + key, value);
-  throw core::TypedError("apply_acknowledgement_outcome_unknown", message,
-                         std::move(details), std::string(kApplyProducer));
+    const std::string_view producer) {
+  auto cause = ManagerCauseOf<link::ErrorDetailsComponentActionT>(
+      error, "manager_command_rejected", producer);
+  link::ErrorDetailsApplyT details;
+  details.stage = std::string(stage);
+  auto out = core::MakeError("apply_acknowledgement_outcome_unknown",
+                             std::move(details));
+  out.producer = std::string(kApplyProducer);
+  core::SetCause(out, std::move(cause));
+  throw core::TypedError(std::move(out));
 }
 
-/// Throw a typed cause another owner returned, keeping its code and details.
-/// `message` is the text the Apply journal retains (unchanged from before).
-[[noreturn]] void FailCause(const core::ErrorDTO &cause, const std::string &message,
+/// Throw another owner's typed error, naming the owner that observed it.
+[[noreturn]] void FailCause(core::ErrorDTO cause,
                             const std::string_view producer = kApplyProducer) {
-  throw core::TypedError(cause.code, message, cause.details, std::string(producer));
+  cause.producer = std::string(producer);
+  throw core::TypedError(std::move(cause));
+}
+
+/// `actual_installed_state_unknown` carrying the fact that is not exact.
+[[nodiscard]] core::ErrorDTO InstalledStateProblem(std::string path,
+                                                   const core::ProblemKind kind) {
+  return core::ProblemError(std::move(path), kind)
+      .AsError<link::ErrorDetailsValidationProblemT>(kInstalledStateUnknown,
+                                                     std::nullopt,
+                                                     kApplyProducer);
+}
+
+[[noreturn]] void FailInstalledState(std::string path,
+                                     const core::ProblemKind kind) {
+  throw core::TypedError(InstalledStateProblem(std::move(path), kind));
 }
 
 /// The installed component processes cannot be established exactly.
-void RequireInstalledState(const bool condition, const std::string &detail) {
-  if (!condition) {
-    throw core::TypedError(std::string(kInstalledStateUnknown),
-                           std::string(kInstalledStateUnknown) + ": " + detail);
-  }
+void RequireInstalledState(const bool condition, std::string path,
+                           const core::ProblemKind kind) {
+  if (!condition) FailInstalledState(std::move(path), kind);
 }
 
 [[nodiscard]] bool IsTerminal(const PersistedManagerApplyStatus &status) {
@@ -159,9 +230,9 @@ AdmissionRefusalBoundary(const std::exception &error) {
   // A call that meets an outstanding exchange is refused before anything is
   // sent (`effect: none`); an exchange that ended without its reply carries
   // no such detail and stays unknown.
-  const auto effect = typed->details().find("effect");
-  const bool late_host_refusal = typed->code() == core::error_codes::kExecutionHostLate &&
-                                 effect != typed->details().end() && effect->second == "none";
+  const bool late_host_refusal =
+      typed->code() == core::error_codes::kExecutionHostLate &&
+      EffectIsNone(typed->error());
   return IsKnownAdmissionRefusal(typed->code()) || late_host_refusal
              ? ManagerApplyEffectBoundary::kBeforeEffect
              : ManagerApplyEffectBoundary::kUnknown;
@@ -176,57 +247,39 @@ AdmissionRefusalBoundary(const std::exception &error) {
 PreparationFailureDisposition(const std::exception &error) {
   const auto *typed = dynamic_cast<const core::TypedError *>(&error);
   if (typed == nullptr) return ManagerApplyEffectDisposition::kUnknown;
-  const auto effect = typed->details().find("effect");
   return typed->code() == kScenarioCompositionRefusedCode ||
                  typed->code() == "apply_requires_inactive_component" ||
-                 (effect != typed->details().end() && effect->second == "none")
+                 EffectIsNone(typed->error())
              ? ManagerApplyEffectDisposition::kKnown
              : ManagerApplyEffectDisposition::kUnknown;
 }
 
-/// A cause that carries no code of its own: the phase code, produced here.
-[[nodiscard]] core::TypedCause PlainCause(const std::string &code,
-                                          const std::string &message) {
-  return {{code, message, {}}, std::string(kApplyProducer)};
+/// The failure's one typed error: the phase code `failure_code`, with `cause`
+/// as its typed cause unless the cause is the failure itself (C18).
+[[nodiscard]] core::ErrorDTO FailureError(const std::string_view failure_code,
+                                          core::ErrorDTO cause) {
+  auto error = cause.code == failure_code
+                   ? std::move(cause)
+                   : [&] {
+                       auto outer = core::MakeError(failure_code);
+                       core::SetCause(outer, std::move(cause));
+                       return outer;
+                     }();
+  if (error.producer.empty()) error.producer = std::string(kApplyProducer);
+  return error;
 }
 
-[[nodiscard]] std::string BoundedCode(const std::string &code) {
-  return !code.empty() && code.size() <= kMaximumManagerApplyFailureCodeBytes
-             ? code
-             : std::string("manager_apply_failure");
-}
-
+/// Retain one terminal failure whose typed cause another owner returned.
 [[nodiscard]] ManagerNamedApplyResult RetainTerminalFailure(
     SqliteManagerApplyJournal &journal,
     const PersistedManagerApplyIntent &durable_intent,
-    const std::string &failure_code, const core::TypedCause &cause,
+    const std::string &failure_code, core::ErrorDTO cause,
     const ManagerApplyEffectDisposition disposition,
     const bool request_replayed,
     const ManagerApplyEffectBoundary boundary = ManagerApplyEffectBoundary::kUnknown) {
   const auto status = journal.ReadStatus(
       durable_intent.intent.apply_id, durable_intent.intent.apply_generation);
-  Require(status.has_value(),
-          "Manager Apply disappeared while retaining terminal failure");
-  const auto bounded_code = BoundedCode(failure_code);
-  const auto &failure_message = cause.error.message;
-  const auto bounded_message =
-      !failure_message.empty() &&
-              failure_message.size() <= kMaximumManagerApplyFailureMessageBytes
-          ? failure_message
-          : std::string("failure detail exceeded the retained message bound");
-  // Details over the record's bounds are left out; the code and message stay.
-  std::map<std::string, std::string> bounded_details;
-  for (const auto &[key, value] : cause.error.details) {
-    if (bounded_details.size() == kMaximumManagerApplyFailureCauseDetails) break;
-    if (!key.empty() && key.size() <= kMaximumManagerApplyFailureCauseDetailKeyBytes &&
-        value.size() <= kMaximumManagerApplyFailureCauseDetailValueBytes)
-      bounded_details.emplace(key, value);
-  }
-  const auto bounded_producer =
-      !cause.producer.empty() &&
-              cause.producer.size() <= kMaximumManagerApplyFailureProducerBytes
-          ? cause.producer
-          : std::string(kApplyProducer);
+  Require(status.has_value(), "journal.status", core::ProblemKind::missing);
   const ManagerApplyTerminalOutcomeDTO outcome{
       durable_intent.intent.apply_id,
       durable_intent.intent.apply_generation,
@@ -240,15 +293,12 @@ PreparationFailureDisposition(const std::exception &error) {
       ManagerApplyFailureEvidenceDTO{
           durable_intent.intent_digest,
           DeriveManagerApplyProgress(*status).phase,
-          bounded_code,
-          bounded_message,
+          FailureError(failure_code, std::move(cause)),
           disposition,
-          BoundedCode(cause.error.code),
-          std::move(bounded_details),
-          bounded_producer,
           boundary},
   };
-  Require(outcome.valid(), "Manager Apply terminal failure is invalid");
+  Require(outcome.valid(), "journal.terminal_outcome",
+          core::ProblemKind::invalid_value);
   const auto retained = journal.EnsureTerminalOutcome(outcome);
   return {durable_intent.intent.apply_id,
           durable_intent.intent.apply_generation,
@@ -257,21 +307,23 @@ PreparationFailureDisposition(const std::exception &error) {
           retained.record.terminal_outcome};
 }
 
-/// Retain a failure whose message is this coordinator's own text.
+/// Retain a failure that is already its own typed error.
 [[nodiscard]] ManagerNamedApplyResult RetainTerminalFailure(
     SqliteManagerApplyJournal &journal,
-    const PersistedManagerApplyIntent &durable_intent,
-    const std::string &failure_code, const std::string &failure_message,
+    const PersistedManagerApplyIntent &durable_intent, core::ErrorDTO error,
     const ManagerApplyEffectDisposition disposition,
     const bool request_replayed,
     const ManagerApplyEffectBoundary boundary = ManagerApplyEffectBoundary::kUnknown) {
+  // The code is copied first: the cause is moved into the by-value parameter
+  // before the callee reads its code.
+  const std::string failure_code = error.code;
   return RetainTerminalFailure(journal, durable_intent, failure_code,
-                               PlainCause(failure_code, failure_message),
-                               disposition, request_replayed, boundary);
+                               std::move(error), disposition, request_replayed,
+                               boundary);
 }
 
-/// Retain a caught failure: a typed cause keeps its own code, details and
-/// producer; any other exception is the phase code with its text.
+/// Retain a caught failure: a typed cause keeps its own code and details; any
+/// other exception becomes the phase code with its outside text.
 [[nodiscard]] ManagerNamedApplyResult RetainTerminalFailure(
     SqliteManagerApplyJournal &journal,
     const PersistedManagerApplyIntent &durable_intent,
@@ -280,28 +332,30 @@ PreparationFailureDisposition(const std::exception &error) {
     const bool request_replayed,
     const ManagerApplyEffectBoundary boundary = ManagerApplyEffectBoundary::kUnknown) {
   return RetainTerminalFailure(
-      journal, durable_intent, failure_code,
-      core::CauseOf(error, failure_code, kApplyProducer), disposition,
-      request_replayed, boundary);
+      journal, durable_intent,
+      FailureError(failure_code,
+                   ManagerCauseOf<link::ErrorDetailsValidationProblemT>(
+                       error, failure_code, kApplyProducer)),
+      disposition, request_replayed, boundary);
 }
 
 [[nodiscard]] std::shared_ptr<const deployment::RetainedBundle>
 LoadBundle(const deployment::IVerifiedRetainedBundleSource &source,
            const core::RetainedBundleId &bundle_id,
-           const std::string_view label) {
+           const std::string_view path) {
   auto bundle = source.get_verified(bundle_id);
   Require(bundle != nullptr &&
               deployment::verify_retained_bundle_identity(*bundle) &&
               bundle->retained_bundle_id() == bundle_id,
-          std::string(label) +
-              " retained bundle is absent or fails independent verification");
+          std::string(path), core::ProblemKind::integrity_failed);
   return bundle;
 }
 
-class ActiveComponentApplyRefusal final : public std::runtime_error {
+class ActiveComponentApplyRefusal final : public ManagerProblemError {
 public:
-  using std::runtime_error::runtime_error;
+  using ManagerProblemError::ManagerProblemError;
 };
+
 
 [[nodiscard]] ManagerApplyFenceExpectationDTO FenceExpectation(
     const ManagerApplyIntentDTO &intent,
@@ -328,11 +382,12 @@ public:
   auto scope = deployment::derive_apply_configuration_fence_scope(predecessor,
                                                                   candidate);
   core::ConfigurationFenceAdmissionQueryDTO query{scope};
-  Require(query.valid(), "derived Kernel admission query is invalid");
+  Require(query.valid(), "kernel.admission_query",
+          core::ProblemKind::invalid_value);
 
   auto snapshot = kernel_fence.ObserveAdmission(query);
-  Require(snapshot.matches(query),
-          "Kernel returned invalid or foreign admission evidence");
+  Require(snapshot.matches(query), "kernel.admission_evidence",
+          core::ProblemKind::mismatch);
   Require(SameDeploymentRevision(snapshot.active_projection_revision,
                                  intent.expected_active_projection_revision) &&
               snapshot.active_public_pointer_digest ==
@@ -340,8 +395,7 @@ public:
                       .durable_public_pointer_content_digest &&
               snapshot.execution_host_epoch.publication_generation ==
                   active_plan.active_publication.publication_generation,
-          "Kernel admission evidence does not match the current durable "
-          "predecessor publication");
+          "kernel.admission_evidence", core::ProblemKind::mismatch);
   if (runtime_composition != nullptr) {
     const ManagerComponentProcessInventoryRequestDTO inventory_request{
         active_plan.active_publication.request.candidate_projection_revision,
@@ -353,18 +407,12 @@ public:
     const auto inventory =
         runtime_composition->InspectInstalledComponentProcesses(
             inventory_request);
-    if (!inventory.ok())
-      FailCause(inventory.error(),
-                "actual_installed_state_unknown: " + inventory.error().message +
-                    "; restart ManyForge");
+    if (!inventory.ok()) FailCause(inventory.error());
     RequireInstalledState(inventory.value().valid() &&
                               inventory.value().request == inventory_request,
-                          "installed process inventory is foreign");
-    if (inventory.value().error)
-      FailCause(*inventory.value().error,
-                inventory.value().error->code + ": " +
-                    inventory.value().error->message +
-                    "; restart ManyForge");
+                          "installed_process_inventory",
+                          core::ProblemKind::mismatch);
+    if (inventory.value().error) FailCause(*inventory.value().error);
     // This observation runs under the held parent admission and before a
     // fence attempt, runtime convergence or Scene staging. A
     // replaced or removed component that is still Active with a live process
@@ -386,17 +434,19 @@ public:
                    change.controllable_component_id;
           });
       RequireInstalledState(fact != inventory.value().component_lifecycles.end(),
-                            "changed component lifecycle is unavailable");
+                            "installed_component_lifecycle",
+                            core::ProblemKind::missing);
       const auto &leaving = predecessor.value().cell_graph.controllable_components;
       const auto row = std::find_if(leaving.begin(), leaving.end(), [&](const auto &component) {
         return component.controllable_component_id == change.controllable_component_id;
       });
-      Require(row != leaving.end(), "changed component is not in the predecessor");
+      Require(row != leaving.end(), "predecessor.controllable_components",
+              core::ProblemKind::missing);
       if (LeavingComponentRefusesApply(*row, fact->state,
                                        inventory.value().process_occurrences))
         throw ActiveComponentApplyRefusal(
-            "configuration Apply cannot replace or remove Active component " +
-            change.controllable_component_id.value() + "; deactivate it first");
+            "configuration_apply.component_id",
+            core::ProblemKind::not_allowed);
     }
     std::set<core::ControllableComponentId> restart;
     for (const auto &row : inventory.value().process_occurrences) {
@@ -405,12 +455,12 @@ public:
       if (no_launch) {
         const auto verified = ValidateManagerPneumaticNoneProcessOwner(
             predecessor, site_facts, inventory_request, row);
-        if (!verified.ok()) FailCause(verified.error(), verified.error().message);
+        if (!verified.ok()) FailCause(verified.error());
       }
       RequireInstalledState(row.process_presence != ProcessPresenceState::kUnknown &&
                                 row.installed_runtime_identity,
-                            "installed process identity or presence is "
-                            "unknown; restart ManyForge");
+                            "installed_process_identity",
+                            core::ProblemKind::missing);
       const auto wanted = deployment::derive_component_runtime_identity(
           candidate, site_facts, row.controllable_component_id);
       if ((!no_launch && row.process_presence != ProcessPresenceState::kPresent) ||
@@ -424,7 +474,8 @@ public:
       // One present process, or its local owners (one per gripper target).
       const auto owners = CurrentComponentProcessOwners(
           component.controllable_component_id, wanted, inventory.value().process_occurrences);
-      RequireInstalledState(owners.has_value(), "component has multiple current process owners");
+      RequireInstalledState(owners.has_value(), "installed_process_owner",
+                            core::ProblemKind::duplicate);
       const auto count = *owners;
       if (count == 0)
         restart.insert(component.controllable_component_id);
@@ -463,10 +514,8 @@ public:
           break;
         }
       }
-      RequireInstalledState(
-          source != nullptr,
-          "installed failed candidate lacks its exact terminal product; "
-          "restart ManyForge");
+      RequireInstalledState(source != nullptr, "installed_candidate_product",
+                            core::ProblemKind::missing);
       if (std::none_of(terminal_products.begin(), terminal_products.end(),
                        [&](const auto &known) {
                          return known->retained_bundle_id() ==
@@ -483,9 +532,10 @@ public:
         return deployment::derive_apply_configuration_fence_scope(
             predecessor, candidate, components, source_products);
       } catch (const deployment::ApplyAffectedScopeError &error) {
-        if (!error.code().empty())
-          throw core::TypedError(error.code(), error.what(), {}, std::string(kApplyProducer));
-        throw;
+        if (error.code().empty()) throw;
+        auto refused = core::MakeError(error.code());
+        refused.producer = std::string(kApplyProducer);
+        throw core::TypedError(std::move(refused));
       }
     }();
     if (actual_scope != scope) {
@@ -498,16 +548,16 @@ public:
                                     snapshot.active_projection_revision &&
                                 expanded.active_public_pointer_digest ==
                                     snapshot.active_public_pointer_digest,
-                            "original host or publication changed during "
-                            "scope observation");
+                            "kernel.admission_evidence",
+                            core::ProblemKind::stale);
       snapshot = expanded;
       scope = actual_scope;
     }
   }
   if (snapshot.affected_queued_operation_count != 0U ||
       snapshot.affected_active_operation_count != 0U) {
-    throw ManagerNamedApplyBusyError(
-        "named Apply rejected because its affected resources are busy");
+    throw ManagerNamedApplyBusyError("apply_step",
+                                     core::ProblemKind::not_allowed);
   }
   return {
       snapshot.operation_resource_generation,
@@ -537,7 +587,7 @@ public:
 DirectAdmissionIntent(const PersistedManagerApplyIntent &durable) {
   const auto &intent = durable.intent;
   Require(intent.expected_admission_generation.has_value(),
-          "direct Manager Apply lacks its admission generation");
+          "intent.expected_admission_generation", core::ProblemKind::missing);
   core::CellAdmissionClaimIntentDTO claim{
       core::CellAdmissionClaimKindDTO::kManagerApply,
       core::ApplicationRole::kManager,
@@ -549,7 +599,7 @@ DirectAdmissionIntent(const PersistedManagerApplyIntent &durable) {
       std::nullopt,
   };
   Require(core::ValidateCellAdmissionClaimIntent(claim).ok(),
-          "durable Manager Apply formed an invalid admission claim");
+          "intent.admission_claim", core::ProblemKind::invalid_value);
   return claim;
 }
 
@@ -561,14 +611,12 @@ DirectAdmissionIntent(const PersistedManagerApplyIntent &durable) {
     const auto receipt = cell_admission.GetCellAdmissionRecoveryReceipt(
         {parent.intent, parent, std::nullopt});
     if (!receipt.ok()) {
-      FailCause(receipt.error(),
-                "Kernel parent-claim lookup failed: " + receipt.error().message,
-                kKernelProducer);
+      FailCause(receipt.error(), kKernelProducer);
     }
     Require(receipt.value().status ==
                     core::CellAdmissionRecoveryReceiptStatusDTO::kHeldExact &&
                 receipt.value().matched_claim == parent,
-            "Program Apply parent authoring claim is not held exactly");
+            "kernel.recovery_receipt", core::ProblemKind::mismatch);
     return parent;
   }
 
@@ -577,9 +625,7 @@ DirectAdmissionIntent(const PersistedManagerApplyIntent &durable) {
       intent, std::nullopt, std::nullopt};
   const auto receipt = cell_admission.GetCellAdmissionRecoveryReceipt(query);
   if (!receipt.ok()) {
-    FailCause(receipt.error(),
-              "Kernel Manager-claim lookup failed: " + receipt.error().message,
-              kKernelProducer);
+    FailCause(receipt.error(), kKernelProducer);
   }
   if (receipt.value().status ==
           core::CellAdmissionRecoveryReceiptStatusDTO::kHeldExact &&
@@ -588,19 +634,10 @@ DirectAdmissionIntent(const PersistedManagerApplyIntent &durable) {
   }
   Require(receipt.value().status ==
               core::CellAdmissionRecoveryReceiptStatusDTO::kUnknown,
-          "Manager Apply admission claim is conflicting or already settled");
+          "kernel.recovery_receipt", core::ProblemKind::mismatch);
   const auto acquired = cell_admission.AcquireManagerApplyClaim(
       intent, durable.intent.candidate_retained_bundle_id);
-  if (!acquired.ok()) {
-    const auto &error = acquired.error();
-    const auto reason = error.details.find("reason");
-    FailCause(error,
-              "Kernel rejected Manager Apply admission: " + error.code + ": " +
-                  error.message +
-                  (reason == error.details.end() ? std::string{}
-                                                 : " (" + reason->second + ")"),
-              kKernelProducer);
-  }
+  if (!acquired.ok()) FailCause(acquired.error(), kKernelProducer);
   return acquired.value();
 }
 
@@ -617,10 +654,7 @@ bool ReleaseAdmission(
   const auto receipt = cell_admission.GetCellAdmissionRecoveryReceipt(
       {intent, original_parent_claim, std::nullopt});
   if (!receipt.ok()) {
-    FailCause(receipt.error(),
-              "Kernel Manager-claim settlement lookup failed: " +
-                  receipt.error().message,
-              kKernelProducer);
+    FailCause(receipt.error(), kKernelProducer);
   }
   if (receipt.value().status ==
       core::CellAdmissionRecoveryReceiptStatusDTO::kReleasedExact) {
@@ -629,7 +663,7 @@ bool ReleaseAdmission(
   Require(receipt.value().status ==
                   core::CellAdmissionRecoveryReceiptStatusDTO::kHeldExact &&
               receipt.value().matched_claim.has_value(),
-          "terminal Manager Apply has no exact held admission claim");
+          "kernel.recovery_receipt", core::ProblemKind::missing);
   const auto &claim = *receipt.value().matched_claim;
   if (terminal.terminal_outcome.succeeded() && prepare &&
       !prepare(durable.intent, attempt))
@@ -649,16 +683,7 @@ bool ReleaseAdmission(
   const auto released = cell_admission.ReleaseManagerApplyClaim(
       release, {durable.intent.apply_id, durable.intent.apply_generation,
                 terminal.terminal_outcome.succeeded()});
-  if (!released.ok()) {
-    const auto reason = released.error().details.find("reason");
-    FailCause(released.error(),
-              "Kernel rejected Manager Apply settlement: " +
-                  released.error().message +
-                  (reason == released.error().details.end()
-                       ? std::string{}
-                       : " [" + reason->second + "]"),
-              kKernelProducer);
-  }
+  if (!released.ok()) FailCause(released.error(), kKernelProducer);
   return true;
 }
 
@@ -719,14 +744,15 @@ core::Result<void> ValidateManagerPneumaticNoneProcessOwner(
                 row.pneumatic_none_owner && row.installed_runtime_identity &&
                 row.installed_runtime_identity == deployment::derive_component_runtime_identity(
           predecessor, site_facts, row.controllable_component_id),
-            "actual_installed_state_unknown: pneumatic None occurrence differs from the immutable predecessor");
+            "installed_pneumatic_none_owner", core::ProblemKind::mismatch);
     const auto &graph = predecessor.value().cell_graph;
     const auto component = std::find_if(graph.controllable_components.begin(), graph.controllable_components.end(),
         [&](const auto &entry) { return entry.controllable_component_id == row.controllable_component_id; });
     Require(component != graph.controllable_components.end() &&
                 std::find(component->runtime_unit_ids.begin(), component->runtime_unit_ids.end(),
                           request.runtime_unit_id) != component->runtime_unit_ids.end(),
-            "actual_installed_state_unknown: pneumatic None component belongs to another runtime owner");
+            "installed_pneumatic_none_owner.component_id",
+          core::ProblemKind::mismatch);
     const auto &proof = *row.pneumatic_none_owner;
     const auto binding = std::find_if(graph.control_bindings.begin(), graph.control_bindings.end(),
         [&](const auto &entry) { return entry.control_binding_id == proof.control_binding_id; });
@@ -736,7 +762,8 @@ core::Result<void> ValidateManagerPneumaticNoneProcessOwner(
                 binding->control_binding_revision == proof.control_binding_revision &&
                 binding->provider_runtime_unit_id == request.runtime_unit_id &&
                 binding->capability_id == core::CapabilityId("tool.gripper.command"),
-            "actual_installed_state_unknown: pneumatic None target or binding differs from its installed owner");
+            "installed_pneumatic_none_owner.control_binding_id",
+          core::ProblemKind::mismatch);
     // Decode the immutable selected ROS configuration through its existing
     // strict reader. One local gripper cannot exempt any other physical target
     // hosted by the same component from the unchanged process requirements.
@@ -752,14 +779,24 @@ core::Result<void> ValidateManagerPneumaticNoneProcessOwner(
                              (target.output_mode == core::GripperOutputMode::kNone ||
                               (target.pneumatic_io && selected.controller_profiles.empty()));
                     }),
-            "actual_installed_state_unknown: pneumatic None occurrence has a physical controller requirement");
+            "installed_pneumatic_none_owner.gripper_target_configuration",
+          core::ProblemKind::not_allowed);
     Require(PneumaticNoneComponentBindingsQualify(graph.control_bindings,
                                                   selected.gripper_target_configurations, *binding),
-            "actual_installed_state_unknown: pneumatic None component has an unqualified target or provider binding");
+            "installed_pneumatic_none_owner.control_bindings",
+          core::ProblemKind::not_allowed);
     return core::Result<void>::Ok();
+  } catch (const core::TypedError &inner) {
+    // The boundary's code stays; the inner typed refusal is its cause (C18).
+    auto error = core::MakeError(kInstalledStateUnknown,
+                                 core::ErrorReason::pneumatic_none_owner_mismatch);
+    error.producer = std::string(kApplyProducer);
+    core::SetCause(error, inner.error());
+    return core::Result<void>::Err(std::move(error));
   } catch (const std::exception &error) {
-    return core::Result<void>::Err({"actual_installed_state_unknown", error.what(),
-                                  {{"reason", "pneumatic_none_owner_mismatch"}}});
+    return core::Result<void>::Err(ManagerCauseOf<link::ErrorDetailsValidationProblemT>(
+        error, kInstalledStateUnknown, kApplyProducer,
+        core::ErrorReason::pneumatic_none_owner_mismatch));
   }
 }
 
@@ -826,7 +863,8 @@ ManagerNamedApplyCoordinator::ManagerNamedApplyCoordinator(
       selected_bundle_coordinator_(apply_journal_, publication_store,
                                    scene_owner),
       fence_release_coordinator_(apply_journal_, kernel_fence_, scene_owner) {
-  Require(static_cast<bool>(apply_id_factory_), "Apply ID factory is required");
+  Require(static_cast<bool>(apply_id_factory_), "apply_id_factory",
+          core::ProblemKind::missing);
 }
 
 ManagerNamedApplyResult ManagerNamedApplyCoordinator::PendingSettlementResult(
@@ -855,28 +893,30 @@ bool ManagerNamedApplyCoordinator::SettleSuccessfulAdmission(
 
 void ManagerNamedApplyCoordinator::DeferSettlement(const ManagerApplyIntentDTO &intent,
                                                    const std::exception &error) {
-  const auto cause = core::CauseOf(error, "manager_command_rejected", kApplyProducer);
+  const auto cause = ManagerCauseOf<link::ErrorDetailsComponentActionT>(
+      error, "manager_command_rejected", kApplyProducer);
+  last_settlement_retry_error_ = core::ErrorJson(cause);
   core::LogLine(core::LogSeverity::kWarning,
                 core::LogText("Manager Apply ", intent.apply_id.value(),
                               ": its admission claim release did not settle "
                               "and is retried on the heartbeat: ",
-                              cause.error.code, ": ", cause.error.message),
-                cause.error.code);
-  last_settlement_retry_error_ = cause.error.code + ": " + cause.error.message;
+                              *last_settlement_retry_error_),
+                cause.code);
   pending_settlement_ = core::NamedApplyPublicationTransactionDTO{
       intent.apply_id, intent.apply_generation};
 }
 
 ManagerNamedApplyResult ManagerNamedApplyCoordinator::RetainPreEffectFailure(
-    const PersistedManagerApplyIntent &durable, const std::string &code,
-    const core::TypedCause &cause, const ManagerApplyEffectDisposition disposition,
+    const PersistedManagerApplyIntent &durable, core::ErrorDTO error,
+    const ManagerApplyEffectDisposition disposition,
     const ManagerApplyEffectBoundary boundary, const bool request_replayed) {
   const auto &intent = durable.intent;
-  auto result = RetainTerminalFailure(apply_journal_, durable, code, cause, disposition,
-                                      request_replayed, boundary);
+  auto result = RetainTerminalFailure(apply_journal_, durable, std::move(error),
+                                      disposition, request_replayed, boundary);
   if (disposition == ManagerApplyEffectDisposition::kKnown) {
     const auto terminal = apply_journal_.ReadTerminalOutcome(intent.apply_id, intent.apply_generation);
-    Require(terminal.has_value(), "pre-effect failure lacks terminal evidence");
+    Require(terminal.has_value(), "journal.terminal_outcome",
+            core::ProblemKind::missing);
     try {
       ReleaseAdmission(durable, *terminal, cell_admission_);
     } catch (const std::exception &error) {
@@ -888,20 +928,19 @@ ManagerNamedApplyResult ManagerNamedApplyCoordinator::RetainPreEffectFailure(
 }
 
 ManagerNamedApplyResult ManagerNamedApplyCoordinator::EndApplyByManager(
-    const PersistedManagerApplyIntent &durable, const std::string &code,
-    const core::TypedCause &cause) {
+    const PersistedManagerApplyIntent &durable, core::ErrorDTO error) {
   const auto &intent = durable.intent;
   core::LogLine(core::LogSeverity::kError,
                 core::LogText("Manager Apply ", intent.apply_id.value(), " ended ",
-                              code, ": ", cause.error.code, ": ",
-                              cause.error.message),
-                code);
+                              core::ErrorJson(error)),
+                error.code);
   // Before the fence attempt only reads and this Apply's own claim happened
   // (preflight, claim lookup/acquire, plan, continuity, inventory reads).
   if (!apply_journal_.ReadFenceAttempt(intent.apply_id, intent.apply_generation))
-    return RetainPreEffectFailure(durable, code, cause, ManagerApplyEffectDisposition::kKnown,
+    return RetainPreEffectFailure(durable, std::move(error),
+                                  ManagerApplyEffectDisposition::kKnown,
                                   ManagerApplyEffectBoundary::kBeforeEffect, true);
-  return RetainTerminalFailure(apply_journal_, durable, code, cause,
+  return RetainTerminalFailure(apply_journal_, durable, std::move(error),
                                ManagerApplyEffectDisposition::kUnknown, true);
 }
 
@@ -916,10 +955,11 @@ std::unique_lock<std::mutex> ManagerNamedApplyCoordinator::TryLockUnlessStepInPr
 
 namespace {
 [[noreturn]] void ThrowApplyBusy() {
-  throw core::TypedError("apply_busy",
-                         "An Apply step is in progress; nothing was done. "
-                         "Try again when it ends.",
-                         {{"effect", "none"}}, std::string(kApplyProducer));
+  link::ErrorDetailsApplyT details;
+  details.effect = "none";
+  auto busy = core::MakeError("apply_busy", std::move(details));
+  busy.producer = std::string(kApplyProducer);
+  throw core::TypedError(std::move(busy));
 }
 } // namespace
 
@@ -963,7 +1003,7 @@ ManagerNamedApplyCoordinator::RetryPendingSettlementOnHeartbeat(
   try {
     const auto durable = apply_journal_.ReadIntent(reference.apply_id, reference.apply_generation);
     const auto terminal = apply_journal_.ReadTerminalOutcome(reference.apply_id, reference.apply_generation);
-    Require(durable && terminal, "pending Apply settlement lost its exact journal record");
+    Require(durable && terminal, "journal", core::ProblemKind::missing);
     if (terminal->terminal_outcome.succeeded()) {
       if (!SettleSuccessfulAdmission(*durable, *terminal,
                                     ManagerApplySettlementAttempt::kOrdinaryHeartbeat))
@@ -971,7 +1011,7 @@ ManagerNamedApplyCoordinator::RetryPendingSettlementOnHeartbeat(
     } else {
       // A known before-effect failure's release (retain_pre_effect_failure).
       Require(ReleaseAdmission(*durable, *terminal, cell_admission_),
-              "failed Apply admission claim could not be settled");
+              "kernel.admission_claim", core::ProblemKind::mismatch);
       pending_settlement_.reset();
     }
     if (captured_apply_inputs_ && captured_apply_inputs_->apply_id == reference.apply_id &&
@@ -983,14 +1023,15 @@ ManagerNamedApplyCoordinator::RetryPendingSettlementOnHeartbeat(
     // OD-188 P1: the terminal outcome is written; only the release is left.
     // It stays pending and the next heartbeat retries it until it settles.
     // Each distinct failure is logged once, with its typed code.
-    const auto cause = core::CauseOf(error, "manager_command_rejected", kApplyProducer);
-    auto text = cause.error.code + ": " + cause.error.message;
+    const auto cause = ManagerCauseOf<link::ErrorDetailsComponentActionT>(
+        error, "manager_command_rejected", kApplyProducer);
+    auto text = core::ErrorJson(cause);
     if (last_settlement_retry_error_ != text) {
       core::LogLine(core::LogSeverity::kWarning,
                     core::LogText("Manager Apply ", reference.apply_id.value(),
                                   ": admission claim release retry failed: ",
                                   text),
-                    cause.error.code);
+                    cause.code);
       last_settlement_retry_error_ = std::move(text);
     }
     return still_pending;
@@ -1006,7 +1047,7 @@ core::ApplyId ManagerNamedApplyCoordinator::MintApplyId() {
       return apply_id;
     }
   }
-  Fail("Apply ID factory did not produce a fresh bounded identity");
+  Fail("apply_id", core::ProblemKind::invalid_value);
 }
 
 bool ManagerNamedApplyCoordinator::HasOriginalConfigurationCapture(
@@ -1026,13 +1067,15 @@ bool ManagerNamedApplyCoordinator::HasOriginalConfigurationCapture(
               captured.original_predecessor_publication->valid() &&
               core::SameActiveDeployment(captured.original_predecessor_publication->request.candidate_projection_revision,
                                          intent.expected_active_projection_revision),
-          "configuration capture differs from its original immutable request/head");
+          "captured_inputs", core::ProblemKind::mismatch);
   if (intent.parent_authoring_claim) {
     Require(captured.original_parent_claim == intent.parent_authoring_claim,
-            "configuration capture differs from its original authoring parent");
+            "captured_inputs.parent_authoring_claim",
+            core::ProblemKind::mismatch);
   } else {
     Require(captured.original_parent_claim->intent == DirectAdmissionIntent(*stored),
-            "configuration capture differs from its original direct Manager claim");
+            "captured_inputs.parent_authoring_claim",
+            core::ProblemKind::mismatch);
   }
   return true;
 }
@@ -1041,15 +1084,15 @@ core::QualifiedSceneConfigurationAdoptionRequestDTO
 ManagerNamedApplyCoordinator::CaptureOriginalConfigurationAdoption(
     const ManagerApplyIntentDTO &intent,
     const std::optional<core::ApplyFenceAcquireAttemptQueryDTO> &staging_attempt) {
-  Require(HasOriginalConfigurationCapture(intent),
-          "configuration Scene adoption requires the original process capture");
+  Require(HasOriginalConfigurationCapture(intent), "captured_inputs",
+          core::ProblemKind::missing);
   const auto &captured = *captured_apply_inputs_;
   const auto status = apply_journal_.ReadStatus(intent.apply_id, intent.apply_generation);
   Require(status && status->fence_attempt && status->fence_acceptance &&
               status->latest_runtime_staged_ready &&
               status->intent.intent == intent &&
               status->fence_acceptance->fence_attempt_digest == status->fence_attempt->fence_attempt_digest,
-          "configuration Scene adoption lacks exact stored parent/fence/host evidence");
+          "journal.status", core::ProblemKind::missing);
   const auto &claim = *captured.original_parent_claim;
   const core::CellAdmissionRecoveryReceiptQueryDTO claim_query{claim.intent, claim, std::nullopt};
   const auto claim_receipt = cell_admission_.GetCellAdmissionRecoveryReceipt(claim_query);
@@ -1058,12 +1101,13 @@ ManagerNamedApplyCoordinator::CaptureOriginalConfigurationAdoption(
               claim_receipt.value().status == core::CellAdmissionRecoveryReceiptStatusDTO::kHeldExact &&
               claim_receipt.value().matched_claim == claim &&
               !claim_receipt.value().matched_release,
-          "configuration original claim is no longer held exactly");
+          "kernel.recovery_receipt", core::ProblemKind::mismatch);
   const auto &fence = status->fence_acceptance->accepted_fence;
   const core::ConfigurationFenceStatusQueryDTO query{
       {intent.apply_id, intent.apply_generation}, fence.configuration_fence_id,
       fence.configuration_fence_generation, fence.captured_scope};
-  Require(query.valid(), "configuration parent fence query is invalid");
+  Require(query.valid(), "kernel.fence_status_query",
+          core::ProblemKind::invalid_value);
   if (staging_attempt) {
     Require(staging_attempt->valid() &&
                 staging_attempt->persisted_intent == status->fence_attempt->fence_intent &&
@@ -1071,7 +1115,7 @@ ManagerNamedApplyCoordinator::CaptureOriginalConfigurationAdoption(
                 staging_attempt->persisted_intent.owner_request_context == intent.request_context &&
                 staging_attempt->persisted_intent.owner_transaction == query.owner_transaction &&
                 staging_attempt->persisted_intent.scope == query.expected_scope,
-            "configuration staging query differs from its original stored attempt");
+            "journal.fence_attempt", core::ProblemKind::mismatch);
     // Observe the real ledger directly, without Acquire retry/persistence or
     // candidate-installed release reconciliation.
     const auto held = kernel_fence_.ReconcileAcquireAttempt(*staging_attempt);
@@ -1085,11 +1129,11 @@ ManagerNamedApplyCoordinator::CaptureOriginalConfigurationAdoption(
                             [&](const auto &runtime) {
                               return runtime.valid() && runtime.runtime_unit_id == held.execution_host_epoch.runtime_unit_id;
                             }),
-            "configuration staging fence is not actually held by the staged host");
+            "kernel.acquire_attempt", core::ProblemKind::mismatch);
   } else {
     const auto held = kernel_fence_.QueryStatus(query);
     Require(held.matches(query) && held.state == core::ConfigurationFenceState::kHeld && held.admission_fenced,
-            "configuration Scene adoption fence is no longer held exactly");
+            "kernel.fence_status", core::ProblemKind::mismatch);
   }
   return {{{intent.apply_id, intent.apply_generation}, claim, query},
       *captured.original_predecessor_publication, intent.expected_active_projection_revision,
@@ -1101,14 +1145,15 @@ ManagerNamedApplyCoordinator::CaptureOriginalConfigurationAdoption(
 ManagerNamedApplyResult ManagerNamedApplyCoordinator::ContinueOriginalConfiguration(
     const PersistedManagerApplyIntent &durable, const bool request_replayed) {
   const auto &intent = durable.intent;
-  Require(HasOriginalConfigurationCapture(intent), "configuration lost its original capture");
+  Require(HasOriginalConfigurationCapture(intent), "captured_inputs",
+          core::ProblemKind::missing);
   auto &captured = *captured_apply_inputs_;
   const auto pending = [&] { return ManagerNamedApplyResult{intent.apply_id, intent.apply_generation,
       ManagerNamedApplyResultState::kPending, request_replayed, std::nullopt}; };
   try {
     const auto status = apply_journal_.ReadStatus(intent.apply_id, intent.apply_generation);
     Require(status && status->fence_attempt && status->fence_acceptance,
-            "configuration staging lacks original fence acceptance");
+            "journal.fence_acceptance", core::ProblemKind::missing);
     const core::ApplyFenceAcquireAttemptQueryDTO attempt{
         status->fence_attempt->fence_intent, status->fence_attempt->fence_attempt_digest};
     const core::ProjectionRevisionDTO target{intent.candidate_retained_bundle_id,
@@ -1118,7 +1163,7 @@ ManagerNamedApplyResult ManagerNamedApplyCoordinator::ContinueOriginalConfigurat
       const auto before = publication_reader_.ReadActiveBundlePublication(
           request.expected_predecessor_publication.publication_generation);
       Require(before.ok() && before.value() == request.expected_predecessor_publication,
-              "configuration staging predecessor is not the current head");
+              "active_publication", core::ProblemKind::stale);
       std::vector<core::ProjectionHealthDTO> health;
       if (!captured.original_scene_stage_consumed) {
         captured.original_configuration_adoption = request;
@@ -1127,25 +1172,28 @@ ManagerNamedApplyResult ManagerNamedApplyCoordinator::ContinueOriginalConfigurat
         captured.original_scene_stage_completed = true;
       } else {
         Require(captured.original_scene_stage_completed && captured.original_configuration_adoption == request,
-                "configuration staging has an uncertain outcome or changed identity");
+                "scene_adoption", core::ProblemKind::stale);
         health = scene_owner_.ReadOriginalManagerConfigurationAdoptionProjectionHealth(request, attempt);
       }
       Require(CaptureOriginalConfigurationAdoption(intent, attempt) == request &&
                   health.size() == request.execution_host_bindings.size(),
-              "configuration staging changed identity or returned incomplete participants");
+              "scene_adoption.execution_host_bindings",
+              core::ProblemKind::incomplete);
       const auto after = publication_reader_.ReadActiveBundlePublication(
           request.expected_predecessor_publication.publication_generation);
       Require(after.ok() && after.value() == request.expected_predecessor_publication,
-              "configuration staging changed the public head");
+              "active_publication", core::ProblemKind::stale);
       bool ready = true;
       for (std::size_t index = 0; index < health.size(); ++index) {
         const auto &row = health[index];
         Require(row.valid() && row.execution_host_binding == request.execution_host_bindings[index] && !row.error,
-                "configuration staging returned foreign or failed native evidence");
+                "scene_adoption.projection_health",
+                core::ProblemKind::mismatch);
         if (!row.healthy_for_identity(target)) {
           Require(row.state == core::ProjectionHealthState::kRebuilding ||
                       row.state == core::ProjectionHealthState::kUninitialized,
-                  "configuration staging returned unavailable native evidence");
+                  "scene_adoption.projection_health",
+                  core::ProblemKind::not_allowed);
           ready = false;
         }
       }
@@ -1161,7 +1209,7 @@ ManagerNamedApplyResult ManagerNamedApplyCoordinator::ContinueOriginalConfigurat
     if (!captured.original_scene_begin_consumed) {
       const auto request = CaptureOriginalConfigurationAdoption(intent);
       Require(captured.original_scene_stage_completed && captured.original_configuration_adoption == request,
-              "configuration Begin differs from its original staged identity");
+              "scene_adoption", core::ProblemKind::stale);
       captured.original_scene_begin_consumed = true;
       const auto begun = scene_owner_.BeginOriginalManagerConfigurationAdoption(request);
       Require(begun.valid() && begun.apply_id == intent.apply_id && begun.apply_generation == intent.apply_generation &&
@@ -1173,7 +1221,7 @@ ManagerNamedApplyResult ManagerNamedApplyCoordinator::ContinueOriginalConfigurat
                   SameSnapshotScene(begun.authoritative_snapshot_identity, request.expected_snapshot_identity) &&
                   begun.execution_host_bindings == request.execution_host_bindings &&
                   CaptureOriginalConfigurationAdoption(intent) == request,
-              "configuration Begin returned foreign or incomplete preservation evidence");
+              "scene_initialization", core::ProblemKind::mismatch);
     }
     static_cast<void>(selected_bundle_coordinator_.PublishOriginalConfiguration(
         intent.apply_id, intent.apply_generation, *captured.predecessor, *captured.candidate));
@@ -1214,25 +1262,31 @@ ManagerNamedApplyResult ManagerNamedApplyCoordinator::ContinueOriginalConfigurat
 ManagerNamedApplyResult ManagerNamedApplyCoordinator::FinishOriginalConfigurationPublication(
     const PersistedManagerApplyIntent &durable, const bool request_replayed) {
   const auto &intent = durable.intent;
-  Require(HasOriginalConfigurationCapture(intent), "published configuration lost its original capture");
+  Require(HasOriginalConfigurationCapture(intent), "captured_inputs",
+          core::ProblemKind::missing);
   try {
     auto &captured = *captured_apply_inputs_;
-    Require(captured.original_scene_begin_consumed && captured.original_configuration_adoption,
-            "configuration publication has no original preserved Scene operation");
+    Require(captured.original_scene_begin_consumed &&
+                captured.original_configuration_adoption,
+            "captured_inputs.original_configuration_adoption",
+            core::ProblemKind::missing);
     const auto publication = apply_journal_.ReadPublicationReceipt(intent.apply_id, intent.apply_generation);
-    Require(publication.has_value(), "configuration publication has no durable receipt");
+    Require(publication.has_value(), "journal.publication_receipt",
+            core::ProblemKind::missing);
     const auto &receipt = publication->publication.publication_receipt;
     const core::ProjectionRevisionDTO target{intent.candidate_retained_bundle_id,
         intent.candidate_graph_revision, intent.expected_active_projection_revision.scene_revision};
     Require(receipt.matches_named_apply(intent.apply_id, intent.apply_generation, target) &&
                 receipt.request.expected_previous_publication_generation ==
                     captured.original_predecessor_publication->publication_generation,
-            "configuration publication differs from the original candidate/head");
+            "journal.publication_receipt", core::ProblemKind::mismatch);
     const auto head = publication_reader_.ReadActiveBundlePublication(receipt.publication_generation);
-    Require(head.ok() && head.value() == receipt, "configuration receipt is not the actual current head");
+    Require(head.ok() && head.value() == receipt, "active_publication",
+            core::ProblemKind::stale);
     if (!captured.original_scene_complete_consumed) {
-      Require(CaptureOriginalConfigurationAdoption(intent) == *captured.original_configuration_adoption,
-              "configuration identity changed before Scene Complete");
+      Require(CaptureOriginalConfigurationAdoption(intent) ==
+                  *captured.original_configuration_adoption,
+              "scene_adoption", core::ProblemKind::stale);
       captured.original_scene_complete_consumed = true;
       const auto completed = scene_owner_.CompleteOriginalManagerConfigurationAdoption(
           *captured.original_configuration_adoption, receipt);
@@ -1248,18 +1302,21 @@ ManagerNamedApplyResult ManagerNamedApplyCoordinator::FinishOriginalConfiguratio
                                     captured.original_configuration_adoption->expected_snapshot_identity) &&
                   completed.execution_host_bindings == captured.original_configuration_adoption->execution_host_bindings &&
                   CaptureOriginalConfigurationAdoption(intent) == *captured.original_configuration_adoption,
-              "configuration Scene Complete returned foreign or incomplete preservation evidence");
+              "scene_initialization", core::ProblemKind::mismatch);
       const auto after = publication_reader_.ReadActiveBundlePublication(receipt.publication_generation);
-      Require(after.ok() && after.value() == receipt, "configuration head changed across Scene Complete");
+      Require(after.ok() && after.value() == receipt, "active_publication",
+              core::ProblemKind::stale);
       captured.original_scene_completed = completed;
     }
-    Require(captured.original_scene_completed.has_value(), "configuration Scene completion outcome is uncertain");
+    Require(captured.original_scene_completed.has_value(), "scene_initialization",
+            core::ProblemKind::stale);
     // Before the success is journaled (OD-387): status and replay answer
     // `pending` until SettleSuccessfulAdmission released the claim.
     success_settlement_apply_id_.store(intent.apply_id.value(), std::memory_order_release);
     const auto released = fence_release_coordinator_.ReleaseOrRecover(intent.apply_id, intent.apply_generation);
     const auto terminal = apply_journal_.ReadTerminalOutcome(intent.apply_id, intent.apply_generation);
-    Require(terminal.has_value(), "configuration release lacks its actual terminal evidence");
+    Require(terminal.has_value(), "journal.terminal_outcome",
+            core::ProblemKind::missing);
     if (!SettleSuccessfulAdmission(durable, *terminal, ManagerApplySettlementAttempt::kInitial))
       return PendingSettlementResult(intent, request_replayed);
     return {intent.apply_id, intent.apply_generation, ManagerNamedApplyResultState::kSucceeded,
@@ -1285,7 +1342,7 @@ ManagerNamedApplyResult ManagerNamedApplyCoordinator::FinishOriginalConfiguratio
 ManagerNamedApplyResult ManagerNamedApplyCoordinator::AcceptOrReplay(
     const ManagerNamedApplyRequestDTO &request,
     OriginalPrepareAcknowledgement original_prepare_acknowledgement) {
-  Require(request.valid(), "named Apply request is invalid");
+  Require(request.valid(), "request", core::ProblemKind::invalid_value);
   // OD-270: never waits behind an Apply lane step. The journal guards its
   // own reads and the success settlement is a lock-free fact, so a replay is
   // answered without operation_mutex_; any other request is refused
@@ -1295,7 +1352,7 @@ ManagerNamedApplyResult ManagerNamedApplyCoordinator::AcceptOrReplay(
       apply_journal_.ReadRequest(request.request_context.request_key);
   if (existing.has_value()) {
     Require(MatchesRequest(existing->intent, request),
-            "public request identity is already bound to another Apply");
+            "journal.request", core::ProblemKind::mismatch);
     const auto terminal = apply_journal_.ReadTerminalOutcome(
         existing->intent.apply_id, existing->intent.apply_generation);
     // Read after the journal (OD-387): a success whose claim release is
@@ -1315,34 +1372,35 @@ ManagerNamedApplyResult ManagerNamedApplyCoordinator::AcceptOrReplay(
 
   if (!lock.owns_lock()) ThrowApplyBusy();
   if (pending_settlement_)
-    throw ManagerNamedApplyBusyError("another Apply retains its admission claim until its release settles");
+    throw ManagerNamedApplyBusyError("apply_settlement",
+                                     core::ProblemKind::not_allowed);
 
   const auto candidate =
       LoadBundle(retained_bundle_source_, request.candidate_retained_bundle_id,
                  "candidate");
   const auto &candidate_value = candidate->value();
   Require(candidate_value.deployment_revision == request.deployment_revision,
-          "selected candidate does not match the requested deployment "
-          "revision");
+          "candidate_bundle.deployment_revision",
+          core::ProblemKind::mismatch);
   Require(candidate_value.cell_graph.cell_id == apply_journal_.cell_id(),
-          "selected candidate belongs to another cell");
+          "candidate_bundle.cell_graph.cell_id", core::ProblemKind::mismatch);
   const auto inventory = apply_journal_.ReadStatusInventory();
   for (const auto &status : inventory) {
     if (!IsTerminal(status)) {
-      throw ManagerNamedApplyBusyError(
-          "another named Apply remains nonterminal on this Manager lane");
+      throw ManagerNamedApplyBusyError("apply_lane",
+                                       core::ProblemKind::not_allowed);
     }
   }
 
   const auto active_plan = active_plan_source_.ReadCurrentPlan();
-  Require(active_plan.valid(), "current active runtime plan is invalid");
+  Require(active_plan.valid(), "active_plan", core::ProblemKind::invalid_value);
   const auto &active_revision =
       active_plan.active_publication.request.candidate_projection_revision;
   Require(active_revision.retained_bundle_id ==
                   request.expected_current_retained_bundle_id &&
               active_revision.graph_revision ==
                   request.expected_current_graph_revision,
-          "named Apply expected_current does not match the active pointer");
+          "active_publication", core::ProblemKind::stale);
 
   const auto predecessor =
       LoadBundle(retained_bundle_source_, active_revision.retained_bundle_id,
@@ -1350,12 +1408,12 @@ ManagerNamedApplyResult ManagerNamedApplyCoordinator::AcceptOrReplay(
   Require(predecessor->value().cell_graph.cell_id == apply_journal_.cell_id() &&
               predecessor->value().cell_graph.graph_revision ==
                   active_revision.graph_revision,
-          "selected predecessor does not match the active cell graph");
+          "predecessor_bundle", core::ProblemKind::mismatch);
 
   const auto scene_revision = scene_owner_.CurrentProjectionRevision();
   Require(scene_revision.valid() &&
               SameDeploymentRevision(scene_revision, active_revision),
-          "logical-scene predecessor does not match the active Deployment");
+          "scene_revision", core::ProblemKind::mismatch);
 
   ManagerApplyIntentDTO intent{
       request.request_context,
@@ -1370,7 +1428,7 @@ ManagerNamedApplyResult ManagerNamedApplyCoordinator::AcceptOrReplay(
       request.parent_authoring_claim,
       request.scene_initialization,
   };
-  Require(intent.valid(), "Manager could not construct a valid Apply intent");
+  Require(intent.valid(), "intent", core::ProblemKind::invalid_value);
   const auto durable_intent = apply_journal_.EnsureIntent(intent).record;
   // Claim the exact idle admission before exposing this Apply as pending.
   // Publishing pending closes readiness; doing that first invalidates the
@@ -1410,7 +1468,7 @@ ManagerNamedApplyResult
 ManagerNamedApplyCoordinator::Continue(const ManagerApplyIntentDTO &intent,
                                        const bool request_replayed) {
   Require(intent.valid() && intent.cell_id == apply_journal_.cell_id(),
-          "durable Apply intent is invalid or belongs to another cell");
+          "intent", core::ProblemKind::invalid_value);
   const bool original_configuration = HasOriginalConfigurationCapture(intent);
   const auto durable_intent = apply_journal_.EnsureIntent(intent).record;
   if (apply_progress_observer_)
@@ -1432,11 +1490,10 @@ ManagerNamedApplyCoordinator::Continue(const ManagerApplyIntentDTO &intent,
     return FinishOriginalConfigurationPublication(durable_intent, request_replayed);
 
   const auto retain_pre_effect_failure =
-      [&](const std::string &code, const core::TypedCause &cause,
-          const ManagerApplyEffectDisposition disposition,
+      [&](core::ErrorDTO error, const ManagerApplyEffectDisposition disposition,
           const ManagerApplyEffectBoundary boundary) {
-        return RetainPreEffectFailure(durable_intent, code, cause, disposition,
-                                      boundary, request_replayed);
+        return RetainPreEffectFailure(durable_intent, std::move(error),
+                                      disposition, boundary, request_replayed);
       };
 
   // Reading the current state for the fence changes nothing: before a fence
@@ -1448,8 +1505,9 @@ ManagerNamedApplyCoordinator::Continue(const ManagerApplyIntentDTO &intent,
           apply_journal_, durable_intent, "apply_fence_evidence_failed", error,
           ManagerApplyEffectDisposition::kUnknown, request_replayed);
     return retain_pre_effect_failure(
-        "apply_fence_evidence_failed",
-        core::CauseOf(error, "apply_fence_evidence_failed", kApplyProducer),
+        FailureError("apply_fence_evidence_failed",
+                     ManagerCauseOf<link::ErrorDetailsValidationProblemT>(
+                         error, "apply_fence_evidence_failed", kApplyProducer)),
         ManagerApplyEffectDisposition::kKnown,
         ManagerApplyEffectBoundary::kBeforeEffect);
   };
@@ -1460,7 +1518,7 @@ ManagerNamedApplyCoordinator::Continue(const ManagerApplyIntentDTO &intent,
                   intent.apply_generation &&
               captured_apply_inputs_->predecessor != nullptr &&
               captured_apply_inputs_->candidate != nullptr,
-          "named Apply continuation lacks its process-local captured inputs");
+          "captured_inputs", core::ProblemKind::missing);
   const auto &predecessor = *captured_apply_inputs_->predecessor;
   const auto &candidate = *captured_apply_inputs_->candidate;
 
@@ -1471,11 +1529,10 @@ ManagerNamedApplyCoordinator::Continue(const ManagerApplyIntentDTO &intent,
         intent, intent.expected_active_projection_revision);
     if (refusal.has_value()) {
       Require(refusal->valid() && refusal->terminal_failure(),
-              "planned maintenance preflight returned an invalid refusal");
+              "planned_maintenance", core::ProblemKind::invalid_value);
       return retain_pre_effect_failure(
-          refusal->failure_code,
-          PlainCause(refusal->failure_code, refusal->failure_message),
-          refusal->effect_disposition, MaintenanceBoundary(*refusal));
+          refusal->failure_error, refusal->effect_disposition,
+          MaintenanceBoundary(*refusal));
     }
   }
 
@@ -1501,7 +1558,7 @@ ManagerNamedApplyCoordinator::Continue(const ManagerApplyIntentDTO &intent,
                     active_plan->active_publication.request
                         .candidate_projection_revision,
                     intent.expected_active_projection_revision),
-            "predecessor publication changed before initialization");
+            "active_publication", core::ProblemKind::stale);
   } catch (const std::exception &error) {
     return retain_evidence_failure(error);
   }
@@ -1510,9 +1567,7 @@ ManagerNamedApplyCoordinator::Continue(const ManagerApplyIntentDTO &intent,
       predecessor, candidate, artifact_source_);
   if (!host_continuity.ok()) {
     return retain_pre_effect_failure(
-        host_continuity.error().code,
-        {host_continuity.error(), std::string(kApplyProducer)},
-        ManagerApplyEffectDisposition::kKnown,
+        host_continuity.error(), ManagerApplyEffectDisposition::kKnown,
         ManagerApplyEffectBoundary::kBeforeEffect);
   }
 
@@ -1535,11 +1590,11 @@ ManagerNamedApplyCoordinator::Continue(const ManagerApplyIntentDTO &intent,
             ? &runtime_composition_port_
             : nullptr,
         retained_bundle_source_, site_facts_));
-  } catch (const ActiveComponentApplyRefusal &error) {
+  } catch (const ActiveComponentApplyRefusal &) {
+    auto refused = core::MakeError("apply_requires_inactive_component");
+    refused.producer = std::string(kApplyProducer);
     return retain_pre_effect_failure(
-        "apply_requires_inactive_component",
-        PlainCause("apply_requires_inactive_component", error.what()),
-        ManagerApplyEffectDisposition::kKnown,
+        std::move(refused), ManagerApplyEffectDisposition::kKnown,
         ManagerApplyEffectBoundary::kBeforeEffect);
   } catch (const std::exception &error) {
     return retain_evidence_failure(error);
@@ -1573,9 +1628,7 @@ ManagerNamedApplyCoordinator::Continue(const ManagerApplyIntentDTO &intent,
         acquired_fence->path !=
             ManagerApplyFenceAcquirePath::kRetriedAfterAuthoritativeNotSeen) {
       return RetainTerminalFailure(
-          apply_journal_, durable_intent, "planned_maintenance_interrupted",
-          "maintenance admission belongs to an earlier Manager incarnation; "
-          "effects will not be resumed or repeated",
+          apply_journal_, durable_intent, core::MakeError("planned_maintenance_interrupted"),
           ManagerApplyEffectDisposition::kUnknown, request_replayed);
     }
 
@@ -1593,14 +1646,12 @@ ManagerNamedApplyCoordinator::Continue(const ManagerApplyIntentDTO &intent,
     if (!maintenance.valid()) {
       return RetainTerminalFailure(
           apply_journal_, durable_intent,
-          "planned_maintenance_result_invalid",
-          "planned maintenance returned invalid evidence",
+          core::MakeError("planned_maintenance_result_invalid"),
           ManagerApplyEffectDisposition::kUnknown, request_replayed);
     }
     if (maintenance.terminal_failure()) {
       return RetainTerminalFailure(
-          apply_journal_, durable_intent, maintenance.failure_code,
-          maintenance.failure_message,
+          apply_journal_, durable_intent, maintenance.failure_error,
           maintenance.effect_disposition, request_replayed,
           MaintenanceBoundary(maintenance));
     }
@@ -1622,8 +1673,8 @@ ManagerNamedApplyCoordinator::Continue(const ManagerApplyIntentDTO &intent,
         ManagerApplyEffectDisposition::kUnknown, request_replayed);
   }
 
-  Require(original_configuration,
-          "configuration Apply lacks its original preserved-Scene capture");
+  Require(original_configuration, "captured_inputs",
+          core::ProblemKind::missing);
   return ContinueOriginalConfiguration(durable_intent, request_replayed);
 }
 
@@ -1640,8 +1691,7 @@ ManagerNamedApplyCoordinator::RecoverIncompleteApply() {
   for (const auto &status : inventory) {
     if (IsTerminal(status))
       continue;
-    Require(pending == nullptr,
-            "multiple nonterminal Applies contradict the sole progression owner");
+    Require(pending == nullptr, "journal", core::ProblemKind::duplicate);
     pending = &status;
   }
   if (pending == nullptr) {
@@ -1656,8 +1706,10 @@ ManagerNamedApplyCoordinator::RecoverIncompleteApply() {
     const auto &intent = pending->intent.intent;
     // OD-188 P1: a step that fails unexpectedly ends this Apply, typed; the
     // lane runs on and New clears it as any failed Apply.
-    const auto progression_failed = [&](const core::TypedCause &cause) {
-      return EndApplyByManager(pending->intent, "apply_progression_failed", cause);
+    const auto progression_failed = [&](core::ErrorDTO error) {
+      return EndApplyByManager(pending->intent,
+                               FailureError("apply_progression_failed",
+                                            std::move(error)));
     };
     auto result = [&] {
       try {
@@ -1665,13 +1717,15 @@ ManagerNamedApplyCoordinator::RecoverIncompleteApply() {
       } catch (const std::exception &error) {
         if (apply_journal_.ReadTerminalOutcome(intent.apply_id, intent.apply_generation))
           throw;
-        return progression_failed(
-            core::CauseOf(error, "apply_progression_failed", kApplyProducer));
+        return progression_failed(ManagerCauseOf<
+                                  link::ErrorDetailsValidationProblemT>(
+            error, "apply_progression_failed", kApplyProducer));
       } catch (...) {
         if (apply_journal_.ReadTerminalOutcome(intent.apply_id, intent.apply_generation))
           throw;
-        return progression_failed(PlainCause(
-            "apply_progression_failed", "an Apply step failed with a non-standard error"));
+        auto failed = core::MakeError("apply_progression_failed");
+        failed.producer = std::string(kApplyProducer);
+        return progression_failed(std::move(failed));
       }
     }();
     if (result.state == ManagerNamedApplyResultState::kFailed ||
@@ -1686,12 +1740,13 @@ ManagerNamedApplyCoordinator::RecoverIncompleteApply() {
             publication ? std::optional{publication->publication.publication_receipt}
                         : std::nullopt);
       } catch (const std::exception &error) {
-        const auto cause = core::CauseOf(error, "scene_adoption_end_failed", kApplyProducer);
+        const auto cause = ManagerCauseOf<link::ErrorDetailsValidationProblemT>(
+            error, "scene_adoption_end_failed", kApplyProducer);
         core::LogLine(core::LogSeverity::kError,
                       core::LogText("Manager Apply ", intent.apply_id.value(),
                                     ": its Scene adoption could not be ended: ",
-                                    cause.error.code, ": ", cause.error.message),
-                      cause.error.code);
+                                    core::ErrorJson(cause)),
+                      cause.code);
       }
     }
     if (result.state != ManagerNamedApplyResultState::kPending) {
@@ -1701,10 +1756,8 @@ ManagerNamedApplyCoordinator::RecoverIncompleteApply() {
   }
 
   return RetainTerminalFailure(
-      apply_journal_, pending->intent, "planned_maintenance_interrupted",
-      "Manager reopened a nonterminal maintenance operation; effects remain "
-      "unknown and admission stays closed until explicit diagnosis and a "
-      "later authorized operation",
+      apply_journal_, pending->intent,
+      core::MakeError("planned_maintenance_interrupted"),
       ManagerApplyEffectDisposition::kUnknown, true);
 }
 
@@ -1756,11 +1809,12 @@ ManagerNamedApplyCoordinator::ReleaseFailedApplyForNew(const core::RequestKey &r
       if (!ReleaseFailedApply(apply.apply_id, apply.apply_generation, request_key, source_label, true))
         continue;
     } catch (const core::TypedError &error) {
-      // An earlier Apply was released by this New: the refusal is no longer "no effect".
+      // An earlier Apply was released by this New: the refusal is no longer
+      // "no effect", so its typed `effect` member is cleared.
       if (!released) throw;
       auto cause = error.error();
-      cause.details.erase("effect");
-      throw core::TypedError(cause, error.producer());
+      ClearEffect(cause);
+      throw core::TypedError(std::move(cause));
     }
     // New performed the claim release the heartbeat was retrying.
     if (pending_settlement_ == apply) pending_settlement_.reset();
@@ -1784,16 +1838,17 @@ bool ManagerNamedApplyCoordinator::ReleaseFailedApply(
           const auto byte = static_cast<unsigned char>(c);
           return byte < 0x20U || byte == 0x7fU;
         }))
-      throw core::RequestInvalid("request_context.source_label", "invalid",
-                                 "Acknowledgement source label is invalid.");
+      throw core::RequestInvalid("request_context.source_label",
+                                 core::ProblemKind::invalid_value,
+                                 kApplyProducer);
     status = apply_journal_.ReadStatus(apply_id, apply_generation);
     Require(status && (for_new ? FailedApplyNewReleaseEligible(*status)
                                : FailedApplyAcknowledgementEligible(*status)),
-            for_new ? "failed Apply holds no fence New can release"
-                    : "failed Apply is not eligible for before-effect acknowledgement");
+            "journal.status", core::ProblemKind::not_allowed);
     previous = apply_journal_.ReadFailedApplyRelease(apply_id, apply_generation);
     // For New an incomplete earlier attempt is evidence: it asks the Kernel again.
-    Require(for_new || !previous, "failed Apply release was already attempted; inspect its outcome");
+    Require(for_new || !previous, "journal.failed_apply_release",
+            core::ProblemKind::duplicate);
     if (previous && previous->acknowledged) return false;
 
     const auto &intent = status->intent.intent;
@@ -1801,14 +1856,15 @@ bool ManagerNamedApplyCoordinator::ReleaseFailedApply(
     const auto claim_intent = parent ? parent->intent : DirectAdmissionIntent(status->intent);
     const core::CellAdmissionRecoveryReceiptQueryDTO claim_query{claim_intent, parent, std::nullopt};
     const auto claim = cell_admission_.GetCellAdmissionRecoveryReceipt(claim_query);
-    if (!claim.ok()) FailCause(claim.error(), claim.error().message, kKernelProducer);
+    if (!claim.ok()) FailCause(claim.error(), kKernelProducer);
     claim_held = core::ValidateCellAdmissionRecoveryReceiptQuery(claim_query).ok() &&
                  core::ValidateCellAdmissionRecoveryReceipt(claim.value()).ok() &&
                  claim.value().status == core::CellAdmissionRecoveryReceiptStatusDTO::kHeldExact &&
                  claim.value().matched_claim && claim.value().matched_claim->intent == claim_intent &&
                  (!parent || claim.value().matched_claim == parent);
     // New releases the claim only when the Kernel still holds it.
-    Require(for_new || claim_held, "failed Apply admission claim is not held exactly");
+    Require(for_new || claim_held, "kernel.recovery_receipt",
+            core::ProblemKind::mismatch);
 
     const auto &predecessor = intent.expected_active_projection_revision;
     std::optional<ManagerActiveRuntimePlanDTO> active;
@@ -1820,7 +1876,7 @@ bool ManagerNamedApplyCoordinator::ReleaseFailedApply(
                   active->active_publication.request.candidate_projection_revision, predecessor) &&
                   scene.valid() && SameDeploymentRevision(scene, predecessor) &&
                   scene.scene_revision.scene_id == predecessor.scene_revision.scene_id,
-              "failed Apply predecessor is no longer current");
+              "active_publication", core::ProblemKind::stale);
       accepted = status->fence_acceptance->accepted_fence;
     } else if (status->fence_attempt && !(previous && previous->released)) {
       // The Kernel's fence for this attempt: none when released or never committed.
@@ -1829,7 +1885,8 @@ bool ManagerNamedApplyCoordinator::ReleaseFailedApply(
       const auto found = kernel_fence_.ReconcileAcquireAttempt(attempt);
       Require(found.matches(attempt) &&
                   found.state != core::ApplyFenceAcquireAttemptReconcileState::kUncertain,
-              "Kernel cannot tell whether the failed Apply fence is held");
+              "kernel.reconcile_acquire_attempt",
+              core::ProblemKind::incomplete);
       if (found.state == core::ApplyFenceAcquireAttemptReconcileState::kAcceptedExact)
         accepted = found.accepted_fence;
     }
@@ -1851,16 +1908,20 @@ bool ManagerNamedApplyCoordinator::ReleaseFailedApply(
                         active->active_publication.durable_public_pointer_content_digest &&
                     evidence.active_control_configurations ==
                         status->fence_attempt->fence_intent.expected_active_control_configurations)),
-              "failed Apply fence no longer proves the unchanged predecessor");
+              "kernel.fence_status", core::ProblemKind::mismatch);
       release_request = core::ConfigurationFenceReleaseDTO{evidence};
-      Require(release_request->valid(), "failed Apply fence still contains affected operations");
+      Require(release_request->valid(), "fence_release_request",
+              core::ProblemKind::not_allowed);
     }
     // Nothing held and nothing recorded: no effect.
     if (!release_request && !claim_held && !previous) return false;
   } catch (const std::exception &error) {
-    auto cause = core::CauseOf(error, "manager_command_rejected", kApplyProducer);
-    cause.error.details["effect"] = "none";
-    throw core::TypedError(cause.error, std::move(cause.producer));
+    auto cause = ManagerCauseOf<link::ErrorDetailsComponentActionT>(
+        error, "manager_command_rejected", kApplyProducer);
+    // Nothing outside the Manager's records changed on this path: every
+    // call in the try block above is a read (verified, OD-556).
+    core::SetEffectNone(cause);
+    throw core::TypedError(std::move(cause));
   }
   const auto &parent = status->intent.intent.parent_authoring_claim;
   // The exact held claim and fence are release conditions. Readiness is not:
@@ -1873,8 +1934,7 @@ bool ManagerNamedApplyCoordinator::ReleaseFailedApply(
       apply_journal_.BeginFailedApplyRelease(apply_id, apply_generation, request_key, source_label,
                                              release_request, for_new);
     } catch (const std::exception &error) {
-      FailAcknowledgementUncertain(error, "record_attempt", kApplyProducer,
-          "The acknowledgement record could not be confirmed. Inspect the current admission state and diagnose the outcome.");
+      FailAcknowledgementUncertain(error, "record_attempt", kApplyProducer);
     }
   }
   if (release_request) {
@@ -1883,33 +1943,29 @@ bool ManagerNamedApplyCoordinator::ReleaseFailedApply(
     try {
       released = kernel_fence_.Release(request);
       Require(released->valid() && released->request == request,
-              "Kernel did not return the acknowledged fence release");
+              "kernel.release", core::ProblemKind::mismatch);
     } catch (const std::exception &error) {
-      FailAcknowledgementUncertain(error, "fence_release", kKernelProducer,
-          "The Apply hold release could not be confirmed. Inspect the current admission state and diagnose the outcome.");
+      FailAcknowledgementUncertain(error, "fence_release", kKernelProducer);
     }
     try {
       apply_journal_.CompleteFailedApplyRelease(apply_id, apply_generation, *released);
     } catch (const std::exception &error) {
-      FailAcknowledgementUncertain(error, "record_release", kApplyProducer,
-          "The Apply hold was released, but its record could not be confirmed. Inspect the current admission state and diagnose the outcome.");
+      FailAcknowledgementUncertain(error, "record_release", kApplyProducer);
     }
   }
   if (claim_held) {
     try {
-      Require(ReleaseAdmission(status->intent, *status->terminal_outcome, cell_admission_,
-                               parent),
-              "failed Apply admission claim could not be settled");
+      Require(ReleaseAdmission(status->intent, *status->terminal_outcome,
+                               cell_admission_, parent),
+              "kernel.admission_claim", core::ProblemKind::mismatch);
     } catch (const std::exception &error) {
-      FailAcknowledgementUncertain(error, "claim_release", kKernelProducer,
-          "The Apply hold was released, but admission settlement could not be confirmed. Inspect the current admission state and diagnose the outcome.");
+      FailAcknowledgementUncertain(error, "claim_release", kKernelProducer);
     }
   }
   try {
     apply_journal_.CompleteFailedApplyAcknowledgement(apply_id, apply_generation);
   } catch (const std::exception &error) {
-    FailAcknowledgementUncertain(error, "record_acknowledgement", kApplyProducer,
-        "Admission was settled, but the acknowledgement record could not be confirmed. Inspect the current admission state and diagnose the outcome.");
+    FailAcknowledgementUncertain(error, "record_acknowledgement", kApplyProducer);
   }
   return true;
 }

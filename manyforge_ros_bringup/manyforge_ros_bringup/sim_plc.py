@@ -10,22 +10,31 @@ With ``mirror`` on, ``out_i`` takes the value of ``in_i`` ``mirror_delay_s``
 after an accepted write. ``ready`` is never mirrored and has no service.
 
 Bank mode (``mode: bank``): the PLC side of one I/O bank (``ros_io_bank``,
-``manyforge_io_interfaces``). Each cycle, at ``rate_hz`` (default 200), the
-command block reads the latest ``/<device>/io_bank/command`` and applies it
-when its ``seq`` differs from ``applied_seq``: each value 0 or 1 sets its
-output (or is refused), any other value leaves it unchanged; the values
-first, then ``refused`` and the result, then ``applied_seq``; the first
-command read after a start or restart is adopted, not applied (the start-up
-guard against replaying the last command). Then the state block publishes
-``/<device>/io_bank/state`` with ``cycle`` + 1 and the real output values.
-With ``mirror`` on, input ``i`` follows output ``i`` (a loop-back wiring).
-Test-only ROS parameters: ``bank.response`` (``accept``, ``no_answer``),
-``bank.refused`` (the output indexes it refuses, e.g. ``"2,5"``),
-``bank.device_code`` (the code of a command with a refusal),
-``bank.apply_delay_cycles`` (a late effect), ``bank.publishing`` (stream
-stops), ``bank.frozen`` (samples repeat with a frozen ``cycle``) and
-``bank.restart`` (setting it true restarts the PLC: ``cycle``, outputs and
-``applied_seq`` reset).
+``manyforge_io_interfaces``), implementing IO_BANK_DESIGN.md §11.3 exactly.
+Each cycle, at ``rate_hz`` (default 200), the command block reads the latest
+``/<device>/io_bank/command`` and applies it only if its ``seq`` is the
+expected one (``applied_seq + 1``, wrapping 65535 -> 0): for each output whose
+``mask`` is set, the refusal bit is cleared, then the value is set or the
+output is refused (``refused[i]`` and ``device_code[i]`` set; both cleared
+by the next command that writes output ``i``); ``applied_seq`` last. A
+``seq`` equal to ``applied_seq`` is ignored; any other ``seq`` is rejected
+whole, counted once in ``seq_errors`` with the expected and received numbers,
+and the device keeps expecting the missing number. The first command read
+after a start or restart is adopted, not applied (the start-up guard). Then
+the state block publishes ``/<device>/io_bank/state`` with ``cycle`` + 1 and
+the physical output values (``IoBank.q``, unless the site logic forces one).
+With ``mirror`` on, input ``i`` follows physical output ``i`` (a loop-back).
+Test-only ROS parameters: ``bank.response`` (``accept``, ``no_answer``: never
+applies), ``bank.refused`` (the output indexes it refuses, e.g. ``"2,5"``),
+``bank.device_code`` (the code of a refusal, per refused output),
+``bank.apply_delay_cycles`` (a
+late effect), ``bank.publishing`` (stream stops), ``bank.frozen`` (samples
+repeat with a frozen ``cycle``), ``bank.restart`` (setting it true restarts
+the PLC: ``cycle``, outputs, counters and ``applied_seq`` reset),
+``bank.drop_commands`` (the next n commands received are dropped, so the
+following ones are rejected), ``bank.reorder`` (setting it true makes the next
+two commands arrive swapped) and ``bank.external_set`` (outputs forced by the
+"site logic", e.g. ``"3=1,4=0"``; empty: none).
 
 Configuration: optional ``<config_dir>/<device>.yaml`` read once at start.
 Test-only ROS parameters (``ready``, ``outputs.out_<i>.publishing``,
@@ -61,14 +70,8 @@ BANK_SIZE = 64
 MAX_BANK_RATE_HZ = 1000.0
 DEFAULT_BANK_RATE_HZ = 200.0
 BANK_RESPONSES = ("accept", "no_answer")
-# IoBankCommand.values.
-OUTPUT_OFF = 0
-OUTPUT_ON = 1
-OUTPUT_KEEP = 2
-# IoBankState.applied_result values.
-RESULT_UNSET = 0
-RESULT_ACCEPTED = 1
-RESULT_REFUSED = 2
+# IoBankCommand.seq and the IoBankState counters are uint16 and wrap.
+SEQ_MODULO = 1 << 16
 DISCOVERY_S = 1.0
 DUPLICATE_CHECK_PERIOD_S = 1.0
 UNKNOWN_GRACE_S = 3.0
@@ -292,17 +295,20 @@ class SimPlcCore:
 @dataclass(frozen=True)
 class BankCommand:
     seq: int = 0
-    # One value per output: OUTPUT_OFF/ON set it, anything else keeps it
-    # (a data block before any command holds zeros).
-    values: tuple[int, ...] = (OUTPUT_OFF,) * BANK_SIZE
+    # Per output: the value, and whether this command sets it (a data block
+    # before any command holds zeros: nothing set).
+    value: tuple[bool, ...] = (False,) * BANK_SIZE
+    mask: tuple[bool, ...] = (False,) * BANK_SIZE
 
 
 def bank_command(seq: int, **outputs: bool) -> BankCommand:
-    """A command setting ``Q<i>=value`` outputs, KEEP for the others (tests)."""
-    values = [OUTPUT_KEEP] * BANK_SIZE
-    for name, value in outputs.items():
-        values[int(name[1:])] = OUTPUT_ON if value else OUTPUT_OFF
-    return BankCommand(seq, tuple(values))
+    """A command setting ``Q<i>=value`` outputs, leaving the others (tests)."""
+    value = [False] * BANK_SIZE
+    mask = [False] * BANK_SIZE
+    for name, set_to in outputs.items():
+        index = int(name[1:])
+        value[index], mask[index] = bool(set_to), True
+    return BankCommand(seq % SEQ_MODULO, tuple(value), tuple(mask))
 
 
 def parse_refused(text: str) -> frozenset[int]:
@@ -317,22 +323,39 @@ def parse_refused(text: str) -> frozenset[int]:
     return frozenset(indexes)
 
 
+def parse_external_set(text: str) -> dict[int, bool]:
+    """``bank.external_set``: ``index=0|1`` pairs, comma-separated (empty: none)."""
+    forced: dict[int, bool] = {}
+    for part in (piece.strip() for piece in text.split(",")):
+        if not part:
+            continue
+        index, _, value = part.partition("=")
+        index, value = index.strip(), value.strip()
+        if not index.isdigit() or int(index) >= BANK_SIZE or value not in ("0", "1"):
+            raise ConfigError(
+                f"bank.external_set: {part!r} is not index=0|1 with an index 0..{BANK_SIZE - 1}")
+        forced[int(index)] = value == "1"
+    return forced
+
+
 @dataclass(frozen=True)
 class BankState:
     """One ``IoBankState`` sample."""
 
     cycle: int
     applied_seq: int
-    applied_result: int
-    device_code: int
+    seq_errors: int
+    seq_error_expected: int
+    seq_error_received: int
     inputs: tuple[bool, ...]
     outputs: tuple[bool, ...]
     refused: tuple[bool, ...]
+    device_code: tuple[int, ...]
 
 
 class BankCore:
-    """ROS-free PLC side of one bank, one ``step`` per PLC cycle. Not
-    thread-safe; the node serializes access."""
+    """ROS-free PLC side of one bank (IO_BANK_DESIGN.md §11.3), one ``step``
+    per PLC cycle. Not thread-safe; the node serializes access."""
 
     def __init__(self, mirror: bool = True) -> None:
         self.mirror = mirror
@@ -341,6 +364,12 @@ class BankCore:
         self.device_code = 2
         self.apply_delay_cycles = 0
         self.frozen = False
+        # Test switches of §11.8 on the way in, and the site logic's forcing.
+        self.drop_commands = 0
+        self.external_set: dict[int, bool] = {}
+        self._reorder = False
+        self._held: Optional[BankCommand] = None
+        self._deferred: Optional[BankCommand] = None
         # The command data block: the latest command received (zeros before any).
         self.command = BankCommand()
         self.inputs = [False] * BANK_SIZE
@@ -350,29 +379,55 @@ class BankCore:
         """A PLC (re)start: non-retain data back to zero; OB100's guard set.
         The command data block still holds the last command received."""
         self.cycle = 0
-        self.outputs = [False] * BANK_SIZE
-        self.applied_seq = 0
-        self.applied_result = RESULT_UNSET
-        self.applied_code = 0
+        self.q = [False] * BANK_SIZE
         self.refused = [False] * BANK_SIZE
+        self.codes = [0] * BANK_SIZE
+        self.applied_seq = 0
+        self.seq_errors = 0
+        self.seq_error_expected = 0
+        self.seq_error_received = 0
+        self.rejecting = False
         self.first_command = True
         self._seen_seq: Optional[int] = None
         self._seen_at = 0
 
+    def reorder(self) -> None:
+        """``bank.reorder``: the next two commands arrive swapped."""
+        self._reorder = True
+
     def receive(self, command: BankCommand) -> None:
-        """The latest command (the topic keeps one)."""
+        """The latest command (the bridge writes the latest message only)."""
+        if self.drop_commands > 0:
+            self.drop_commands -= 1
+            return
+        if self._reorder:
+            if self._held is None:
+                self._held = command
+                return
+            # The second arrives first; the first one after the next cycle.
+            self.command, self._deferred = command, self._held
+            self._held, self._reorder = None, False
+            return
         self.command = command
+
+    def outputs(self) -> list[bool]:
+        """The physical outputs: ``IoBank.q``, unless the site logic forces one."""
+        return [self.external_set.get(index, value) for index, value in enumerate(self.q)]
 
     def step(self) -> BankState:
         """One PLC cycle: the command block, then the state block."""
         if not self.frozen:
             self._apply_command()
+            if self._deferred is not None:
+                self.command, self._deferred = self._deferred, None
             self.cycle = (self.cycle + 1) % (1 << 32)
-            if self.mirror:
-                self.inputs = list(self.outputs)
-        return BankState(self.cycle, self.applied_seq, self.applied_result,
-                         self.applied_code, tuple(self.inputs), tuple(self.outputs),
-                         tuple(self.refused))
+        outputs = self.outputs()
+        if self.mirror:
+            self.inputs = list(outputs)
+        return BankState(self.cycle, self.applied_seq, self.seq_errors,
+                         self.seq_error_expected, self.seq_error_received,
+                         tuple(self.inputs), tuple(outputs), tuple(self.refused),
+                         tuple(self.codes))
 
     def _apply_command(self) -> None:
         command = self.command
@@ -382,26 +437,34 @@ class BankCore:
             self.first_command = False
             return
         if command.seq == self.applied_seq or self.response == "no_answer":
-            return
+            return  # not a new command (or, as a test, never applied)
         # A late effect: the command takes effect some cycles after it arrived.
         if self._seen_seq != command.seq:
             self._seen_seq, self._seen_at = command.seq, self.cycle
         if self.cycle - self._seen_at < self.apply_delay_cycles:
             return
-        refused = [False] * BANK_SIZE
-        for index, value in enumerate(command.values):
-            if value not in (OUTPUT_OFF, OUTPUT_ON):
-                continue  # KEEP (or any other value): unchanged
+        expected = (self.applied_seq + 1) % SEQ_MODULO
+        if command.seq != expected:
+            # Out of sequence: reject, apply nothing, count each command once.
+            if not self.rejecting or command.seq != self.seq_error_received:
+                self.seq_error_expected = expected
+                self.seq_error_received = command.seq
+                self.seq_errors = (self.seq_errors + 1) % SEQ_MODULO
+                self.rejecting = True
+            return
+        self.rejecting = False
+        for index in range(BANK_SIZE):
+            if not command.mask[index]:
+                continue
+            # OD-486/OD-494: only a command that writes i clears its bit and code.
+            self.refused[index] = False
+            self.codes[index] = 0
             if index in self.refuse:
-                refused[index] = True
+                self.refused[index] = True  # won't drive it: refuse, with its reason
+                self.codes[index] = self.device_code
             else:
-                self.outputs[index] = value == OUTPUT_ON  # the values first,
-        self.refused = refused  # then refused and the result,
-        if any(refused):
-            self.applied_result, self.applied_code = RESULT_REFUSED, self.device_code
-        else:
-            self.applied_result, self.applied_code = RESULT_ACCEPTED, 0
-        self.applied_seq = command.seq  # then the sequence
+                self.q[index] = command.value[index]  # the values first,
+        self.applied_seq = command.seq  # the sequence last
 
 
 GUID_PREFIX_LEN = 12  # RTPS GUID = 12-byte participant prefix + 4-byte entity id
@@ -648,6 +711,7 @@ def _make_node(
                 ("bank.device_code", bank.device_code),
                 ("bank.apply_delay_cycles", bank.apply_delay_cycles),
                 ("bank.publishing", True), ("bank.frozen", False), ("bank.restart", False),
+                ("bank.drop_commands", 0), ("bank.reorder", False), ("bank.external_set", ""),
             ):
                 value = self.declare_parameter(name, default).value
                 problem = _parameter_problem(name, value)
@@ -668,7 +732,9 @@ def _make_node(
 
         def _on_command(self, message) -> None:
             with self._lock:
-                self.bank.receive(BankCommand(message.seq, tuple(int(value) for value in message.values)))
+                self.bank.receive(BankCommand(
+                    int(message.seq), tuple(bool(value) for value in message.value),
+                    tuple(bool(bit) for bit in message.mask)))
 
         def _bank_cycle(self) -> None:
             with self._lock:
@@ -679,11 +745,13 @@ def _make_node(
             message = self._bank_state_type()
             message.cycle = state.cycle
             message.applied_seq = state.applied_seq
-            message.applied_result = state.applied_result
-            message.device_code = state.device_code
+            message.seq_errors = state.seq_errors
+            message.seq_error_expected = state.seq_error_expected
+            message.seq_error_received = state.seq_error_received
             message.inputs = list(state.inputs)
             message.outputs = list(state.outputs)
             message.refused = list(state.refused)
+            message.device_code = list(state.device_code)
             self._state_pub.publish(message)
 
         def _apply_bank_parameter(self, name: str, value: Any) -> None:
@@ -702,6 +770,12 @@ def _make_node(
                 bank.frozen = bool(value)
             elif name == "bank.restart" and value:
                 bank.restart()
+            elif name == "bank.drop_commands":
+                bank.drop_commands = int(value)
+            elif name == "bank.reorder" and value:
+                bank.reorder()
+            elif name == "bank.external_set":
+                bank.external_set = parse_external_set(value)
 
         def _start_signals(self) -> None:
             core = self.core
@@ -844,12 +918,20 @@ def _parameter_problem(name: str, value: Any) -> Optional[str]:
         except ConfigError as error:
             return str(error)
         return None
-    if name in ("bank.device_code", "bank.apply_delay_cycles"):
+    if name == "bank.external_set":
+        if not isinstance(value, str):
+            return f"{name} must be text, e.g. '3=1,4=0'"
+        try:
+            parse_external_set(value)
+        except ConfigError as error:
+            return str(error)
+        return None
+    if name in ("bank.device_code", "bank.apply_delay_cycles", "bank.drop_commands"):
         limit = 65535 if name == "bank.device_code" else 1_000_000
         if isinstance(value, bool) or not isinstance(value, int) or not 0 <= value <= limit:
             return f"{name} must be an integer in 0..{limit}"
         return None
-    if name in ("bank.publishing", "bank.frozen", "bank.restart"):
+    if name in ("bank.publishing", "bank.frozen", "bank.restart", "bank.reorder"):
         return None if isinstance(value, bool) else f"{name} must be a boolean"
     if name.endswith(".response") and value not in RESPONSES:
         return f"{name} must be one of {', '.join(RESPONSES)}"

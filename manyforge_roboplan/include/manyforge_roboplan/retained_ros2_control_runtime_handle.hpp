@@ -567,9 +567,9 @@ public:
   /// launch's `output_tail` fault detail (memory only).
   void InstallControllerProcessFaultSource(
       std::function<std::optional<std::string>()> source,
-      std::function<core::Result<std::optional<std::string>>()> health_source =
+      std::function<core::Result<std::optional<Ros2ControlProcessExit>>()> health_source =
           {},
-      std::function<std::string()> output_tail = {});
+      std::function<core::ExternalText()> output_tail = {});
   /// Exact local Kernel callbacks for a fault-owner rebuild. The host binds
   /// these once to the Kernel paired with this handle. The assessment must
   /// match both the participant execution and its observation boundary.
@@ -649,8 +649,8 @@ public:
   /// restarted; its exit is now read from the new process's sources.
   void ReplaceControllerProcessFaultSource(
       std::function<std::optional<std::string>()> source,
-      std::function<core::Result<std::optional<std::string>>()> health_source,
-      std::function<std::string()> output_tail = {});
+      std::function<core::Result<std::optional<Ros2ControlProcessExit>>()> health_source,
+      std::function<core::ExternalText()> output_tail = {});
 
   /// Verify the live factory-bound participant and its current sealed physical
   /// bindings.
@@ -961,7 +961,7 @@ private:
   std::function<void()> owner_fault_wake_;
   std::function<bool(std::uint64_t, std::uint64_t)> owner_recovery_qualified_;
   mutable std::optional<std::pair<std::uint64_t, std::uint64_t>> owner_recovery_marker_;
-  mutable std::string owner_recovery_pending_fault_;
+  mutable std::optional<Ros2ControlFault> owner_recovery_pending_fault_;
   void RetainLateCancelObligationsLocked(
       std::vector<ros2_control_execution::Ros2ControlExecutionBackend::UnresolvedLateCancel> goals);
   [[nodiscard]] core::Result<void> FlushLateCancelHandoff();
@@ -1029,9 +1029,9 @@ private:
   /// post-Apply re-sync.
   std::optional<core::Pose3DTO> last_tool_offset_;
   std::function<std::optional<std::string>()> process_fault_source_;
-  std::function<core::Result<std::optional<std::string>>()>
+  std::function<core::Result<std::optional<Ros2ControlProcessExit>>()>
       process_health_source_;
-  std::function<std::string()> process_output_tail_;
+  std::function<core::ExternalText()> process_output_tail_;
   std::function<bool()> launch_settled_;
   std::chrono::steady_clock::time_point launch_settle_bound_{};
   std::chrono::steady_clock::duration launch_settle_span_{};

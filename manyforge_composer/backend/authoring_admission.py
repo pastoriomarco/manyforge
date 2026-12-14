@@ -236,6 +236,11 @@ def headless_client_http_exception(
     detail: dict[str, Any] = {"code": error.code, "message": str(error)}
     if error.details:
         detail["details"] = error.details
+    # The typed error's other members (C18, C19), as the owner sent them.
+    for name in ("reason", "cause", "external_text", "reference"):
+        if getattr(error, name) is not None:
+            detail[name] = getattr(error, name)
+    detail["producer"] = error.producer
     status_code = error.status_code or 503
     if before_effect:
         return refused_before_effect(status_code, detail)

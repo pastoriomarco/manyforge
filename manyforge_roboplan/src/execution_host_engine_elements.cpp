@@ -30,13 +30,28 @@ constexpr std::string_view kConditionUnsupportedCode = "watch_value_condition_un
 
 [[nodiscard]] std::string_view Producer() noexcept { return engine_link::kExecutionHostReceiver.producer; }
 
-[[nodiscard]] core::ErrorDTO Error(const std::string_view code, std::string message,
-                                   std::map<std::string, std::string> details = {}) {
-  return core::ErrorDTO{std::string(code), std::move(message), std::move(details)};
+[[nodiscard]] core::ErrorDTO Error(const std::string_view code,
+                                   const std::optional<core::ErrorReason> reason = std::nullopt) {
+  auto error = core::MakeError(code);
+  if (reason) error.reason = *reason;
+  return error;
 }
 
-[[nodiscard]] core::ErrorDTO Invalid(std::string message, std::map<std::string, std::string> details = {}) {
-  return Error(kInvalidCode, std::move(message), std::move(details));
+/// `execution_command_invalid` with its typed problem (program_run arm).
+[[nodiscard]] core::ErrorDTO Invalid(std::string path, const core::ProblemKind kind) {
+  return core::ProblemError(std::move(path), kind).AsError<link::ErrorDetailsProgramRunT>(kInvalidCode);
+}
+
+/// `internal_error` for a defect caught at the request boundary: a ManyForge
+/// exception as its typed cause, any other one's what() as outside text.
+[[nodiscard]] core::ErrorDTO InternalError(const std::exception &exception) {
+  auto error = core::MakeError(core::error_codes::kInternalError);
+  if (dynamic_cast<const core::TypedError *>(&exception) != nullptr ||
+      dynamic_cast<const core::ProblemError *>(&exception) != nullptr)
+    core::SetCause(error, core::CauseOf(exception, error.code, Producer()));
+  else
+    core::SetExternalText(error, exception.what());
+  return error;
 }
 
 // ---------------------------------------------------------------------------
@@ -145,9 +160,8 @@ template <class In>
 /// An answer that passed the frame bound ends the request with the link's
 /// own refusal (kExecutionHostReceiver.frame_too_large_code).
 void RefuseTooLarge(Reply &reply) {
-  const engine_link::PlainError error(engine_link::kExecutionHostReceiver.frame_too_large_code,
-                                      "the answer exceeds the engine link's frame bound", Producer());
-  static_cast<void>(reply.Refuse(error.in()));
+  static_cast<void>(reply.Refuse(engine_link::CodeError(
+      engine_link::kExecutionHostReceiver.frame_too_large_code, std::nullopt, Producer())));
 }
 
 void SendResult(Reply &reply, std::string frame) {
@@ -379,9 +393,9 @@ struct MotionSummary {
 
 [[nodiscard]] Offset<link::SubmitResult> WriteSubmitResult(Builder &fbb, const MotionEndRead &end,
                                                            const MotionFinish &finish) {
-  // OD-502 (67): the result's errors are the bounded ExecutionError.
+  // OD-502 (67): the result's errors are the typed LinkError.
   if (!end.state) {
-    const auto error = end.error ? typed_values::WriteExecutionError(fbb, *end.error) : Offset<link::ExecutionError>{};
+    const auto error = end.error ? typed_values::WriteLinkError(fbb, *end.error) : Offset<link::LinkError>{};
     link::SubmitResultBuilder result(fbb);
     result.add_outcome(link::MotionOutcome::unknown);
     if (!error.IsNull()) result.add_error(error);
@@ -395,16 +409,16 @@ struct MotionSummary {
     // Today's runner: a Close without evidence fails the node with
     // `grasp_not_confirmed`.
     outcome = link::MotionOutcome::failed;
-    grasp_error = Error("grasp_not_confirmed", "Close completed without grasp evidence from the stall position window");
+    grasp_error = Error("grasp_not_confirmed", core::ErrorReason::grasp_stall_window_not_reached);
   }
   const auto operation = typed_values::WriteOperationState(fbb, state);
   const auto terminal_error = summary.terminal_error != nullptr
-                                  ? typed_values::WriteExecutionError(fbb, *summary.terminal_error)
-                                  : Offset<link::ExecutionError>{};
+                                  ? typed_values::WriteLinkError(fbb, *summary.terminal_error)
+                                  : Offset<link::LinkError>{};
   const auto stop_pose = summary.final_state != nullptr && finish.pose_read && !finish.unposted
                              ? WriteStopPose(fbb, *summary.final_state, finish.tcp_pose)
                              : Offset<link::StopPose>{};
-  const auto error = grasp_error ? typed_values::WriteExecutionError(fbb, *grasp_error) : Offset<link::ExecutionError>{};
+  const auto error = grasp_error ? typed_values::WriteLinkError(fbb, *grasp_error) : Offset<link::LinkError>{};
   link::SubmitResultBuilder result(fbb);
   if (summary.ended_by) result.add_ended_by(*summary.ended_by);
   result.add_operation(operation);
@@ -426,12 +440,12 @@ struct MotionSummary {
   }
   // E4: a failed read is no proof; the outcome is unknown, its typed error
   // carried (B2).
-  const auto error = end.error ? typed_values::WriteExecutionError(fbb, *end.error) : Offset<link::ExecutionError>{};
+  const auto error = end.error ? typed_values::WriteLinkError(fbb, *end.error) : Offset<link::LinkError>{};
   return link::CreateStopResult(fbb, flatbuffers::nullopt, 0, error, link::StopEndOutcome::unknown);
 }
 
 [[nodiscard]] Offset<link::ResetResult> WriteResetResult(Builder &fbb, const ControlEndRead &end) {
-  const auto error = end.error ? typed_values::WriteExecutionError(fbb, *end.error) : Offset<link::ExecutionError>{};
+  const auto error = end.error ? typed_values::WriteLinkError(fbb, *end.error) : Offset<link::LinkError>{};
   link::ResetResultBuilder result(fbb);
   result.add_outcome(end.outcome);
   if (end.resident) result.add_resident(*end.resident);
@@ -454,26 +468,22 @@ struct MotionSummary {
 /// stalled device's details).
 [[nodiscard]] core::ErrorDTO ErrorOf(engine_routing::Refusal &refusal) {
   const auto &in = refusal.in();
-  core::ErrorDTO error{std::string(in.code), std::string(in.message), {}};
-  if (in.details.type == link::HistErrorDetails::io_device_stalled && in.details.value != nullptr) {
-    const auto *stalled = static_cast<const link::HistErrorDetailsIoDeviceStalledIn *>(in.details.value);
-    error.details = {{"component_id", std::string(stalled->component_id)},
-                     {"outstanding", std::to_string(stalled->outstanding)}};
+  auto error = core::MakeError(in.code);
+  if (in.reason) error.reason = *in.reason;
+  if (in.details.type == link::ErrorDetails::io_signal && in.details.value != nullptr) {
+    const auto *stalled = static_cast<const link::ErrorDetailsIoSignalIn *>(in.details.value);
+    link::ErrorDetailsIoSignalT arm;
+    if (stalled->component_id) arm.component_id = std::string(*stalled->component_id);
+    if (stalled->outstanding) arm.outstanding = *stalled->outstanding;
+    error.details.Set(std::move(arm));
+  } else if (in.details.type == link::ErrorDetails::size_limit && in.details.value != nullptr) {
+    const auto *capacity = static_cast<const link::ErrorDetailsSizeLimitIn *>(in.details.value);
+    link::ErrorDetailsSizeLimitT arm;
+    if (capacity->bound) arm.bound = *capacity->bound;
+    if (capacity->element) arm.element = *capacity->element;
+    error.details.Set(std::move(arm));
   }
   return error;
-}
-
-/// The comparison's text (shared.fbs `ComparisonOperator` JSON names).
-[[nodiscard]] std::string_view OperatorText(const link::ComparisonOperator op) noexcept {
-  switch (op) {
-    case link::ComparisonOperator::eq: return "==";
-    case link::ComparisonOperator::ne: return "!=";
-    case link::ComparisonOperator::lt: return "<";
-    case link::ComparisonOperator::le: return "<=";
-    case link::ComparisonOperator::gt: return ">";
-    case link::ComparisonOperator::ge: return ">=";
-  }
-  return {};
 }
 
 }  // namespace
@@ -769,9 +779,10 @@ void EngineElements::Serve(RoutedRequest request, Reply reply, const std::stop_t
     // Never thrown on purpose (the port never throws; bodies are verified):
     // a defect becomes the request's typed result where the reply was not
     // handed on yet.
-    if (reply.answerable()) Refuse(reply, Error(core::error_codes::kInternalError, error.what()));
+    if (reply.answerable()) Refuse(reply, InternalError(error));
   } catch (...) {
-    if (reply.answerable()) Refuse(reply, Error(core::error_codes::kInternalError, "engine request failed"));
+    if (reply.answerable())
+      Refuse(reply, Error(core::error_codes::kInternalError, core::ErrorReason::unknown_non_std_exception));
   }
 }
 
@@ -814,7 +825,7 @@ void EngineElements::ServeToday(const RoutedRequest &request, Reply reply, const
   auto &fbb = encoder.builder();
   const auto *observation = Read<link::QueryTargetReply>(fbb, value)->target_observation_as_io_signal();
   if (observation == nullptr) {
-    RefuseStarted(reply, mock_simulation, Invalid("the I/O element's read observed no signal"));
+    RefuseStarted(reply, mock_simulation, Invalid("query_target.target_observation", core::ProblemKind::missing));
     if (mock) EndMock(request_id);
     return;
   }
@@ -867,7 +878,7 @@ void EngineElements::TargetControl(const RoutedRequest &request, Reply reply, co
   const auto operation_id = operation->operation_id();
   const auto revision = operation->operation_revision();
   if (revision < 1U) {
-    Refuse(reply, Invalid("the target has no current operation of this run"));
+    Refuse(reply, Invalid("operation.operation_revision", core::ProblemKind::stale));
     return;
   }
   const auto context = [&](const link::RequestContext &from) {
@@ -910,7 +921,7 @@ void EngineElements::TargetControl(const RoutedRequest &request, Reply reply, co
   const auto action = recovery_members->action();
   const auto *allowed = assessment->allowed_actions();
   if (std::find(allowed->begin(), allowed->end(), action) == allowed->end()) {
-    Refuse(reply, Error("recovery_rejected", "the authored recovery action is not currently offered"));
+    Refuse(reply, Error("recovery_rejected", core::ErrorReason::recovery_action_not_offered));
     return;
   }
   command.Begin();
@@ -1041,7 +1052,7 @@ void EngineElements::ControlRequest(const RoutedRequest &request, Reply reply, c
   const auto *accepted = Read<link::ResetReply>(fbb, value)->accepted();
   const auto control_key = core::ParseRequestKey(accepted->request_key()->string_view());
   if (!control_key) {
-    Refuse(reply, Invalid("the Reset acceptance names no exact control"));
+    Refuse(reply, Invalid("reset_acceptance.request_key", core::ProblemKind::invalid_value));
     return;
   }
   const auto operation_id = accepted->operation_id();
@@ -1192,7 +1203,7 @@ void EngineElements::Cancel(const RoutedRequest &request, Reply reply) {
       // Cancel of a motion is the Stop of its operation (production_ports.py
       // 3538-3555); the operation's end is the motion's result.
       if (!kept->submit_key) {
-        Refuse(reply, Invalid("the accepted motion has no submit request key"));
+        Refuse(reply, Invalid("accepted_motion.submit_request_key", core::ProblemKind::missing));
         return;
       }
       if (auto error = host_.CancelMotion(kept->id, *kept->submit_key, attribution)) {
@@ -1212,7 +1223,7 @@ void EngineElements::Cancel(const RoutedRequest &request, Reply reply) {
 void EngineElements::OpenRun(const RoutedRequest &request, Reply reply) {
   const auto program_run_id = RunOf(request.frame());
   if (!program_run_id) {
-    Refuse(reply, Invalid("open_run names no program_run_id"));
+    Refuse(reply, Invalid("open_run.program_run_id", core::ProblemKind::missing));
     return;
   }
   const auto run = *program_run_id;
@@ -1248,7 +1259,7 @@ void EngineElements::OpenRun(const RoutedRequest &request, Reply reply) {
 void EngineElements::CloseRun(const RoutedRequest &request, Reply reply, const std::stop_token stop) {
   const auto program_run_id = RunOf(request.frame());
   if (!program_run_id) {
-    Refuse(reply, Invalid("close_run names no program_run_id"));
+    Refuse(reply, Invalid("close_run.program_run_id", core::ProblemKind::missing));
     return;
   }
   if (auto busy = host_.CloseRunGate()) {
@@ -1448,8 +1459,10 @@ std::variant<Offset<link::StartMockIoNodeSimulationReply>, core::ErrorDTO> Engin
     // production_ports.py `MockSimulationRefusedError`: the node fails
     // `mock_simulation_refused`, its details the start's, the start's code
     // named in the message.
-    auto &error = refusal->error;
-    return Error("mock_simulation_refused", error.code + ": " + error.message, std::move(error.details));
+    // The start's own refusal is the cause.
+    auto error = Error("mock_simulation_refused");
+    core::SetCause(error, std::move(refusal->error));
+    return error;
   }
   // The END is the START's occurrence with its own schema.
   MockEnd end;
@@ -1573,7 +1586,7 @@ void EngineElements::WatchValue(const RoutedRequest &request, Reply reply) {
   const auto key = members->key()->string_view();
   constexpr std::string_view prefix = "interrupt_state.";
   if (!key.starts_with(prefix) || key.size() == prefix.size()) {
-    Refuse(reply, Invalid("the rules element watches interrupt_state.<rule> only", {{"member", "key"}}));
+    Refuse(reply, Invalid("watch_value.key", core::ProblemKind::unsupported));
     return;
   }
   const auto *condition = members->condition();
@@ -1581,13 +1594,12 @@ void EngineElements::WatchValue(const RoutedRequest &request, Reply reply) {
   const auto *expected = condition->value_as_text_value();
   if ((op != link::ComparisonOperator::eq && op != link::ComparisonOperator::ne) || expected == nullptr ||
       condition->tolerance().has_value()) {
-    Refuse(reply, Error(kConditionUnsupportedCode, "a rule-state key is a string: it compares with == or != to a string value",
-                        {{"key", std::string(key)}, {"operator", std::string(OperatorText(op))}}));
+    Refuse(reply, Error(kConditionUnsupportedCode));
     return;
   }
   const auto program_run_id = RunOf(request.frame());
   if (!program_run_id) {
-    Refuse(reply, Invalid("watch_value names no program_run_id"));
+    Refuse(reply, Invalid("watch_value.program_run_id", core::ProblemKind::missing));
     return;
   }
   // A value that is no rule state is today's comparison all the same: `==`
@@ -1660,7 +1672,11 @@ void EngineElements::GripperCommand(const RoutedRequest &request, Reply reply, c
   const auto node_key = NodeOf(frame);
   const double dwell_s = members->remaining_dwell_s();
   if (!program_run_id || !node_key || !(dwell_s >= 0.0)) {
-    Refuse(reply, Invalid("gripper_command needs its run, node and remaining_dwell_s >= 0"));
+    Refuse(reply, Invalid(!program_run_id ? "gripper_command.program_run_id"
+                          : !node_key   ? "gripper_command.node"
+                                        : "gripper_command.remaining_dwell_s",
+                          !program_run_id || !node_key ? core::ProblemKind::missing
+                                                       : core::ProblemKind::out_of_range));
     return;
   }
   const auto run = *program_run_id;
@@ -1708,7 +1724,7 @@ void EngineElements::GripperCommand(const RoutedRequest &request, Reply reply, c
     encoder.Begin();
     auto &fbb = encoder.builder();
     const auto body =
-        error != nullptr ? typed_values::WriteExecutionError(fbb, *error) : Offset<link::ExecutionError>{};
+        error != nullptr ? typed_values::WriteLinkError(fbb, *error) : Offset<link::LinkError>{};
     link::GripperCommandResultBuilder result(fbb);
     result.add_position(members->position());
     result.add_valves_written(written);
@@ -1737,7 +1753,8 @@ void EngineElements::GripperCommand(const RoutedRequest &request, Reply reply, c
     auto done = std::make_shared<Done>();
     std::optional<core::ErrorDTO> refused;
     if (router_ == nullptr) {
-      refused = Error("execution_owner_not_ready", "no device line for the valve");
+      refused = core::MakeError("execution_owner_not_ready", core::ErrorReason::valve_device_line_missing,
+                                link::ErrorDetailsKernelRefusalT{});
     } else if (auto stalled = router_->EnqueueDeviceWrite(valve.device, run, node.node_instance_id,
                                                           [this, done, run, node, valve] {
                                                             auto answer = host_.WriteValve(run, node, valve);
@@ -1820,7 +1837,7 @@ void EngineElements::GripperCommand(const RoutedRequest &request, Reply reply, c
       if (!met) {
         inputs_confirmed = false;
         if (!cancel.stop_requested() && deadline && std::chrono::steady_clock::now() >= *deadline) {
-          const auto timeout = Error("io_wait_timeout", "Pneumatic input confirmation exceeded command_duration_s.");
+          const auto timeout = Error("io_wait_timeout", core::ErrorReason::not_matched_in_time);
           end(link::GripperCommandOutcome::failed, &timeout);
         } else {
           end(link::GripperCommandOutcome::interrupted);
@@ -1867,7 +1884,7 @@ void EngineElements::GripperCommand(const RoutedRequest &request, Reply reply, c
     grasp_confirmed = level != nullptr && *level == plan.grasp_evidence->expected;
     if (!*grasp_confirmed) {
       const auto missing =
-          Error("grasp_not_confirmed", "Close completed without grasp evidence from the workpiece_grasped input");
+          Error("grasp_not_confirmed", core::ErrorReason::grasp_input_not_reported);
       end(link::GripperCommandOutcome::failed, &missing);
       return;
     }
@@ -1903,7 +1920,7 @@ void EngineElements::Simulate(const RoutedRequest &request, Reply reply, const s
   encoder.Begin();
   auto &fbb = encoder.builder();
   const auto terminal_error =
-      end.terminal_error ? typed_values::WriteExecutionError(fbb, *end.terminal_error) : Offset<link::ExecutionError>{};
+      end.terminal_error ? typed_values::WriteLinkError(fbb, *end.terminal_error) : Offset<link::LinkError>{};
   const auto value = link::CreateSimulationResult(fbb, end.outcome, terminal_error);
   Result(reply, encoder, ArmsOf(row).result, value.Union());
 }

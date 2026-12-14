@@ -91,7 +91,7 @@ def call(method: str, path: str, body: Any = None, timeout: float = 60) -> tuple
 
 # Program run and cycle routes name the application start they act on
 # (`start_identity_required` otherwise), as the GUI's requests do.
-_START_SCOPED = ("/api/program/runs", "/api/program/cycle")
+_START_SCOPED = ("/api/program/runs", "/api/program/cycle", "/api/cycle/recovery-actions")
 
 
 def application_start_id() -> str:
@@ -120,9 +120,12 @@ def rid(prefix: str) -> str:
 
 def err(js: Any) -> Any:
     """The typed error of a response: {code, message} where present; of an
-    ended command row (OD-214): its end's {outcome, code, details}."""
+    ended command row (OD-214): its end's {outcome, code, error (whole)}."""
     if isinstance(js, dict) and isinstance(js.get("end"), dict):
-        return {k: js["end"].get(k) for k in ("outcome", "code", "details")}
+        end = js["end"]
+        # The typed error whole (code, details, producer, cause, external_text).
+        error = end.get("error")
+        return {"outcome": end.get("outcome"), "code": (error or {}).get("code"), "error": error}
     if isinstance(js, dict) and isinstance(js.get("error"), dict):
         return js["error"]
     d = js.get("detail", js) if isinstance(js, dict) else js
@@ -207,7 +210,7 @@ def load_outcome(step: str, st: int, js: Any) -> None:
         return
     end = js.get("end") if isinstance(js, dict) and isinstance(js.get("end"), dict) else {}
     failed = [{k: c.get(k) for k in ("component_id", "outcome", "error", "disposition")}
-              for c in (end.get("details") or {}).get("components", [])
+              for c in (js.get("components") if isinstance(js, dict) else None) or []
               if c.get("outcome") not in (None, "succeeded")]
     raise StepFailed(step, {"http": st, "outcome": end.get("outcome"),
                             "error": err(js), "failed_components": failed,

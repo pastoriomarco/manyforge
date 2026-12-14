@@ -1,5 +1,7 @@
+#include "manyforge_program_engine/run_event.hpp"
 #include "manyforge_program_engine/types.hpp"
 
+#include <manyforge_content_identity/canonical_value.hpp>
 #include <manyforge_core/types/error_catalog.generated.hpp>
 #include <manyforge_link_schema/encoder.hpp>
 #include <manyforge_link_schema/link_catalog.generated.hpp>
@@ -8,8 +10,10 @@
 
 #include <flatbuffers/flatbuffers.h>
 
+#include <algorithm>
+#include <iterator>
 #include <limits>
-#include <vector>
+#include <span>
 
 namespace manyforge::program_engine {
 
@@ -45,33 +49,36 @@ std::string_view LinkConnectionLostCode(const LinkId link) noexcept {
   return codes::kExecutionOwnerConnectionLost;
 }
 
+TypedError LinkClosedError(const LinkLost &lost) {
+  const engine_link::LinkClosed *closed = lost.closed.get();
+  ErrorParts parts;
+  parts.producer = kEngineProducer;
+  if (const link::LinkError *frame = lost.error(); frame != nullptr)
+    parts.cause = frame;
+  if (closed == nullptr)
+    return TypedError::Make(LinkConnectionLostCode(lost.link), ErrorReason::connection_lost, parts);
+  return TypedError::Make(closed->code, engine_link::CloseCauseReason(closed->cause), parts);
+}
+
 namespace {
 
 using Object = CanonicalValue::Object;
 
 /// The bytes one engine failure may take: the largest link answer a
 /// LinkError travels in (engine_link's cold encoders use the same bounds).
-/// Owed: catalog::kLinkErrorMaxWireBytes (S0c), the LinkError's own bound.
 constexpr std::size_t kEncodeBytes = link::catalog::kL2FrameAnswerBytes;
 constexpr std::size_t kEncodeOffsets = link::catalog::kL2FrameAnswerOffsets;
-
-/// This thread's encoder for the engine's own failures: a cold encoder,
-/// its buffer kept from one failure to the next (Encoder::Begin).
-// LinkError's text capacities (error_details.fbs LinkError: code and producer
-// "identity", message "message").
+// LinkError's identity capacity (error_details.fbs LinkError: code and
+// producer "identity").
 constexpr std::size_t kIdentityBytes = static_cast<std::size_t>(link::TextCapacity::identity);
-constexpr std::size_t kMessageBytes = static_cast<std::size_t>(link::TextCapacity::message);
 
 /// `text` cut to at most `limit` bytes, at a UTF-8 character boundary.
 [[nodiscard]] std::string_view Cut(const std::string_view text, const std::size_t limit) noexcept {
-  if (text.size() <= limit)
-    return text;
-  std::size_t end = limit;
-  while (end > 0U && (static_cast<unsigned char>(text[end]) & 0xC0U) == 0x80U)
-    --end;
-  return text.substr(0U, end);
+  return link::CutToCeiling(text, limit).text;
 }
 
+/// This thread's encoder for the engine's own failures: a cold encoder,
+/// its buffer kept from one failure to the next (Encoder::Begin).
 [[nodiscard]] link::Encoder &FailureEncoder() {
   thread_local link::Encoder encoder(kEncodeBytes, kEncodeOffsets, false);
   return encoder;
@@ -88,25 +95,83 @@ constexpr std::size_t kMessageBytes = static_cast<std::size_t>(link::TextCapacit
 
 using link::schema_json::FindMember;
 
-[[nodiscard]] std::string TextOf(const CanonicalValue *value) {
-  return value != nullptr && value->is_string() ? value->as_string() : std::string();
-}
-
-[[nodiscard]] std::string Head(const std::string &text, const std::size_t limit) {
-  return text.size() > limit ? text.substr(0U, limit) : text;
-}
-
-/// Python's `repr` of a short text, as describe_owner_failure prints it.
-[[nodiscard]] std::string Repr(const std::string &text) {
-  const char quote = text.find('\'') != std::string::npos && text.find('"') == std::string::npos ? '"' : '\'';
-  std::string out(1U, quote);
-  for (const char c : text) {
-    if (c == '\\' || c == quote)
-      out.push_back('\\');
-    out.push_back(c);
+/// `cause` as the error's one-level cause, encoded into `encoder`: its code,
+/// reason, producer, external text and reference, no details (OD-547 (3));
+/// its own cause is dropped (OD-511 (d)).
+[[nodiscard]] flatbuffers::Offset<link::ErrorCause> EncodeCause(link::Encoder &encoder, const ErrorCauseRef &cause) {
+  if (cause.built != nullptr)
+    return link::Encode(encoder, *cause.built);
+  if (cause.cause != nullptr)
+    return link::Copy(encoder, *cause.cause);
+  if (cause.error == nullptr)
+    return {};
+  const link::LinkError &error = *cause.error;
+  link::ErrorCauseIn in;
+  in.code = View(error.code());
+  if (const auto reason = error.reason(); reason.has_value())
+    in.reason = *reason;
+  in.producer = View(error.producer());
+  link::ExternalTextIn text;
+  if (const auto *external = error.external_text(); external != nullptr) {
+    text.built = link::Copy(encoder, *external);
+    in.external_text = &text;
   }
-  out.push_back(quote);
-  return out;
+  link::ErrorReferenceIn reference;
+  if (const auto *given = error.reference(); given != nullptr) {
+    reference.built = link::Copy(encoder, *given);
+    in.reference = &reference;
+  }
+  return link::Encode(encoder, in);
+}
+
+/// Encodes `error` with `parts` into this thread's failure encoder: the
+/// message bytes, or empty when the encoder refused it.
+[[nodiscard]] std::span<const std::uint8_t> EncodeFailure(const link::LinkErrorIn &error, const ErrorParts &parts) {
+  link::Encoder &encoder = FailureEncoder();
+  encoder.Begin();
+  link::LinkErrorIn in = error;
+  if (in.producer.empty())
+    in.producer = parts.producer;
+  link::ErrorCauseIn cause;
+  if (in.cause == nullptr && !parts.cause.empty()) {
+    cause.built = EncodeCause(encoder, parts.cause);
+    in.cause = &cause;
+  }
+  link::ExternalTextIn text;
+  std::string escaped;
+  if (in.external_text == nullptr && !parts.external_text.empty()) {
+    // C19, OD-552: outside text is made valid where it enters, never dropped:
+    // each invalid byte as `\xNN`, the rest NFC; then the entry bound cuts it.
+    escaped = content_identity::utf8_nfc_escaping_invalid(parts.external_text);
+    const link::CutText kept = link::CutToCeiling(escaped, parts.external_ceiling);
+    text.text = kept.text;
+    text.cut = kept.cut;
+    in.external_text = &text;
+  }
+  const auto bytes = encoder.Finish(engine_link::EncodeError(encoder, in), nullptr);
+  if (encoder.failed())
+    return {};
+  return bytes;
+}
+
+/// The failure kept when its own encoding was refused (a defect of its
+/// producer, OD-491: never an empty error): its code, its reason when the
+/// code allows it, the code's arm without members, its producer.
+[[nodiscard]] std::span<const std::uint8_t> EncodeKept(const link::LinkErrorIn &error) {
+  link::Encoder &encoder = FailureEncoder();
+  const std::string_view code = Cut(error.code, kIdentityBytes);
+  for (const bool with_reason : {true, false}) {
+    encoder.Begin();
+    const link::LinkErrorIn kept = engine_link::CodeError(
+        code,
+        with_reason && link::ErrorShapeAllowed(code, error.reason, engine_link::ArmOf(code)) ? error.reason
+                                                                                              : std::nullopt,
+        Cut(error.producer, kIdentityBytes));
+    const auto bytes = encoder.Finish(engine_link::EncodeError(encoder, kept), nullptr);
+    if (!encoder.failed() && !bytes.empty())
+      return bytes;
+  }
+  return {};
 }
 
 }  // namespace
@@ -117,57 +182,63 @@ TypedError TypedError::Of(const std::string_view verified_message, const link::L
   return out;
 }
 
-TypedError TypedError::Encode(const link::LinkErrorIn &error) {
+TypedError TypedError::CopyOf(const link::LinkError &error, const std::string_view producer_if_none) {
   TypedError out;
-  out.SetEncoded(error);
+  out.SetCopy(error, producer_if_none);
   return out;
 }
 
-TypedError TypedError::Plain(const std::string_view code, const std::string_view message,
-                             const std::string_view producer,
-                             const link::Seq<link::ExecutionErrorDetailEntryIn> members) {
-  const engine_link::PlainError plain(code, message, producer, members);
-  return Encode(plain.in());
+void TypedError::SetCopy(const link::LinkError &error, const std::string_view producer_if_none) {
+  link::Encoder &encoder = FailureEncoder();
+  encoder.Begin();
+  flatbuffers::Offset<link::LinkError> root;
+  if (producer_if_none.empty() || !View(error.producer()).empty()) {
+    root = link::Copy(encoder, error);
+  } else {
+    link::LinkErrorIn in;
+    in.code = View(error.code());
+    if (const auto reason = error.reason(); reason.has_value())
+      in.reason = *reason;
+    in.details.type = error.details_type();
+    in.details.built = link::CopyErrorDetails(encoder, error.details_type(), error.details());
+    in.producer = producer_if_none;
+    link::ErrorCauseIn cause;
+    if (const auto *kept = error.cause(); kept != nullptr) {
+      cause.built = link::Copy(encoder, *kept);
+      in.cause = &cause;
+    }
+    link::ExternalTextIn text;
+    if (const auto *external = error.external_text(); external != nullptr) {
+      text.built = link::Copy(encoder, *external);
+      in.external_text = &text;
+    }
+    link::ErrorReferenceIn reference;
+    if (const auto *given = error.reference(); given != nullptr) {
+      reference.built = link::Copy(encoder, *given);
+      in.reference = &reference;
+    }
+    root = link::Encode(encoder, in);
+  }
+  const auto bytes = encoder.Finish(root, nullptr);
+  if (encoder.failed() || bytes.empty()) {
+    clear();  // a verified error copies within the bound it came in
+    return;
+  }
+  bytes_.assign(reinterpret_cast<const char *>(bytes.data()), bytes.size());
+  offset_ = flatbuffers::ReadScalar<flatbuffers::uoffset_t>(bytes_.data());
 }
 
-TypedError TypedError::OfExecutionError(const link::ExecutionError &error) {
-  namespace sj = link::schema_json;
-  static const int execution_error = sj::TableIndex("ExecutionError");
-  // The two unions name the same codes' details by the same JSON (the
-  // `code` discriminator): the canonical JSON of the owner's error read as
-  // a LinkError keeps each member typed.
-  CanonicalValue json = sj::ToCanonicalValue(reinterpret_cast<const flatbuffers::Table *>(&error), execution_error);
-  Object object = json.is_object() ? json.as_object() : Object{};
-  if (FindMember(object, "producer") == nullptr)
-    object.emplace_back("producer", CanonicalValue(std::string()));
-  const std::string code = TextOf(FindMember(object, "code"));
-  const std::string message = TextOf(FindMember(object, "message"));
-  const std::string producer = TextOf(FindMember(object, "producer"));
-  flatbuffers::FlatBufferBuilder builder;
-  try {
-    builder.Finish(flatbuffers::Offset<link::LinkError>(
-        sj::FromCanonicalValue(builder, LinkErrorTable(), CanonicalValue(object)).o));
-    const std::string_view bytes(reinterpret_cast<const char *>(builder.GetBufferPointer()), builder.GetSize());
-    return Of(bytes, *flatbuffers::GetRoot<link::LinkError>(builder.GetBufferPointer()));
-  } catch (const sj::SchemaJsonError &) {
-    // A details shape the LinkError arm of the code reads otherwise: every
-    // member kept, as text, in the fallback arm (OD-491: nothing dropped;
-    // over the arm's bound the encoder keeps code and message, marked cut).
-  }
-  std::vector<std::string> texts;
-  const CanonicalValue *details = FindMember(object, "details");
-  if (details != nullptr && details->is_object()) {
-    texts.reserve(2U * details->as_object().size());
-    for (const auto &[name, value] : details->as_object()) {
-      texts.push_back(name);
-      texts.push_back(value.is_string() ? value.as_string() : content_identity::canonical_json(value));
-    }
-  }
-  std::vector<link::ExecutionErrorDetailEntryIn> members;
-  members.reserve(texts.size() / 2U);
-  for (std::size_t i = 0U; i + 1U < texts.size(); i += 2U)
-    members.push_back(link::ExecutionErrorDetailEntryIn{texts[i], texts[i + 1U]});
-  return Plain(code, message, producer, link::Seq<link::ExecutionErrorDetailEntryIn>{members.data(), members.size()});
+TypedError TypedError::Encode(const link::LinkErrorIn &error, const ErrorParts &parts) {
+  TypedError out;
+  out.SetEncoded(error, parts);
+  return out;
+}
+
+TypedError TypedError::Make(const std::string_view code, const std::optional<ErrorReason> reason,
+                            const ErrorParts &parts) {
+  TypedError out;
+  out.SetMade(code, reason, parts);
+  return out;
 }
 
 void TypedError::SetOf(const std::string_view verified_message, const link::LinkError &error) {
@@ -175,26 +246,21 @@ void TypedError::SetOf(const std::string_view verified_message, const link::Link
   offset_ = static_cast<std::size_t>(reinterpret_cast<const char *>(&error) - verified_message.data());
 }
 
-void TypedError::SetEncoded(const link::LinkErrorIn &error) {
-  link::Encoder &encoder = FailureEncoder();
-  encoder.Begin();
-  const auto bytes = encoder.Finish(link::Encode(encoder, error), nullptr);
-  if (encoder.failed() || bytes.empty()) {
-    // A required member left out (a defect) or a text over its schema
-    // capacity: keep the failure itself, its details and texts cut to their
-    // capacities and marked (OD-491), never an empty error.
-    const engine_link::PlainError plain(Cut(error.code, kIdentityBytes), Cut(error.message, kMessageBytes),
-                                        Cut(error.producer, kIdentityBytes));
-    link::LinkErrorIn kept = plain.in();
-    kept.truncated = true;
-    encoder.Begin();
-    const auto fallback = encoder.Finish(link::Encode(encoder, kept), nullptr);
-    bytes_.assign(reinterpret_cast<const char *>(fallback.data()), fallback.size());
-    offset_ = flatbuffers::ReadScalar<flatbuffers::uoffset_t>(bytes_.data());
-    return;
-  }
+void TypedError::SetEncoded(const link::LinkErrorIn &error, const ErrorParts &parts) {
+  Store(EncodeFailure(error, parts), error);
+}
+
+void TypedError::Store(std::span<const std::uint8_t> bytes, const link::LinkErrorIn &error) {
+  if (bytes.empty())
+    bytes = EncodeKept(error);
   bytes_.assign(reinterpret_cast<const char *>(bytes.data()), bytes.size());
-  offset_ = flatbuffers::ReadScalar<flatbuffers::uoffset_t>(bytes_.data());
+  offset_ = bytes_.empty() ? 0U : flatbuffers::ReadScalar<flatbuffers::uoffset_t>(bytes_.data());
+}
+
+void TypedError::SetMade(const std::string_view code, const std::optional<ErrorReason> reason,
+                         const ErrorParts &parts) {
+  // The code's own arm (none for a code without members) without members.
+  SetEncoded(engine_link::CodeError(code, reason, parts.producer), parts);
 }
 
 void TypedError::ClearProducer() {
@@ -205,14 +271,24 @@ void TypedError::ClearProducer() {
   encoder.Begin();
   link::LinkErrorIn in;
   in.code = code();
-  in.message = message();
-  if (const auto truncated = error.truncated(); truncated.has_value())
-    in.truncated = *truncated;
-  // OD-501 (3): the History record that keeps the whole text.
-  if (const auto *kept = error.history_event_id(); kept != nullptr)
-    in.history_event_id = kept->string_view();
+  in.reason = reason();
   in.details.type = error.details_type();
-  in.details.built = link::CopyHistErrorDetails(encoder, error.details_type(), error.details());
+  in.details.built = link::CopyErrorDetails(encoder, error.details_type(), error.details());
+  link::ErrorCauseIn cause;
+  if (const auto *kept = error.cause(); kept != nullptr) {
+    cause.built = link::Copy(encoder, *kept);
+    in.cause = &cause;
+  }
+  link::ExternalTextIn text;
+  if (const auto *external = error.external_text(); external != nullptr) {
+    text.built = link::Copy(encoder, *external);
+    in.external_text = &text;
+  }
+  link::ErrorReferenceIn reference;
+  if (const auto *given = error.reference(); given != nullptr) {
+    reference.built = link::Copy(encoder, *given);
+    in.reference = &reference;
+  }
   const auto bytes = encoder.Finish(link::Encode(encoder, in), nullptr);
   if (encoder.failed() || bytes.empty())
     return;  // the copy of a verified error fits the bound it came in
@@ -247,22 +323,31 @@ const link::LinkError &TypedError::error() const noexcept {
 
 std::string_view TypedError::code() const noexcept { return empty() ? std::string_view() : View(error().code()); }
 
-std::string_view TypedError::message() const noexcept {
-  return empty() ? std::string_view() : View(error().message());
+std::optional<ErrorReason> TypedError::reason() const noexcept {
+  if (empty())
+    return std::nullopt;
+  const auto reason = error().reason();
+  return reason.has_value() ? std::optional<ErrorReason>(*reason) : std::nullopt;
 }
 
 std::string_view TypedError::producer() const noexcept {
   return empty() ? std::string_view() : View(error().producer());
 }
 
-link::HistErrorDetails TypedError::details_type() const noexcept {
-  return empty() ? link::HistErrorDetails::NONE : error().details_type();
+link::ErrorDetails TypedError::details_type() const noexcept {
+  return empty() ? link::ErrorDetails::NONE : error().details_type();
+}
+
+const link::ErrorCause *TypedError::cause() const noexcept { return empty() ? nullptr : error().cause(); }
+
+const link::ExternalText *TypedError::external_text() const noexcept {
+  return empty() ? nullptr : error().external_text();
 }
 
 bool operator==(const TypedError &a, const TypedError &b) {
   if (a.empty() || b.empty())
     return a.empty() == b.empty();
-  if (a.code() != b.code() || a.message() != b.message() || a.producer() != b.producer() ||
+  if (a.code() != b.code() || a.reason() != b.reason() || a.producer() != b.producer() ||
       a.details_type() != b.details_type())
     return false;
   const auto *ta = reinterpret_cast<const flatbuffers::Table *>(&a.error());
@@ -284,47 +369,18 @@ Object PresentedDetails(const TypedError &error) {
   return out;
 }
 
-std::string PresentedMessage(const TypedError &error) {
-  if (error.producer().empty())
-    return std::string(error.message());
-  return DescribeOwnerFailure(std::string(error.message()), PresentedDetails(error));
+CanonicalValue ErrorValue(const TypedError &error) {
+  if (error.empty())
+    return CanonicalValue();
+  return link::schema_json::ToCanonicalValue(reinterpret_cast<const flatbuffers::Table *>(&error.error()),
+                                             LinkErrorTable());
 }
 
-std::string DescribeOwnerFailure(const std::string &message, const Object &details) {
-  // orchestration_ports.py `describe_owner_failure`: the structured cause
-  // (`reason`) and a failed reference named once in the human message,
-  // bounded as production_ports.py `_owner_failure_message` bounds it.
-  std::vector<std::string> notes;
-  const std::string reason = TextOf(FindMember(details, "reason"));
-  if (!reason.empty() && message.find(reason) == std::string::npos)
-    notes.push_back(Head(reason, 256U));
-  const std::string reference_type = TextOf(FindMember(details, "reference_type"));
-  if (!reference_type.empty()) {
-    std::string reference = Head(reference_type, 64U);
-    if (const std::string id = TextOf(FindMember(details, "reference_id")); !id.empty())
-      reference += " " + Repr(Head(id, 256U));
-    if (const CanonicalValue *direct = FindMember(details, "reference"); direct != nullptr && direct->is_object()) {
-      std::vector<std::string> values;
-      for (const char *key : {"component_id", "command_target_id", "signal_name", "frame_id", "collision_body_id"}) {
-        const std::string value = TextOf(direct->find_object_member(key));
-        if (!value.empty() && value.size() <= (std::string_view(key) == "signal_name" ? 512U : 128U))
-          values.push_back(std::string(key) + "=" + Repr(value));
-      }
-      for (std::size_t i = 0U; i < values.size(); ++i)
-        reference += (i == 0U ? " " : ", ") + values[i];
-    }
-    if (const std::string component = TextOf(FindMember(details, "component_id")); !component.empty())
-      reference += " of component " + Repr(Head(component, 256U));
-    notes.push_back("reference " + reference);
-  }
-  std::string described = message;
-  if (!notes.empty()) {
-    described += " (";
-    for (std::size_t i = 0U; i < notes.size(); ++i)
-      described += (i == 0U ? "" : "; ") + notes[i];
-    described += ")";
-  }
-  return Head(described, 1024U);
+std::string ErrorJson(const TypedError &error) {
+  if (error.empty())
+    return {};
+  return link::schema_json::CanonicalJson(reinterpret_cast<const flatbuffers::Table *>(&error.error()),
+                                          LinkErrorTable());
 }
 
 }  // namespace manyforge::program_engine

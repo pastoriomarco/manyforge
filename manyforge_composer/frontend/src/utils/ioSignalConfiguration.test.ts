@@ -11,7 +11,7 @@ import {
   rowInputLiveness,
   ioProviderDeviceTimeout,
   ioProviderDeviceValue,
-  outputAckTimeoutProblem,
+  outputServiceLostAfterProblem,
   ioSignalRows,
   ioSignalRowsValue,
   ioSignalsConfiguration,
@@ -504,35 +504,36 @@ describe('I/O device component', () => {
 
   it('reads the authored or materialized device time limit', () => {
     expect(ioProviderDeviceTimeout({ io_provider_devices: [{ controllable_component_id: 'd', lifecycle_command_timeout_s: 12 }] }, 'd'))
-      .toEqual({ timeoutS: 12, authored: true, exact: true, outputAckTimeoutS: null });
+      .toEqual({ timeoutS: 12, authored: true, exact: true, outputServiceLostAfterS: null });
     expect(ioProviderDeviceTimeout({ io_provider_devices: [{ controllable_component_id: 'd' }] }, 'd'))
-      .toEqual({ timeoutS: 10, authored: false, exact: true, outputAckTimeoutS: null });
-    expect(ioProviderDeviceTimeout({}, 'd')).toEqual({ timeoutS: 10, authored: false, exact: false, outputAckTimeoutS: null });
+      .toEqual({ timeoutS: 10, authored: false, exact: true, outputServiceLostAfterS: null });
+    expect(ioProviderDeviceTimeout({}, 'd')).toEqual({ timeoutS: 10, authored: false, exact: false, outputServiceLostAfterS: null });
     expect(ioProviderDeviceTimeout({ io_provider_devices: [{ controllable_component_id: 'other', lifecycle_command_timeout_s: 5 }] }, 'd'))
       .toMatchObject({ timeoutS: 10, exact: false });
   });
 
-  it('reads the output acknowledgement timeout and detects ROS SetBool outputs', () => {
+  it('reads the output service lost-after time and detects ROS SetBool outputs', () => {
     expect(ioProviderDeviceTimeout({ io_provider_devices: [{
-      controllable_component_id: 'd', lifecycle_command_timeout_s: 12, output_source_ack_timeout_s: 0.8,
-    }] }, 'd')).toEqual({ timeoutS: 12, authored: true, exact: true, outputAckTimeoutS: 0.8 });
+      controllable_component_id: 'd', lifecycle_command_timeout_s: 12, output_service_lost_after_s: 0.8,
+    }] }, 'd')).toEqual({ timeoutS: 12, authored: true, exact: true, outputServiceLostAfterS: 0.8 });
     expect(ioProviderDeviceValue('d', 30)).toEqual({ controllable_component_id: 'd', lifecycle_command_timeout_s: 30 });
-    expect(ioProviderDeviceValue('d', 30, 0.5)).toEqual({
-      controllable_component_id: 'd', lifecycle_command_timeout_s: 30, output_source_ack_timeout_s: 0.5,
+    expect(ioProviderDeviceValue('d', 30, 10)).toEqual({
+      controllable_component_id: 'd', lifecycle_command_timeout_s: 30, output_service_lost_after_s: 10,
     });
     const output = (profile: string) => ({ io_signals: [{ direction: 'output', provider: { profile } }] });
     expect(ioDeviceHasAcknowledgedOutput(output('ros_set_bool'))).toBe(true);
     expect(ioDeviceHasAcknowledgedOutput(output('ur_set_io'))).toBe(false);
     expect(ioDeviceHasAcknowledgedOutput(output('mock_output'))).toBe(false);
-    // ros2_control GPIO outputs are submitted-only: no acknowledgement budget.
+    // ros2_control GPIO outputs have no service: no lost-after time.
     expect(ioDeviceHasAcknowledgedOutput(output('ros2_control_gpio'))).toBe(false);
     expect(ioDeviceHasGpioOutput(output('ros2_control_gpio'))).toBe(true);
     expect(ioDeviceHasAcknowledgedOutput({ io_signals: [{ direction: 'input', provider: { profile: 'ros_set_bool' } }] })).toBe(false);
     expect(ioDeviceHasAcknowledgedOutput(null)).toBe(false);
-    expect(outputAckTimeoutProblem('0.5')).toBeNull();
-    expect(outputAckTimeoutProblem('0')).not.toBeNull();
-    expect(outputAckTimeoutProblem('-1')).not.toBeNull();
-    expect(outputAckTimeoutProblem('abc')).not.toBeNull();
+    expect(outputServiceLostAfterProblem('10')).toBeNull();
+    expect(outputServiceLostAfterProblem('0.5')).toBeNull();
+    expect(outputServiceLostAfterProblem('0')).not.toBeNull();
+    expect(outputServiceLostAfterProblem('-1')).not.toBeNull();
+    expect(outputServiceLostAfterProblem('abc')).not.toBeNull();
   });
 });
 

@@ -1,17 +1,19 @@
 #include <gtest/gtest.h>
 
+#include <algorithm>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
 #include <manyforge_core/io_rule_stop_response.hpp>
 #include <manyforge_core/prepared_participant_stop_plan_codec.hpp>
 #include <manyforge_core/resolved_stop_base_plan_codec.hpp>
 #include <manyforge_core/runtime_participant_binding.hpp>
 #include <manyforge_core/runtime_participant_stop_readiness.hpp>
 #include <manyforge_core/types/participant_stop_stage.hpp>
-#include "resolved_stop_base_plan_fixture.hpp"
-#include <algorithm>
-#include <chrono>
-#include <cstdio>
-#include <cstdlib>
+#include <manyforge_core/types/typed_error.hpp>
 #include <span>
+
+#include "resolved_stop_base_plan_fixture.hpp"
 
 namespace manyforge::core {
 namespace {
@@ -59,7 +61,7 @@ namespace {
       {"per_resource_limits", JsonValueDTO{std::move(limits)}},
   };
   auto current = MakeResolvedStopBasePlan(std::move(base));
-  EXPECT_TRUE(current.ok()) << current.error().message;
+  EXPECT_TRUE(current.ok()) << ErrorJson(current.error());
   return std::move(current.value());
 }
 
@@ -185,7 +187,7 @@ namespace {
       {{path.control_binding_id, path.control_binding_revision, path.control_route_id,
         EndpointRoleId("endpoint.command"), "controller.command", true, false}}};
   auto sealed = verify_controller_lifecycle_expected_domain(std::move(value));
-  EXPECT_TRUE(sealed.ok()) << sealed.error().message;
+  EXPECT_TRUE(sealed.ok()) << ErrorJson(sealed.error());
   return std::move(sealed.value());
 }
 
@@ -197,7 +199,7 @@ namespace {
       {binding.value().controllable_component_id, ComponentLifecycleGeneration(9U),
        domain.value(), base},
       binding, domain);
-  EXPECT_TRUE(readiness.ok()) << readiness.error().message;
+  EXPECT_TRUE(readiness.ok()) << ErrorJson(readiness.error());
   return std::move(readiness.value());
 }
 
@@ -229,7 +231,7 @@ namespace {
           profile ? std::optional<std::string>("scope.selected") : std::nullopt,
           MotionInterruptNodeCategory::kGeneric},
       binding.value().resources, limits);
-  EXPECT_TRUE(plan.ok()) << plan.error().message;
+  EXPECT_TRUE(plan.ok()) << ErrorJson(plan.error());
   return plan.value().shared();
 }
 
@@ -280,7 +282,7 @@ struct ExactFixture final {
         fallbacks.end())
       fallbacks.push_back(MotionControlledStopMode::kSpringBackFast);
     auto remade = MakeResolvedStopBasePlan(std::move(base));
-    EXPECT_TRUE(remade.ok()) << remade.error().message;
+    EXPECT_TRUE(remade.ok()) << ErrorJson(remade.error());
     base = std::move(remade.value());
   }
   auto binding = Binding(base);
@@ -315,7 +317,7 @@ struct ExactFixture final {
                                         stage_index};
   auto made =
       MakeResolvedParticipantStopStage(stage, Budget(stage), readiness, binding, stage.resources);
-  EXPECT_TRUE(made.ok()) << made.error().message;
+  EXPECT_TRUE(made.ok()) << ErrorJson(made.error());
   return ExactFixture{std::move(base), std::move(binding), std::move(readiness),
                       std::move(made.value())};
 }
@@ -400,7 +402,7 @@ TEST(ParticipantStopStageTest, AcceptsDirectTargetWhenSupportingProviderIsCoLoca
       path.provider_runtime_unit_id,
       path.provider_runtime_epoch}};
   auto colocated = verify_runtime_participant_binding(std::move(value));
-  ASSERT_TRUE(colocated.ok()) << colocated.error().message;
+  ASSERT_TRUE(colocated.ok()) << ErrorJson(colocated.error());
 
   EXPECT_FALSE(fixture.stage.capability_provider_binding_id.has_value());
   EXPECT_TRUE(ValidateResolvedParticipantStopStage(fixture.stage, Budget(fixture.stage),
@@ -469,7 +471,7 @@ TEST(ParticipantStopStageTest, SupersededNoEffectRequiresCancellationProvenance)
   result.controller_acknowledgement_sequence.reset();
   result.source_epoch.reset();
   result.source_sequence.reset();
-  result.error = ErrorDTO{"stop_stage_superseded_before_dispatch", "cancelled", {}};
+  result.error = MakeError("stop_stage_superseded_before_dispatch");
   for (auto& evidence : result.evidence_items) {
     evidence.state = StopEvidenceItemStateDTO::kInapplicable;
     evidence.source_epoch.reset();
@@ -508,10 +510,10 @@ TEST(ParticipantStopStageTest, RejectsFailureWithoutStableErrorOrTerminalEvidenc
   auto result = Success(fixture.stage);
   result.outcome = ParticipantStopStageOutcomeDTO::kFailed;
   result.evidence_items.front().state = StopEvidenceItemStateDTO::kFailed;
-  result.evidence_items.front().error = ErrorDTO{"evidence_failed", "failed", {}};
+  result.evidence_items.front().error = MakeError("evidence_failed");
   EXPECT_FALSE(ValidateResult(fixture, result).ok());
 
-  result.error = ErrorDTO{"stop_stage_failed", "failed", {}};
+  result.error = MakeError("stop_stage_failed");
   EXPECT_TRUE(ValidateResult(fixture, result).ok());
 
   result.evidence_items.front().state = StopEvidenceItemStateDTO::kRequiredPending;
@@ -546,7 +548,7 @@ TEST(ParticipantStopStageTest, SelectedPrimaryAcceptsItsQualifiedConfiguredLower
                                   MotionInterruptStopMode::kSpringBackFast};
   defaults.jerk_limits_enabled = false;
   const auto selected = SelectIoRuleStopProfile(defaults, MotionInterruptStopMode::kSpringBackHold);
-  ASSERT_TRUE(selected.ok()) << selected.error().message;
+  ASSERT_TRUE(selected.ok()) << ErrorJson(selected.error());
   ASSERT_EQ(selected.value().fallback_stop_modes,
             (std::vector{MotionInterruptStopMode::kSpringBackFast}));
   const auto fixture = Fixture(0U, selected.value());
@@ -569,9 +571,9 @@ TEST(ParticipantStopStageTest, RequiresActualModeAfterPhysicalDispatch) {
   EXPECT_FALSE(ValidateResult(fixture, result).ok());
 
   result.outcome = ParticipantStopStageOutcomeDTO::kFailed;
-  result.error = ErrorDTO{"stop_stage_failed", "failed", {}};
+  result.error = MakeError("stop_stage_failed");
   result.evidence_items.front().state = StopEvidenceItemStateDTO::kFailed;
-  result.evidence_items.front().error = ErrorDTO{"evidence_failed", "failed", {}};
+  result.evidence_items.front().error = MakeError("evidence_failed");
   EXPECT_FALSE(ValidateResult(fixture, result).ok());
 }
 
@@ -579,7 +581,9 @@ TEST(ParticipantStopStageTest, RejectsUnboundedErrorAndNoDispatchLiveEvidence) {
   const auto fixture = Fixture();
   auto result = Success(fixture.stage);
   result.outcome = ParticipantStopStageOutcomeDTO::kFailed;
-  result.error = ErrorDTO{"stop_stage_failed", "failed", {{"detail", std::string(257U, 'x')}}};
+  // CHANGED-BY: error-text slice (OD-516/518): an error has no free-text detail map;
+  // the unbounded part is now an over-long code (the bound `stable_error` checks).
+  result.error = MakeError(std::string(129U, 'x'));
   EXPECT_FALSE(ValidateResult(fixture, result).ok());
 
   result = Success(fixture.stage);
@@ -589,7 +593,7 @@ TEST(ParticipantStopStageTest, RejectsUnboundedErrorAndNoDispatchLiveEvidence) {
   result.controller_acknowledgement_sequence.reset();
   result.source_epoch.reset();
   result.source_sequence.reset();
-  result.error = ErrorDTO{"stop_stage_refused", "refused", {}};
+  result.error = MakeError("stop_stage_refused");
   EXPECT_FALSE(ValidateResult(fixture, result).ok());
 }
 
@@ -674,7 +678,7 @@ TEST(ParticipantStopStageTest, DISABLED_StopStageWorkTiming) {
     RemainingStopBudgetDTO budget{fixture.candidate.stop_event_id, 0, 1'000'000'000LL};
     auto made = MakeResolvedParticipantStopStage(
         fixture.candidate, budget, fixture.readiness, fixture.binding, fixture.candidate.resources);
-    ASSERT_TRUE(made.ok()) << made.error().message;
+    ASSERT_TRUE(made.ok()) << ErrorJson(made.error());
     const auto result = Success(made.value());
     ASSERT_TRUE(ValidateParticipantStopStageResult(result, fixture.readiness, fixture.binding,
                                                    fixture.candidate.resources)

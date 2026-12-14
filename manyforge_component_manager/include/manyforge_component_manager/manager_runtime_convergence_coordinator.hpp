@@ -2,13 +2,13 @@
 
 #include <cstdint>
 #include <manyforge_component_manager/manager_apply_journal.hpp>
+#include <manyforge_component_manager/manager_problem.hpp>
 #include <manyforge_component_manager/runtime_convergence.hpp>
 #include <manyforge_core/ports/iactive_bundle_publication_store.hpp>
 #include <manyforge_core/types/error_code.hpp>
 #include <manyforge_deployment/verified_retained_bundle.hpp>
 #include <mutex>
 #include <optional>
-#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -18,9 +18,9 @@ namespace manyforge::component_manager {
 inline constexpr std::uint64_t kManagerRuntimeMaximumPresenceAgeNs =
     5'000'000'000ULL;
 
-class ManagerRuntimeConvergenceCoordinatorError : public std::runtime_error {
+class ManagerRuntimeConvergenceCoordinatorError : public ManagerProblemError {
 public:
-  using std::runtime_error::runtime_error;
+  using ManagerProblemError::ManagerProblemError;
 };
 
 /// Fail-closed result for an exact managed-process Ensure whose effect may
@@ -31,8 +31,11 @@ public:
 class ManagerRuntimeProcessEffectUncertainError final
     : public ManagerRuntimeConvergenceCoordinatorError {
 public:
+  /// `cause`: the failure that left the process effect unknown, if typed.
   ManagerRuntimeProcessEffectUncertainError(
-      std::string detail, RuntimeUnitConvergenceQueryDTO recovery_query);
+      std::string path, core::ProblemKind kind,
+      RuntimeUnitConvergenceQueryDTO recovery_query,
+      std::optional<core::ErrorDTO> cause = std::nullopt);
 
   [[nodiscard]] const RuntimeUnitConvergenceQueryDTO &
   recovery_query() const noexcept;

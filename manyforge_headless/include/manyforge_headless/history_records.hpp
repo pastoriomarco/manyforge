@@ -94,9 +94,9 @@ ProgramResetActivityRecord(const content_identity::CanonicalValue &body);
 /// events, in order, chosen by its kind (the union type). The builders above
 /// read today's record JSON, written from the typed record by the schema's
 /// canonical writer (OD-470 (be) 107: the stored bytes stay identical). An
-/// entry that cannot be made into an event is handed to `failed` (code,
-/// message), counted by the caller as a lost record; the others still are
-/// made. Throws link::schema_json::SchemaJsonError when the record holds a
+/// entry that cannot be made into an event is handed to `failed` (its code,
+/// and no text: the caller's error is the code), counted by the caller as a
+/// lost record; the others still are made. Throws link::schema_json::SchemaJsonError when the record holds a
 /// value outside its schema (an enum or union value it does not declare).
 [[nodiscard]] std::vector<HistorianEvent> ProgramRecordEvents(
     const link::P4RecordFrame &record,

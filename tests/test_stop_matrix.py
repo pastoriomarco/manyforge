@@ -433,10 +433,10 @@ class FakeCell:
         return op
 
     def row(self, body: dict[str, Any], kind: str, refused: str | None = None) -> dict[str, Any]:
-        end = {"outcome": "succeeded", "code": None, "details": None}
+        end = {"outcome": "succeeded", "error": None}
         if refused is not None:
             self.refusals.append((kind, refused))
-            end = {"outcome": "refused", "code": "invalid_state_transition", "details": {"reason": refused}}
+            end = {"outcome": "refused", "error": {"code": "invalid_state_transition", "details": {"reason": refused}, "producer": "program_runner"}}
         row = {"request_key": body["request_key"], "kind": kind, "end": end}
         self.ended_rows.insert(0, row)
         return {"command": {"request_key": body["request_key"], "kind": kind}}
@@ -514,7 +514,7 @@ class FakeCell:
             if self.run is not None and self.run.rn == self.fail_reset_of_run:
                 self.failure = {"code": "program_cycle_reset_scene_preparation_failed", "producer": None,
                                 "details": {"cause_code": "scene_object_state_conflict"}}
-                end = {"outcome": "failed", "code": self.failure["code"], "details": self.failure["details"]}
+                end = {"outcome": "failed", "error": {"code": self.failure["code"], "details": self.failure["details"], "producer": "program_runner"}}
                 self.ended_rows.insert(0, {"request_key": body["request_key"], "kind": "reset", "end": end})
                 return 200, {"command": {"request_key": body["request_key"], "kind": "reset"}}
             if self.run is not None:

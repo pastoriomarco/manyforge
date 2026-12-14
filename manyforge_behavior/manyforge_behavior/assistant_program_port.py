@@ -115,7 +115,12 @@ class ProgramModelTransportError(RuntimeError):
 class ProgramSnapshotSourceError(RuntimeError):
     """A snapshot source failed with one safe Program-facing reason."""
 
-    def __init__(self, reason_code: str, message: str) -> None:
+    def __init__(
+        self,
+        reason_code: str,
+        message: str,
+        cause: Mapping[str, Any] | None = None,
+    ) -> None:
         if (
             not isinstance(reason_code, str)
             or not reason_code
@@ -124,6 +129,8 @@ class ProgramSnapshotSourceError(RuntimeError):
             raise ValueError("snapshot source reason code must be bounded text")
         super().__init__(_bounded_nfc_text(str(message), maximum_bytes=4_096))
         self.reason_code = reason_code
+        # The peer's typed error (C18): its ErrorCause members.
+        self.cause = None if cause is None else dict(cause)
 
 
 @dataclass(frozen=True, slots=True)

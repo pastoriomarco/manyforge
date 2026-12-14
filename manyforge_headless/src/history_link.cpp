@@ -29,20 +29,21 @@ using content_identity::CanonicalValue;
 using Object = CanonicalValue::Object;
 using Array = CanonicalValue::Array;
 
-[[noreturn]] void WireInvalid(const std::string &what) {
-  throw EventHistorianError("historian_wire_invalid",
-                            "History message is invalid: " + what);
+[[noreturn]] void WireInvalid(const std::string &path) {
+  throw EventHistorianError(
+      core::ProblemError(path, core::ProblemKind::mismatch)
+          .AsError("historian_wire_invalid"));
 }
 
 const CanonicalValue &Member(const CanonicalValue &object, const std::string_view name) {
   const auto *member = object.is_object() ? object.find_object_member(name) : nullptr;
-  if (member == nullptr) WireInvalid("missing " + std::string(name));
+  if (member == nullptr) WireInvalid(std::string(name));
   return *member;
 }
 
 const std::string &Text(const CanonicalValue &object, const std::string_view name) {
   const auto &member = Member(object, name);
-  if (!member.is_string()) WireInvalid(std::string(name) + " is not text");
+  if (!member.is_string()) WireInvalid(std::string(name));
   return member.as_string();
 }
 
@@ -54,7 +55,7 @@ std::optional<std::string> OptionalTextOf(const CanonicalValue &object,
                                           const std::string_view name) {
   const auto &member = Member(object, name);
   if (member.is_null()) return std::nullopt;
-  if (!member.is_string()) WireInvalid(std::string(name) + " is not text");
+  if (!member.is_string()) WireInvalid(std::string(name));
   return member.as_string();
 }
 
@@ -69,7 +70,7 @@ Integer IntegerOf(const CanonicalValue &object, const std::string_view name) {
   const auto end = text.data() + text.size();
   const auto [at, error] = std::from_chars(text.data(), end, value);
   if (error != std::errc() || at != end || text.empty())
-    WireInvalid(std::string(name) + " is not an integer");
+    WireInvalid(std::string(name));
   return value;
 }
 
@@ -93,10 +94,10 @@ CanonicalValue Texts(const std::set<std::string> &values) {
 
 std::set<std::string> TextsOf(const CanonicalValue &object, const std::string_view name) {
   const auto &member = Member(object, name);
-  if (!member.is_array()) WireInvalid(std::string(name) + " is not a list");
+  if (!member.is_array()) WireInvalid(std::string(name));
   std::set<std::string> values;
   for (const auto &item : member.as_array()) {
-    if (!item.is_string()) WireInvalid(std::string(name) + " holds a non-text");
+    if (!item.is_string()) WireInvalid(std::string(name) + "[]");
     values.insert(item.as_string());
   }
   return values;
@@ -107,7 +108,7 @@ std::size_t SizeOf(const CanonicalValue &object, const std::string_view name) {
   if (!member.is_number() || member.as_number() < 0.0 ||
       member.as_number() > 9007199254740991.0 ||
       member.as_number() != static_cast<double>(static_cast<std::size_t>(member.as_number())))
-    WireInvalid(std::string(name) + " is not a count");
+    WireInvalid(std::string(name));
   return static_cast<std::size_t>(member.as_number());
 }
 
@@ -155,12 +156,22 @@ CanonicalValue Reply(CanonicalValue value) {
       {"value", std::move(value)}});
 }
 
-CanonicalValue Refusal(const std::string &code, const std::string &message) {
+CanonicalValue Refusal(core::ErrorDTO error) {
   return CanonicalValue(Object{
       {"api_version", CanonicalValue(std::string(kHistoryCommandResponseApiVersion))},
-      {"error", CanonicalValue(Object{{"code", CanonicalValue(code)},
-                                      {"message", CanonicalValue(message)}})},
+      {"error", core::ErrorCanonicalValue(error)},
       {"ok", CanonicalValue(false)}});
+}
+
+/// A History answer past one message's bound (`peer_response` arm): where
+/// and what was too large (OD-516 (3.1)).
+[[nodiscard]] core::ErrorDTO ReplyOversized(const std::string_view label) {
+  const std::string what(label);
+  link::ErrorDetailsPeerResponseT details;
+  details.label = what;
+  details.problem = std::make_unique<core::ValidationProblem>(
+      core::ProblemError::Problem(what, core::ProblemKind::too_large));
+  return core::MakeError("headless_projection_response_oversized", std::move(details));
 }
 
 /// A reply over one message (a page of many records): its value with its
@@ -180,9 +191,7 @@ void SendPaged(const int client, const CanonicalValue &reply) {
         member = name;
       }
   if (largest == nullptr) {
-    static_cast<void>(SendValue(
-        client, Refusal("headless_projection_response_oversized",
-                        "the History reply exceeds its message bound")));
+    static_cast<void>(SendValue(client, Refusal(ReplyOversized("history_reply"))));
     return;
   }
   Object header;
@@ -218,25 +227,28 @@ void SendPaged(const int client, const CanonicalValue &reply) {
   } while (next < largest->size());
 }
 
-[[noreturn]] void Unavailable(const std::string &what) {
-  throw EventHistorianError("historian_owner_unavailable",
-                            "the Manager's History is unavailable: " + what);
+[[noreturn]] void Unavailable(const std::string &path,
+                             std::string external_text = {}) {
+  throw EventHistorianError(
+      core::ProblemError(path, core::ProblemKind::unavailable,
+                         std::move(external_text))
+          .AsError("historian_owner_unavailable"));
 }
 
 /// Connects to `manager-history.sock` in `root` (same user only).
 int Connect(const std::filesystem::path &root) {
   const auto path = (root / std::string(kManagerHistorySocketName)).string();
   sockaddr_un address{};
-  if (path.size() >= sizeof(address.sun_path)) Unavailable("the socket path is too long");
+  if (path.size() >= sizeof(address.sun_path)) Unavailable("history.socket");
   address.sun_family = AF_UNIX;
   std::memcpy(address.sun_path, path.c_str(), path.size() + 1U);
   const int fd = ::socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
-  if (fd < 0) Unavailable(std::strerror(errno));
+  if (fd < 0) Unavailable("history.socket", std::strerror(errno));
   if (::connect(fd, reinterpret_cast<const sockaddr *>(&address), sizeof(address)) != 0 ||
       !private_stream::PeerIsSameUser(fd)) {
     const int error = errno;
     ::close(fd);
-    Unavailable(std::strerror(error));
+    Unavailable("history.socket.connect", std::strerror(error));
   }
   return fd;
 }
@@ -298,9 +310,9 @@ HistorianQuery HistoryQueryFromWire(const CanonicalValue &value) {
   query.end_utc_ns = OptionalIntegerOf<std::int64_t>(value, "end_utc_ns");
   query.severities = TextsOf(value, "severities");
   const auto &correlations = Member(value, "correlations");
-  if (!correlations.is_object()) WireInvalid("correlations is not an object");
+  if (!correlations.is_object()) WireInvalid("correlations");
   for (const auto &[name, item] : correlations.as_object()) {
-    if (!item.is_string()) WireInvalid("a correlation is not text");
+    if (!item.is_string()) WireInvalid("correlations[]");
     query.correlations.emplace(name, item.as_string());
   }
   query.alarm_phase = OptionalTextOf(value, "alarm_phase");
@@ -323,7 +335,7 @@ CanonicalValue HistoryStoredEventWire(const HistorianStoredEvent &stored) {
 
 HistorianStoredEvent HistoryStoredEventFromWire(const CanonicalValue &value) {
   const auto &regressed = Member(value, "wall_clock_regressed");
-  if (!regressed.is_bool()) WireInvalid("wall_clock_regressed is not boolean");
+  if (!regressed.is_bool()) WireInvalid("wall_clock_regressed");
   return HistorianStoredEvent{IntegerOf<std::uint64_t>(value, "sequence"),
                               HistoryEventFromWire(Member(value, "event")),
                               OptionalIntegerOf<std::int64_t>(value, "occurred_at_utc_ns"),
@@ -346,7 +358,7 @@ CanonicalValue HistoryPageWire(const HistorianPage &page) {
 HistorianPage HistoryPageFromWire(const CanonicalValue &value) {
   const auto &events = Member(value, "events");
   const auto &truncated = Member(value, "truncated");
-  if (!events.is_array() || !truncated.is_bool()) WireInvalid("the page is not closed");
+  if (!events.is_array() || !truncated.is_bool()) WireInvalid("page");
   HistorianPage page{{}, truncated.as_bool(),
                      OptionalIntegerOf<std::uint64_t>(value, "next_before_sequence"),
                      Member(value, "retention"), Member(value, "capture")};
@@ -371,39 +383,47 @@ CanonicalValue RemoteEventHistoryStore::Call(const std::string_view command,
   } const closer{fd};
   const auto receive = [&] {
     const auto reply = ReceiveMessage(fd);
-    if (!reply.has_value()) Unavailable("no whole reply");
+    if (!reply.has_value()) Unavailable("history.reply");
     try {
       return Decode(*reply);
-    } catch (const std::exception &error) {
-      WireInvalid(error.what());
+    } catch (const std::exception &) {
+      // The strict decoder's own problem is not text of outside ManyForge.
+      WireInvalid("reply");
     }
   };
-  if (!SendValue(fd, Request(command, std::move(members)))) Unavailable("the request was not sent");
+  if (!SendValue(fd, Request(command, std::move(members))))
+    Unavailable("history.request");
   const auto value = receive();
   const auto &ok = Member(value, "ok");
-  if (!ok.is_bool()) WireInvalid("ok is not boolean");
+  if (!ok.is_bool()) WireInvalid("ok");
   if (!ok.as_bool()) {
-    const auto &error = Member(value, "error");
-    throw EventHistorianError(Text(error, "code"), Text(error, "message"));
+    // The owner's typed refusal, kept whole (its producer included).
+    std::optional<core::ErrorDTO> refusal;
+    try {
+      refusal = core::ErrorFromCanonicalValue(Member(value, "error"));
+    } catch (const std::exception &) {
+      WireInvalid("error");
+    }
+    throw EventHistorianError(std::move(*refusal));
   }
   const auto *pages = value.find_object_member("pages");
   if (pages == nullptr) return Member(value, "value");
   // A reply in pages: asked for one by one and put together, within the
   // bound Headless's native reads keep (64 MiB).
-  if (!pages->is_string()) WireInvalid("pages is not text");
+  if (!pages->is_string()) WireInvalid("pages");
   Array items;
   std::size_t bytes = 0U;
   for (;;) {
-    if (!SendValue(fd, Request("next", {}))) Unavailable("the next page was not asked for");
+    if (!SendValue(fd, Request("next", {})))
+      Unavailable("history.request");
     const auto page = receive();
     const auto &list = Member(page, "items");
     const auto &last = Member(page, "last");
-    if (!list.is_array() || !last.is_bool()) WireInvalid("the page is not closed");
+    if (!list.is_array() || !last.is_bool()) WireInvalid("page");
     for (const auto &item : list.as_array()) {
       bytes += Encode(item).size() + 1U;
       if (bytes > kMaximumHistoryAssembledBytes)
-        throw EventHistorianError("headless_projection_response_oversized",
-                                  "the History reply exceeds the native response byte bound");
+        throw EventHistorianError(ReplyOversized("history_reply"));
       items.push_back(item);
     }
     if (last.as_bool()) break;
@@ -442,7 +462,7 @@ RemoteEventHistoryStore::AppendBatch(const std::span<const HistorianEvent> event
   try {
     for (const auto &event : events) {
       if (!SendWrite(CanonicalValue(Object{{"event", HistoryEventWire(event)}})))
-        Unavailable("the writes connection ended");
+        Unavailable("history.writes");
       result.statuses.push_back(AppendStatus::kStored);
     }
   } catch (...) {
@@ -486,6 +506,14 @@ HistorianPage RemoteEventHistoryStore::Query(const HistorianQuery &query) {
 std::optional<HistorianStoredEvent>
 RemoteEventHistoryStore::Read(const std::uint64_t sequence) {
   const auto value = Call("read", Object{{"sequence", IntegerText(sequence)}});
+  const auto &event = Member(value, "event");
+  if (event.is_null()) return std::nullopt;
+  return HistoryStoredEventFromWire(event);
+}
+
+std::optional<HistorianStoredEvent>
+RemoteEventHistoryStore::ReadEvent(const std::string &event_id) {
+  const auto value = Call("read_event", Object{{"event_id", CanonicalValue(event_id)}});
   const auto &event = Member(value, "event");
   if (event.is_null()) return std::nullopt;
   return HistoryStoredEventFromWire(event);
@@ -553,8 +581,12 @@ HistoryServer::HistoryServer(const int listening,
     : listening_(listening), store_(std::move(store)), historian_(historian),
       losses_(std::move(losses)),
       stop_fd_(::eventfd(0U, EFD_CLOEXEC | EFD_NONBLOCK)) {
-  if (stop_fd_ < 0)
-    throw std::runtime_error(std::string("eventfd failed: ") + std::strerror(errno));
+  if (stop_fd_ < 0) {
+    const core::ProblemError problem("history.stop_event",
+                                     core::ProblemKind::unavailable,
+                                     std::strerror(errno));
+    throw EventHistorianError(problem.AsError("historian_internal_failure"));
+  }
   try {
     // M14: each worker's own read connection, opened here (configuration).
     for (auto &worker : workers_) worker.reader = store_->OpenReader();
@@ -649,8 +681,9 @@ void HistoryServer::Accept(const std::stop_token &stop) noexcept {
     // Answered at once, never queued behind the others.
     try {
       static_cast<void>(SendValue(
-          client, Refusal("historian_owner_busy",
-                          "the Manager's History serves its bounded number of connections")));
+          client, Refusal(core::ProblemError("history.connections",
+                                             core::ProblemKind::not_allowed)
+                              .AsError("historian_owner_busy"))));
     } catch (const std::exception &) {
     }
     ::close(client);
@@ -668,7 +701,9 @@ void HistoryServer::Serve(const int client, SqliteEventHistoryStore::Reader &rea
         version->as_string() != kHistoryCommandApiVersion || command == nullptr ||
         !command->is_string()) {
       static_cast<void>(SendValue(
-          client, Refusal("historian_request_invalid", "the History request is not v1")));
+          client, Refusal(core::ProblemError("api_version",
+                                             core::ProblemKind::version_unsupported)
+                              .AsError("historian_request_invalid"))));
       return;
     }
     if (command->as_string() == "writes") {
@@ -678,10 +713,11 @@ void HistoryServer::Serve(const int client, SqliteEventHistoryStore::Reader &rea
     CanonicalValue reply;
     try {
       reply = Reply(Answer(command->as_string(), request, reader));
-    } catch (const core::TypedError &error) {
-      reply = Refusal(error.code(), error.what());
     } catch (const std::exception &error) {
-      reply = Refusal("historian_request_invalid", error.what());
+      // A typed owner refusal keeps its error whole; an empty producer is
+      // the Manager's historian (C19: producer always set).
+      reply = Refusal(core::CauseOf(error, "historian_request_invalid",
+                                    "component_manager"));
     }
     if (Encode(reply).size() <= kMaximumHistoryMessageBytes)
       static_cast<void>(SendValue(client, reply));
@@ -706,7 +742,10 @@ void HistoryServer::ServeWrites(const int client) noexcept {
       }
       static_cast<void>(historian_.TryEnqueue(HistoryEventFromWire(Member(message, "event"))));
     } catch (const std::exception &error) {
-      historian_.ReportDeliveryFailure("historian_wire_invalid", error.what());
+      // The record could not be made into an entry: its failure is the loss
+      // cause, a typed error of this boundary (C18).
+      historian_.ReportDeliveryFailure(
+          core::CauseOf(error, "historian_wire_invalid", "component_manager"));
     }
   }
 }
@@ -742,6 +781,12 @@ CanonicalValue HistoryServer::Answer(const std::string &command,
                                                ? HistoryStoredEventWire(*stored)
                                                : CanonicalValue(nullptr)}});
   }
+  if (command == "read_event") {
+    const auto stored = reader.ReadEvent(Text(request, "event_id"));
+    return CanonicalValue(Object{{"event", stored.has_value()
+                                               ? HistoryStoredEventWire(*stored)
+                                               : CanonicalValue(nullptr)}});
+  }
   if (command == "commit_model_attempt") {
     // The model receiver's audit (Q-S4): committed before the receipt.
     const auto attempt = ProgramModelAttemptEvent(Member(request, "record"));
@@ -756,8 +801,8 @@ CanonicalValue HistoryServer::Answer(const std::string &command,
         {"queue_full", CanonicalValue(signals.queue_full)},
         {"storage_full", CanonicalValue(signals.storage_full)}});
   }
-  throw EventHistorianError("historian_request_invalid",
-                            "the History command is unknown: " + command);
+  throw EventHistorianError(core::ProblemError("command", core::ProblemKind::unsupported)
+                                .AsError("historian_request_invalid"));
 }
 
 } // namespace manyforge::headless

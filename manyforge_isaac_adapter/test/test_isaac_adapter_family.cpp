@@ -46,7 +46,7 @@ TEST(IsaacAdapterFamily, LoadsFromTheIndexWithItsLaneHooks) {
   ::setenv("AMENT_PREFIX_PATH", prefix.c_str(), 1);
 
   auto loaded = ComponentAdapterRegistry::LoadInstalled();
-  ASSERT_TRUE(loaded.ok()) << loaded.error().message;
+  ASSERT_TRUE(loaded.ok()) << loaded.error().code;
   const auto *family = loaded.value().Find("isaac");
   ASSERT_NE(family, nullptr);
   EXPECT_NE(family->launch_contribution, nullptr);
@@ -62,7 +62,7 @@ TEST(IsaacAdapterFamily, LoadsFromTheIndexWithItsLaneHooks) {
   context.row.adapter = "isaac";
   context.lane_adapter = std::make_shared<IdleAdapter>();
   const auto made = loaded.value().Make(context);
-  ASSERT_TRUE(made.ok()) << made.error().message;
+  ASSERT_TRUE(made.ok()) << made.error().code;
   EXPECT_EQ(made.value().component, context.lane_adapter);
   EXPECT_EQ(made.value().owner_handle, nullptr);
   EXPECT_FALSE(made.value().tool_context.has_value());

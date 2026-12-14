@@ -159,6 +159,12 @@ struct ComponentAdapterFamily final {
   LaunchContribution (*launch_contribution)(const ModelLaneRow &row, bool arm);
   const Ros2ControlLaneHooks *lane{};
   std::string (*controllers)(const ModelLaneRow &row){};
+  /// An I/O device family's declared send period (IO_BANK_DESIGN.md §11.0)
+  /// for a model's real lane row plus the device settings of its Deployment
+  /// row; the Mock and Isaac lanes' Mock I/O sends at it (OD-494 (9)). Null
+  /// for a family without I/O devices. Throws `std::invalid_argument` for a
+  /// row it refuses.
+  std::int64_t (*io_send_period_ns)(const content_identity::CanonicalValue &lane_row){};
 };
 
 /// The symbol every adapter library exports.

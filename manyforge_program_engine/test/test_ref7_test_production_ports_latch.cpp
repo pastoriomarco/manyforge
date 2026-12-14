@@ -97,7 +97,7 @@ TEST(BetweenNodesPortReference, LatchRefusesCrossedDeploymentOrSceneLineage) {
     const auto step = JudgeAct(*action, context, CompleteResultOf(context, context.LastRef(), std::move(response)));
     ASSERT_TRUE(step.failed());
     EXPECT_EQ(step.failure()->code(), "pose_source_apply_failed");
-    EXPECT_EQ(Member(PresentedDetails(*step.failure()), "reason"), Text("scene_runtime_latch_failed"));
+    EXPECT_TRUE(step.failure()->has_reason(ErrorReason::scene_runtime_latch_failed));
     EXPECT_EQ(context.sent.size(), 4U);
   }
 }
@@ -119,11 +119,11 @@ TEST(BetweenNodesPortReference, MalformedOrRefusedLatchPreventsMotionDispatch) {
       context, CompleteResultOf(context, context.LastRef(),
                         {{"outcome", Text("failed")},
                          {"terminal_error", Obj({{"code", Text("pose_source_apply_failed")},
-                                                 {"message", Text("between-nodes latch failed")},
-                                                 {"details", Obj({{"reason", Text("stale_scene_projection")}})}})}}));
+                                                 {"reason", Text("latch_refused")},
+                                                 {"details", Obj({})}, {"producer", Text("kernel")}})}}));
   ASSERT_TRUE(step.failed());
   EXPECT_EQ(step.failure()->code(), "pose_source_apply_failed");
-  EXPECT_EQ(Member(PresentedDetails(*step.failure()), "reason"), Text("stale_scene_projection"));
+  EXPECT_TRUE(step.failure()->has_reason(ErrorReason::latch_refused));
 }
 
 }  // namespace

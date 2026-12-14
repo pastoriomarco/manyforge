@@ -442,14 +442,20 @@ TEST(PickPlanning, PickOffsetObjectKeyIsBoundToTheSelectedObjectOnDescend) {
   auto refused_context = second.rig.Context("plan-pick-two-objects");
   const LeafStep step = refused->Enter(refused_context);
   ASSERT_TRUE(step.failed());
-  EXPECT_NE(step.failure()->message().find("more than one runtime object"), std::string::npos);
+  EXPECT_EQ(step.failure()->code(), "owner_request_failed");
+  EXPECT_TRUE(step.failure()->has_reason(ErrorReason::binding_invalid));
+  const auto *owner = step.failure()->error().details_as_owner_state();
+  ASSERT_NE(owner, nullptr);
+  ASSERT_NE(owner->problem(), nullptr);
+  EXPECT_EQ(owner->problem()->path()->string_view(), "synthesis.pick_offset_reference");
+  EXPECT_EQ(owner->problem()->problem(), link::ProblemKind::mismatch);
   EXPECT_TRUE(refused_context.sent.empty());
 }
 
 // KEEP-AS-REFERENCE test_production_ports.py::test_pick_offsets_accept_cell_and_other_robot_frames_like_motion_references
 // A pick offset names a cell frame, or another robot's frame that the
 // Program Binding carries; a frame it does not carry is refused before any
-// request, with the binding's message.
+// request, with the binding's typed problem for that reference.
 TEST(PickPlanning, PickOffsetsAcceptCellAndOtherRobotFramesLikeMotionReferences) {
   Object inputs = PickInputs();
   for (auto &[name, value] : inputs)
@@ -481,7 +487,13 @@ TEST(PickPlanning, PickOffsetsAcceptCellAndOtherRobotFramesLikeMotionReferences)
   auto unbound_context = second.rig.Context("plan-pick-unbound-offset");
   const LeafStep step = unbound->Enter(unbound_context);
   ASSERT_TRUE(step.failed());
-  EXPECT_NE(step.failure()->message().find("absent from the Program Binding"), std::string::npos);
+  EXPECT_EQ(step.failure()->code(), "owner_request_failed");
+  EXPECT_TRUE(step.failure()->has_reason(ErrorReason::binding_invalid));
+  const auto *owner = step.failure()->error().details_as_owner_state();
+  ASSERT_NE(owner, nullptr);
+  ASSERT_NE(owner->problem(), nullptr);
+  EXPECT_EQ(owner->problem()->path()->string_view(), "synthesis.approach_offset_reference");
+  EXPECT_EQ(owner->problem()->problem(), link::ProblemKind::missing);
   EXPECT_TRUE(unbound_context.sent.empty());
 }
 
@@ -584,11 +596,11 @@ TEST(NativeMotionResults, NativeMotionProgramStopFailsWithItsCauseAndNeverHolds)
     std::string code;
   };
   const std::vector<Case> cases{
-      {Obj({{"code", Text("interrupt_fault")}, {"message", Text("Global interrupt rule matched")},
-             {"details", Obj({{"reason", Text("io_global_rule_fault_terminal")}, {"rule_id", Text("part_lost_guard")}})}}),
+      {Obj({{"code", Text("interrupt_fault")}, {"reason", Text("io_rule_fault_terminal")},
+             {"details", Obj({{"rule_id", Text("part_lost_guard")}})}, {"producer", Text("kernel")}}),
        "interrupt_fault"},
-      {Obj({{"code", Text("carried_object_lost")}, {"message", Text("The carried object was lost from its grasp")},
-             {"details", Obj({{"reason", Text("carried_object_lost")}})}}),
+      {Obj({{"code", Text("carried_object_lost")}, {"reason", Text("carried_object_lost")},
+             {"details", Obj({})}, {"producer", Text("kernel")}}),
        "carried_object_lost"},
       {CanonicalValue(), "operation_stopped"},
   };
@@ -626,14 +638,13 @@ TEST(NativeMotionResults, NativeMotionCleanCollisionStopFailsWithItsCollisionCau
       context,
       ResultOf(context, context.LastRef(),
                StoppedResult(Obj({{"code", Text("execution_aborted")},
-                                  {"message", Text("Runtime collision containment stopped the operation")},
-                                  {"details", Obj({{"reason", Text("runtime_collision_fault")}})}}))));
+                                  {"reason", Text("runtime_collision_fault")},
+                                  {"details", Obj({{"caused_by", CanonicalValue()}})},
+                                  {"producer", Text("kernel")}}))));
   ASSERT_TRUE(step.interrupted());
   EXPECT_EQ(step.failure()->code(), "execution_aborted");
+  EXPECT_TRUE(step.failure()->has_reason(ErrorReason::runtime_collision_fault));
   const Object details = PresentedDetails(*step.failure());
-  const CanonicalValue *reason = FindMember(details, "reason");
-  ASSERT_NE(reason, nullptr);
-  EXPECT_EQ(*reason, Text("runtime_collision_fault"));
   EXPECT_EQ(FindMember(details, "authored_failure_policy"), nullptr);
 }
 

@@ -128,19 +128,20 @@ std::optional<std::map<std::string, std::size_t>> unique_name_index(
   return index;
 }
 
+/// The capability an unsupported_capability rejection names, empty if none.
+[[nodiscard]] std::string capability_of(const ErrorDTO& error) {
+  const auto* details = DetailsOf<link::ErrorDetailsCartesianPathT>(error);
+  return details == nullptr ? std::string() : details->capability;
+}
+
 void validate_structured_error(const std::string& case_id,
                                const ErrorDTO& error,
                                PlannerConformanceReport& report) {
   if (error.code.empty()) {
     add_violation(report, case_id, "error.code", "error code is empty");
   }
-  if (error.message.empty()) {
-    add_violation(report, case_id, "error.message", "error message is empty");
-  }
-  const auto reason = error.details.find("reason");
-  if (reason == error.details.end() || reason->second.empty()) {
-    add_violation(report, case_id, "error.reason",
-                  "structured error has no non-empty reason detail");
+  if (!error.reason.has_value()) {
+    add_violation(report, case_id, "error.reason", "structured error has no reason");
   }
 }
 
@@ -159,8 +160,7 @@ void validate_unsupported_error(const std::string& case_id,
                   "expected unsupported_capability, got " +
                       result.error->code);
   }
-  const auto found = result.error->details.find("capability");
-  if (found == result.error->details.end() || found->second != capability) {
+  if (capability_of(*result.error) != capability) {
     add_violation(report, case_id, "capability.detail",
                   "rejection does not identify " + capability);
   }
@@ -185,7 +185,7 @@ void validate_pose_goal(const std::string& case_id,
                    compiled_frame_name(request.base_frame)});
   if (!actual.ok()) {
     add_violation(report, case_id, "goal.pose_fk",
-                  "forward kinematics failed: " + actual.error().message);
+                  "forward kinematics failed: " + actual.error().code);
     return;
   }
   const double translation_error = translation_distance(actual.value(), expected);
@@ -230,7 +230,7 @@ void validate_cartesian_samples(const std::string& case_id,
     if (!pose.ok() || !finite_pose(pose.value())) {
       add_violation(report, case_id, "cartesian.sample_fk",
                     pose.ok() ? "sample FK returned non-finite pose"
-                              : "sample FK failed: " + pose.error().message);
+                              : "sample FK failed: " + pose.error().code);
       return;
     }
     actual_poses.push_back(pose.value());
@@ -490,11 +490,10 @@ void validate_expected_failure(const PlannerExpectedFailureCase& test_case,
                   "expected " + test_case.expected_code + ", got " +
                       result.error->code);
   }
-  const auto reason = result.error->details.find("reason");
-  if (reason == result.error->details.end() ||
-      reason->second != test_case.expected_reason) {
-    add_violation(report, test_case.id, "failure.error_reason",
-                  "expected reason " + test_case.expected_reason);
+  if (!HasReason(*result.error, test_case.expected_reason)) {
+    add_violation(
+        report, test_case.id, "failure.error_reason",
+        std::string("expected reason ") + link::EnumNameErrorReason(test_case.expected_reason));
   }
 }
 
@@ -510,9 +509,7 @@ void validate_ik(const PlannerIkConformanceCase& test_case,
     }
     validate_structured_error(test_case.id, *result.error, report);
     if (result.error->code != kErrorUnsupportedCapability ||
-        !result.error->details.contains("capability") ||
-        result.error->details.at("capability") !=
-            "planning.ik.single_shot") {
+        capability_of(*result.error) != "planning.ik.single_shot") {
       add_violation(report, test_case.id, "ik.capability_rejection",
                     "IK rejection lacks portable capability identity");
     }
@@ -561,7 +558,7 @@ void validate_ik(const PlannerIkConformanceCase& test_case,
         compiled_frame_name(test_case.request.base_frame)});
     if (!pose.ok()) {
       add_violation(report, test_case.id, "ik.fk_verification",
-                    "FK verification failed: " + pose.error().message);
+                    "FK verification failed: " + pose.error().code);
     } else if (translation_distance(pose.value(),
                                     test_case.request.goal_pose) > 1e-3 ||
                rotation_distance(pose.value(),
@@ -628,9 +625,7 @@ void validate_cancellation(
     return;
   }
   validate_structured_error(test_case.id, *result.error, report);
-  if (result.error->details.find("reason") == result.error->details.end() ||
-      result.error->details.at("reason") !=
-          "planning_cancelled_by_interrupt") {
+  if (!HasReason(*result.error, ErrorReason::planning_cancelled_by_interrupt)) {
     add_violation(report, test_case.id, "cancellation.error_reason",
                   "cancelled plan lacks stable cancellation reason");
   }

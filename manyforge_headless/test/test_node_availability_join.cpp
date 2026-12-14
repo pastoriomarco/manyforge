@@ -5,6 +5,7 @@
 #include "manyforge_headless/node_availability_join.hpp"
 
 #include <manyforge_content_identity/content_identity.hpp>
+#include <manyforge_core/types/typed_error.hpp>
 
 #include <gtest/gtest.h>
 
@@ -97,9 +98,42 @@ TEST(NodeAvailabilityJoin, StaleEngineIdentityIsRefusedWithItsFields) {
     FAIL() << "a stale availability was joined";
   } catch (const NodeAvailabilityRefusal &refusal) {
     EXPECT_EQ(refusal.code(), "program_node_availability_stale");
-    const CanonicalValue details(refusal.details());
-    EXPECT_EQ(details.find_object_member("mismatched_fields")->as_array(),
-              (Array{Text("program_revision")}));
+    const auto encoded = core::ErrorCanonicalValue(refusal.error());
+    const auto *details = encoded.find_object_member("details");
+    ASSERT_NE(details, nullptr);
+    ASSERT_TRUE(details->is_object());
+    const auto *digests = details->find_object_member("node_environment_digest");
+    ASSERT_NE(digests, nullptr);
+    ASSERT_TRUE(digests->is_object());
+    EXPECT_EQ(digests->find_object_member("active")->as_string(), kDigest);
+    EXPECT_EQ(digests->find_object_member("applied")->as_string(), kDigest);
+    EXPECT_EQ(digests->find_object_member("runner")->as_string(), kDigest);
+    // Every stale field is named, also those outside the selection's three.
+    const auto *fields = details->find_object_member("mismatched_fields");
+    ASSERT_NE(fields, nullptr);
+    EXPECT_EQ(fields->as_array(), (CanonicalValue::Array{CanonicalValue("program_revision")}));
+  }
+}
+
+TEST(NodeAvailabilityJoin, StaleSelectionFieldIsTheTypedEnumMember) {
+  auto environment = Environment().as_object();
+  for (auto &[name, value] : environment)
+    if (name == "graph_revision") value = Text("other-graph");
+  try {
+    static_cast<void>(JoinNodeAvailability(CanonicalValue(std::move(environment)),
+                                           Availability(), Applied(), kDigest));
+    FAIL() << "a stale graph revision was joined";
+  } catch (const NodeAvailabilityRefusal &refusal) {
+    EXPECT_EQ(refusal.code(), "program_node_availability_stale");
+    const auto encoded = core::ErrorCanonicalValue(refusal.error());
+    const auto *details = encoded.find_object_member("details");
+    ASSERT_NE(details, nullptr);
+    ASSERT_TRUE(details->is_object());
+    const auto *fields = details->find_object_member("mismatched_fields");
+    ASSERT_NE(fields, nullptr);
+    ASSERT_TRUE(fields->is_array());
+    ASSERT_EQ(fields->as_array().size(), 1U);
+    EXPECT_EQ(fields->as_array().front().as_string(), "graph_revision");
   }
 }
 
@@ -129,9 +163,12 @@ TEST(NodeAvailabilityJoin, AnotherInstalledPaletteIsStaleAfterTheRows) {
     FAIL() << "another installed palette was joined";
   } catch (const NodeAvailabilityRefusal &refusal) {
     EXPECT_EQ(refusal.code(), "program_node_availability_stale");
-    EXPECT_STREQ(refusal.what(),
-                 "Installed palette catalog does not match the active environment");
-    EXPECT_TRUE(refusal.details().empty());
+    const auto error = core::ErrorCanonicalValue(refusal.error());
+    const auto *details = error.find_object_member("details");
+    if (details != nullptr) {
+      ASSERT_TRUE(details->is_object());
+      EXPECT_EQ(details->find_object_member("node_environment_digest"), nullptr);
+    }
   }
 }
 

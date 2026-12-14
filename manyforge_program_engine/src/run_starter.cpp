@@ -9,12 +9,12 @@
 
 #include <manyforge_content_identity/content_identity.hpp>
 #include <manyforge_core/types/error_catalog.generated.hpp>
+#include <manyforge_core/types/typed_error.hpp>
 #include <manyforge_deployment/program_value_path.hpp>
 #include <manyforge_link_schema/schema_json.hpp>
 #include <manyforge_private_stream/engine_link.hpp>
 
 #include <algorithm>
-#include <array>
 #include <cmath>
 #include <iterator>
 #include <regex>
@@ -118,30 +118,70 @@ template <class Row>
   return sj::ToCanonicalValue(reinterpret_cast<const flatbuffers::Table *>(row), sj::TableIndex(table));
 }
 
-/// A code without details of its own here: the fallback arm, no members.
-[[nodiscard]] TypedError Error(const std::string_view code, const std::string &message) {
-  return TypedError::Plain(code, message);
+/// `program_run_admission_failed` with the site's reason and no finding of
+/// this runner's own to name.
+[[nodiscard]] TypedError Admission(const ErrorReason reason) {
+  return TypedError::Make(codes::kProgramRunAdmissionFailed, reason);
 }
-/// `program_capture_resolution_failed` with its shape's members.
-[[nodiscard]] TypedError CaptureError(const std::string &message,
-                                      const link::HistErrorDetailsProgramCaptureResolutionFailedIn &details) {
-  return TypedError::Encode(codes::kProgramCaptureResolutionFailed, message, details);
+/// The same with this runner's finding on the value it refused (OD-516 (3.1)).
+[[nodiscard]] TypedError AdmissionProblem(const ErrorReason reason, const link::ValidationProblemIn &problem) {
+  link::ErrorDetailsProgramRunIn details;
+  details.problem = &problem;
+  return TypedError::Encode(codes::kProgramRunAdmissionFailed, reason, details);
 }
-/// The runner's ProgramRunOwnerError / ProgramAssistantPortError at
-/// admission (runtime.py `_runner_error`: `program_run_admission_failed`).
-[[nodiscard]] TypedError Admission(std::string message) {
-  return Error(codes::kProgramRunAdmissionFailed, std::move(message));
+/// The same for a value of the wrong shape at `path`.
+[[nodiscard]] TypedError AdmissionAt(const ErrorReason reason, const std::string_view path,
+                                     const ProblemKind problem) {
+  link::ValidationProblemIn finding;
+  finding.path = path;
+  finding.problem = problem;
+  return AdmissionProblem(reason, finding);
 }
-[[nodiscard]] TypedError Unreadable(const std::string &path, const std::string &problem) {
-  link::HistErrorDetailsProgramCaptureResolutionFailedIn details;
-  details.path = path;
-  return CaptureError("the captured Program cannot be read: " + path + ": " + problem, details);
+/// The same for a value that must be of one JSON kind.
+[[nodiscard]] TypedError AdmissionKind(const ErrorReason reason, const std::string_view path,
+                                       const link::ProblemJsonKind kind) {
+  link::ExpectedJsonKindIn expected{kind};
+  link::ValidationProblemIn finding;
+  finding.path = path;
+  finding.problem = ProblemKind::wrong_type;
+  finding.expected = {link::ProblemExpectedForm::json_kind, &expected};
+  return AdmissionProblem(reason, finding);
+}
+/// The same for a value that must be one token (a version, a digest form).
+[[nodiscard]] TypedError AdmissionToken(const ErrorReason reason, const std::string_view path,
+                                        const ProblemKind problem, const std::string_view token) {
+  link::ExpectedTokenIn expected{token};
+  link::ValidationProblemIn finding;
+  finding.path = path;
+  finding.problem = problem;
+  finding.expected = {link::ProblemExpectedForm::token, &expected};
+  return AdmissionProblem(reason, finding);
+}
+/// The same naming the component whose dependency is not current.
+[[nodiscard]] TypedError AdmissionComponent(const ErrorReason reason, const std::string_view component) {
+  link::ErrorDetailsProgramRunIn details;
+  details.component_id = component;
+  return TypedError::Encode(codes::kProgramRunAdmissionFailed, reason, details);
+}
+/// The captured Program's document cannot be read (`captured_program_unreadable`).
+[[nodiscard]] TypedError Unreadable(const std::string_view path, const ProblemKind problem) {
+  link::ValidationProblemIn finding;
+  finding.path = path;
+  finding.problem = problem;
+  link::ErrorDetailsProgramNodeIn details;
+  details.problem = &finding;
+  return TypedError::Encode(codes::kProgramCaptureResolutionFailed, ErrorReason::captured_program_unreadable,
+                            details);
 }
 /// A binding refusal (the runner's ProductionPortError): the node's typed
-/// failure `owner_request_failed`.
-[[nodiscard]] NodeFailure Port(std::string message) {
-  const link::HistErrorDetailsOwnerRequestFailedIn details{};
-  return TypedError::Encode(codes::kOwnerRequestFailed, message, details);
+/// failure `owner_request_failed` with the finding on the authored field.
+[[nodiscard]] NodeFailure Port(const ErrorReason reason, const std::string_view path, const ProblemKind problem) {
+  link::ValidationProblemIn finding;
+  finding.path = path;
+  finding.problem = problem;
+  link::ErrorDetailsOwnerStateIn details;
+  details.problem = &finding;
+  return TypedError::Encode(codes::kOwnerRequestFailed, reason, details);
 }
 
 // ---------------------------------------------------------------------------
@@ -331,26 +371,26 @@ void InterruptStateReferences(const CanonicalValue &value, std::set<std::string>
   deployment::ValuePath segments;
   try {
     segments = deployment::parse_value_path(path);
-  } catch (const deployment::ValuePathError &error) {
-    return Unreadable(where, error.what());
+  } catch (const deployment::ValuePathError &) {
+    return Unreadable(where, ProblemKind::syntax);
   }
   if (segments.empty() || !std::holds_alternative<std::string>(segments.front()))
-    return Unreadable(where, "the path names no parameter");
+    return Unreadable(where, ProblemKind::unknown_reference);
   const NodeParameters kind = node.parameters_type();
   const NodeKindRules *entry = rules.Kind(kind);
   const auto parameter = ParameterIndex(kind, std::get<std::string>(segments.front()));
   if (entry == nullptr || !parameter.has_value() || *parameter >= entry->schemas.size())
-    return Unreadable(where, "the parameter is not in the catalog");
+    return Unreadable(where, ProblemKind::unknown_reference);
   const CanonicalValue *schema = entry->schemas[*parameter].is_null() ? nullptr : &entry->schemas[*parameter];
   if (*parameter < entry->type_from_key.size() && entry->type_from_key[*parameter].has_value()) {
     const std::string *named = params::MemberText(parameters, *entry->type_from_key[*parameter]);
     const auto found = keys.find(named != nullptr ? std::string_view(*named) : std::string_view());
     if (found == keys.end())
-      return Unreadable(where, "the key its value type comes from is undeclared");
+      return Unreadable(where, ProblemKind::unknown_reference);
     if (segments.size() == 1U) {
       const auto value_kind = ExpressionKind(found->second.type);
       if (!value_kind.has_value())
-        return Unreadable(where, "a formula cannot compute a " + found->second.type);
+        return Unreadable(where, ProblemKind::unsupported);
       return *value_kind;
     }
     schema = rules.Type("stored_pose");
@@ -372,13 +412,13 @@ void InterruptStateReferences(const CanonicalValue &value, std::set<std::string>
       schema = child;
     }
     if (schema == nullptr)
-      return Unreadable(where, "the path names no field of the parameter");
+      return Unreadable(where, ProblemKind::unknown_reference);
   }
   const CanonicalValue *concrete = resolve(schema);
   const auto value_kind =
       Get(concrete, "semantic_type") != nullptr ? std::nullopt : ExpressionKind(Text(Get(concrete, "type")));
   if (!value_kind.has_value())
-    return Unreadable(where, "a formula cannot compute this value");
+    return Unreadable(where, ProblemKind::unsupported);
   return *value_kind;
 }
 
@@ -424,7 +464,7 @@ using NodeInputs = std::map<std::string, AttemptInputRequest, std::less<>>;
   const CapturedNode *captured = program.Node(spec.node_instance_id);
   const auto input = inputs.find(spec.node_instance_id);
   if (captured == nullptr || input == inputs.end())
-    return Unreadable("program.tree", "node " + spec.node_instance_id + " was not compiled");
+    return Unreadable(std::string("program.nodes[") + spec.node_instance_id + "]", ProblemKind::missing);
   const AttemptInputRequest &request = input->second;
   if (const auto composite = CompositeKind(node.parameters_type()); composite.has_value() && !captured->leaf) {
     spec.kind = *composite;
@@ -470,62 +510,76 @@ struct AssistantContract {
 [[nodiscard]] std::variant<AssistantContract, TypedError> ParseAssistant(const CanonicalValue &root) {
   if (!Exactly(root, {"ai_models", "api_version", "projection_digest", "audit_policy", "model_endpoint_aliases",
                       "modes", "prompt_templates", "instruments"}))
-    return Admission("assistant_projection has wrong fields");
+    return AdmissionAt(ErrorReason::assistant_projection_invalid, "assistant_projection",
+                       ProblemKind::unknown_member);
   if (Text(Get(root, "api_version")) != "manyforge.retained_assistant.v3")
-    return Admission("retained assistant version is unsupported");
+    return AdmissionToken(ErrorReason::assistant_projection_invalid, "assistant_projection.api_version",
+                          ProblemKind::version_unsupported, "manyforge.retained_assistant.v3");
   if (!Sha256(Get(root, "projection_digest")))
-    return Admission("assistant_projection.projection_digest must be an exact SHA-256 identity");
+    return AdmissionToken(ErrorReason::assistant_projection_invalid, "assistant_projection.projection_digest",
+                          ProblemKind::invalid_identifier, "sha256");
   const CanonicalValue &audit = *Get(root, "audit_policy");
   if (!audit.is_object())
-    return Admission("assistant audit_policy must be an object");
+    return AdmissionKind(ErrorReason::assistant_projection_invalid, "assistant_projection.audit_policy",
+                         link::ProblemJsonKind::object);
   if (!Exactly(audit, {"redact_argument_values", "store_full_prompts", "store_full_responses"}))
-    return Admission("assistant audit_policy has wrong fields");
+    return AdmissionAt(ErrorReason::assistant_projection_invalid, "assistant_projection.audit_policy",
+                       ProblemKind::unknown_member);
   for (const auto &[name, value] : audit.as_object()) {
     static_cast<void>(name);
     if (!value.is_bool())
-      return Admission("assistant audit policy must contain booleans");
+      return AdmissionKind(ErrorReason::assistant_projection_invalid,
+                           std::string("assistant_projection.audit_policy.") + name, link::ProblemJsonKind::boolean);
   }
   const CanonicalValue &models = *Get(root, "ai_models");
   if (!models.is_array())
-    return Admission("ai_models must be an array");
+    return AdmissionKind(ErrorReason::assistant_projection_invalid, "assistant_projection.ai_models",
+                         link::ProblemJsonKind::array);
   std::size_t index = 0U;
   for (const auto &row : models.as_array()) {
-    const std::string at = "ai_models[" + std::to_string(index++) + "]";
+    const std::string at = "assistant_projection.ai_models[" + std::to_string(index++) + "]";
     if (!row.is_object())
-      return Admission(at + " must be an object");
+      return AdmissionKind(ErrorReason::assistant_projection_invalid, at, link::ProblemJsonKind::object);
     if (!Exactly(row, {"api_key_env", "base_url", "controllable_component_id", "model"}))
-      return Admission(at + " has wrong fields");
+      return AdmissionAt(ErrorReason::assistant_projection_invalid, at, ProblemKind::unknown_member);
     for (const char *name : {"base_url", "controllable_component_id", "model"})
       if (!NonEmptyText(Get(row, name), 4096U))
-        return Admission(std::string("ai_models.") + name + " must be bounded non-empty text");
+        return AdmissionAt(ErrorReason::assistant_projection_invalid,
+                           std::string("assistant_projection.ai_models.") + name, ProblemKind::invalid_value);
     if (const CanonicalValue *env = Get(row, "api_key_env"); !env->is_null() && !NonEmptyText(env, 128U))
-      return Admission("ai_models.api_key_env must be bounded non-empty text");
+      return AdmissionAt(ErrorReason::assistant_projection_invalid, "assistant_projection.ai_models.api_key_env",
+                         ProblemKind::invalid_value);
   }
   AssistantContract contract;
   const CanonicalValue &endpoints = *Get(root, "model_endpoint_aliases");
   if (!endpoints.is_array())
-    return Admission("model endpoints must be an array");
+    return AdmissionKind(ErrorReason::assistant_projection_invalid, "assistant_projection.model_endpoint_aliases",
+                         link::ProblemJsonKind::array);
   std::string previous;
   index = 0U;
   for (const auto &row : endpoints.as_array()) {
-    const std::string at = "model endpoints[" + std::to_string(index++) + "]";
+    const std::string at = "assistant_projection.model_endpoint_aliases[" + std::to_string(index++) + "]";
     if (!row.is_object())
-      return Admission(at + " must be an object");
+      return AdmissionKind(ErrorReason::assistant_projection_invalid, at, link::ProblemJsonKind::object);
     if (!Exactly(row, {"model_endpoint_alias", "external_resource_alias", "model_id", "request_contract"}))
-      return Admission(at + " has wrong fields");
+      return AdmissionAt(ErrorReason::assistant_projection_invalid, at, ProblemKind::unknown_member);
     if (!NonEmptyText(Get(row, "model_endpoint_alias")))
-      return Admission("model_endpoint_alias must be bounded non-empty text");
+      return AdmissionAt(ErrorReason::assistant_projection_invalid, at + ".model_endpoint_alias",
+                         ProblemKind::invalid_value);
     const std::string alias = Text(Get(row, "model_endpoint_alias"));
     if (alias <= previous)
-      return Admission("model endpoints are not canonical");
+      return AdmissionAt(ErrorReason::assistant_projection_invalid, "assistant_projection.model_endpoint_aliases",
+                         ProblemKind::not_canonical);
     previous = alias;
     if (!NonEmptyText(Get(row, "external_resource_alias")))
-      return Admission("external_resource_alias must be bounded non-empty text");
+      return AdmissionAt(ErrorReason::assistant_projection_invalid, at + ".external_resource_alias",
+                         ProblemKind::invalid_value);
     if (!NonEmptyText(Get(row, "model_id"), 4096U))
-      return Admission("model_id must be bounded non-empty text");
+      return AdmissionAt(ErrorReason::assistant_projection_invalid, at + ".model_id", ProblemKind::invalid_value);
     const CanonicalValue &raw_contract = *Get(row, "request_contract");
     if (!raw_contract.is_object())
-      return Admission("request_contract must be an object");
+      return AdmissionKind(ErrorReason::assistant_projection_invalid, at + ".request_contract",
+                           link::ProblemJsonKind::object);
     // `reasoning` and `sampling` apply to the bridge's chat only.
     Object kept;
     for (const auto &[name, value] : raw_contract.as_object())
@@ -535,7 +589,8 @@ struct AssistantContract {
     if (!Exactly(request, {"default_timeout_s", "max_output_tokens", "supported_image_transports",
                            "supports_image_input", "supports_json_object", "supports_response_tools",
                            "tool_call_family"}))
-      return Admission(at + ".request_contract has wrong fields");
+      return AdmissionAt(ErrorReason::assistant_projection_invalid, at + ".request_contract",
+                         ProblemKind::unknown_member);
     const CanonicalValue &timeout = *Get(request, "default_timeout_s");
     const CanonicalValue &tokens = *Get(request, "max_output_tokens");
     const bool flags = Get(request, "supports_image_input")->is_bool() &&
@@ -545,10 +600,12 @@ struct AssistantContract {
         timeout.as_number() > 3600.0 || !tokens.is_number() ||
         std::floor(tokens.as_number()) != tokens.as_number() || tokens.as_number() < 1.0 ||
         tokens.as_number() > 1048576.0 || !flags)
-      return Admission("model request contract is invalid");
+      return AdmissionAt(ErrorReason::assistant_projection_invalid, at + ".request_contract",
+                         ProblemKind::invalid_value);
     const CanonicalValue &transports = *Get(request, "supported_image_transports");
     if (!transports.is_array())
-      return Admission("supported_image_transports must be an array");
+      return AdmissionKind(ErrorReason::assistant_projection_invalid,
+                           at + ".request_contract.supported_image_transports", link::ProblemJsonKind::array);
     std::vector<std::string> spelled;
     for (const auto &item : transports.as_array())
       spelled.push_back(Text(&item));
@@ -563,7 +620,8 @@ struct AssistantContract {
     const std::string family = Text(Get(request, "tool_call_family"));
     if (spelled != canonical || !known || spelled.empty() == Get(request, "supports_image_input")->as_bool() ||
         (family != "openai_chat_tools" && family != "qwen3_coder" && family != "qwen3_xml"))
-      return Admission("model image/tool contract is invalid");
+      return AdmissionAt(ErrorReason::assistant_projection_invalid, at + ".request_contract",
+                         ProblemKind::invalid_value);
     Object endpoint = row.as_object();
     for (auto &[name, value] : endpoint)
       if (name == "request_contract")
@@ -572,60 +630,72 @@ struct AssistantContract {
   }
   const CanonicalValue &templates = *Get(root, "prompt_templates");
   if (!templates.is_array())
-    return Admission("prompt templates must be an array");
+    return AdmissionKind(ErrorReason::assistant_projection_invalid, "assistant_projection.prompt_templates",
+                         link::ProblemJsonKind::array);
   previous.clear();
   index = 0U;
   for (const auto &row : templates.as_array()) {
-    const std::string at = "prompt templates[" + std::to_string(index++) + "]";
+    const std::string at = "assistant_projection.prompt_templates[" + std::to_string(index++) + "]";
     if (!row.is_object())
-      return Admission(at + " must be an object");
+      return AdmissionKind(ErrorReason::assistant_projection_invalid, at, link::ProblemJsonKind::object);
     if (!Exactly(row, {"content_digest", "prompt_template_id", "response_contract", "template_text", "variables",
                        "version"}))
-      return Admission(at + " has wrong fields");
+      return AdmissionAt(ErrorReason::assistant_projection_invalid, at, ProblemKind::unknown_member);
     if (!NonEmptyText(Get(row, "prompt_template_id")))
-      return Admission("prompt_template_id must be bounded non-empty text");
+      return AdmissionAt(ErrorReason::assistant_projection_invalid, at + ".prompt_template_id",
+                         ProblemKind::invalid_value);
     const std::string id = Text(Get(row, "prompt_template_id"));
     if (id <= previous)
-      return Admission("prompt templates are not canonical");
+      return AdmissionAt(ErrorReason::assistant_projection_invalid, "assistant_projection.prompt_templates",
+                         ProblemKind::not_canonical);
     previous = id;
     if (!Sha256(Get(row, "content_digest")))
-      return Admission("prompt template content_digest must be an exact SHA-256 identity");
+      return AdmissionToken(ErrorReason::assistant_projection_invalid, at + ".content_digest",
+                            ProblemKind::invalid_identifier, "sha256");
     if (!NonEmptyText(Get(row, "version")))
-      return Admission("prompt template version must be bounded non-empty text");
+      return AdmissionAt(ErrorReason::assistant_projection_invalid, at + ".version", ProblemKind::invalid_value);
     if (!NonEmptyText(Get(row, "template_text"), 16U * 1024U))
-      return Admission("prompt template text must be bounded non-empty text");
+      return AdmissionAt(ErrorReason::assistant_projection_invalid, at + ".template_text",
+                         ProblemKind::invalid_value);
     const CanonicalValue &variables = *Get(row, "variables");
     if (!variables.is_object())
-      return Admission("prompt template variables must be an object");
+      return AdmissionKind(ErrorReason::assistant_projection_invalid, at + ".variables",
+                           link::ProblemJsonKind::object);
     std::string last;
     for (const auto &[variable, type] : variables.as_object()) {
       const std::string kind = Text(&type);
       if (variable.empty() || variable < last ||
           (kind != "bool" && kind != "float64" && kind != "int64" && kind != "string" && kind != "string_list"))
-        return Admission("prompt template variables are not canonical typed declarations");
+      return AdmissionAt(ErrorReason::assistant_projection_invalid, at + ".variables", ProblemKind::not_canonical);
       last = variable;
     }
     const CanonicalValue &response = *Get(row, "response_contract");
     if (!response.is_object())
-      return Admission("prompt response_contract must be an object");
+      return AdmissionKind(ErrorReason::assistant_projection_invalid, at + ".response_contract",
+                           link::ProblemJsonKind::object);
     const std::string mode = Text(Get(response, "response_mode"));
     if (mode == "json_object") {
       if (!Exactly(response, {"response_mode"}))
-        return Admission("prompt response_contract has wrong fields");
+        return AdmissionAt(ErrorReason::assistant_projection_invalid, at + ".response_contract",
+                           ProblemKind::unknown_member);
     } else if (mode == "tool_call") {
       if (!Exactly(response, {"response_mode", "tool_name", "tool_description"}))
-        return Admission("prompt response_contract has wrong fields");
+        return AdmissionAt(ErrorReason::assistant_projection_invalid, at + ".response_contract",
+                           ProblemKind::unknown_member);
       if (!NonEmptyText(Get(response, "tool_name")))
-        return Admission("response tool_name must be bounded non-empty text");
+        return AdmissionAt(ErrorReason::assistant_projection_invalid, at + ".response_contract.tool_name",
+                           ProblemKind::invalid_value);
       if (!NonEmptyText(Get(response, "tool_description"), 16U * 1024U))
-        return Admission("response tool_description must be bounded non-empty text");
+        return AdmissionAt(ErrorReason::assistant_projection_invalid, at + ".response_contract.tool_description",
+                           ProblemKind::invalid_value);
     } else {
-      return Admission("prompt response mode is invalid");
+      return AdmissionAt(ErrorReason::assistant_projection_invalid, at + ".response_contract.response_mode",
+                         ProblemKind::unsupported);
     }
     contract.templates.emplace(id, row);
   }
   if (contract.endpoints.empty() || contract.templates.empty())
-    return Admission("Program assistant projection has no endpoint/template pair");
+    return Admission(ErrorReason::assistant_pair_missing);
   return contract;
 }
 
@@ -634,13 +704,13 @@ struct AssistantContract {
 [[nodiscard]] std::variant<bool, TypedError> NumericConfidence(const link::ProgramBlackboardKey &declaration) {
   bool numeric = false;
   for (const link::BlackboardKeyField *field : *declaration.fields()) {
-    if (!NonEmptyText(View(field->field())))
-      return Admission("output field must be bounded non-empty text");
     const std::string_view name = View(field->field());
+    if (!NonEmptyText(name))
+      return AdmissionAt(ErrorReason::assistant_projection_invalid, name, ProblemKind::invalid_value);
     const std::string_view type = JsonName(link::EnumNameProgramValueType(field->type()));
     if (type != "bool" && type != "float64" && type != "int64" && type != "scene_resource" && type != "string" &&
         type != "string_list" && type != "stored_pose")
-      return Admission("model response field " + Repr(name) + " has unsupported type " + Repr(type));
+      return AdmissionAt(ErrorReason::assistant_projection_invalid, name, ProblemKind::unsupported);
     if (name == "confidence")
       numeric = type == "int64" || type == "float64";
   }
@@ -724,7 +794,8 @@ struct ProgramDeclarations {
     named.insert(variable);
   }
   if (named != Names(variables))
-    return Admission("query_model template_variables differ from the variables of its prompt template");
+    return AdmissionAt(ErrorReason::query_model_template_mismatch, "query_model.template_variables",
+                       ProblemKind::mismatch);
   for (const auto &[variable, type] : variables.as_object()) {
     const std::string declared_type = Text(&type);
     bool matches = false;
@@ -733,8 +804,8 @@ struct ProgramDeclarations {
     else
       matches = TemplateValueMatches(declared_type, *literals.at(variable));
     if (!matches)
-      return Admission("query_model template variable " + Repr(variable) + " is not the " + declared_type +
-                       " value its prompt template declares");
+      return AdmissionToken(ErrorReason::query_model_template_mismatch, variable, ProblemKind::wrong_type,
+                            declared_type);
   }
   return std::nullopt;
 }
@@ -745,9 +816,9 @@ struct ProgramDeclarations {
 
 [[nodiscard]] std::variant<double, NodeFailure> Number(const CanonicalValue *value, const std::string &field) {
   if (value == nullptr || !value->is_number())
-    return Port(field + " must be numeric");
+    return Port(ErrorReason::binding_invalid, field, ProblemKind::wrong_type);
   if (!std::isfinite(value->as_number()))
-    return Port(field + " must be finite");
+    return Port(ErrorReason::binding_invalid, field, ProblemKind::not_finite);
   return value->as_number();
 }
 
@@ -757,15 +828,16 @@ struct ProgramDeclarations {
                                                                const params::PoseOrientation &orientation,
                                                                const std::string &field) {
   if (position.size() != 3U)
-    return Port(field + ".position_m must contain 3 values");
+    return Port(ErrorReason::binding_invalid, field + ".position_m", ProblemKind::cardinality);
   for (std::size_t index = 0U; index < 3U; ++index)
     if (!std::isfinite(position[index]))
-      return Port(field + ".position_m[" + std::to_string(index) + "] must be finite");
+      return Port(ErrorReason::binding_invalid, field + ".position_m[" + std::to_string(index) + "]",
+                  ProblemKind::not_finite);
   if (orientation.xyzw.has_value() == orientation.rpy_deg.has_value())
-    return Port(field + ".orientation must contain exactly xyzw or rpy_deg");
+    return Port(ErrorReason::binding_invalid, field + ".orientation", ProblemKind::wrong_type);
   auto parts = StoredPoseParts(position, orientation);
-  if (auto *problem = std::get_if<std::string>(&parts))
-    return Port(field + ": " + *problem);
+  if (std::holds_alternative<std::string>(parts))
+    return Port(ErrorReason::binding_invalid, field, ProblemKind::invalid_value);
   return std::get<PoseParts>(parts);
 }
 
@@ -818,15 +890,16 @@ template <std::size_t N>
   const auto triple = [](const params::InlineVector<double, 3> &values,
                          const std::string &where) -> std::variant<intent::PositionM, NodeFailure> {
     if (values.size() != 3U)
-      return Port(where + " must contain 3 values");
+      return Port(ErrorReason::binding_invalid, where, ProblemKind::cardinality);
     for (std::size_t index = 0U; index < 3U; ++index)
       if (!std::isfinite(values[index]))
-        return Port(where + "[" + std::to_string(index) + "] must be finite");
+        return Port(ErrorReason::binding_invalid, where + "[" + std::to_string(index) + "]",
+                    ProblemKind::not_finite);
     return intent::PositionM{values[0], values[1], values[2]};
   };
   const auto finite = [](const double value, const std::string &where) -> std::optional<NodeFailure> {
     if (!std::isfinite(value))
-      return Port(where + " must be finite");
+      return Port(ErrorReason::binding_invalid, where, ProblemKind::not_finite);
     return std::nullopt;
   };
   if (const auto *box = std::get_if<params::ProgramBoxShape>(&shape.value)) {
@@ -849,9 +922,9 @@ template <std::size_t N>
   }
   const auto &mesh = std::get<params::ProgramMeshShape>(shape.value);
   if (!mesh.mesh_scale.has_value())  // the closed form names its scale
-    return Port(at + " has an unsupported shape");
+    return Port(ErrorReason::binding_invalid, at, ProblemKind::unsupported);
   if (!NonEmptyText(mesh.mesh_resource_uri, 4096U))
-    return Port(at + ".mesh_resource_uri must be bounded non-empty text");
+    return Port(ErrorReason::binding_invalid, at + ".mesh_resource_uri", ProblemKind::invalid_value);
   auto scale = triple(*mesh.mesh_scale, at + ".mesh_scale");
   if (auto *failure = std::get_if<NodeFailure>(&scale))
     return std::move(*failure);
@@ -880,9 +953,11 @@ template <std::size_t N>
                                {"mesh_scale", xyz(mesh.mesh_scale)}});
 }
 
-/// Why the Applied `program_frame_facts` cannot be used.
+/// Why the Applied `program_frame_facts` cannot be used: the finding at its
+/// document path.
 struct FrameFactsRefusal {
-  std::string message;
+  std::string path;
+  ProblemKind problem;
 };
 
 /// The Applied `program_frame_facts`, the facts the Manager computed for
@@ -897,13 +972,13 @@ struct FrameFactsRefusal {
   // program_frame_facts.py `ProgramFrameFacts.from_capture`, exactly: the
   // captured Applied identity, sorted unique components, rows whose
   // component is listed, counts 1 or 2, sorted unique rows.
-  const FrameFactsRefusal malformed{"committed program frame facts are malformed"};
+  const FrameFactsRefusal malformed{"program_frame_facts", ProblemKind::invalid_value};
   if (View(facts->applied_record_digest()) != View(selection->source()->record_digest()) ||
       View(facts->program_binding_id()) != View(selection->program_binding_id()) ||
       View(facts->program_revision()) != View(selection->program_revision()) ||
       View(facts->retained_bundle_id()) != View(selection->retained_bundle_id()) ||
       View(facts->graph_revision()) != View(selection->graph_revision()))
-    return FrameFactsRefusal{"committed program frame facts do not match the committed activation"};
+    return FrameFactsRefusal{"program_frame_facts", ProblemKind::mismatch};
   const auto &components = *facts->components();
   for (flatbuffers::uoffset_t index = 0U; index < components.size(); ++index)
     if (components.Get(index)->size() == 0U ||
@@ -1053,7 +1128,7 @@ std::variant<ProgramValuesInput, TypedError> ReadProgramValues(const link::Progr
       const std::string_view persistence = JsonName(link::EnumNameBlackboardPersistence(row->persistence()));
       if (declaration.key.empty() || declaration.type.empty() || !access.has_value() ||
           (persistence != "run" && persistence != "persistent"))
-        return Unreadable(at, "malformed key declaration");
+        return Unreadable(at, ProblemKind::invalid_value);
       declaration.access = *access;
       declaration.persistence = persistence == "persistent" ? KeyPersistence::kPersistent : KeyPersistence::kRun;
       if (const auto *fields = row->fields()) {
@@ -1075,7 +1150,7 @@ std::variant<ProgramValuesInput, TypedError> ReadProgramValues(const link::Progr
         declaration.expression = expression->str();
       std::string key = declaration.key;
       if (!keys.emplace(std::move(key), std::move(declaration)).second)
-        return Unreadable(at, "the key is declared twice");
+        return Unreadable(at, ProblemKind::duplicate);
     }
   }
   // The implicit system keys (program.py `program_value_declarations`).
@@ -1127,8 +1202,7 @@ std::variant<ProgramValuesInput, TypedError> ReadProgramValues(const link::Progr
       if (!value.has_value())
         return std::nullopt;
       if (*value < minimum || *value > maximum)
-        return Unreadable(std::string("program.value_capacity.") + name,
-                          "not an integer from " + std::to_string(minimum) + " to " + std::to_string(maximum));
+        return Unreadable(std::string("program.value_capacity.") + name, ProblemKind::out_of_range);
       slot = static_cast<std::size_t>(*value);
       return std::nullopt;
     };
@@ -1208,12 +1282,11 @@ std::variant<std::map<std::string, std::string, std::less<>>, TypedError> GraspL
     const auto [slot, added] = keys.emplace(name, set_key);
     if (!added && slot->second != set_key) {
       const std::string_view names[]{slot->second, set_key};
-      link::HistErrorDetailsProgramCaptureResolutionFailedIn details;
+      link::ErrorDetailsProgramNodeIn details;
       details.target = name;
       details.keys = link::Seq<std::string_view>{names, 2U};
-      refused = CaptureError("two carried-object attaches of target " + name +
-                                 " name different grasp-lost keys; the engine keeps one key per target",
-                             details);
+      refused = TypedError::Encode(codes::kProgramCaptureResolutionFailed, ErrorReason::grasp_lost_keys_conflict,
+                                   details);
     }
   });
   if (refused.has_value())
@@ -1252,9 +1325,9 @@ std::optional<TypedError> RequireAssistantBind(const link::ProgramDocument &prog
   if (queries.empty())
     return std::nullopt;
   if (assistant_projection == nullptr || assistant_projection->is_null())
-    return Admission("query_model has no retained assistant projection");
+    return Admission(ErrorReason::assistant_projection_missing);
   if (!assistant_projection->is_object())
-    return Admission("scenario assistant projection must be null or an object");
+    return AdmissionKind(ErrorReason::query_model_invalid, "assistant_projection", link::ProblemJsonKind::object);
   auto parsed = ParseAssistant(*assistant_projection);
   if (auto *refused = std::get_if<TypedError>(&parsed))
     return std::move(*refused);
@@ -1273,29 +1346,31 @@ std::optional<TypedError> RequireAssistantBind(const link::ProgramDocument &prog
     const std::string_view alias = query.model_endpoint_alias ? std::string_view(*query.model_endpoint_alias) : "";
     const std::string_view prompt = query.prompt_template_id ? std::string_view(*query.prompt_template_id) : "";
     if (!NonEmptyText(alias))
-      return Admission("model_endpoint_alias must be bounded non-empty text");
+      return AdmissionAt(ErrorReason::query_model_invalid, "query_model.model_endpoint_alias",
+                         ProblemKind::invalid_value);
     if (!NonEmptyText(prompt))
-      return Admission("prompt_template_id must be bounded non-empty text");
+      return AdmissionAt(ErrorReason::query_model_invalid, "query_model.prompt_template_id",
+                         ProblemKind::invalid_value);
     const auto endpoint = contract.endpoints.find(alias);
     const auto found = contract.templates.find(prompt);
     if (endpoint == contract.endpoints.end() || found == contract.templates.end())
-      return Admission("query_model references an unretained endpoint or template");
+      return AdmissionAt(ErrorReason::query_model_invalid, "query_model", ProblemKind::unknown_reference);
     if (auto refused = TemplateVariables(*node, query, *Get(found->second, "variables"), declared))
       return refused;
     const std::string_view output_key = query.output_key ? std::string_view(*query.output_key) : "";
     if (!NonEmptyText(output_key))
-      return Admission("output_key must be bounded non-empty text");
+      return AdmissionAt(ErrorReason::query_model_invalid, "query_model.output_key", ProblemKind::invalid_value);
     const auto declaration = declared.keys.find(output_key);
     if (declaration == declared.keys.end() || declaration->second->type() != link::ProgramValueType::model_response)
-      return Admission("query_model output key is not one declared model_response");
+      return AdmissionAt(ErrorReason::query_model_invalid, "query_model.output_key", ProblemKind::unknown_reference);
     if (declaration->second->fields() == nullptr || declaration->second->fields()->size() == 0U)
-      return Admission("query_model output key has no closed response fields");
+      return AdmissionAt(ErrorReason::query_model_invalid, "query_model.output_key", ProblemKind::missing);
     auto numeric = NumericConfidence(*declaration->second);
     if (auto *refused = std::get_if<TypedError>(&numeric))
       return std::move(*refused);
     const bool thresholded = query.min_confidence.has_value() && *query.min_confidence != 0.0;
     if (thresholded && !std::get<bool>(numeric))
-      return Admission("query_model confidence threshold has no numeric output field");
+      return AdmissionAt(ErrorReason::query_model_invalid, "query_model.min_confidence", ProblemKind::invalid_value);
     const std::string mode = Text(Get(Get(found->second, "response_contract"), "response_mode"));
     const CanonicalValue &request = *Get(endpoint->second, "request_contract");
     const auto flag = [&request](const char *name) {
@@ -1304,7 +1379,7 @@ std::optional<TypedError> RequireAssistantBind(const link::ProgramDocument &prog
     };
     if ((mode == "json_object" && !flag("supports_json_object")) ||
         (mode == "tool_call" && !flag("supports_response_tools")))
-      return Admission("query_model response mode is unsupported by its endpoint");
+      return AdmissionAt(ErrorReason::query_model_invalid, "query_model", ProblemKind::unsupported);
     if (query.scene_attachment == link::AssistantQueryModelSceneAttachment::snapshot_image) {
       const std::string_view transport = JsonName(link::EnumNameImageTransport(
           query.scene_snapshot_transport.value_or(link::ImageTransport::inline_data_url)));
@@ -1312,7 +1387,8 @@ std::optional<TypedError> RequireAssistantBind(const link::ProgramDocument &prog
       for (const auto &item : Copied(Get(request, "supported_image_transports")))
         listed = listed || Text(&item) == transport;
       if (!flag("supports_image_input") || !listed)
-        return Admission("query_model image transport is unsupported by its endpoint");
+        return AdmissionAt(ErrorReason::query_model_invalid, "query_model.scene_snapshot_transport",
+                           ProblemKind::unsupported);
     }
     // NOT HERE: `model_transport.validate_endpoint` (the model receiver's
     // site transport) and the durable audit sink (its M5 commit).
@@ -1328,19 +1404,19 @@ std::variant<SimulationRunContext, TypedError> ReadSimulationRunContext(
   const auto text = [](const std::string_view value, const std::string &field) -> std::variant<std::string, TypedError> {
     const CanonicalValue checked{std::string(value)};
     if (!SimulationIdentifierText(&checked))
-      return Admission(field + " must be bounded non-empty identifier text");
+      return AdmissionAt(ErrorReason::simulation_dependency_invalid, field, ProblemKind::invalid_identifier);
     return std::string(value);
   };
   SimulationRunContext context;
   // `_declared_scene_resources`.
   if (const auto *rows = program.scene())
     for (flatbuffers::uoffset_t index = 0U; index < rows->size(); ++index) {
-      const std::string label = "captured Program scene[" + std::to_string(index) + "]";
+      const std::string label = "program.scene[" + std::to_string(index) + "]";
       auto id = text(View(rows->Get(index)->scene_resource_id()), label + ".scene_resource_id");
       if (auto *refused = std::get_if<TypedError>(&id))
         return std::move(*refused);
       if (!context.declared_scene_resources.insert(std::get<std::string>(id)).second)
-        return Admission("captured Program scene resources are not unique");
+        return AdmissionAt(ErrorReason::captured_binding_invalid, label + ".scene_resource_id", ProblemKind::duplicate);
     }
   // `_simulation_scene`: an object link to an undeclared object is ignored.
   if (simulation_scene != nullptr) {
@@ -1373,7 +1449,8 @@ std::variant<SimulationRunContext, TypedError> ReadSimulationRunContext(
              .emplace(std::pair{std::get<std::string>(std::move(component)), std::get<std::string>(std::move(frame))},
                       std::get<std::string>(std::move(compiled)))
              .second)
-      return Admission("captured Program Binding frame reference is ambiguous");
+      return AdmissionAt(ErrorReason::captured_binding_invalid, "program_binding.frame_bindings",
+                         ProblemKind::ambiguous_reference);
   }
   return context;
 }
@@ -1423,7 +1500,7 @@ std::variant<SimulationNeeds, TypedError> SimulationNeedsOf(const CatalogParamet
       std::vector<const CanonicalValue *> targets;
       if (!requirement.target_item_field.empty()) {
         if (!selected.has_value() || !selected->is_array()) {
-          refused = Admission("Program simulation dependency has no exact reference");
+          refused = AdmissionAt(ErrorReason::simulation_dependency_invalid, "target", ProblemKind::wrong_type);
           return;
         }
         for (const auto &item : selected->as_array())
@@ -1433,11 +1510,12 @@ std::variant<SimulationNeeds, TypedError> SimulationNeedsOf(const CatalogParamet
       }
       for (const CanonicalValue *reference : targets) {
         if (reference == nullptr || !reference->is_object()) {
-          refused = Admission("Program simulation dependency has no exact reference");
+          refused = AdmissionAt(ErrorReason::simulation_dependency_invalid, "target", ProblemKind::wrong_type);
           return;
         }
         if (!NonEmptyText(Get(*reference, "component_id"), std::string::npos)) {
-          refused = Admission("Program simulation dependency has an invalid component");
+          refused = AdmissionAt(ErrorReason::simulation_dependency_invalid, "target.component_id",
+                                ProblemKind::invalid_value);
           return;
         }
         std::string kind;
@@ -1449,11 +1527,11 @@ std::variant<SimulationNeeds, TypedError> SimulationNeedsOf(const CatalogParamet
           kind = "signal";
           identity = Text(Get(*reference, "signal_name"));
         } else {
-          refused = Admission("Program simulation dependency reference is invalid");
+          refused = AdmissionAt(ErrorReason::simulation_dependency_invalid, "target", ProblemKind::unknown_member);
           return;
         }
         if (identity.empty()) {
-          refused = Admission("Program simulation dependency identity is invalid");
+          refused = AdmissionAt(ErrorReason::simulation_dependency_invalid, "target", ProblemKind::empty);
           return;
         }
         needs.references.emplace(kind, Text(Get(*reference, "component_id")), identity);
@@ -1483,7 +1561,7 @@ std::optional<TypedError> RequireSimulatorDependency(const link::ProgramDocument
     // Without the `manager_graph` read a simulator node cannot be judged; a
     // target-bound dependency is then not checked.
     if (simulator_node)
-      return Admission("Program simulation dependency has no fresh captured Manager graph");
+      return Admission(ErrorReason::simulation_dependency_graph_unavailable);
     return std::nullopt;
   }
   const link::ManagerGraphProjection &projection = *manager_graph;
@@ -1492,15 +1570,16 @@ std::optional<TypedError> RequireSimulatorDependency(const link::ProgramDocument
       source.freshness() != link::Freshness::fresh || source.known_gaps()->size() != 0U ||
       View(projection.retained_bundle_id()) != retained_bundle_id ||
       View(projection.graph_revision()) != graph_revision)
-    return Admission("Program simulation dependency has no fresh captured Manager graph");
+    return Admission(ErrorReason::simulation_dependency_graph_unavailable);
   const link::L2CellGraph &graph = *projection.cell_graph();
   if (View(graph.graph_revision()) != graph_revision)
-    return Admission("Program simulation dependency has no captured retained graph");
+    return Admission(ErrorReason::simulation_dependency_graph_unavailable);
   constexpr std::string_view kRosProfile = "manyforge.ros2_control_execution_runtime";
   const auto ros_profiles = [](const link::L2RuntimeUnit &unit)
       -> std::variant<const flatbuffers::Vector<flatbuffers::Offset<link::L2ControllerProfile>> *, TypedError> {
     if (unit.configuration() == nullptr)
-      return Admission("Program simulation dependency has invalid ROS configuration");
+      return AdmissionAt(ErrorReason::simulation_dependency_invalid, "runtime_units.configuration",
+                         ProblemKind::missing);
     return unit.configuration()->controller_profiles();
   };
   using Profiles = const flatbuffers::Vector<flatbuffers::Offset<link::L2ControllerProfile>> *;
@@ -1509,13 +1588,15 @@ std::optional<TypedError> RequireSimulatorDependency(const link::ProgramDocument
     if (!dependencies.has_value()) {
       const auto *published = projection.component_simulator_dependencies();
       if (published == nullptr)
-        return Admission("Program simulation dependency has no Manager component simulator rows");
+        return AdmissionAt(ErrorReason::simulation_dependency_invalid, "component_simulator_dependencies",
+                           ProblemKind::missing);
       std::map<std::string, bool, std::less<>> parsed;
       for (const link::ComponentSimulatorDependency *row : *published) {
         const std::string_view name = View(row->controllable_component_id());
         const std::string_view simulator = JsonName(link::EnumNameSimulatorKind(row->simulator()));
         if (name.empty() || parsed.contains(name) || (simulator != "none" && simulator != "isaac"))
-          return Admission("Program simulation dependency has invalid component simulator rows");
+          return AdmissionAt(ErrorReason::simulation_dependency_invalid, "component_simulator_dependencies",
+                             ProblemKind::invalid_value);
         parsed.emplace(std::string(name), simulator == "isaac");
       }
       std::set<std::string, std::less<>> profiled;
@@ -1534,12 +1615,13 @@ std::optional<TypedError> RequireSimulatorDependency(const link::ProgramDocument
         named.insert(name);
       }
       if (named != profiled)
-        return Admission("Program simulation dependency rows do not match the ROS controller profiles");
+        return AdmissionAt(ErrorReason::simulation_dependency_invalid, "component_simulator_dependencies",
+                           ProblemKind::mismatch);
       dependencies = std::move(parsed);
     }
     const auto found = dependencies->find(component);
     if (found == dependencies->end())
-      return Admission(Repr(component));  // the runner's KeyError text
+      return AdmissionAt(ErrorReason::simulation_dependency_invalid, component, ProblemKind::unknown_reference);
     return found->second;
   };
   const auto components_of = [&graph](const std::string_view component) {
@@ -1550,7 +1632,7 @@ std::optional<TypedError> RequireSimulatorDependency(const link::ProgramDocument
     return matches;
   };
   const TypedError unavailable =
-      Admission("Cannot start Program: required simulator is unavailable for the applied cell or configured owner");
+      Admission(ErrorReason::required_simulator_unavailable);
   if (simulator_node) {
     // CELL_GLOBAL means the actual applied cell, not unused Program roles.
     bool eligible = false;
@@ -1569,7 +1651,7 @@ std::optional<TypedError> RequireSimulatorDependency(const link::ProgramDocument
           for (const flatbuffers::String *unit_id : *matches.front()->runtime_unit_ids())
             owned = owned || unit_id->string_view() == View(unit->runtime_unit_id());
         if (seen.contains(name) || matches.size() != 1U || !owned)
-          return Admission("Program global simulator profile has foreign runtime ownership");
+          return AdmissionAt(ErrorReason::simulation_dependency_invalid, "runtime_units", ProblemKind::invalid_value);
         seen.emplace(name);
         auto depends = isaac(name);
         if (auto *problem = std::get_if<TypedError>(&depends))
@@ -1590,27 +1672,31 @@ std::optional<TypedError> RequireSimulatorDependency(const link::ProgramDocument
         if (View(row->reference()->component_id()) == component && View(row->reference()->signal_name()) == identity)
           matches.push_back(row);
       if (matches.size() != 1U)
-        return Admission("Program simulation dependency has ambiguous signal binding");
+        return AdmissionAt(ErrorReason::simulation_dependency_invalid, "program_binding.signal_bindings",
+                           ProblemKind::ambiguous_reference);
       target_identity = {Own(matches.front()->target()->component_id()),
                          Own(matches.front()->target()->command_target_id())};
     } else {
       target_identity = {component, identity};
     }
     if (target_identity.first != component)
-      return Admission("Program simulation dependency signal crosses its component");
+      return AdmissionAt(ErrorReason::simulation_dependency_invalid, "program_binding.signal_bindings",
+                         ProblemKind::mismatch);
     std::size_t matched = 0U;
     for (const link::ProgramTargetBinding *row : *binding.target_bindings())
       if (View(row->target()->component_id()) == target_identity.first &&
           View(row->target()->command_target_id()) == target_identity.second)
         ++matched;
     if (matched != 1U)
-      return Admission("Program simulation dependency has ambiguous target binding");
+      return AdmissionAt(ErrorReason::simulation_dependency_invalid, "program_binding.target_bindings",
+                         ProblemKind::ambiguous_reference);
     std::size_t owners = 0U;
     for (const link::ProgramComponentBinding *row : *binding.component_bindings())
       if (View(row->component_id()) == component)
         ++owners;
     if (owners != 1U || !NonEmptyText(target_identity.second, std::string::npos))
-      return Admission("Program simulation dependency crosses its component binding");
+      return AdmissionAt(ErrorReason::simulation_dependency_invalid, "program_binding.component_bindings",
+                         ProblemKind::mismatch);
     selected.insert(component);
   }
   // A provider-only I/O component has no controller profile and no
@@ -1619,7 +1705,7 @@ std::optional<TypedError> RequireSimulatorDependency(const link::ProgramDocument
   for (const link::ControlDomain *domain : *graph.control_domains())
     if (domain->kind().has_value() && *domain->kind() == link::ControlDomainKind::provider) {
       if (domain->provider() == nullptr)
-        return Admission("Program simulation dependency has invalid provider domain");
+        return AdmissionAt(ErrorReason::simulation_dependency_invalid, "control_domains", ProblemKind::invalid_value);
       io_providers.insert(domain->provider()->controllable_component_id()->str());
     }
   for (const link::ControlBinding *row : *graph.control_bindings())
@@ -1629,7 +1715,7 @@ std::optional<TypedError> RequireSimulatorDependency(const link::ProgramDocument
   for (const auto &component : selected) {
     const auto matches = components_of(component);
     if (matches.size() != 1U)
-      return Admission("Program simulation dependency component is not current");
+      return AdmissionComponent(ErrorReason::simulation_dependency_not_current, component);
     const auto &unit_ids = *matches.front()->runtime_unit_ids();
     std::set<std::string_view> distinct;
     bool valid = unit_ids.size() != 0U;
@@ -1637,7 +1723,7 @@ std::optional<TypedError> RequireSimulatorDependency(const link::ProgramDocument
       valid = valid && NonEmptyText(unit_id->string_view(), std::string::npos) &&
               distinct.insert(unit_id->string_view()).second;
     if (!valid)
-      return Admission("Program simulation dependency has invalid runtime ownership");
+      return AdmissionAt(ErrorReason::simulation_dependency_invalid, component, ProblemKind::invalid_value);
     bool seen_profile = false;
     for (const flatbuffers::String *unit_id : unit_ids) {
       std::vector<const link::L2RuntimeUnit *> unit_matches;
@@ -1645,11 +1731,11 @@ std::optional<TypedError> RequireSimulatorDependency(const link::ProgramDocument
         if (unit->runtime_unit_id()->string_view() == unit_id->string_view())
           unit_matches.push_back(unit);
       if (unit_matches.size() != 1U)
-        return Admission("Program simulation dependency runtime is not current");
+        return AdmissionComponent(ErrorReason::simulation_dependency_not_current, component);
       const link::L2RuntimeUnit &unit = *unit_matches.front();
       const std::string_view profile_id = View(unit.runtime_profile_id());
       if (profile_id.empty())
-        return Admission("Program simulation dependency has no runtime profile");
+        return AdmissionAt(ErrorReason::simulation_dependency_invalid, component, ProblemKind::missing);
       if (profile_id != kRosProfile || io_providers.contains(component))
         continue;
       auto profiles = ros_profiles(unit);
@@ -1672,7 +1758,7 @@ std::optional<TypedError> RequireSimulatorDependency(const link::ProgramDocument
           continue;
       }
       if (profile_matches != 1U || seen_profile)
-        return Admission("Program simulation dependency has no unique ROS controller profile");
+        return AdmissionAt(ErrorReason::simulation_dependency_invalid, component, ProblemKind::cardinality);
       seen_profile = true;
       auto depends = isaac(component);
       if (auto *problem = std::get_if<TypedError>(&depends))
@@ -1695,8 +1781,13 @@ std::variant<std::unique_ptr<ProgramBindingView>, TypedError> ProgramBindingView
     const link::ProgramBindingDocument &binding, const link::TargetsReply *targets,
     const std::uint64_t claim_generation) {
   std::unique_ptr<ProgramBindingView> view(new ProgramBindingView());
-  const auto refuse = [](const std::string &problem) {
-    return Error(codes::kProgramCaptureResolutionFailed, "the captured Program Binding cannot be read: " + problem);
+  const auto refuse = [](const std::string_view path, const ProblemKind problem) {
+    link::ValidationProblemIn finding;
+    finding.path = path;
+    finding.problem = problem;
+    link::ErrorDetailsProgramNodeIn details;
+    details.problem = &finding;
+    return TypedError::Encode(codes::kProgramCaptureResolutionFailed, ErrorReason::binding_unreadable, details);
   };
   view->claim_generation_ = claim_generation;
   view->identity_ = {Own(binding.program_revision()), Own(binding.program_binding_id()),
@@ -1705,9 +1796,9 @@ std::variant<std::unique_ptr<ProgramBindingView>, TypedError> ProgramBindingView
     const std::string component = Own(row->reference()->component_id());
     const std::string frame = Own(row->reference()->frame_id());
     if (component.empty() || frame.empty())
-      return refuse("a frame binding has no exact reference");
+      return refuse("program_binding.frame_bindings", ProblemKind::missing);
     if (!NonEmptyText(View(row->model_instance_id())))
-      return refuse("a frame binding has no model instance");
+      return refuse("program_binding.frame_bindings.model_instance_id", ProblemKind::empty);
     ++view->frame_references_[{component, frame}];
     view->component_frames_[{component, frame}] =
         SceneCommitComponentFrame{component, frame, Own(row->model_instance_id())};
@@ -1721,14 +1812,14 @@ std::variant<std::unique_ptr<ProgramBindingView>, TypedError> ProgramBindingView
   for (const link::ProgramTargetBinding *row : *binding.target_bindings()) {
     Pair key{Own(row->target()->component_id()), Own(row->target()->command_target_id())};
     if (key.first.empty() || key.second.empty())
-      return refuse("a target binding has no exact target");
+      return refuse("program_binding.target_bindings", ProblemKind::empty);
     TargetRow target;
     for (const link::ProgramCapabilityBinding *capability : *row->capability_bindings()) {
       std::optional<CommandSchema> schema;
       if (const auto *named = capability->command_schema())
         schema = CommandSchema{Own(named->command_schema_id()), Own(named->command_schema_revision())};
       if (!target.capabilities.emplace(Own(capability->capability_id()), std::move(schema)).second)
-        return refuse("Program Binding repeats a target capability");
+        return refuse("program_binding.target_bindings.capability_bindings", ProblemKind::duplicate);
     }
     target.pneumatic = row->pneumatic_io() != nullptr;
     for (const link::FrameReference *frame : *row->frame_references())
@@ -1739,14 +1830,14 @@ std::variant<std::unique_ptr<ProgramBindingView>, TypedError> ProgramBindingView
           view->component_bodies_[key.first].contains(View(body->collision_body_id())))
         target.bodies.insert(Own(body->collision_body_id()));
     if (!view->targets_.emplace(std::move(key), std::move(target)).second)
-      return refuse("Program Binding repeats a target");
+      return refuse("program_binding.target_bindings", ProblemKind::duplicate);
   }
   for (const link::ProgramBindingSignal *row : *binding.signal_bindings()) {
     Pair key{Own(row->reference()->component_id()), Own(row->reference()->signal_name())};
     if (!view->signals_.emplace(std::move(key), Signal{Own(row->value_type()), row->direction(),
                                                        row->transition_capability()})
              .second)
-      return refuse("signal binding repeats");
+      return refuse("program_binding.signal_bindings", ProblemKind::duplicate);
   }
   if (const auto *sliders = binding.collision_rule_spring_sliders())
     for (const link::ProgramSpringSliderBinding *row : *sliders) {
@@ -1821,28 +1912,29 @@ std::variant<ProgramBindingView::GripperDescriptor, NodeFailure> ProgramBindingV
   // the host's `targets` read at run start.
   if (targets == nullptr || View(targets->identity()->graph_revision()) != identity_.expected_graph_revision ||
       View(targets->identity()->retained_bundle_id()) != identity_.expected_retained_bundle_id)
-    return Port("gripper preset owner and captured deployment disagree");
+    return Port(ErrorReason::deployment_mismatch, "targets.identity", ProblemKind::mismatch);
   if (View(targets->targets()->schema_version()) != "manyforge.execution_targets.v5")
-    return Port("gripper preset target inventory is unsupported");
+    return Port(ErrorReason::gripper_preset_invalid, "targets.targets.schema_version",
+                ProblemKind::version_unsupported);
   std::vector<const link::TargetComponent *> components;
   for (const link::TargetComponent *row : *targets->targets()->components())
     if (View(row->controllable_component_id()) == target.first)
       components.push_back(row);
   if (components.size() != 1U)
-    return Port("gripper preset has no unique bound component");
+    return Port(ErrorReason::gripper_preset_invalid, "targets.targets.components", ProblemKind::cardinality);
   std::vector<const link::ExecutionTarget *> rows;
   for (const link::ExecutionTarget *row : *components.front()->targets())
     if (View(row->command_target_id()) == target.second &&
         View(row->operation_capability_id()) == "tool.gripper.command")
       rows.push_back(row);
   if (rows.size() != 1U || rows.front()->presentation() != link::TargetPresentation::gripper)
-    return Port("gripper preset has no unique bound command target");
+    return Port(ErrorReason::gripper_preset_invalid, "targets.targets.command_targets", ProblemKind::cardinality);
   const link::TargetCommandDescriptor *command = rows.front()->command();
   if (command == nullptr)
-    return Port("gripper preset descriptor must be a mapping");
+    return Port(ErrorReason::gripper_preset_invalid, "gripper_descriptor", ProblemKind::missing);
   const CanonicalValue row = ValueOf(command->target_descriptor());
   if (!row.is_object())
-    return Port("gripper preset descriptor must be a mapping");
+    return Port(ErrorReason::gripper_preset_invalid, "gripper_descriptor", ProblemKind::wrong_type);
   const CanonicalValue *contracts = Get(row, "contracts");
   const CanonicalValue wanted_target(
       Object{{"component_id", Str(target.first)}, {"command_target_id", Str(target.second)}});
@@ -1856,7 +1948,7 @@ std::variant<ProgramBindingView::GripperDescriptor, NodeFailure> ProgramBindingV
       !Same(*descriptor_target, wanted_target) || Text(Get(row, "source_kind")) != "model_role" ||
       View(command->command_schema_id()) != schema.id || View(command->command_schema_revision()) != schema.revision ||
       contract_schema == nullptr || !Same(*contract_schema, bound_schema))
-    return Port("gripper preset descriptor crosses its retained binding");
+    return Port(ErrorReason::gripper_preset_invalid, "gripper_descriptor", ProblemKind::mismatch);
 
   GripperDescriptor gripper;
   // Nulls are the existing explicitly unconfigured legacy descriptor, never
@@ -1865,7 +1957,8 @@ std::variant<ProgramBindingView::GripperDescriptor, NodeFailure> ProgramBindingV
                                              "grasp_confirmation_policy", "command_duration_s"};
   for (const std::string_view field : kSemantics)
     if (Get(row, field) == nullptr)
-      return Port("gripper descriptor omits configured semantics");
+      return Port(ErrorReason::gripper_preset_invalid, "gripper_descriptor." + std::string(field),
+                  ProblemKind::missing);
   const CanonicalValue *actuation = Get(row, "actuation_kind");
   const CanonicalValue *output = Get(row, "output_mode");
   const CanonicalValue *completion = Get(row, "completion_policy");
@@ -1873,7 +1966,8 @@ std::variant<ProgramBindingView::GripperDescriptor, NodeFailure> ProgramBindingV
   const CanonicalValue *duration = Get(row, "command_duration_s");
   if (actuation->is_null() && output->is_null() && completion->is_null() && confirmation->is_null()) {
     if (!duration->is_null())
-      return Port("unconfigured gripper has a configured duration");
+      return Port(ErrorReason::gripper_preset_invalid, "gripper_descriptor.command_duration_s",
+                  ProblemKind::invalid_value);
   } else {
     // The complete configured output semantics (the v5 mode-policy matrix);
     // a commanded pneumatic output with no output completion needs its
@@ -1890,16 +1984,17 @@ std::variant<ProgramBindingView::GripperDescriptor, NodeFailure> ProgramBindingV
          (is(output, "none") && is(completion, "no_output")) ||
          (is(output, "commanded") && is(completion, "no_output") && pneumatic));
     if (!position && !pneumatic_semantics)
-      return Port("gripper descriptor has no complete configured output semantics");
-    auto dwell = Number(duration, "gripper command duration");
+      return Port(ErrorReason::gripper_preset_invalid, "gripper_descriptor", ProblemKind::invalid_value);
+    auto dwell = Number(duration, "gripper_descriptor.command_duration_s");
     if (auto *failure = std::get_if<NodeFailure>(&dwell))
       return std::move(*failure);
     if (std::get<double>(dwell) < 0.0 || (position && std::get<double>(dwell) == 0.0))
-      return Port("gripper configured duration is invalid");
+      return Port(ErrorReason::gripper_preset_invalid, "gripper_descriptor.command_duration_s",
+                  ProblemKind::invalid_value);
     gripper.default_dwell_s = std::get<double>(dwell);
   }
-  auto lower = Number(Get(row, "min_position"), "gripper minimum position");
-  auto upper = Number(Get(row, "max_position"), "gripper maximum position");
+  auto lower = Number(Get(row, "min_position"), "gripper_descriptor.min_position");
+  auto upper = Number(Get(row, "max_position"), "gripper_descriptor.max_position");
   if (auto *failure = std::get_if<NodeFailure>(&lower))
     return std::move(*failure);
   if (auto *failure = std::get_if<NodeFailure>(&upper))
@@ -1908,7 +2003,7 @@ std::variant<ProgramBindingView::GripperDescriptor, NodeFailure> ProgramBindingV
   const std::string unit = Text(Get(row, "unit"));
   if (std::get<double>(lower) > std::get<double>(upper) ||
       !((coordinate == "angular_rad" && unit == "rad") || (coordinate == "linear_m" && unit == "m")))
-    return Port("gripper descriptor limits or coordinate unit are invalid");
+    return Port(ErrorReason::gripper_preset_invalid, "gripper_descriptor", ProblemKind::invalid_value);
   gripper.min_position = std::get<double>(lower);
   gripper.max_position = std::get<double>(upper);
   // `_named_gripper_position` of the open and closed aliases. An alias that
@@ -1932,9 +2027,10 @@ std::variant<ProgramBindingView::GripperDescriptor, NodeFailure> ProgramBindingV
       }
       if (matches.size() != 1U)
         return std::string("gripper alias has no unique configured model preset");
-      auto master = Number(Get(*matches.front(), "master_position"), "gripper preset master position");
+      auto master = Number(Get(*matches.front(), "master_position"),
+                           "gripper_descriptor.named_presets.master_position");
       if (auto *failure = std::get_if<NodeFailure>(&master))
-        return std::string(failure->message());
+        return std::string(failure->code());
       const double value = std::get<double>(master);
       if (value < gripper.min_position || value > gripper.max_position)
         return std::string("gripper preset is outside its retained limits");
@@ -1953,14 +2049,14 @@ std::variant<ProgramBindingView::GripperDescriptor, NodeFailure> ProgramBindingV
 std::variant<TargetBinding, NodeFailure> ProgramBindingView::Target(
     const std::optional<params::TargetReference> &reference) const {
   if (!reference.has_value())
-    return Port("target must be a mapping");
+    return Port(ErrorReason::binding_invalid, "target", ProblemKind::missing);
   if (!NonEmptyText(reference->component_id))
-    return Port("target.component_id must be bounded non-empty text");
+    return Port(ErrorReason::binding_invalid, "target.component_id", ProblemKind::empty);
   if (!NonEmptyText(reference->command_target_id))
-    return Port("target.command_target_id must be bounded non-empty text");
+    return Port(ErrorReason::binding_invalid, "target.command_target_id", ProblemKind::empty);
   const auto found = targets_.find({reference->component_id, reference->command_target_id});
   if (found == targets_.end())
-    return Port("Program Binding has no target " + ReprPair(reference->component_id, reference->command_target_id));
+    return Port(ErrorReason::binding_invalid, "target", ProblemKind::unknown_reference);
   TargetBinding target;
   target.component_id = reference->component_id;
   target.command_target_id = reference->command_target_id;
@@ -1978,9 +2074,9 @@ std::optional<NodeFailure> ProgramBindingView::RequireReference(const std::map<P
   const auto found = counts.find({std::string(component), std::string(local)});
   const std::size_t matches = found == counts.end() ? 0U : found->second;
   if (matches == 0U)
-    return Port(std::string(field) + " is absent from the Program Binding");
+    return Port(ErrorReason::binding_invalid, field, ProblemKind::missing);
   if (matches != 1U)
-    return Port(std::string(field) + " is ambiguous in the Program Binding");
+    return Port(ErrorReason::binding_invalid, field, ProblemKind::ambiguous_reference);
   return std::nullopt;
 }
 
@@ -1991,16 +2087,16 @@ std::variant<intent::MotionReference, NodeFailure> ProgramBindingView::Frame(con
     return intent::MotionReference(intent::CellFrameReference{});
   if (const auto *resource = std::get_if<params::SceneResourceReference>(&frame.value)) {
     if (!NonEmptyText(resource->scene_resource_id))
-      return Port(at + ".scene_resource_id must be bounded non-empty text");
+      return Port(ErrorReason::binding_invalid, at + ".scene_resource_id", ProblemKind::invalid_value);
     return intent::MotionReference(intent::SceneResourceReference{resource->scene_resource_id});
   }
   const params::FrameReference &reference = std::get<params::ComponentFrameReference>(frame.value).frame;
   if (auto refused = RequireReference(frame_references_, reference.component_id, reference.frame_id, field))
     return std::move(*refused);
   if (!NonEmptyText(reference.component_id))
-    return Port(at + ".frame.component_id must be bounded non-empty text");
+    return Port(ErrorReason::binding_invalid, at + ".frame.component_id", ProblemKind::invalid_value);
   if (!NonEmptyText(reference.frame_id))
-    return Port(at + ".frame.frame_id must be bounded non-empty text");
+    return Port(ErrorReason::binding_invalid, at + ".frame.frame_id", ProblemKind::invalid_value);
   return intent::MotionReference(intent::ComponentFrameReference{{reference.component_id, reference.frame_id}});
 }
 
@@ -2015,7 +2111,7 @@ bool ProgramBindingView::IsBaseFrame(const std::optional<params::PoseFrameRef> &
 std::optional<NodeFailure> ProgramBindingView::RequireCapturedFrame(const std::optional<params::FrameReference> &frame,
                                                                     const std::string_view field) const {
   if (!frame.has_value())
-    return Port(std::string(field) + " is absent from the Program Binding");
+    return Port(ErrorReason::binding_invalid, field, ProblemKind::missing);
   return RequireReference(frame_references_, frame->component_id, frame->frame_id, field);
 }
 
@@ -2032,34 +2128,34 @@ std::variant<std::optional<intent::MotionReference>, NodeFailure> ProgramBinding
     if (auto refused = RequireReference(frame_references_, frame->frame.component_id, frame->frame.frame_id, field))
       return std::move(*refused);
     if (!NonEmptyText(frame->frame.component_id))
-      return Port(at + ".frame.component_id must be bounded non-empty text");
+      return Port(ErrorReason::binding_invalid, at + ".frame.component_id", ProblemKind::invalid_value);
     if (!NonEmptyText(frame->frame.frame_id))
-      return Port(at + ".frame.frame_id must be bounded non-empty text");
+      return Port(ErrorReason::binding_invalid, at + ".frame.frame_id", ProblemKind::invalid_value);
     return Reference(intent::ComponentFrameReference{{frame->frame.component_id, frame->frame.frame_id}});
   }
   if (const auto *body = std::get_if<params::ComponentBodyReference>(&value->value)) {
     if (auto refused = RequireReference(body_references_, body->body.component_id, body->body.collision_body_id, field))
       return std::move(*refused);
     if (!NonEmptyText(body->body.component_id))
-      return Port(at + ".body.component_id must be bounded non-empty text");
+      return Port(ErrorReason::binding_invalid, at + ".body.component_id", ProblemKind::invalid_value);
     if (!NonEmptyText(body->body.collision_body_id))
-      return Port(at + ".body.collision_body_id must be bounded non-empty text");
+      return Port(ErrorReason::binding_invalid, at + ".body.collision_body_id", ProblemKind::invalid_value);
     return Reference(intent::ComponentBodyReference{{body->body.component_id, body->body.collision_body_id}});
   }
   if (const auto *resource = std::get_if<params::SceneResourceReference>(&value->value)) {
     if (!NonEmptyText(resource->scene_resource_id))
-      return Port(at + ".scene_resource_id must be bounded non-empty text");
+      return Port(ErrorReason::binding_invalid, at + ".scene_resource_id", ProblemKind::invalid_value);
     return Reference(intent::SceneResourceReference{resource->scene_resource_id});
   }
   if (const auto *runtime = std::get_if<params::RuntimeObjectReference>(&value->value)) {
     if (!NonEmptyText(runtime->runtime_object_id))
-      return Port(at + ".runtime_object_id must be bounded non-empty text");
+      return Port(ErrorReason::binding_invalid, at + ".runtime_object_id", ProblemKind::invalid_value);
     return Reference(intent::RuntimeObjectReference{runtime->runtime_object_id});
   }
   // A reference pose is the moving robot's base frame by contract.
   const params::MotionPose &pose = std::get<params::MotionReferenceParameterPose>(value->value).pose;
   if (!IsBaseFrame(pose.frame_ref, base_frame))
-    return Port(at + ".pose.frame_ref is not the selected target base frame");
+    return Port(ErrorReason::binding_invalid, at + ".pose.frame_ref", ProblemKind::mismatch);
   auto checked = CheckedPose(pose.position_m, pose.orientation, at + ".pose");
   if (auto *failure = std::get_if<NodeFailure>(&checked))
     return std::move(*failure);
@@ -2167,8 +2263,8 @@ template <class Row, class Sliders, class Keep>
     const std::string &element = row.spring_slider->element_id;
     const auto found = sliders.find({component, element});
     if (found == sliders.end())
-      return Port("collision_rules[" + std::to_string(at) + "].spring_slider: " + component + "/" + element +
-                  " is no spring slider of a generated tool");
+      return Port(ErrorReason::binding_invalid, "collision_rules[" + std::to_string(at) + "].spring_slider",
+                  ProblemKind::unknown_reference);
     intent::CollisionRule rule;
     rule.rule_id = row.rule_id;
     rule.a = std::vector<intent::CollisionRuleSelection>{
@@ -2204,21 +2300,20 @@ std::variant<GripperBinding, NodeFailure> ProgramBindingView::Gripper(const Targ
   const Pair key{target.component_id, target.command_target_id};
   const auto found = targets_.find(key);
   if (found == targets_.end())
-    return Port("Program Binding has no target " + ReprPair(target.component_id, target.command_target_id));
+    return Port(ErrorReason::binding_invalid, "target", ProblemKind::unknown_reference);
   const auto capability = found->second.capabilities.find("tool.gripper.command");
   if (capability == found->second.capabilities.end())
-    return Port("target " + ReprPair(target.component_id, target.command_target_id) +
-                " lacks 'tool.gripper.command'");
+    return Port(ErrorReason::binding_invalid, "target.capability_bindings", ProblemKind::missing);
   if (!capability->second.has_value())
-    return Port("gripper command_schema must be a mapping");
+    return Port(ErrorReason::binding_invalid, "gripper_command_schema", ProblemKind::missing);
   GripperBinding gripper;
   gripper.pneumatic = found->second.pneumatic;
   gripper.command_schema_id = capability->second->id;
   gripper.command_schema_revision = capability->second->revision;
   if (gripper.command_schema_id.empty())
-    return Port("command_schema_id must be bounded non-empty text");
+    return Port(ErrorReason::binding_invalid, "gripper_command_schema.command_schema_id", ProblemKind::empty);
   if (gripper.command_schema_revision.empty())
-    return Port("command_schema_revision must be bounded non-empty text");
+    return Port(ErrorReason::binding_invalid, "gripper_command_schema.command_schema_revision", ProblemKind::empty);
   // production_ports.py `_gripper_payload`: the numeric planning preflight
   // reads no descriptor (its existing read scope); every Program gripper
   // command, a named preset and a pneumatic plan read it.
@@ -2238,20 +2333,18 @@ std::variant<GripperBinding, NodeFailure> ProgramBindingView::Gripper(const Targ
 
 namespace {
 
-/// An io_signal_* refusal of `signal` as 0.4.1 made it (run_starter.cpp
-/// :2075-2077): {reason: the code, reference_type "signal", reference: the
-/// signal}, typed in the code's own shape `ShapeIn` (OD-498 (a) B-2).
-template <class ShapeIn>
-[[nodiscard]] NodeFailure SignalRefusal(const std::string_view code, const std::string &message,
+/// An io_signal_* refusal of `signal`: {reference_type "signal", reference:
+/// the signal}, typed in the code's own arm; `reason` where the code has one.
+template <class ArmIn>
+[[nodiscard]] NodeFailure SignalRefusal(const std::string_view code, const std::optional<ErrorReason> reason,
                                         const params::SignalReference &signal) {
   link::SignalReferenceIn reference;
   reference.component_id = signal.component_id;
   reference.signal_name = signal.signal_name;
-  ShapeIn details;
-  details.reason = code;
+  ArmIn details;
   details.reference_type = "signal";
   details.reference = &reference;
-  return TypedError::Encode(code, std::string(code) + ": " + message, details);
+  return TypedError::Encode(TypedError::In(code, reason, details));
 }
 
 }  // namespace
@@ -2260,7 +2353,7 @@ std::optional<NodeFailure> ProgramBindingView::RequireSignal(const std::optional
                                                              const bool output) const {
   // production_ports.py `_io_signal`.
   if (!signal.has_value() || signal->component_id.empty() || signal->signal_name.empty())
-    return Port("signal.component_id must be bounded non-empty text");
+    return Port(ErrorReason::binding_invalid, "signal", ProblemKind::empty);
   const std::string &component = signal->component_id;
   const std::string &name = signal->signal_name;
   const std::string key = ReprPair(component, name);
@@ -2276,21 +2369,19 @@ std::optional<NodeFailure> ProgramBindingView::RequireSignal(const std::optional
     bound = found->second;
   }
   if (!bound.has_value())
-    return SignalRefusal<link::HistErrorDetailsIoSignalUnboundIn>(codes::kIoSignalUnbound,
-                                                                  "signal " + key + " is not bound", *signal);
+    return SignalRefusal<link::ErrorDetailsIoSignalIn>(codes::kIoSignalUnbound, std::nullopt, *signal);
   if (bound->value_type != "bool")
-    return SignalRefusal<link::HistErrorDetailsIoSignalTypeMismatchIn>(codes::kIoSignalTypeMismatch,
-                                                                       "signal " + key + " is not bool", *signal);
+    return SignalRefusal<link::ErrorDetailsIoSignalIn>(codes::kIoSignalTypeMismatch, std::nullopt, *signal);
   if (output && bound->direction != link::IoSignalDirection::output)
-    return SignalRefusal<link::HistErrorDetailsIoSignalDirectionMismatchIn>(
-        codes::kIoSignalDirectionMismatch, "signal " + key + " is not an output", *signal);
+    return SignalRefusal<link::ErrorDetailsIoSignalIn>(codes::kIoSignalDirectionMismatch,
+                                                       ErrorReason::not_output, *signal);
   if (!output && bound->direction != link::IoSignalDirection::input)
-    return SignalRefusal<link::HistErrorDetailsIoSignalDirectionMismatchIn>(
-        codes::kIoSignalDirectionMismatch, "signal " + key + " is not an input", *signal);
+    return SignalRefusal<link::ErrorDetailsIoSignalIn>(codes::kIoSignalDirectionMismatch,
+                                                       ErrorReason::not_input, *signal);
   if (!output && bound->transition != link::IoTransitionCapability::sampled_only &&
       bound->transition != link::IoTransitionCapability::captured)
-    return SignalRefusal<link::HistErrorDetailsIoSignalTransitionUnsupportedIn>(
-        codes::kIoSignalTransitionUnsupported, "signal " + key + " has unsupported transition capability", *signal);
+    return SignalRefusal<link::ErrorDetailsIoSignalIn>(codes::kIoSignalTransitionUnsupported, std::nullopt,
+                                                       *signal);
   return std::nullopt;
 }
 
@@ -2301,14 +2392,24 @@ const SceneCommitComponentFrame *ProgramBindingView::ComponentFrame(const std::s
 }
 
 std::variant<SceneTarget, TypedError> AppliedSceneTargets::FromApplied(const AppliedProgram &applied) {
-  const auto refuse = [](const std::string &problem) {
-    return Error(codes::kProgramCaptureResolutionFailed, "the Applied initial scene cannot be resolved: " + problem);
+  const auto refuse = [](const std::string_view path, const ProblemKind problem) {
+    link::ValidationProblemIn finding;
+    finding.path = path;
+    finding.problem = problem;
+    link::ErrorDetailsProgramNodeIn details;
+    details.problem = &finding;
+    return TypedError::Encode(codes::kProgramCaptureResolutionFailed, ErrorReason::initial_scene_unresolved,
+                              details);
+  };
+  const auto refuse_cause = [](const TypedError &cause) {
+    return TypedError::Make(codes::kProgramCaptureResolutionFailed, ErrorReason::initial_scene_unresolved,
+                            {.cause = &cause.error()});
   };
   const link::ProgramDocument *program = applied.program();
   const link::ProgramBindingDocument *binding = applied.binding();
   const link::AppliedSelection *selection = applied.selection();
   if (program == nullptr || binding == nullptr || selection == nullptr)
-    return refuse("the Applied selection carries no Program or Program Binding");
+    return refuse("applied.selection", ProblemKind::missing);
   auto read = ProgramBindingView::Read(*binding, nullptr, 0U);
   if (auto *refused = std::get_if<TypedError>(&read))
     return std::move(*refused);
@@ -2326,11 +2427,11 @@ std::variant<SceneTarget, TypedError> AppliedSceneTargets::FromApplied(const App
   for (std::size_t index = 0U; index < rows.size(); ++index) {
     std::string id = Own(rows[index]->scene_resource_id());
     if (id.empty())
-      return refuse("initial_scene[" + std::to_string(index) + "].scene_resource_id must be bounded non-empty text");
+      return refuse("program.scene[" + std::to_string(index) + "].scene_resource_id", ProblemKind::invalid_value);
     ids.push_back(std::move(id));
   }
   if (!std::is_sorted(ids.begin(), ids.end()) || std::adjacent_find(ids.begin(), ids.end()) != ids.end())
-    return refuse("initial scene is not canonical");
+    return refuse("program.scene", ProblemKind::not_canonical);
   std::vector<std::pair<bool, Object>> operations;
   for (std::size_t index = 0U; index < rows.size(); ++index) {
     const std::string field = "initial_scene[" + std::to_string(index) + "].pose";
@@ -2343,7 +2444,7 @@ std::variant<SceneTarget, TypedError> AppliedSceneTargets::FromApplied(const App
       const link::FrameReference &reference = *pose.frame_ref_as_component_frame()->frame();
       const auto *found = view.ComponentFrame(View(reference.component_id()), View(reference.frame_id()));
       if (found == nullptr)
-        return refuse("Program Binding has no exact initial-scene component frame");
+        return refuse("program_binding.frame_bindings", ProblemKind::missing);
       frame_ref = CanonicalValue(Object{{"kind", Str("component_frame")},
                                         {"controllable_component_id", Str(found->controllable_component_id)},
                                         {"model_instance_id", Str(found->model_instance_id)},
@@ -2355,13 +2456,13 @@ std::variant<SceneTarget, TypedError> AppliedSceneTargets::FromApplied(const App
     if (pose.orientation()->rpy_deg() != nullptr)
       orientation.rpy_deg = Inline<3>(pose.orientation()->rpy_deg());
     if (pose.position_m()->size() != 3U)
-      return refuse(field + ".position_m must contain 3 values");
+      return refuse(field + ".position_m", ProblemKind::cardinality);
     auto checked = CheckedPose(Inline<3>(pose.position_m()), orientation, field);
     if (auto *failure = std::get_if<NodeFailure>(&checked))
-      return refuse(std::string(failure->message()));
+      return refuse_cause(*failure);
     auto shape = CheckedShape(ShapeOf(row));
     if (auto *failure = std::get_if<NodeFailure>(&shape))
-      return refuse(std::string(failure->message()));
+      return refuse_cause(*failure);
     bool pick = false;
     if (const auto *roles = row.resource_roles())
       for (const flatbuffers::String *role : *roles)
@@ -2388,7 +2489,7 @@ std::variant<SceneCommitPose, NodeFailure> ProgramBindingView::ScenePose(const s
   // `_node_pose_and_frame` (OD-493: typed; the texts are the JSON reader's).
   const std::string at(field);
   if (!pose.has_value())
-    return Port(at + " must be a mapping");
+    return Port(ErrorReason::binding_invalid, at, ProblemKind::missing);
   // BEHAVIOUR ROW GB-1: the type rules out ".frame_ref must be a mapping",
   // ".position_m[i] must be numeric", ".orientation must be a mapping" and
   // "scene pose has an unsupported frame"; those branches are gone.
@@ -2398,22 +2499,22 @@ std::variant<SceneCommitPose, NodeFailure> ProgramBindingView::ScenePose(const s
   const intent::Pose wire = IntentPose(std::get<PoseParts>(checked));
   if (std::holds_alternative<params::CellFrameReference>(pose->frame_ref.value)) {
     if (cell_id_.empty())
-      return Port("the cell identity is unknown (the run start's targets read named none)");
+      return Port(ErrorReason::cell_identity_unknown, "targets.cell_id", ProblemKind::missing);
     return SceneCommitPose{wire, SceneCommitCellFrame{cell_id_}};
   }
   if (const auto *frame = std::get_if<params::ComponentFrameReference>(&pose->frame_ref.value)) {
     if (!NonEmptyText(frame->frame.component_id))
-      return Port("frame.component_id must be bounded non-empty text");
+      return Port(ErrorReason::binding_invalid, "frame.component_id", ProblemKind::empty);
     if (!NonEmptyText(frame->frame.frame_id))
-      return Port("frame.frame_id must be bounded non-empty text");
+      return Port(ErrorReason::binding_invalid, "frame.frame_id", ProblemKind::empty);
     const SceneCommitComponentFrame *found = ComponentFrame(frame->frame.component_id, frame->frame.frame_id);
     if (found == nullptr)
-      return Port("Program Binding has no exact component frame");
+      return Port(ErrorReason::binding_invalid, "frame", ProblemKind::unknown_reference);
     return SceneCommitPose{wire, *found};
   }
   const auto &resource = std::get<params::SceneResourceReference>(pose->frame_ref.value);
   if (!NonEmptyText(resource.scene_resource_id))
-    return Port("scene_resource_id must be bounded non-empty text");
+    return Port(ErrorReason::binding_invalid, "scene_resource_id", ProblemKind::empty);
   return SceneCommitPose{wire, SceneCommitResourceFrame{resource.scene_resource_id}};
 }
 
@@ -2424,7 +2525,7 @@ std::variant<SceneCommitShape, NodeFailure> ProgramBindingView::SceneShape(
   // texts and "has an unsupported shape" for a wrong member set (kept only
   // for a mesh without `mesh_scale`, CheckedShape).
   if (!shape.has_value())
-    return Port("shape must be a mapping");
+    return Port(ErrorReason::binding_invalid, "shape", ProblemKind::missing);
   return CheckedShape(*shape);
 }
 
@@ -2436,12 +2537,12 @@ std::variant<CarrierResolution, NodeFailure> ProgramBindingView::Carrier(
   // BEHAVIOUR ROW GB-3: the type rules out "carrier_frame_ref / resolved
   // carrier frame must be a mapping" and "touch_body must be a mapping".
   if (!NonEmptyText(frame.component_id))
-    return Port("carrier_frame_ref.component_id must be bounded non-empty text");
+    return Port(ErrorReason::binding_invalid, "carrier_frame_ref.component_id", ProblemKind::empty);
   if (!NonEmptyText(frame.frame_id))
-    return Port("carrier_frame_ref.frame_id must be bounded non-empty text");
+    return Port(ErrorReason::binding_invalid, "carrier_frame_ref.frame_id", ProblemKind::empty);
   const auto found = targets_.find({target.component_id, target.command_target_id});
   if (found == targets_.end())
-    return Port("Program Binding has no exact target");
+    return Port(ErrorReason::binding_invalid, "target", ProblemKind::unknown_reference);
   CarrierResolution carrier;
   carrier.carrier_component_id = frame.component_id;
   carrier.frame_role_id = frame.frame_id;
@@ -2449,25 +2550,25 @@ std::variant<CarrierResolution, NodeFailure> ProgramBindingView::Carrier(
   if (explicit_reference &&
       (carrier.own ? !found->second.frames.contains(carrier.frame_role_id)
                    : !component_frames_.contains({carrier.carrier_component_id, carrier.frame_role_id})))
-    return Port("Program Binding has no exact carrier frame");
+    return Port(ErrorReason::binding_invalid, "carrier_frame_ref", ProblemKind::unknown_reference);
   static const std::set<std::string, std::less<>> kNone;
   const auto bodies = component_bodies_.find(carrier.carrier_component_id);
   const auto &roles = carrier.own ? found->second.bodies : (bodies != component_bodies_.end() ? bodies->second : kNone);
   if (!touch_bodies.has_value())
-    return Port("touch_bodies must be a sequence");
+    return Port(ErrorReason::binding_invalid, "touch_bodies", ProblemKind::missing);
   std::set<std::string_view> seen;
   bool duplicate_or_absent = false;
   for (const params::ComponentBodyRef &body : *touch_bodies) {
     if (body.component_id != carrier.carrier_component_id)
-      return Port("touch body belongs to another component");
+      return Port(ErrorReason::binding_invalid, "touch_bodies.component_id", ProblemKind::mismatch);
     if (!NonEmptyText(body.collision_body_id))
-      return Port("touch_body.collision_body_id must be bounded non-empty text");
+      return Port(ErrorReason::binding_invalid, "touch_body.collision_body_id", ProblemKind::empty);
     duplicate_or_absent =
         duplicate_or_absent || !seen.insert(body.collision_body_id).second || !roles.contains(body.collision_body_id);
     carrier.touch_body_roles.push_back(body.collision_body_id);
   }
   if (duplicate_or_absent)
-    return Port("touch-body roles are duplicate or absent from the binding");
+    return Port(ErrorReason::binding_invalid, "touch_bodies", ProblemKind::duplicate);
   std::sort(carrier.touch_body_roles.begin(), carrier.touch_body_roles.end());
   return carrier;
 }
@@ -2508,31 +2609,43 @@ std::variant<AppliedValues, TypedError> AppliedProgramValues::FromApplied(const 
   const link::AppliedSelection *selection = applied.selection();
   const std::string scenario = selection != nullptr ? Own(selection->scenario_id()) : std::string();
   const link::ProgramDocument *program = applied.program();
-  if (program == nullptr || selection == nullptr)
-    return Error(codes::kPersistentKeyProgramUnavailable, "Applied Scenario " + Repr(scenario) + " has no Program");
+  if (program == nullptr || selection == nullptr) {
+    link::ErrorDetailsPersistentKeyIn details;
+    details.scenario_id = scenario;
+    return TypedError::Encode(codes::kPersistentKeyProgramUnavailable, ErrorReason::program_missing, details);
+  }
   const std::string record = Own(selection->source()->record_digest());
   const std::uint64_t apply = selection->source()->source_generation();
   const std::string project = Own(selection->project_path());
   if (record.empty() || apply < 1U || apply > 9007199254740991U || project.empty())
-    return Error(codes::kPersistentKeyActivationUnavailable,
-                 "the committed activation lacks the current typed origin");
+    return TypedError::Make(codes::kPersistentKeyActivationUnavailable, ErrorReason::typed_origin_missing);
   auto input = ReadProgramValues(*program, nullptr);
   if (auto *refused = std::get_if<TypedError>(&input))
-    return Error(codes::kPersistentKeyProgramUnavailable, "Applied Program cannot be read: " + std::string(refused->message()));
+    return TypedError::Make(codes::kPersistentKeyProgramUnavailable, ErrorReason::program_unreadable,
+                            {.cause = &refused->error()});
   // `program_frame_facts` (runtime.py `_validate_persistent_value` with the
   // committed capture's facts): stored_pose edits check their target_frame
   // against that exact snapshot. Without them nothing can be checked: the
   // edit fails closed (OD-499 (62) B7; 0.4.2's code and text).
-  if (applied.frame_facts() == nullptr)
-    return Error(codes::kPersistentKeyProgramUnavailable,
-                 "Applied Scenario " + Repr(scenario) + " has no committed program frame facts");
+  if (applied.frame_facts() == nullptr) {
+    link::ErrorDetailsPersistentKeyIn details;
+    details.scenario_id = scenario;
+    return TypedError::Encode(codes::kPersistentKeyProgramUnavailable, ErrorReason::frame_facts_missing, details);
+  }
   auto facts = ReadFrameFacts(applied);
-  if (auto *refused = std::get_if<FrameFactsRefusal>(&facts))
-    return Error(codes::kPersistentKeyActivationUnavailable, refused->message);
+  if (auto *refused = std::get_if<FrameFactsRefusal>(&facts)) {
+    link::ValidationProblemIn finding;
+    finding.path = refused->path;
+    finding.problem = refused->problem;
+    link::ErrorDetailsPersistentKeyIn details;
+    details.problem = &finding;
+    return TypedError::Encode(codes::kPersistentKeyActivationUnavailable, ErrorReason::activation_refused, details);
+  }
   std::get<ProgramValuesInput>(input).frame_facts = std::get<std::optional<FrameFacts>>(std::move(facts));
   auto compiled = ProgramValues::Compile(std::move(std::get<ProgramValuesInput>(input)));
   if (auto *refused = std::get_if<TypedError>(&compiled))
-    return Error(codes::kPersistentKeyProgramUnavailable, "Applied Program cannot be read: " + std::string(refused->message()));
+    return TypedError::Make(codes::kPersistentKeyProgramUnavailable, ErrorReason::program_unreadable,
+                            {.cause = &refused->error()});
   AppliedValues values;
   values.activation.record_digest = record;
   values.activation.project_path = project;
@@ -2546,24 +2659,35 @@ std::variant<AppliedValues, TypedError> AppliedProgramValues::FromApplied(const 
   values.check = [program_values = values.activation.program](
                      const KeyDeclaration &declaration,
                      const CanonicalValue &value) -> std::optional<TypedError> {
-    if (declaration.expression.has_value())
-      return Error(codes::kPersistentKeyValueInvalid,
-                   "blackboard key " + Repr(declaration.key) + " is computed from its expression and cannot be written");
-    if (!Writable(declaration.access))
-      return Error(codes::kPersistentKeyValueInvalid, "blackboard key " + Repr(declaration.key) + " is not writable");
+    if (declaration.expression.has_value()) {
+      link::ErrorDetailsPersistentKeyIn details;
+      details.key = declaration.key;
+      return TypedError::Encode(codes::kPersistentKeyValueInvalid, ErrorReason::key_computed, details);
+    }
+    if (!Writable(declaration.access)) {
+      link::ErrorDetailsPersistentKeyIn details;
+      details.key = declaration.key;
+      return TypedError::Encode(codes::kPersistentKeyValueInvalid, ErrorReason::key_not_writable, details);
+    }
     std::optional<FrameRefusal> frame;
     if (auto problem = program_values->Check(declaration, value, "blackboard key " + Repr(declaration.key), &frame)) {
       // A captured-frame refusal names its frame as node_input_unavailable
       // does (error_details.fbs persistent_key_value_invalid; OD-505 (73) R7).
-      link::HistErrorDetailsPersistentKeyValueInvalidIn details;
+      link::ErrorDetailsPersistentKeyIn details;
       if (frame.has_value()) {
         details.component_id = frame->component_id;
         details.reference_id = frame->frame_id;
-        details.reference_type = link::HistErrorDetailsNodeInputUnavailableReferenceType::component_frame;
-        details.reason = frame->ambiguous ? link::HistErrorDetailsNodeInputUnavailableReason::reference_ambiguous
-                                          : link::HistErrorDetailsNodeInputUnavailableReason::frame_missing;
+        details.reference_type = link::ErrorDetailsPersistentKeyReferenceType::component_frame;
       }
-      return TypedError::Encode(codes::kPersistentKeyValueInvalid, *problem, details);
+      link::ValidationProblemIn finding;
+      finding.path = problem->path;
+      finding.problem = problem->problem;
+      details.problem = &finding;
+      if (!frame.has_value())
+        return TypedError::Encode(codes::kPersistentKeyValueInvalid, details);
+      return TypedError::Encode(codes::kPersistentKeyValueInvalid,
+                                frame->ambiguous ? ErrorReason::reference_ambiguous : ErrorReason::frame_missing,
+                                details);
     }
     return program_values->CheckCapacity(declaration, value);
   };
@@ -2640,7 +2764,7 @@ std::variant<RunStarter::Described, TypedError> ProgramRunStarter::Describe(
   const link::ProgramBindingDocument *binding = applied.binding();
   const link::AppliedSelection *selection = applied.selection();
   if (program == nullptr || selection == nullptr)
-    return Admission("scenario selection has no Program object");
+    return AdmissionAt(ErrorReason::scenario_selection_invalid, "applied.program", ProblemKind::missing);
   captured->program = program;
   // 1. The format and the compile, against the build's own catalog (OD-493).
   const CatalogParameterRules &rules = CatalogParameterRules::Build();
@@ -2662,7 +2786,7 @@ std::variant<RunStarter::Described, TypedError> ProgramRunStarter::Describe(
   // `_simulation_context_requirement` before the admission and the rule
   // check), with its code (`program_run_admission_failed`).
   if (binding == nullptr)
-    return Admission("scenario selection has no Program Binding object");
+    return AdmissionAt(ErrorReason::scenario_selection_invalid, "applied.binding", ProblemKind::missing);
   captured->binding = binding;
   if (auto refused = RequireSimulatorDependency(*program, *binding, applied.manager_graph(),
                                                 View(selection->retained_bundle_id()),
@@ -2675,26 +2799,27 @@ std::variant<RunStarter::Described, TypedError> ProgramRunStarter::Describe(
 
   // 2. The Applied identities (build_program_run_admission).
   if (request.scenario_id != View(selection->scenario_id()))
-    return Admission("scenario Program selection changed scenario ID");
+    return Admission(ErrorReason::scenario_changed);
   if (request.source_document_digest != View(selection->source_document_digest()))
-    return Admission("Scenario source document changed during Run admission");
+    return Admission(ErrorReason::scenario_source_changed);
   const link::Value *projection = selection->assistant_projection();
   const bool has_projection = projection != nullptr && projection->kind() != link::ValueKind::Null;
   const std::string_view mode = JsonName(link::EnumNameAssistantMode(selection->assistant_mode()));
   if (mode != "required" && mode != "optional" && mode != "forbidden")
-    return Admission("scenario assistant mode is invalid");
+    return AdmissionAt(ErrorReason::scenario_selection_invalid, "assistant_mode", ProblemKind::invalid_value);
   if (has_projection && projection->kind() != link::ValueKind::Object)
-    return Admission("scenario assistant projection must be null or an object");
+    return AdmissionKind(ErrorReason::scenario_selection_invalid, "assistant_projection",
+                         link::ProblemJsonKind::object);
   if (mode == "required" && !has_projection)
-    return Admission("scenario requires an absent assistant projection");
+    return AdmissionAt(ErrorReason::scenario_selection_invalid, "assistant_projection", ProblemKind::missing);
   if (mode == "forbidden" && has_projection)
-    return Admission("scenario forbids a present assistant projection");
+    return AdmissionAt(ErrorReason::scenario_selection_invalid, "assistant_projection", ProblemKind::not_allowed);
   // The binding's node environment names this build's catalog (OD-493: the
   // engine's catalog is the build's own).
   const link::PackageEnvironment &environment = *binding->node_environment();
   if (View(environment.catalog_id()) != params::kCatalogId ||
       View(environment.content_version()) != params::kContentVersion)
-    return Admission("scenario Program catalog contract is unsupported by this runner");
+    return Admission(ErrorReason::program_catalog_contract_unsupported);
   const std::string_view program_revision = View(selection->program_revision());
   captured->binding_id = Own(selection->program_binding_id());
   if (View(program->program_revision()) != program_revision ||
@@ -2703,17 +2828,18 @@ std::variant<RunStarter::Described, TypedError> ProgramRunStarter::Describe(
       View(binding->retained_bundle_id()) != View(selection->retained_bundle_id()) ||
       View(binding->graph_revision()) != View(selection->graph_revision()) ||
       View(environment.environment_digest()) != View(selection->node_environment_digest()))
-    return Admission("scenario Program, binding, and retained identities disagree");
+    return AdmissionAt(ErrorReason::scenario_selection_invalid, "program", ProblemKind::mismatch);
   const std::vector<PolicyRow> policy_rows = PolicyRows(*program);
   if (!SamePolicies(policy_rows, *binding))
-    return Admission("Program Binding node_policies do not exactly equal the selected Program");
+    return AdmissionAt(ErrorReason::scenario_selection_invalid, "program_binding.node_policies",
+                       ProblemKind::mismatch);
   const Array policies = PolicyValues(policy_rows);
   // The owner identities: the selection's, role-sorted, and this engine's
   // `program_runner` (ProgramRunOwner.start).
   std::vector<std::pair<std::string, CanonicalValue>> owners;
   for (const link::OwnerIdentity *identity : *selection->owner_identities()) {
     if (identity->role() == link::OwnerIdentityRole::program_runner)
-      return Admission("admitted owner identities must be unique, role-sorted, and exclude the local Program runner");
+    return AdmissionAt(ErrorReason::scenario_selection_invalid, "owner_identities", ProblemKind::not_allowed);
     const std::string role(JsonName(link::EnumNameOwnerIdentityRole(identity->role())));
     owners.emplace_back(role, CanonicalValue(Object{{"role", Str(role)},
                                                     {"application_start_id",
@@ -2724,7 +2850,7 @@ std::variant<RunStarter::Described, TypedError> ProgramRunStarter::Describe(
   std::sort(owners.begin(), owners.end(), [](const auto &a, const auto &b) { return a.first < b.first; });
   for (std::size_t index = 1U; index < owners.size(); ++index)
     if (owners[index].first == owners[index - 1U].first)
-      return Admission("scenario selection repeats an owner role");
+      return AdmissionAt(ErrorReason::scenario_selection_invalid, "owner_identities", ProblemKind::duplicate);
   Array owner_identities;
   for (auto &[role, identity] : owners) {
     static_cast<void>(role);
@@ -2737,8 +2863,14 @@ std::variant<RunStarter::Described, TypedError> ProgramRunStarter::Describe(
   // The run's values check pose frames against this Applied capture's frame
   // facts (runtime.py start_run: `with_program_frame_facts`).
   auto facts = ReadFrameFacts(applied);
-  if (auto *refused = std::get_if<FrameFactsRefusal>(&facts))
-    return Error(codes::kProgramAppliedSelectionInvalid, "the Applied Program selection " + refused->message);
+  if (auto *refused = std::get_if<FrameFactsRefusal>(&facts)) {
+    link::ValidationProblemIn finding;
+    finding.path = refused->path;
+    finding.problem = refused->problem;
+    link::ErrorDetailsValidationProblemIn details;
+    details.problem = &finding;
+    return TypedError::Encode(codes::kProgramAppliedSelectionInvalid, details);
+  }
   std::get<ProgramValuesInput>(values_input).frame_facts = std::get<std::optional<FrameFacts>>(std::move(facts));
   auto values = ProgramValues::Compile(std::move(std::get<ProgramValuesInput>(values_input)));
   if (auto *refused = std::get_if<TypedError>(&values))
@@ -2848,19 +2980,20 @@ std::variant<CanonicalValue, TypedError> ProgramRunStarter::NodeAvailability(con
                                                                             const KeptFact *targets) {
   // runtime.py `node_availability`: an admission failure is
   // `program_node_availability_incompatible`.
-  const auto incompatible = [](const std::string &message) {
-    return Error(codes::kProgramNodeAvailabilityIncompatible, message);
+  const auto incompatible = [](const TypedError &refused) {
+    return TypedError::Make(codes::kProgramNodeAvailabilityIncompatible,
+                            ErrorReason::simulator_dependency_refused, {.cause = &refused.error()});
   };
   const link::ProgramDocument *program = applied.program();
   const link::ProgramBindingDocument *binding = applied.binding();
   const link::AppliedSelection *selection = applied.selection();
   const link::NodeEnvironmentProjection *environment = applied.node_environment();
   if (program == nullptr || binding == nullptr || selection == nullptr || environment == nullptr)
-    return incompatible("the Applied Program, its binding or the catalog is missing");
+    return TypedError::Make(codes::kProgramNodeAvailabilityIncompatible, ErrorReason::capture_unreadable_yet);
   const CatalogParameterRules &rules = CatalogParameterRules::Build();
   auto compiled = CompileCapturedProgram(*program, rules);
   if (auto *refused = std::get_if<TypedError>(&compiled))
-    return incompatible(std::string(refused->message()));
+    return incompatible(*refused);
   const CapturedProgram &captured = std::get<CapturedProgram>(compiled);
   std::set<std::string> kinds;
   for (const auto &node : captured.nodes)
@@ -2880,8 +3013,8 @@ std::variant<CanonicalValue, TypedError> ProgramRunStarter::NodeAvailability(con
                                               View(selection->retained_bundle_id()), View(selection->graph_revision()));
     if (!refused.has_value())
       simulator = AvailabilityFact{};
-    else if (refused->message().rfind("Cannot start Program: required simulator is unavailable", 0) != 0)
-      return incompatible(std::string(refused->message()));
+    else if (!refused->has_reason(ErrorReason::required_simulator_unavailable))
+      return incompatible(*refused);
   }
   std::map<std::string, AvailabilityFact, std::less<>> owners;
   for (const auto &port : NodeOwnerPorts(*environment, rules)) {
@@ -2919,7 +3052,7 @@ void ProgramRunStarter::Admitted(const RunId run, const link::TargetsReply &targ
 std::variant<RunSetup, TypedError> ProgramRunStarter::Build(const RunId run, RunOwner &owner, RunnerKeyMinter &keys) {
   const auto found = runs_.find(run);
   if (found == runs_.end())
-    return Error(codes::kProgramCaptureResolutionFailed, "the run was not described");
+    return TypedError::Make(codes::kProgramCaptureResolutionFailed, ErrorReason::run_not_described);
   Captured &captured = *found->second;
   // The ports' binds, where the runner made them (runtime.py: inside
   // `self._host.start_run`, after `register_program_run_capture`), in its
@@ -2932,7 +3065,7 @@ std::variant<RunSetup, TypedError> ProgramRunStarter::Build(const RunId run, Run
   if (!captured.admitted || !captured.view_read.has_value() ||
       captured.host_graph_revision != View(captured.binding->graph_revision()) ||
       captured.host_retained_bundle_id != View(captured.binding->retained_bundle_id()))
-    return Admission("native execution owner and captured Program deployment disagree");
+    return Admission(ErrorReason::execution_owner_deployment_mismatch);
   if (auto *refused = std::get_if<TypedError>(&*captured.view_read))
     return std::move(*refused);
   captured.view = std::get<std::unique_ptr<ProgramBindingView>>(std::move(*captured.view_read));
@@ -2960,7 +3093,8 @@ std::variant<RunSetup, TypedError> ProgramRunStarter::Build(const RunId run, Run
         input->second.parameters);
     if (signal.first != nullptr && signal.first->has_value())
       if (auto failure = captured.view->RequireSignal(*signal.first, signal.second))
-        unbound = Admission(std::string(failure->message()));
+        unbound = TypedError::Make(codes::kProgramRunAdmissionFailed, ErrorReason::io_signal_unresolved,
+                                   {.cause = &failure->error()});
   });
   if (unbound.has_value())
     return std::move(*unbound);
@@ -3045,25 +3179,12 @@ std::variant<RunSetup, TypedError> ProgramRunStarter::Build(const RunId run, Run
   services.simulation = captured.simulation.get();
   // OD-510 (6), C16: the latches are reserved from the host's capacities
   // (the `cell` fact of this run's publication) and the run image's stored
-  // keys (a typed refusal's details may name each,
-  // catalog::LinkErrorMaxWireBytes).
+  // keys. A typed error's bound has no configuration term (OD-547): no run
+  // is refused for its capacities.
   services.capacities = captured.host_capacities;
   for (const auto &[key, declaration] : captured.values->keys())
     if (declaration.persistence == KeyPersistence::kPersistent)
       ++services.capacities.stored_keys;
-  // OD-506 (83) L1, C16: a typed refusal of this run at its schema maxima,
-  // its configuration-dependent arms at these capacities, fits every link's
-  // answer bound; a run whose capacities pass one is refused here, before
-  // anything is reserved from them.
-  if (const auto over = engine_link::TypedErrorOverAnswerBound(services.capacities)) {
-    static constexpr std::array<std::string_view, 3> kLinks{"L1", "L2", "L3"};
-    link::HistErrorDetailsProgramCaptureResolutionFailedIn details{};
-    const std::string problem = "the host's capacities make a typed refusal on " +
-                                std::string(kLinks[static_cast<std::size_t>(*over)]) +
-                                " exceed the link's answer bound";
-    details.problem = problem;
-    return CaptureError(problem, details);
-  }
   captured.leaves = parts.leaves;
   captured.factory = std::make_unique<NodeActionFactory>(services, keys, std::move(parts.leaves), parts.root);
   // OD-511: the run owner's operation rows, from the same capacities.
@@ -3095,9 +3216,8 @@ std::optional<TypedError> ProgramRunStarter::ResetStoredValues(const RunId run, 
     // A Scenario without a Program has no stored values to reset.
     if (refused->code() == codes::kPersistentKeyProgramUnavailable && applied.program() == nullptr)
       return std::nullopt;
-    const link::HistErrorDetailsProgramCycleResetPersistentKeysFailedIn details{refused->code()};
-    return TypedError::Encode(codes::kProgramCycleResetPersistentKeysFailed,
-        "persistent keys could not be reset to their initial values: " + std::string(refused->message()), details);
+    return TypedError::Make(codes::kProgramCycleResetPersistentKeysFailed, std::nullopt,
+                            {.cause = &refused->error()});
   }
   const CommittedActivation &activation = std::get<AppliedValues>(values).activation;
   if (activation.program == nullptr)
@@ -3114,15 +3234,18 @@ std::variant<NodePreviewReply, TypedError> ProgramRunStarter::PreviewNodeCorrect
     const RunId run, const std::uint64_t run_revision, const bool held, const NodePreviewRequest &request) {
   // runtime.py `preview_node_correction`.
   const Captured *found = captured(run);
-  if (found == nullptr || found->store == nullptr || found->view == nullptr || found->compiled == nullptr)
-    return Error(codes::kProgramRunNotFound, "Program run " + std::to_string(run) + " is not known");
+  if (found == nullptr || found->store == nullptr || found->view == nullptr || found->compiled == nullptr) {
+    link::ErrorDetailsProgramRunIn details;
+    details.program_run_id = run;
+    return TypedError::Encode(codes::kProgramRunNotFound, ErrorReason::run_unknown, details);
+  }
   const Captured &capture = *found;
   if (capture.compiled->program_revision != request.program_revision ||
       capture.binding_id != request.program_binding_id)
-    return Error(codes::kProgramNodePreviewIdentityStale, "the preview names another captured Program");
+    return TypedError::Make(codes::kProgramNodePreviewIdentityStale);
   const auto leaf = capture.leaves.find(request.node_instance_id);
   if (!held || leaf == capture.leaves.end())
-    return Error(codes::kProgramNodePreviewAttemptStale, "the preview names no exact held attempt of this node");
+    return TypedError::Make(codes::kProgramNodePreviewAttemptStale);
   const CapturedIdentity &identity = capture.view->IntentIdentity();
   CanonicalValue::Array paths;
   for (const auto &proposal : request.proposed)
@@ -3133,19 +3256,8 @@ std::variant<NodePreviewReply, TypedError> ProgramRunStarter::PreviewNodeCorrect
     return std::move(*refused);
   NodePreviewOutcome &outcome = std::get<NodePreviewOutcome>(previewed);
   CanonicalValue unavailable;
-  if (outcome.unavailable.has_value()) {
-    // `message[:1024] or code`, cut on a character boundary.
-    std::string message = outcome.unavailable->second;
-    if (message.size() > 1024U) {
-      std::size_t cut = 1024U;
-      while (cut > 0U && (static_cast<unsigned char>(message[cut]) & 0xC0U) == 0x80U)
-        --cut;
-      message.resize(cut);
-    }
-    unavailable = CanonicalValue(CanonicalValue::Object{
-        {"code", CanonicalValue(outcome.unavailable->first)},
-        {"message", CanonicalValue(message.empty() ? outcome.unavailable->first : message)}});
-  }
+  if (outcome.unavailable.has_value())
+    unavailable = CanonicalValue(CanonicalValue::Object{{"error", ErrorValue(*outcome.unavailable)}});
   return NodePreviewReply{
       CanonicalValue::Object{
           {"schema_version", CanonicalValue(std::string(kNodePreviewIntentSchema))},

@@ -794,16 +794,20 @@ TEST(ParallelCollisionValidationWorkerPoolTest,
   EXPECT_EQ(rejected.waypoint_records[6]
                 .result.raw_diagnostics.at("contact_release_violation"),
             "contact_penetration_exceeded");
-  const auto violation = contact_rule_violation_details(
-      rejected, cfg.pass_config.policy_snapshot, "block_dispatch");
-  ASSERT_TRUE(violation.has_value());
-  EXPECT_EQ(violation->at("policy_mode"), "contact");
-  EXPECT_EQ(violation->at("initial_contact_pair_count"), "0");
-  EXPECT_EQ(violation->at("current_contact_pair_count"), "1");
-  EXPECT_EQ(violation->at("distance_request_mode"),
-            "selected_colliding_pairs");
-  EXPECT_EQ(violation->at("evaluated_distance_pair_count"), "1");
-  EXPECT_EQ(violation->find("release_evidence_mode"), violation->end());
+  ValidationCollisionDetails details;
+  ASSERT_TRUE(append_contact_rule_violation(details, rejected, cfg.pass_config.policy_snapshot,
+                                            ContactRuleResponse::block_dispatch));
+  ASSERT_NE(details.contact_rule, nullptr);
+  const auto& violation = *details.contact_rule;
+  using ContactRuleDetails = link::ErrorDetailsCollisionContactRuleT;
+  EXPECT_EQ(violation.policy_mode, decltype(ContactRuleDetails::policy_mode)::value_type::contact);
+  EXPECT_EQ(violation.initial_contact_pair_count, 0U);
+  EXPECT_EQ(violation.current_contact_pair_count, 1U);
+  EXPECT_EQ(
+      violation.distance_request_mode,
+      decltype(ContactRuleDetails::distance_request_mode)::value_type::selected_colliding_pairs);
+  EXPECT_EQ(violation.evaluated_distance_pair_count, 1U);
+  EXPECT_FALSE(violation.release_evidence_mode.has_value());
 }
 
 TEST(ParallelCollisionValidationWorkerPoolTest, GroupedSpringIsOneSpringAcrossChunks) {
@@ -1428,7 +1432,7 @@ TEST(ParallelCollisionValidationWorkerPoolTest,
                    });
   ASSERT_NE(failure, bundle.waypoint_records.end());
   EXPECT_EQ(failure->waypoint_index, 4);
-  EXPECT_EQ(failure->result.raw_diagnostics.count("ordered_contact_summary_error"), 0u);
+  EXPECT_FALSE(bundle.cause.has_value() && bundle.cause->code == "ordered_contact_summary_invalid");
 }
 
 TEST(ParallelCollisionValidationWorkerPoolTest,
@@ -1536,8 +1540,10 @@ TEST(ParallelCollisionValidationWorkerPoolTest,
             CollisionEngineStatus::kEngineError);
   EXPECT_EQ(bundle.waypoint_records.front().result.raw_diagnostics.at("reason_code"),
             reason_codes::kCollisionValidationSerialFallbackException);
-  EXPECT_EQ(bundle.waypoint_records.front().result.raw_diagnostics.at("exception"),
-            "mock engine failure");
+  // The exception is the bundle's cause, its text as external text.
+  ASSERT_TRUE(bundle.cause.has_value());
+  ASSERT_NE(bundle.cause->external_text, nullptr);
+  EXPECT_EQ(bundle.cause->external_text->text, "mock engine failure");
   EXPECT_EQ(pool.last_telemetry().workers_actually_used, 1);
   EXPECT_EQ(pool.last_telemetry().fallback_reason, "worker_count_one");
 }
@@ -1580,8 +1586,9 @@ TEST(ParallelCollisionValidationWorkerPoolTest,
   EXPECT_EQ(it->waypoint_index, 6);
   EXPECT_EQ(it->result.raw_diagnostics.at("reason_code"),
             reason_codes::kCollisionValidationWorkerException);
-  EXPECT_EQ(it->result.raw_diagnostics.at("exception"),
-            "mock engine failure");
+  ASSERT_TRUE(bundle.cause.has_value());
+  ASSERT_NE(bundle.cause->external_text, nullptr);
+  EXPECT_EQ(bundle.cause->external_text->text, "mock engine failure");
 }
 
 TEST(ParallelCollisionValidationWorkerPoolTest,

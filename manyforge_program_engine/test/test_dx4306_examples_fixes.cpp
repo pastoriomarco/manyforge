@@ -149,8 +149,10 @@ TEST(Dx4306ExamplesFixes, MotionAutomaticRetryWaitsForLateF4AssessmentBeforeDeci
       context,
       CompleteResultOf(context, first, OperationResult(10, "failed",
                                       {{"terminal_error", Obj({{"code", Text("ik_failed")},
-                                                               {"message", Text("no solution")},
-                                                               {"details", Obj({})}})}})));
+                                                               {"details", Obj({})},
+                                                               {"external_text",
+                                                                Obj({{"text", Text("no solution")},
+                                                                     {"cut", Flag(false)}})}})}})));
   ASSERT_TRUE(after_result.running());  // Waits for settled F4 instead of failing immediately.
 
   // First F4 arrives with status="waiting", reason_code="terminal_cleanup_pending" (eligible_close=false): still waits.
@@ -197,7 +199,6 @@ TEST(Dx4306ExamplesFixes, AnEndWhileWaitingForTheAssessmentEndsTheNodeAtOnce) {
   ASSERT_TRUE(JudgeAct(*action, context, CompleteResultOf(context, first, OperationResult(
                                                         10, "failed",
                                                         {{"terminal_error", Obj({{"code", Text("ik_failed")},
-                                                                                 {"message", Text("no solution")},
                                                                {"details", Obj({})}})}})))
                   .running());  // waiting for the assessment
   const std::size_t sent = context.sent.size();
@@ -237,7 +238,6 @@ TEST(Dx4306ExamplesFixes, InterventionEvidenceBeforeTheAssessmentStillRetries) {
   const LeafStep after_result = JudgeAct(*action,
       context, CompleteResultOf(context, first, OperationResult(10, "failed",
                                                {{"terminal_error", Obj({{"code", Text("ik_failed")},
-                                                                        {"message", Text("no solution")},
                                                                {"details", Obj({})}})}})));
   ASSERT_TRUE(after_result.running());  // waits for the Kernel's assessment
   EXPECT_EQ(context.sent.size(), 1U);
@@ -283,7 +283,6 @@ TEST(Dx4306ExamplesFixes, InterventionEvidenceWithAPendingAssessmentWaitsThenRet
   const LeafStep after_result = JudgeAct(*action,
       context, CompleteResultOf(context, first, OperationResult(10, "failed",
                                                {{"terminal_error", Obj({{"code", Text("ik_failed")},
-                                                                        {"message", Text("no solution")},
                                                                {"details", Obj({})}})}})));
   ASSERT_TRUE(after_result.running());  // waits for the settled assessment
   EXPECT_EQ(context.sent.size(), 1U);
@@ -404,7 +403,7 @@ TEST(Dx4306ExamplesFixes, MotionAutomaticRetryReResolvesBlackboardGoalBeforeRetr
   ASSERT_TRUE(JudgeAct(*action, context,
                            CompleteResultOf(context, first, OperationResult(10, "failed",
                                                            {{"terminal_error", Obj({{"code", Text("ik_failed")},
-                                                                                    {"message", Text("no ik")}, {"details", Obj({})}})}})))
+                                                                                    {"details", Obj({})}})}})))
                   .running());
   ASSERT_TRUE(JudgeAct(*action, context, CompleteFactOf(first, "operation_assessment",
                                            RetryAssessment(true, "planning_no_effect", false)))
@@ -487,7 +486,7 @@ TEST(Dx4306ExamplesFixes, MotionAutomaticRetryIgnoresPreTerminalNullAssessmentAn
       JudgeAct(*action, context,
                    CompleteResultOf(context, first, OperationResult(10, "failed",
                                                    {{"terminal_error", Obj({{"code", Text("ik_failed")},
-                                                                            {"message", Text("no ik")}, {"details", Obj({})}})}})))
+                                                                            {"details", Obj({})}})}})))
           .running());
 
   // 3. Terminal F4 arrives with real Host `status: "waiting"`, `reason_code: "terminal_cleanup_pending"`: still waits.

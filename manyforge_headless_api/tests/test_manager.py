@@ -394,14 +394,14 @@ def _failed_status_response(
             "state": "failed",
             "failure_acknowledgement": failure_acknowledgement,
             "failure": {
-                "cause_code": "manager_apply_preflight_refused",
-                "cause_details": {},
-                "code": "manager_apply_preflight_refused",
                 "effect_boundary": "before_effect",
                 "effect_disposition": "known",
-                "message": "Apply was refused before effect.",
+                "error": {
+                    "code": "apply_admission_failed",
+                    "details": {},
+                    "producer": "component_manager",
+                },
                 "phase": "accepted",
-                "producer": "component_manager",
             },
         }
     )
@@ -615,13 +615,13 @@ def test_manager_client_keeps_the_actual_terminal_failure_phase(
             **_status_response(),
             "state": "failed",
             "failure": {
-                "code": "planned_maintenance_refused",
-                "message": "the cell is not idle",
+                "error": {
+                    "code": "planned_maintenance_refused",
+                    "details": {},
+                    "producer": "component_manager",
+                },
                 "phase": "accepted",
                 "effect_disposition": "known",
-                "cause_code": "planned_maintenance_refused",
-                "cause_details": {},
-                "producer": "component_manager",
                 "effect_boundary": "before_effect",
             },
         }
@@ -629,8 +629,8 @@ def test_manager_client_keeps_the_actual_terminal_failure_phase(
     gateway.reply = exchange
     response = client.observe_apply(3, 3)
     assert response["phase"] == "accepted"
-    assert response["failure"]["code"] == "planned_maintenance_refused"
-    assert response["failure"]["producer"] == "component_manager"
+    assert response["failure"]["error"]["code"] == "planned_maintenance_refused"
+    assert response["failure"]["error"]["producer"] == "component_manager"
 
 
 def test_scene_client_stamps_attribution_and_uses_one_canonical_packet(
@@ -773,7 +773,7 @@ def test_scene_client_rejects_an_inconsistent_owner_result(
     valid_failure = {
         "api_version": "manyforge.manager_command_response.v3",
         "committed_projection_revision": None,
-        "error": {"code": "object_not_found", "details": {}, "message": "absent"},
+        "error": {"code": "object_not_found", "details": {}},
         "ok": False,
         "projection_status": "not_attempted",
         "replay_status": "accepted_new",
@@ -890,7 +890,6 @@ def test_scene_pose_client_fences_and_reshapes_the_owner_projection(
         "error": {
             "code": "missing_reference",
             "details": {"reason": "scene_frame_resolution_ambiguous"},
-            "message": "active native projections disagree",
         },
         "ok": False,
     }
@@ -908,7 +907,7 @@ def test_manager_refusal_keeps_its_typed_producer(tmp_path, monkeypatch, produce
     client, gateway = _client(None)
     response = {"api_version": "manyforge.manager_command_response.v3", "ok": False,
                 "error": {"code": "stale_generation", "details": {"reason": "expected_generation_stale"},
-                          "message": "cell-admission request rejected", "producer": producer}}
+                          "producer": producer}}
     gateway.reply = lambda _: response
     with pytest.raises(HeadlessApiError) as caught:
         client.scene_runtime_owner()
@@ -918,9 +917,9 @@ def test_manager_refusal_keeps_its_typed_producer(tmp_path, monkeypatch, produce
 
 
 @pytest.mark.parametrize("error", [
-    {"code": "x_refused", "message": "m", "producer": ""},
-    {"code": "x_refused", "message": "m", "producer": 3},
-    {"code": "x_refused", "message": "m", "extra": "field"},
+    {"code": "x_refused", "producer": ""},
+    {"code": "x_refused", "producer": 3},
+    {"code": "x_refused", "extra": "field"},
 ])
 def test_manager_refusal_with_malformed_producer_is_invalid(tmp_path, monkeypatch, error):
     client, gateway = _client(None)
@@ -947,7 +946,6 @@ def test_manager_transport_sends_explicit_scene_initialization(tmp_path, monkeyp
 def _reference_error() -> dict[str, object]:
     return {
         "code": "program_reference_validation_failed",
-        "message": "Program references are invalid for the candidate Deployment",
         "details": {},
         "producer": "component_manager",
         "reference_validation": {
@@ -1039,19 +1037,19 @@ def test_manager_rejects_the_previous_response_version(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize(
-    ("update", "code", "message"),
+    ("update", "code", "reason"),
     [
         ({"expected_admission_generation": None}, "authoring_not_ready",
-         "authored-scene mutation requires exactly one ordinary or Program Reset authorization"),
+         "authored_scene_needs_one_authorization"),
         ({"program_node_evidence": {
             "program_run_id": 1, "parent_program_cycle_claim_generation": 1,
             "node_instance_id": "remove", "node_attempt_id": 1,
             "owner_api": "scene.transaction"}, "expected_admission_generation": None},
-         "invalid_request", "runtime Scene transaction needs exact child admission"),
+         "invalid_request", "runtime_scene_needs_child_admission"),
     ],
 )
 def test_the_core_scene_rules_refuse_before_sending_as_typed_errors(
-    tmp_path: Path, update: dict[str, object], code: str, message: str
+    tmp_path: Path, update: dict[str, object], code: str, reason: str
 ) -> None:
     # No Manager socket exists: the refusal comes before any exchange.
     request = SceneTransactionRequest.model_validate(
@@ -1061,8 +1059,8 @@ def test_the_core_scene_rules_refuse_before_sending_as_typed_errors(
         _socket_client(tmp_path).commit_scene_transaction(
             request, trusted_principal_id=None, mesh_content_digest=None
         )
-    assert (refused.value.code, str(refused.value), refused.value.producer) == (
-        code, message, "headless_api"
+    assert (refused.value.code, refused.value.reason, refused.value.producer) == (
+        code, reason, "headless_api"
     )
 
 
@@ -1081,7 +1079,7 @@ def test_scene_projection_revision_reads_the_owner_or_raises_its_refusal() -> No
 
     client, _gateway = _client({
         "api_version": MANAGER_RESPONSE_VERSION, "ok": False,
-        "error": {"code": "scene_owner_unavailable", "message": "fenced"},
+        "error": {"code": "scene_owner_unavailable"},
     })
     with pytest.raises(HeadlessApiError) as raised:
         client.scene_projection_revision()

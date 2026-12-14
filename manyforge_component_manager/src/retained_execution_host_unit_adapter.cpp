@@ -7,6 +7,7 @@
 #include "selected_runtime_composition_rpc_internal.hpp"
 #include "manyforge_component_manager/execution_host_exit.hpp"
 #include "manyforge_component_manager/site_settings.hpp"
+#include <manyforge_component_manager/manager_problem.hpp>
 #include <manyforge_core/process_diagnostics.hpp>
 #include <manyforge_core/types/error_catalog.generated.hpp>
 #include <manyforge_core/types/typed_error.hpp>
@@ -129,13 +130,28 @@ constexpr ChannelBounds kLivenessChannelBounds{
 // not a limit on anything.
 constexpr auto kStuckStopRetryPause = std::chrono::seconds(2);
 
-[[noreturn]] void Fail(const std::string &detail) {
-  throw RetainedExecutionHostUnitAdapterError(detail);
+// A launch, exchange or observation step that breaks its rules, at the field
+// or step `path` (OD-516 (3.1)).
+[[noreturn]] void Fail(const std::string_view path, const core::ProblemKind kind) {
+  throw RetainedExecutionHostUnitAdapterError(std::string(path), kind);
 }
 
-[[nodiscard]] std::string ErrnoDetail(const std::string_view operation,
-                                      const int error) {
-  return std::string(operation) + ": " + std::strerror(error);
+/// The same for a failure the operating system reported: `path` names the
+/// step, `text` its errno or library text (outside text: kept whole here, cut
+/// once by the boundary's ManagerCauseOf, OD-515 C14).
+[[noreturn]] void Fail(const std::string_view path, const core::ProblemKind kind,
+                       std::string external_text) {
+  throw RetainedExecutionHostUnitAdapterError(std::string(path), kind,
+                                              std::nullopt,
+                                              std::move(external_text));
+}
+
+/// The adapter's execution-host exchange facts (the peer_transport arm).
+[[nodiscard]] link::ErrorDetailsPeerTransportT
+ExchangeDetails(const std::string_view operation) {
+  link::ErrorDetailsPeerTransportT details;
+  details.operation = std::string(operation);
+  return details;
 }
 
 [[nodiscard]] std::optional<int>
@@ -160,10 +176,10 @@ DescriptorMintedRootFd(const std::filesystem::path &path) {
 NormalizedPlainDirectory(std::filesystem::path path,
                          const std::string_view label) {
   if (!path.is_absolute()) {
-    Fail(std::string(label) + " must be an absolute directory capability");
+    Fail(label, core::ProblemKind::not_allowed);
   }
   if (path.lexically_normal() != path) {
-    Fail(std::string(label) + " must use its canonical lexical spelling");
+    Fail(label, core::ProblemKind::not_canonical);
   }
   std::error_code error;
   const auto status = std::filesystem::symlink_status(path, error);
@@ -179,11 +195,11 @@ NormalizedPlainDirectory(std::filesystem::path path,
   }
   if (error || !std::filesystem::is_directory(status) ||
       std::filesystem::is_symlink(status)) {
-    Fail(std::string(label) + " is not one existing plain directory");
+    Fail(label, core::ProblemKind::invalid_value, error.message());
   }
   const auto canonical = std::filesystem::canonical(path, error);
   if (error || canonical != path) {
-    Fail(std::string(label) + " is not one canonical directory capability");
+    Fail(label, core::ProblemKind::not_canonical, error.message());
   }
   return path;
 }
@@ -193,7 +209,7 @@ void RequirePrivateDirectory(const std::filesystem::path &path,
   struct stat before {};
   if (::lstat(path.c_str(), &before) != 0 || !S_ISDIR(before.st_mode) ||
       S_ISLNK(before.st_mode)) {
-    Fail(std::string(label) + " is not one plain directory");
+    Fail(label, core::ProblemKind::invalid_value);
   }
   const int descriptor =
       ::open(path.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
@@ -216,7 +232,7 @@ void RequirePrivateDirectory(const std::filesystem::path &path,
     static_cast<void>(::close(descriptor));
   }
   if (!valid) {
-    Fail(std::string(label) + " identity, owner, or mode is unsafe");
+    Fail(label, core::ProblemKind::not_allowed);
   }
 }
 
@@ -225,19 +241,20 @@ void RequireDisjointDirectories(const std::filesystem::path &left,
   std::error_code error;
   const auto canonical_left = std::filesystem::canonical(left, error);
   if (error) {
-    Fail("native execution state/run capability is unavailable");
+    Fail("execution_state_run_disjointness", core::ProblemKind::invalid_value,
+         error.message());
   }
   const auto canonical_right = std::filesystem::canonical(right, error);
   if (error) {
-    Fail("native execution state/run capability is unavailable");
+    Fail("execution_state_run_disjointness", core::ProblemKind::invalid_value,
+         error.message());
   }
   const auto mismatch =
       std::mismatch(canonical_left.begin(), canonical_left.end(),
                     canonical_right.begin(), canonical_right.end());
   if (mismatch.first == canonical_left.end() ||
       mismatch.second == canonical_right.end()) {
-    Fail("native execution state/run capabilities must be disjoint directory "
-         "trees");
+    Fail("execution_state_run_disjointness", core::ProblemKind::not_allowed);
   }
 }
 
@@ -276,20 +293,21 @@ OpenPinnedPackageRoot(const std::filesystem::path &path) {
       descriptor.has_value()) {
     struct stat status {};
     if (::fstat(*descriptor, &status) != 0 || !S_ISDIR(status.st_mode)) {
-      Fail("trusted retained-package descriptor is not a directory");
+      Fail("trusted_retained_package_root", core::ProblemKind::wrong_type);
     }
     const int duplicate =
         ::fcntl(*descriptor, F_DUPFD_CLOEXEC, kChildPackageRootFd + 1);
     if (duplicate < 0) {
-      Fail(ErrnoDetail("could not duplicate trusted retained-package root",
-                       errno));
+      Fail("fcntl.duplicate_package_root", core::ProblemKind::not_allowed,
+           std::strerror(errno));
     }
     return UniqueFd(duplicate);
   }
   const int descriptor =
       ::open(path.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
   if (descriptor < 0) {
-    Fail(ErrnoDetail("could not open trusted retained-package root", errno));
+    Fail("open.trusted_retained_package_root", core::ProblemKind::not_allowed,
+         std::strerror(errno));
   }
   return UniqueFd(descriptor);
 }
@@ -298,7 +316,8 @@ OpenPinnedPackageRoot(const std::filesystem::path &path) {
   int descriptors[2]{-1, -1};
   if (::socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, descriptors) !=
       0) {
-    Fail(ErrnoDetail("could not create execution host private channel", errno));
+    Fail("socketpair.execution_host_channel", core::ProblemKind::not_allowed,
+         std::strerror(errno));
   }
   const int packet_bytes = static_cast<int>(std::max(bounds.send, bounds.receive));
   for (const auto descriptor : descriptors) {
@@ -309,8 +328,8 @@ OpenPinnedPackageRoot(const std::filesystem::path &path) {
       const auto error = errno;
       ::close(descriptors[0]);
       ::close(descriptors[1]);
-      Fail(ErrnoDetail("could not configure execution host packet buffers",
-                       error));
+      Fail("setsockopt.execution_host_packet_buffers",
+           core::ProblemKind::not_allowed, std::strerror(error));
     }
     int send_bytes = 0;
     int receive_bytes = 0;
@@ -324,7 +343,7 @@ OpenPinnedPackageRoot(const std::filesystem::path &path) {
         receive_bytes < packet_bytes) {
       ::close(descriptors[0]);
       ::close(descriptors[1]);
-      Fail("execution host packet buffers are below the atomic ceiling");
+      Fail("execution_host_packet_buffers", core::ProblemKind::invalid_value);
     }
   }
   return {UniqueFd(descriptors[0]), UniqueFd(descriptors[1])};
@@ -333,7 +352,8 @@ OpenPinnedPackageRoot(const std::filesystem::path &path) {
 [[nodiscard]] std::array<UniqueFd, 2U> MakePipe() {
   int descriptors[2]{-1, -1};
   if (::pipe2(descriptors, O_CLOEXEC) != 0) {
-    Fail(ErrnoDetail("could not create execution host exec pipe", errno));
+    Fail("pipe2.exec_pipe", core::ProblemKind::not_allowed,
+         std::strerror(errno));
   }
   return {UniqueFd(descriptors[0]), UniqueFd(descriptors[1])};
 }
@@ -341,8 +361,8 @@ OpenPinnedPackageRoot(const std::filesystem::path &path) {
 void SetNonBlocking(const int fd) {
   const int flags = ::fcntl(fd, F_GETFL);
   if (flags < 0 || ::fcntl(fd, F_SETFL, flags | O_NONBLOCK) != 0) {
-    Fail(ErrnoDetail("could not make execution host channel nonblocking",
-                     errno));
+    Fail("fcntl.nonblocking_execution_host_channel",
+         core::ProblemKind::not_allowed, std::strerror(errno));
   }
 }
 
@@ -356,7 +376,8 @@ void SetNonBlocking(const int fd) {
       continue;
     }
     if (count <= 0) {
-      Fail(ErrnoDetail("could not mint execution host identity", errno));
+      Fail("getrandom.execution_host_identity", core::ProblemKind::not_allowed,
+           std::strerror(errno));
     }
     offset += static_cast<std::size_t>(count);
   }
@@ -381,8 +402,8 @@ CaptureSiteSettings(const std::filesystem::path &run_root,
                        O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW,
                        S_IRUSR | S_IWUSR));
   if (!file) {
-    Fail(ErrnoDetail("could not create site settings snapshot " + path.string(),
-                     errno));
+    Fail("open.site_settings_snapshot", core::ProblemKind::not_allowed,
+         std::strerror(errno));
   }
   std::size_t offset = 0U;
   while (offset < document.size()) {
@@ -392,8 +413,8 @@ CaptureSiteSettings(const std::filesystem::path &run_root,
       continue;
     }
     if (count <= 0) {
-      Fail(ErrnoDetail("could not write site settings snapshot " + path.string(),
-                       count == 0 ? EIO : errno));
+      Fail("write.site_settings_snapshot", core::ProblemKind::not_allowed,
+           std::strerror(count == 0 ? EIO : errno));
     }
     offset += static_cast<std::size_t>(count);
   }
@@ -405,7 +426,7 @@ CaptureSiteSettings(const std::filesystem::path &run_root,
 [[nodiscard]] bool TrySendPacket(const int fd, const std::string_view bytes,
                                  const ChannelBounds bounds) {
   if (bytes.empty() || bytes.size() > bounds.send) {
-    Fail("execution host control packet is empty or oversized");
+    Fail("control_packet", core::ProblemKind::invalid_value);
   }
   ssize_t count = -1;
   do {
@@ -415,10 +436,11 @@ CaptureSiteSettings(const std::filesystem::path &run_root,
     return false;
   }
   if (count < 0) {
-    Fail(ErrnoDetail("execution host control write failed", errno));
+    Fail("send.execution_host_channel", core::ProblemKind::not_allowed,
+         std::strerror(errno));
   }
   if (count != static_cast<ssize_t>(bytes.size())) {
-    Fail("execution host control packet was not sent atomically");
+    Fail("send.execution_host_channel", core::ProblemKind::incomplete);
   }
   return true;
 }
@@ -440,13 +462,14 @@ CaptureSiteSettings(const std::filesystem::path &run_root,
     return std::nullopt;
   }
   if (count < 0) {
-    Fail(ErrnoDetail("execution host control read failed", errno));
+    Fail("recvmsg.execution_host_channel", core::ProblemKind::not_allowed,
+         std::strerror(errno));
   }
   if (count == 0) {
-    Fail("execution host child closed its private channel");
+    Fail("recvmsg.execution_host_channel", core::ProblemKind::stale);
   }
   if ((message.msg_flags & MSG_TRUNC) != 0) {
-    Fail("execution host control response exceeds its byte bound");
+    Fail("recvmsg.execution_host_channel", core::ProblemKind::too_large);
   }
   bytes.resize(static_cast<std::size_t>(count));
   return bytes;
@@ -468,9 +491,11 @@ enum class HostWaitEnd { kReady, kExited, kAbandoned };
     do {
       ready = ::poll(descriptors.data(), descriptors.size(), -1);
     } while (ready < 0 && errno == EINTR);
-    if (ready < 0) Fail(ErrnoDetail("execution host wait failed", errno));
+    if (ready < 0)
+      Fail("poll.execution_host_wait", core::ProblemKind::not_allowed,
+           std::strerror(errno));
     if ((descriptors[0].revents & POLLNVAL) != 0)
-      Fail("execution host private channel became invalid");
+      Fail("poll.execution_host_channel", core::ProblemKind::stale);
     if ((descriptors[0].revents & (events | POLLHUP | POLLERR)) != 0)
       return HostWaitEnd::kReady;
     if ((descriptors[1].revents & POLLIN) != 0) return HostWaitEnd::kExited;
@@ -612,8 +637,8 @@ ReadStatus(const ExecutionHostUnitAdmission &admission,
   const auto *reply = detail::HostManagementReplyOf(packet);
   const auto *status = reply == nullptr ? nullptr : reply->body_as_status();
   if (status == nullptr)
-    throw ExecutionHostUnitAdmissionError(
-        "native execution child emitted a malformed or foreign status");
+    throw ExecutionHostUnitAdmissionError("status",
+                                          core::ProblemKind::mismatch);
   return admission.read_status(runtime_epoch, *status);
 }
 
@@ -621,7 +646,7 @@ ReadStatus(const ExecutionHostUnitAdmission &admission,
   const auto found =
       std::find(kExchangeKinds.begin(), kExchangeKinds.end(), name);
   if (found == kExchangeKinds.end())
-    Fail("management exchange kind is unknown");
+    Fail("exchange", core::ProblemKind::unsupported);
   return static_cast<std::uint8_t>(found - kExchangeKinds.begin());
 }
 
@@ -661,7 +686,7 @@ FindRuntimeUnit(const RetainedBundle &bundle,
         return unit.runtime_unit_id == runtime_unit_id;
       });
   if (found == units.end()) {
-    Fail("execution host candidate bundle lacks the queried runtime unit");
+    Fail("runtime_units", core::ProblemKind::unknown_reference);
   }
   return *found;
 }
@@ -684,12 +709,14 @@ FindRuntimeUnit(const RetainedBundle &bundle,
       const auto *source =
           std::get_if<manyforge::core::RuntimeUnitId>(&endpoint.source_id);
       if (source == nullptr || source->empty()) {
-        Fail("native projection endpoint has a mismatched runtime source");
+        Fail("capability_provider_bindings.endpoint_bindings.source_id",
+             core::ProblemKind::mismatch);
       }
       runtime_sources.insert(*source);
     }
     if (runtime_sources.size() != 1U) {
-      Fail("native projection binding does not resolve one exact runtime");
+      Fail("capability_provider_bindings.endpoint_bindings",
+           core::ProblemKind::cardinality);
     }
     if (*runtime_sources.begin() != runtime_unit_id) {
       continue;
@@ -698,7 +725,7 @@ FindRuntimeUnit(const RetainedBundle &bundle,
              .emplace(binding.capability_provider_binding_id,
                       binding.capability_provider_binding_revision)
              .second) {
-      Fail("native projection binding identity is repeated for one runtime");
+      Fail("capability_provider_bindings", core::ProblemKind::duplicate);
     }
   }
   return result;
@@ -762,8 +789,7 @@ void VerifyAdmissionMatchesQuery(
           plan.launchable_byte_size ||
       product.operating_system() != plan.operating_system ||
       product.launch_environment_contract() != plan.shell_contract) {
-    Fail("verified execution runtime admission differs from the exact "
-         "convergence query");
+    Fail("admission", core::ProblemKind::mismatch);
   }
 }
 
@@ -906,13 +932,14 @@ void ConfirmExecOrThrow(const pid_t pid, const int error_fd,
   if (WaitOnHost(error_fd, POLLIN, -1, abandon_fd) ==
       HostWaitEnd::kAbandoned) {
     KillAndReap(pid);
-    throw manyforge::core::TypedError(
-        manyforge::core::ErrorDTO{
-            std::string(kApplicationStoppingCode),
-            "the application is stopping; ManyForge stopped the execution "
-            "host's launch",
-            {{"exchange", "launch"}}},
-        "component_manager");
+    auto error = manyforge::core::MakeError(
+        kApplicationStoppingCode, [] {
+          auto details = ExchangeDetails("launch");
+          details.effect = link::ErrorDetailsControllerCallEffect::none;
+          return details;
+        }());
+    error.producer = "component_manager";
+    throw manyforge::core::TypedError(std::move(error));
   }
   int child_error = 0;
   ssize_t count = -1;
@@ -924,12 +951,14 @@ void ConfirmExecOrThrow(const pid_t pid, const int error_fd,
   }
   KillAndReap(pid);
   if (count == static_cast<ssize_t>(sizeof(child_error))) {
-    Fail(ErrnoDetail("native execution target exec failed", child_error));
+    Fail("exec.native_execution_target", core::ProblemKind::not_allowed,
+         std::strerror(child_error));
   }
   if (count < 0) {
-    Fail(ErrnoDetail("native execution target exec status failed", errno));
+    Fail("read.exec_pipe", core::ProblemKind::not_allowed,
+         std::strerror(errno));
   }
-  Fail("native execution target returned a malformed exec status");
+  Fail("exec_pipe", core::ProblemKind::incomplete);
 }
 
 
@@ -1086,7 +1115,7 @@ struct RetainedExecutionHostUnitAdapter::Impl final
         }()) {
     if (this->site_settings_document.has_value() &&
         this->site_settings_document->find('\0') != std::string::npos) {
-      Fail("site settings document cannot contain NUL");
+      Fail("site_settings", core::ProblemKind::invalid_identifier);
     }
     const std::array<const std::filesystem::path *, 3U> typed_roots{
         &manager_run_root_path, &execution_state_root_path,
@@ -1123,22 +1152,23 @@ struct RetainedExecutionHostUnitAdapter::Impl final
         std::adjacent_find(launch_environment_contracts.begin(),
                            launch_environment_contracts.end()) !=
             launch_environment_contracts.end()) {
-      throw std::invalid_argument(
-          "retained execution adapter construction input is invalid");
+      throw core::ProblemError("launch_environment_contracts",
+                               core::ProblemKind::invalid_value);
     }
     const int fd = ::open(target_root_path.c_str(),
                           O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
     if (fd < 0) {
-      Fail(ErrnoDetail("could not open trusted installed-target root", errno));
+      Fail("open.trusted_installed_target_root", core::ProblemKind::not_allowed,
+           std::strerror(errno));
     }
     target_root_fd.Reset(fd);
     if (!abandon_fd) {
-      Fail("could not create the execution host exchange abandon signal");
+      Fail("eventfd.execution_host_exchange", core::ProblemKind::not_allowed);
     }
     struct stat status {};
     if (::fstat(target_root_fd.get(), &status) != 0 ||
         !S_ISDIR(status.st_mode)) {
-      Fail("trusted installed-target root is not a directory");
+      Fail("trusted_installed_target_root", core::ProblemKind::wrong_type);
     }
     if (this->site_settings_document.has_value()) {
       site_settings_snapshot = CaptureSiteSettings(
@@ -1180,17 +1210,10 @@ struct RetainedExecutionHostUnitAdapter::Impl final
 
   [[nodiscard]] static manyforge::core::ErrorDTO
   BusyError(const std::string &runtime_unit_id, const std::string_view phase) {
-    const std::string_view activity =
-        phase == "launching"    ? "being launched"
-        : phase == "preparing"  ? "preparing its projections"
-        : phase == "inspecting" ? "reading its component processes"
-        : phase == "stopping"   ? "stopping"
-                                : "rebuilding a projection";
-    return {std::string(kRuntimeUnitLaunchInProgressCode),
-            "the execution host is " + std::string(activity) +
-                "; retry the call",
-            {{"phase", std::string(phase)},
-             {"runtime_unit_id", runtime_unit_id}}};
+    auto details = ExchangeDetails(phase);
+    details.runtime_unit_id = runtime_unit_id;
+    return manyforge::core::MakeError(kRuntimeUnitLaunchInProgressCode,
+                                      std::move(details));
   }
 
   // Under `mutex`: the busy answer for one unit, if it is launching or
@@ -1216,8 +1239,10 @@ struct RetainedExecutionHostUnitAdapter::Impl final
   }
 
   void ThrowIfBusyLocked(const std::string &runtime_unit_id) const {
-    if (auto busy = BusyLocked(runtime_unit_id))
-      throw manyforge::core::TypedError(*busy, "component_manager");
+    if (auto busy = BusyLocked(runtime_unit_id)) {
+      busy->producer = "component_manager";
+      throw manyforge::core::TypedError(std::move(*busy));
+    }
   }
 
   // Ends one unit's busy phase; the stop waiting for it is woken.
@@ -1248,7 +1273,7 @@ struct RetainedExecutionHostUnitAdapter::Impl final
                           ExecutionHostUnitAdmission>
   Admission(const RuntimeUnitConvergenceQueryDTO &query) {
     if (!query.valid()) {
-      Fail("retained native adapter received an invalid convergence query");
+      Fail("query", core::ProblemKind::invalid_value);
     }
     std::lock_guard cache_lock(admission_mutex);
     const auto runtime_id = query.plan.runtime_unit_id.value();
@@ -1259,13 +1284,14 @@ struct RetainedExecutionHostUnitAdapter::Impl final
     auto bundle =
         bundle_source.get_verified(query.candidate_retained_bundle_id);
     if (bundle == nullptr) {
-      Fail("retained native adapter could not reload the candidate bundle");
+      Fail("candidate_retained_bundle_id",
+           core::ProblemKind::unknown_reference);
     }
     auto admission = VerifyExecutionHostUnitForHost(
         *bundle, query.plan.runtime_unit_id, artifact_source, operating_system,
         launch_environment_contracts);
     if (!admission.has_value()) {
-      Fail("retained native adapter query has no qualified native product");
+      Fail("query.plan", core::ProblemKind::unknown_reference);
     }
     VerifyAdmissionMatchesQuery(*admission, *bundle, query);
     auto [stored, inserted] = admission_cache.insert_or_assign(
@@ -1281,20 +1307,21 @@ struct RetainedExecutionHostUnitAdapter::Impl final
         ::openat(target_root_fd.get(), admission.installed_target_id().c_str(),
                  O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
     if (fd < 0) {
-      Fail(ErrnoDetail("could not open fixed native execution target", errno));
+      Fail("openat.native_execution_target", core::ProblemKind::not_allowed,
+           std::strerror(errno));
     }
     UniqueFd target(fd);
     struct stat status {};
     if (::fstat(target.get(), &status) != 0 || !S_ISREG(status.st_mode) ||
         (status.st_mode & (S_IWGRP | S_IWOTH)) != 0) {
-      Fail("fixed native execution target is not one protected regular file");
+      Fail("native_execution_target", core::ProblemKind::not_allowed);
     }
     return target;
   }
 
   [[nodiscard]] std::uint64_t NextObservationSequence() {
     if (observation_sequence == std::numeric_limits<std::uint64_t>::max()) {
-      Fail("execution host process observation sequence is exhausted");
+      Fail("observation_sequence", core::ProblemKind::out_of_range);
     }
     return ++observation_sequence;
   }
@@ -1344,12 +1371,13 @@ struct RetainedExecutionHostUnitAdapter::Impl final
       return false;
     }
     if (result < 0 && errno == ECHILD) {
-      Fail("tracked execution host is no longer a direct Manager child");
+      Fail("waitpid.execution_host_child", core::ProblemKind::stale);
     }
     if (result < 0) {
-      Fail(ErrnoDetail("could not observe execution host child", errno));
+      Fail("waitpid.execution_host_child", core::ProblemKind::not_allowed,
+           std::strerror(errno));
     }
-    Fail("execution host child observation returned a foreign PID");
+    Fail("waitpid.execution_host_child", core::ProblemKind::mismatch);
   }
 
   // The answer of a call that meets an outstanding exchange on the channel
@@ -1361,34 +1389,30 @@ struct RetainedExecutionHostUnitAdapter::Impl final
                    const std::chrono::steady_clock::time_point since) {
     const auto waited = std::chrono::duration_cast<std::chrono::milliseconds>(
         std::chrono::steady_clock::now() - since);
-    return {std::string(kExecutionHostLateCode),
-            "the execution host has not answered an earlier " +
-                std::string(exchange) +
-                " request yet; this request was refused before it was sent",
-            {{"exchange", std::string(exchange)},
-             {"waited_ms", std::to_string(waited.count())},
-             {"effect", "none"}}};
+    auto details = ExchangeDetails(exchange);
+    details.waited_ms = static_cast<std::uint64_t>(waited.count());
+    // Refused before it was sent: no effect (the Apply journal reads it).
+    details.effect = link::ErrorDetailsControllerCallEffect::none;
+    return manyforge::core::MakeError(kExecutionHostLateCode,
+                                      std::move(details));
   }
 
   [[nodiscard]] static manyforge::core::ErrorDTO
   ExitedError(const std::string_view exchange) {
-    return {std::string(kExecutionHostExitedCode),
-            "the execution host exited during its " + std::string(exchange) +
-                " exchange; ManyForge stops the application",
-            {{"exchange", std::string(exchange)}}};
+    return manyforge::core::MakeError(kExecutionHostExitedCode,
+                                      ExchangeDetails(exchange));
   }
 
   // The host's exit seen before a request was sent: the same typed
   // `execution_host_exited`, with `effect: none`.
   [[nodiscard]] static manyforge::core::TypedError
   ExitedBeforeSend(const std::string_view exchange) {
-    return manyforge::core::TypedError(
-        manyforge::core::ErrorDTO{
-            std::string(kExecutionHostExitedCode),
-            "the execution host exited before this " + std::string(exchange) +
-                " request was sent; ManyForge stops the application",
-            {{"exchange", std::string(exchange)}, {"effect", "none"}}},
-        "component_manager");
+    auto details = ExchangeDetails(exchange);
+    details.effect = link::ErrorDetailsControllerCallEffect::none;
+    auto error = manyforge::core::MakeError(kExecutionHostExitedCode,
+                                            std::move(details));
+    error.producer = "component_manager";
+    return manyforge::core::TypedError(std::move(error));
   }
 
   // Under the channel's lock: records `channel`'s one outstanding exchange,
@@ -1445,9 +1469,7 @@ struct RetainedExecutionHostUnitAdapter::Impl final
   UnsettledError(const PendingExchange &pending, const bool stopping) {
     if (!stopping)
       return OutstandingError(kExchangeKinds[pending.kind], pending.since);
-    auto error = StoppingError(kExchangeKinds[pending.kind]);
-    error.details.emplace("effect", "none");
-    return error;
+    return StoppingError(kExchangeKinds[pending.kind], true);
   }
 
   // One poll of the abandon eventfd until it is seen written; then a memory
@@ -1459,19 +1481,22 @@ struct RetainedExecutionHostUnitAdapter::Impl final
     do {
       result = ::poll(&descriptor, 1U, 0);
     } while (result < 0 && errno == EINTR);
-    if (result < 0) Fail(ErrnoDetail("abandon signal poll failed", errno));
+    if (result < 0)
+      Fail("poll.abandon_signal", core::ProblemKind::not_allowed,
+           std::strerror(errno));
     if (result == 0) return false;
     abandoned.store(true, std::memory_order_release);
     return true;
   }
 
   [[nodiscard]] static manyforge::core::ErrorDTO
-  StoppingError(const std::string_view exchange) {
-    return {std::string(kApplicationStoppingCode),
-            "the application is stopping; ManyForge stopped waiting for the "
-            "execution host's " + std::string(exchange) +
-                " answer, whose outcome is unknown",
-            {{"exchange", std::string(exchange)}}};
+  StoppingError(const std::string_view exchange,
+                const bool effect_none = false) {
+    auto details = ExchangeDetails(exchange);
+    if (effect_none)
+      details.effect = link::ErrorDetailsControllerCallEffect::none;
+    return manyforge::core::MakeError(kApplicationStoppingCode,
+                                      std::move(details));
   }
 
   // One request of an exchange on a host channel (OD-297).
@@ -1517,15 +1542,17 @@ struct RetainedExecutionHostUnitAdapter::Impl final
       exchange.behind_status = earlier.kind == kStatusKind &&
                                !earlier.awaited &&
                                !earlier.invalid_response && !stopping;
-      if (!exchange.behind_status)
-        throw manyforge::core::TypedError(UnsettledError(earlier, stopping),
-                                          "component_manager");
+      if (!exchange.behind_status) {
+        auto error = UnsettledError(earlier, stopping);
+        error.producer = "component_manager";
+        throw manyforge::core::TypedError(std::move(error));
+      }
     }
     const auto name = kExchangeKinds[exchanges.front().kind];
     if (stopping) {
-      auto error = StoppingError(name);
-      error.details.emplace("effect", "none");
-      throw manyforge::core::TypedError(std::move(error), "component_manager");
+      auto error = StoppingError(name, true);
+      error.producer = "component_manager";
+      throw manyforge::core::TypedError(std::move(error));
     }
     for (auto &exchange : exchanges) {
       MarkPending(*exchange.channel, std::move(exchange.match), exchange.kind,
@@ -1586,12 +1613,15 @@ struct RetainedExecutionHostUnitAdapter::Impl final
                 !IsStoppingLocked(runtime_id))
               static_cast<void>(ChildIsLive(*child));
       }
-      throw manyforge::core::TypedError(ExitedError(name),
-                                        "component_manager");
+      auto error = ExitedError(name);
+      error.producer = "component_manager";
+      throw manyforge::core::TypedError(std::move(error));
     }
-    if (end == HostWaitEnd::kAbandoned)
-      throw manyforge::core::TypedError(StoppingError(name),
-                                        "component_manager");
+    if (end == HostWaitEnd::kAbandoned) {
+      auto error = StoppingError(name);
+      error.producer = "component_manager";
+      throw manyforge::core::TypedError(std::move(error));
+    }
   }
 
   // One exchange on `host`'s `channel` (ExchangeAll); returns its reply.
@@ -1672,22 +1702,27 @@ struct RetainedExecutionHostUnitAdapter::Impl final
   [[nodiscard]] std::shared_ptr<Child> ProjectionChildLocked(
       const manyforge::core::ProjectionExecutionHostBindingDTO &binding) {
     if (!binding.valid()) {
-      Fail("native projection request binding is invalid");
+      Fail("native_projection", core::ProblemKind::invalid_value);
     }
     // Refused before anything is sent (`effect: none`): the Scene owner then
     // knows the native projection is unchanged.
     if (auto busy = BusyLocked(binding.runtime_unit_id.value())) {
-      busy->details.emplace("effect", "none");
-      throw manyforge::core::TypedError(std::move(*busy), "component_manager");
+      if (auto *details =
+              manyforge::core::DetailsOf<link::ErrorDetailsPeerTransportT>(
+                  *busy)) {
+        details->effect = link::ErrorDetailsControllerCallEffect::none;
+      }
+      busy->producer = "component_manager";
+      throw manyforge::core::TypedError(std::move(*busy));
     }
     const auto found = children.find(binding.runtime_unit_id.value());
     if (found == children.end()) {
-      Fail("native projection client no longer names the current child epoch");
+      Fail("native_projection", core::ProblemKind::stale);
     }
     const ProjectionBindingKey key{binding.provider_binding_id,
                                    binding.provider_binding_revision};
     if (!found->second->admitted_projection_bindings.contains(key)) {
-      Fail("native projection client binding is no longer admitted");
+      Fail("native_projection", core::ProblemKind::not_allowed);
     }
     if (!ChildIsLive(*found->second)) {
       EraseChild(found);
@@ -1701,12 +1736,13 @@ struct RetainedExecutionHostUnitAdapter::Impl final
   RequireProjectionResponse(detail::NativeProjectionRpcResponse response) {
     if (const auto *failure =
             std::get_if<detail::NativeProjectionRpcFailure>(&response)) {
-      Fail("native projection request failed [" + failure->error.code +
-           "]: " + failure->error.message);
+      throw RetainedExecutionHostUnitAdapterError(
+          "native_projection", manyforge::core::ProblemKind::not_allowed,
+          std::nullopt, {}, failure->error);
     }
     auto *typed = std::get_if<Response>(&response);
     if (typed == nullptr) {
-      Fail("native projection child returned the wrong response kind");
+      Fail("native_projection", core::ProblemKind::mismatch);
     }
     return std::move(*typed);
   }
@@ -1746,18 +1782,16 @@ struct RetainedExecutionHostUnitAdapter::Impl final
       const manyforge::core::ProjectionExecutionHostBindingDTO &binding,
       detail::NativeProjectionRpcRequest request) {
     if (!binding.valid()) {
-      Fail("native projection request binding is invalid");
+      Fail("native_projection", core::ProblemKind::invalid_value);
     }
     // A request beyond a codec bound is refused before it is sent.
     std::string encoded;
     try {
       encoded = detail::EncodeNativeProjectionRpcRequest(request);
-    } catch (const detail::NativeProjectionRpcBoundExceeded &error) {
-      return manyforge::core::Result<Response>::Err(manyforge::core::ErrorDTO{
-          std::string(
-              manyforge::core::error_codes::kNativeProjectionRpcBoundExceeded),
-          error.what(),
-          {}});
+    } catch (const detail::NativeProjectionRpcBoundExceeded &) {
+      // The one request is refused; it was never sent (native_projection_rpc_bound_exceeded).
+      return manyforge::core::Result<Response>::Err(manyforge::core::MakeError(
+          manyforge::core::error_codes::kNativeProjectionRpcBoundExceeded));
     }
     std::unique_lock lock(mutex);
     const auto child = ProjectionChildLocked(binding);
@@ -1771,7 +1805,7 @@ struct RetainedExecutionHostUnitAdapter::Impl final
     }
     const auto *typed = std::get_if<Response>(&response);
     if (typed == nullptr) {
-      Fail("native projection child returned the wrong response kind");
+      Fail("native_projection", core::ProblemKind::mismatch);
     }
     return manyforge::core::Result<Response>::Ok(*typed);
   }
@@ -1783,11 +1817,12 @@ struct RetainedExecutionHostUnitAdapter::Impl final
     if constexpr (!std::is_same_v<Request, manyforge::core::ConfigurationFenceReleaseDTO>)
       packet.active_publication = active_publication();
     std::unique_lock lock(mutex);
-    if (auto busy = AnyBusyLocked())
-      throw manyforge::core::TypedError(*busy, "component_manager");
+    if (auto busy = AnyBusyLocked()) {
+      busy->producer = "component_manager";
+      throw manyforge::core::TypedError(std::move(*busy));
+    }
     if (children.size() != 1U) {
-      Fail("Kernel Apply-fence request requires the sole managed native "
-           "execution child");
+      Fail("kernel_apply_fence", core::ProblemKind::missing);
     }
     auto found = children.begin();
     if (!ChildIsLive(*found->second)) {
@@ -1829,12 +1864,13 @@ struct RetainedExecutionHostUnitAdapter::Impl final
     auto response = detail::DecodeKernelApplyFenceRpcResponse(fence_reply);
     if (const auto *failure =
             std::get_if<detail::KernelApplyFenceRpcFailure>(&response)) {
-      Fail("managed Kernel Apply-fence request failed [" + failure->error.code +
-           "]: " + failure->error.message);
+      throw RetainedExecutionHostUnitAdapterError(
+          "kernel_apply_fence", manyforge::core::ProblemKind::not_allowed,
+          std::nullopt, {}, failure->error);
     }
     const auto *typed = std::get_if<Response>(&response);
     if (typed == nullptr) {
-      Fail("managed Kernel child returned the wrong fence response kind");
+      Fail("kernel_apply_fence", core::ProblemKind::mismatch);
     }
     return *typed;
   }
@@ -1846,11 +1882,9 @@ struct RetainedExecutionHostUnitAdapter::Impl final
     if (auto busy = AnyBusyLocked())
       return manyforge::core::Result<Response>::Err(std::move(*busy));
     if (children.size() != 1U) {
-      return manyforge::core::Result<Response>::Err(
-          {"kernel_owner_unavailable",
-           "cell-admission request requires the sole managed native execution "
-           "child",
-           {{"reason", "execution_host_child_unavailable"}}});
+      return manyforge::core::Result<Response>::Err(manyforge::core::MakeError(
+          "kernel_owner_unavailable",
+          manyforge::core::ErrorReason::execution_host_child_unavailable));
     }
     auto found = children.begin();
     if (!ChildIsLive(*found->second)) {
@@ -1858,9 +1892,7 @@ struct RetainedExecutionHostUnitAdapter::Impl final
           execution_host_child_exit_reason(found->second->exit_status);
       EraseChild(found);
       return manyforge::core::Result<Response>::Err(
-          {"kernel_owner_unavailable",
-           "managed Kernel child exited before its cell-admission response",
-           {{"reason", std::string(exit_reason)}}});
+          manyforge::core::MakeError("kernel_owner_unavailable", exit_reason));
     }
     const auto encoded = detail::EncodeKernelCellAdmissionRpcRequest(request);
     const auto [id_type, id] = AdmissionIdentity(request);
@@ -1874,7 +1906,7 @@ struct RetainedExecutionHostUnitAdapter::Impl final
     }
     const auto response = detail::DecodeKernelCellAdmissionRpcResponse(packet);
     if (response.command != request.command) {
-      Fail("managed Kernel child returned a foreign cell-admission command");
+      Fail("cell_admission", core::ProblemKind::mismatch);
     }
     if (const auto *error =
             std::get_if<manyforge::core::ErrorDTO>(&response.response)) {
@@ -1882,8 +1914,7 @@ struct RetainedExecutionHostUnitAdapter::Impl final
     }
     const auto *typed = std::get_if<Response>(&response.response);
     if (typed == nullptr) {
-      Fail("managed Kernel child returned the wrong cell-admission response "
-           "kind");
+      Fail("cell_admission", core::ProblemKind::mismatch);
     }
     return manyforge::core::Result<Response>::Ok(*typed);
   }
@@ -1895,7 +1926,7 @@ struct RetainedExecutionHostUnitAdapter::Impl final
     using Result =
         manyforge::core::Result<ManagerComponentProcessInventoryResultDTO>;
     if (!request.valid())
-      Fail("installed process inventory request is invalid");
+      Fail("installed_process_inventory", core::ProblemKind::invalid_value);
     const auto encoded =
         detail::EncodeSelectedRuntimeCompositionRpcRequest(request);
     const auto runtime_id = request.runtime_unit_id.value();
@@ -1906,15 +1937,12 @@ struct RetainedExecutionHostUnitAdapter::Impl final
         return Result::Err(std::move(*busy));
       const auto found = children.find(runtime_id);
       if (found == children.end())
-        return Result::Err({"installed_process_inspection_unavailable",
-                            "installed process inspection has no managed child",
-                            {}});
+        return Result::Err(manyforge::core::MakeError(
+            "installed_process_inspection_unavailable"));
       if (!ChildIsLive(*found->second)) {
         EraseChild(found);
-        return Result::Err(
-            {"installed_process_inspection_unavailable",
-             "managed child exited before installed process inspection",
-             {}});
+        return Result::Err(manyforge::core::MakeError(
+            "installed_process_inspection_unavailable"));
       }
       child = found->second;
       // No adapter lock across the exchange: the unit's `inspecting` phase
@@ -1952,20 +1980,21 @@ struct RetainedExecutionHostUnitAdapter::Impl final
     const auto *result =
         std::get_if<ManagerComponentProcessInventoryResultDTO>(&response);
     if (!result || !result->valid() || result->request != request)
-      Fail("managed child returned foreign installed process inventory");
+      Fail("installed_process_inventory", core::ProblemKind::mismatch);
     return Result::Ok(*result);
   }
 
   [[nodiscard]] manyforge::core::Result<HostApplyResult>
   ApplyOnHost(const manyforge::core::RuntimeUnitId &runtime_unit_id,
               const HostApplyRequest &request) {
-    if (!request.valid()) Fail("host Apply request is invalid");
+    if (!request.valid())
+      Fail("host_apply", core::ProblemKind::invalid_value);
     std::unique_lock lock(mutex);
     if (auto busy = BusyLocked(runtime_unit_id.value()))
       return manyforge::core::Result<HostApplyResult>::Err(std::move(*busy));
     const auto found = children.find(runtime_unit_id.value());
     if (found == children.end()) {
-      Fail("host Apply names no current execution host");
+      Fail("host_apply", core::ProblemKind::unknown_reference);
     }
     if (!ChildIsLive(*found->second)) {
       EraseChild(found);
@@ -2000,7 +2029,7 @@ struct RetainedExecutionHostUnitAdapter::Impl final
       return manyforge::core::Result<HostApplyResult>::Err(failure->error);
     const auto *result = std::get_if<HostApplyResult>(&response);
     if (result == nullptr || !result->valid()) {
-      Fail("execution host returned a foreign Apply response");
+      Fail("host_apply", core::ProblemKind::mismatch);
     }
     return manyforge::core::Result<HostApplyResult>::Ok(*result);
   }
@@ -2016,7 +2045,7 @@ struct RetainedExecutionHostUnitAdapter::Impl final
       const std::vector<ManagerLivenessTransportRequestDTO> &requests) {
     if (requests.empty() ||
         requests.size() > manyforge::core::kMaximumManagerLivenessReceivers) {
-      Fail("Manager-liveness batch has an invalid receiver count");
+      Fail("liveness_batch", core::ProblemKind::invalid_value);
     }
     const auto &required_set = requests.front().required_set;
     const auto &heartbeat = requests.front().heartbeat;
@@ -2024,11 +2053,9 @@ struct RetainedExecutionHostUnitAdapter::Impl final
     const auto &publication = requests.front().active_publication;
     // The batch's identity is checked once: the shared set is validated once,
     // and every copy must equal the first.
-    constexpr auto not_one_renewal =
-        "Manager-liveness batch is not one exact required-set renewal";
     if (!manyforge::core::ValidateManagerLivenessRequiredSet(required_set)
              .ok()) {
-      Fail(not_one_renewal);
+      Fail("liveness_batch", core::ProblemKind::mismatch);
     }
     std::set<std::string> requested_receivers;
     for (const auto &request : requests) {
@@ -2037,7 +2064,7 @@ struct RetainedExecutionHostUnitAdapter::Impl final
           request.active_publication != publication ||
           !requested_receivers.insert(request.receiver_runtime_unit_id.value())
                .second) {
-        Fail(not_one_renewal);
+        Fail("liveness_batch", core::ProblemKind::mismatch);
       }
     }
     // The required set may also contain same-host external receivers (for
@@ -2060,7 +2087,7 @@ struct RetainedExecutionHostUnitAdapter::Impl final
           liveness_endpoints.find(request.receiver_runtime_unit_id.value());
       if (required == required_set.required_receivers.end() ||
           endpoint == liveness_endpoints.end()) {
-        Fail("Manager-liveness request names an unavailable native receiver");
+        Fail("liveness_batch", core::ProblemKind::unknown_reference);
       }
       // Snapshot, then deltas (C8): the full set at link start and whenever
       // the host's reported digest differs, else the host's own row.
@@ -2107,7 +2134,8 @@ struct RetainedExecutionHostUnitAdapter::Impl final
               responses.back().required_runtime_set_digest;
         }
       } catch (const detail::ManagerLivenessRpcRejection &rejection) {
-        if (rejection.reason() == "superseded_active_publication") {
+        if (rejection.reason() ==
+            link::HostLivenessRejectionReason::superseded_active_publication) {
           ++superseded_count;
         } else if (first_other_failure == nullptr) {
           first_other_failure = std::current_exception();
@@ -2126,7 +2154,7 @@ struct RetainedExecutionHostUnitAdapter::Impl final
       if (first_other_failure != nullptr && superseded_count == 0U) {
         std::rethrow_exception(first_other_failure);
       }
-      Fail("Manager-liveness batch returned mixed renewal outcomes");
+      Fail("liveness_batch", core::ProblemKind::mismatch);
     }
     return responses;
   }
@@ -2141,11 +2169,9 @@ struct RetainedExecutionHostUnitAdapter::Impl final
     // legitimately take longer than the Manager report interval.
     std::unique_lock lock(liveness_mutex);
     if (liveness_endpoints.size() != 1U) {
-      return manyforge::core::Result<Response>::Err(
-          {"kernel_owner_unavailable",
-           "Manager liveness/readiness requires the sole managed native "
-           "execution child",
-           {{"reason", "execution_host_child_unavailable"}}});
+      return manyforge::core::Result<Response>::Err(manyforge::core::MakeError(
+          "kernel_owner_unavailable",
+          manyforge::core::ErrorReason::execution_host_child_unavailable));
     }
     const auto host = liveness_endpoints.begin()->second;
     const std::string encoded = encode();
@@ -2169,8 +2195,7 @@ struct RetainedExecutionHostUnitAdapter::Impl final
     }
     const auto *typed = std::get_if<Response>(&response);
     if (typed == nullptr) {
-      Fail("managed Kernel child returned the wrong liveness/readiness "
-           "response kind");
+      Fail("liveness", core::ProblemKind::mismatch);
     }
     return manyforge::core::Result<Response>::Ok(*typed);
   }
@@ -2191,7 +2216,7 @@ struct RetainedExecutionHostUnitAdapter::Impl final
           bundle.value().compiled_products.planning_collision_model,
       };
       if (!request.valid()) {
-        Fail("native projection preparation request is invalid");
+        Fail("native_projection", core::ProblemKind::invalid_value);
       }
       // The child owns projection residency and bounded retirement. Historical
       // preparation is not proof that a removed provider still exists; its
@@ -2224,8 +2249,9 @@ struct RetainedExecutionHostUnitAdapter::Impl final
                           " elapsed_ms=", elapsed_ms()));
       if (const auto *failure =
               std::get_if<detail::NativeProjectionRpcFailure>(&response)) {
-        Fail("native projection request failed [" + failure->error.code +
-             "]: " + failure->error.message);
+        throw RetainedExecutionHostUnitAdapterError(
+            "native_projection", manyforge::core::ProblemKind::not_allowed,
+            std::nullopt, {}, failure->error);
       }
       const auto *prepared =
           std::get_if<detail::NativeProjectionPrepareResult>(&response);
@@ -2238,8 +2264,7 @@ struct RetainedExecutionHostUnitAdapter::Impl final
               request.candidate_graph_revision ||
           prepared->request.planning_collision_model !=
               request.planning_collision_model) {
-        Fail("native projection child did not acknowledge the exact prepared "
-             "binding and product");
+        Fail("native_projection", core::ProblemKind::mismatch);
       }
       child.admitted_projection_bindings.emplace(provider_binding_id,
                                                  provider_binding_revision);
@@ -2265,7 +2290,7 @@ struct RetainedExecutionHostUnitAdapter::Impl final
       if (!acknowledgement) return std::nullopt;
       const auto *accepted = detail::HostManagementReplyOf(*acknowledgement);
       if (accepted == nullptr || accepted->body_as_shutdown() == nullptr)
-        Fail("shutdown acknowledgement belongs to another request");
+        Fail("shutdown", core::ProblemKind::mismatch);
       child.shutdown_acknowledged = true;
     }
     // One progress request at a time: only its actual reply clears this
@@ -2286,7 +2311,7 @@ struct RetainedExecutionHostUnitAdapter::Impl final
     const auto *progress =
         reply == nullptr ? nullptr : reply->body_as_shutdown_progress();
     if (progress == nullptr)
-      Fail("shutdown progress reply belongs to another request");
+      Fail("shutdown", core::ProblemKind::mismatch);
     return detail::ReadShutdownProgress(*progress);
   }
 
@@ -2470,7 +2495,8 @@ struct RetainedExecutionHostUnitAdapter::Impl final
     const pid_t parent = ::getpid();
     const pid_t pid = ::fork();
     if (pid < 0) {
-      Fail(ErrnoDetail("could not fork native execution target", errno));
+      Fail("fork.native_execution_target", core::ProblemKind::not_allowed,
+           std::strerror(errno));
     }
     if (pid == 0) {
       EnterChild(parent, channels[1].get(), liveness_channels[1].get(),
@@ -2496,7 +2522,8 @@ struct RetainedExecutionHostUnitAdapter::Impl final
                           "; waiting for its readiness"));
       exit_fd.Reset(static_cast<int>(::syscall(SYS_pidfd_open, pid, 0U)));
       if (!exit_fd)
-        Fail(ErrnoDetail("could not observe execution host exit", errno));
+        Fail("pidfd_open.execution_host", core::ProblemKind::not_allowed,
+             std::strerror(errno));
       // The first frame each way on both channels is a Hello (OD-470 (j));
       // the host answers the management Hello with its ready identities.
       const auto greet = [&](const int channel, const ChannelBounds bounds,
@@ -2505,12 +2532,16 @@ struct RetainedExecutionHostUnitAdapter::Impl final
         auto end = SendOnHost(channel, hello, bounds, exit_fd.get(), abandon_fd.get());
         if (end == HostWaitEnd::kReady)
           end = ReceiveOnHost(channel, bounds, exit_fd.get(), abandon_fd.get(), answer);
-        if (end == HostWaitEnd::kAbandoned)
-          throw manyforge::core::TypedError(StoppingError("launch"),
-                                            "component_manager");
-        if (end == HostWaitEnd::kExited)
-          throw manyforge::core::TypedError(ExitedError("launch"),
-                                            "component_manager");
+        if (end == HostWaitEnd::kAbandoned) {
+          auto error = StoppingError("launch");
+          error.producer = "component_manager";
+          throw manyforge::core::TypedError(std::move(error));
+        }
+        if (end == HostWaitEnd::kExited) {
+          auto error = ExitedError("launch");
+          error.producer = "component_manager";
+          throw manyforge::core::TypedError(std::move(error));
+        }
         return answer;
       };
       const auto ready_bytes = greet(
@@ -2521,7 +2552,7 @@ struct RetainedExecutionHostUnitAdapter::Impl final
       const auto *ready =
           ready_frame == nullptr ? nullptr : ready_frame->message_as_ready();
       if (ready == nullptr || !admission.ready_matches(runtime_epoch, *ready)) {
-        Fail("native execution child returned malformed or foreign readiness");
+        Fail("readiness", core::ProblemKind::mismatch);
       }
       const auto liveness_bytes = greet(
           liveness_channels[0].get(), kLivenessChannelBounds,
@@ -2534,8 +2565,7 @@ struct RetainedExecutionHostUnitAdapter::Impl final
           !detail::HelloMatches(*liveness_hello, manyforge::link::Role::execution_host,
                                 runtime_epoch.value(),
                                 manyforge::link::catalog::kHostLivenessFrameSchemaVersion)) {
-        Fail("native execution child returned a malformed or foreign liveness "
-             "Hello");
+        Fail("liveness_hello", core::ProblemKind::mismatch);
       }
       LogLine(LogSeverity::kInfo, LogText("execution host ready: pid=", pid));
     } catch (...) {
@@ -2562,7 +2592,7 @@ struct RetainedExecutionHostUnitAdapter::Impl final
       // OD-308 (a): stopped with no lock held. The child is registered
       // nowhere and the unit stays busy `launching` until the launch fails.
       StopChildNoThrow(*child);
-      Fail("execution host liveness endpoint insertion conflicted");
+      Fail("liveness_endpoint", core::ProblemKind::duplicate);
     }
     try {
       PrepareChildProjectionBindings(child, bundle,
@@ -2581,8 +2611,7 @@ struct RetainedExecutionHostUnitAdapter::Impl final
     if (digest.size() != 71U || !digest.starts_with("sha256:")) {
       return package_root_fd.get();
     }
-    const auto contains_bundle = [&](const std::filesystem::path &root,
-                                     std::string_view label) {
+    const auto contains_bundle = [&](const std::filesystem::path &root) {
       const auto path =
           root / "retained-bundles" / "sha256" / (digest.substr(7U) + ".json");
       std::error_code error;
@@ -2592,8 +2621,8 @@ struct RetainedExecutionHostUnitAdapter::Impl final
         return false;
       }
       if (error) {
-        Fail("could not inspect " + std::string(label) +
-             " retained bundle: " + error.message());
+        Fail("symlink_status.retained_bundle", core::ProblemKind::not_allowed,
+             error.message());
       }
       return true;
     };
@@ -2601,11 +2630,11 @@ struct RetainedExecutionHostUnitAdapter::Impl final
     // An installed immutable bundle owns its complete package closure.  An
     // authored cache is considered only for identities absent from the
     // installation; a partial duplicate must never shadow installed bytes.
-    if (contains_bundle(package_root_path, "installed")) {
+    if (contains_bundle(package_root_path)) {
       return package_root_fd.get();
     }
     if (!activation_root_path.empty() &&
-        contains_bundle(activation_root_path, "authored")) {
+        contains_bundle(activation_root_path)) {
       return activation_root_fd.get();
     }
     return package_root_fd.get();
@@ -2724,7 +2753,7 @@ struct RetainedExecutionHostUnitAdapter::Impl final
       if (!SameChildProduct(admission, found->second->product_identity,
                             found->second->configuration_identity,
                             found->second->runtime_contract_offer_digest)) {
-        Fail("execution host stop query differs from the tracked child");
+        Fail("stop_query", core::ProblemKind::mismatch);
       }
       stopping = found->second;
       busy_units.emplace(runtime_id, "stopping");
@@ -2765,7 +2794,7 @@ struct RetainedExecutionHostUnitAdapter::Impl final
     if (!SameChildProduct(admission, found->second->product_identity,
                           found->second->configuration_identity,
                           found->second->runtime_contract_offer_digest)) {
-      Fail("execution host readiness query differs from the tracked child");
+      Fail("readiness_query", core::ProblemKind::mismatch);
     }
     if (!ChildIsLive(*found->second)) {
       EraseChild(found);
@@ -2781,7 +2810,7 @@ struct RetainedExecutionHostUnitAdapter::Impl final
     auto [bundle, admission] = Admission(query);
     static_cast<void>(bundle);
     if (runtime_epoch.empty()) {
-      Fail("retained native adapter received an empty runtime epoch");
+      Fail("runtime_epoch", core::ProblemKind::empty);
     }
     std::lock_guard lock(mutex);
     ThrowIfBusyLocked(query.plan.runtime_unit_id.value());
@@ -2792,7 +2821,7 @@ struct RetainedExecutionHostUnitAdapter::Impl final
     if (!SameChildProduct(admission, found->second->product_identity,
                           found->second->configuration_identity,
                           found->second->runtime_contract_offer_digest)) {
-      Fail("execution host progress query differs from the tracked child");
+      Fail("progress_query", core::ProblemKind::mismatch);
     }
     if (!ChildIsLive(*found->second)) {
       EraseChild(found);
@@ -2813,7 +2842,8 @@ struct RetainedExecutionHostUnitAdapter::Impl final
       try {
         report = ReadStatus(admission, runtime_epoch, packet);
       } catch (const ExecutionHostUnitAdmissionError &error) {
-        Fail(error.what());
+        // The status reply's own typed problem, in this boundary's class.
+        throw RetainedExecutionHostUnitAdapterError(error.problem());
       }
     }
     try {
@@ -2967,8 +2997,8 @@ public:
       : adapter_(std::move(adapter)), binding_(std::move(binding)) {}
 
   [[noreturn]] static void Unavailable(const std::string_view operation) {
-    Fail("native projection " + std::string(operation) +
-         " is unavailable before the durable transition checkpoint");
+    Fail(std::string("native_projection.") + std::string(operation),
+         core::ProblemKind::not_allowed);
   }
 
   // A transaction that passed CommitPreflight cannot exceed the codec bound
@@ -2986,7 +3016,7 @@ public:
   manyforge::core::Result<manyforge::core::CollisionWorldLeaseInventory>
   RetainProjection(const manyforge::core::ProjectionRevisionDTO &,
                    manyforge::core::ProjectionLeaseId) override {
-    Unavailable("lease retention");
+    Unavailable("lease_retention");
   }
 
   manyforge::core::Result<manyforge::core::ProjectionLeaseBindingDTO>
@@ -3012,7 +3042,7 @@ public:
             binding_,
             detail::NativeProjectionReleaseRequest{binding_, lease_id});
     if (released.projection_lease_id != lease_id) {
-      Fail("native projection released a different lease");
+      Fail("native_projection.lease", core::ProblemKind::mismatch);
     }
   }
 
@@ -3028,7 +3058,8 @@ public:
       const manyforge::core::ProjectionRevisionDTO &selected_revision)
       const override {
     if (!selected_revision.valid()) {
-      Fail("native projection health selector is invalid");
+      Fail("native_projection.health_selector",
+           core::ProblemKind::invalid_value);
     }
     auto health =
         adapter_->ProjectionCall<manyforge::core::ProjectionHealthDTO>(
@@ -3041,7 +3072,7 @@ public:
   manyforge::core::ProjectionCommitResultDTO RebuildProjection(
       const manyforge::core::NativeProjectionRebuildDTO &request) override {
     RequireBinding(request.expected_execution_host_binding,
-                   "rebuild request");
+                   "rebuild_request");
     auto result = adapter_->ProjectionRebuildCall<
         manyforge::core::ProjectionCommitResultDTO>(binding_, request);
     RequireHealth(result.resulting_health);
@@ -3053,12 +3084,12 @@ public:
       const manyforge::core::NativeProjectionBootstrapRebuildDTO &request)
       override {
     RequireBinding(request.execution_host_binding,
-                   "bootstrap rebuild request");
+                   "bootstrap_rebuild_request");
     auto result = adapter_->ProjectionRebuildCall<
         manyforge::core::NativeProjectionBootstrapRebuildResultDTO>(binding_,
                                                                     request);
     RequireBinding(result.execution_host_binding,
-                   "bootstrap rebuild response");
+                   "bootstrap_rebuild_response");
     RequireHealth(result.resulting_health);
     return result;
   }
@@ -3067,12 +3098,12 @@ public:
       const manyforge::core::NativeProjectionBootstrapStatusQueryDTO &request)
       const override {
     RequireBinding(request.execution_host_binding,
-                   "bootstrap status request");
+                   "bootstrap_status_request");
     auto result = adapter_
         ->ProjectionCall<manyforge::core::NativeProjectionBootstrapStatusDTO>(
             binding_, request);
     RequireBinding(result.execution_host_binding,
-                   "bootstrap status response");
+                   "bootstrap_status_response");
     RequireHealth(result.resulting_health);
     return result;
   }
@@ -3106,7 +3137,8 @@ public:
       const manyforge::core::SceneTransactionDTO *transaction,
       const manyforge::core::LogicalSceneSnapshotDTO *) const override {
     if (!selected_revision.valid()) {
-      Fail("native projection health selector is invalid");
+      Fail("native_projection.health_selector",
+           core::ProblemKind::invalid_value);
     }
     detail::NativeProjectionCommitPreflightRequest request{binding_,
                                                            selected_revision};
@@ -3145,14 +3177,14 @@ private:
       const manyforge::core::ProjectionExecutionHostBindingDTO &binding,
       const std::string_view surface) const {
     if (!SameProjectionBindingIdentity(binding, binding_)) {
-      Fail("native projection " + std::string(surface) +
-           " names a different provider, runtime unit, or runtime epoch");
+      Fail(std::string("native_projection.") + std::string(surface),
+           core::ProblemKind::mismatch);
     }
   }
 
   void RequireHealth(
       const manyforge::core::ProjectionHealthDTO &health) const {
-    RequireBinding(health.execution_host_binding, "health response");
+    RequireBinding(health.execution_host_binding, "health_response");
   }
 
   void RequireSelectedHealth(
@@ -3164,8 +3196,8 @@ private:
              selected_revision.retained_bundle_id ||
          health.active_projection_revision->graph_revision !=
              selected_revision.graph_revision)) {
-      Fail(
-          "native projection health response names a different retained model");
+      Fail("native_projection.health_response",
+           core::ProblemKind::mismatch);
     }
   }
 
@@ -3177,14 +3209,19 @@ manyforge::core::Result<
     std::shared_ptr<manyforge::core::IPlannerSceneProjection>>
 RetainedExecutionHostUnitAdapter::Impl::ResolveProjection(
     const manyforge::core::ProjectionExecutionHostBindingDTO &binding) {
-  const auto missing = [](std::string message) {
+  const auto missing = [](const std::string_view reference_type,
+                          const std::string &reference_id) {
+    link::ErrorDetailsSceneObjectT details;
+    details.reference_type = std::string(reference_type);
+    details.reference_id = reference_id;
     return manyforge::core::
         Result<std::shared_ptr<manyforge::core::IPlannerSceneProjection>>::Err(
-            manyforge::core::ErrorDTO{
-                "missing_reference", std::move(message), {}});
+            manyforge::core::MakeError("missing_reference",
+                                       std::move(details)));
   };
   if (!binding.valid()) {
-    return missing("native projection binding is invalid");
+    return missing("native_projection_binding",
+                   binding.provider_binding_id.value());
   }
   {
     std::lock_guard lock(mutex);
@@ -3194,17 +3231,19 @@ RetainedExecutionHostUnitAdapter::Impl::ResolveProjection(
               std::move(*busy));
     const auto found = children.find(binding.runtime_unit_id.value());
     if (found == children.end()) {
-      return missing("no Manager child owns the execution host unit");
+      return missing("runtime_unit",
+                     binding.runtime_unit_id.value());
     }
     if (!ChildIsLive(*found->second)) {
       EraseChild(found);
-      return missing("the Manager child is no longer live");
+      return missing("runtime_unit",
+                     binding.runtime_unit_id.value());
     }
     const ProjectionBindingKey key{binding.provider_binding_id,
                                    binding.provider_binding_revision};
     if (!found->second->admitted_projection_bindings.contains(key)) {
-      return missing(
-          "the verified child product does not own the projection binding");
+      return missing("capability_provider_binding",
+                     binding.provider_binding_id.value());
     }
     return manyforge::core::
         Result<std::shared_ptr<manyforge::core::IPlannerSceneProjection>>::Ok(
@@ -3419,8 +3458,9 @@ RetainedExecutionHostUnitAdapter::GetAuthoringAdmission() const {
       impl_->KernelCellAdmissionCall<manyforge::core::AuthoringAdmissionDTO>(
           {"cell_admission_get", std::monostate{}});
   if (!result.ok()) {
-    Fail("managed Kernel cell-admission get failed [" + result.error().code +
-         "]: " + result.error().message);
+    throw RetainedExecutionHostUnitAdapterError(
+        "cell_admission", manyforge::core::ProblemKind::not_allowed,
+        std::nullopt, {}, result.error());
   }
   return result.value();
 }
@@ -3439,8 +3479,9 @@ RetainedExecutionHostUnitAdapter::UpdateCellAdmissionReadiness(
 manyforge::core::Result<void> RetainedExecutionHostUnitAdapter::Publish(
     const manyforge::core::ManagerLivenessObservationDTO &observation) {
   if (!manyforge::core::ValidateManagerLivenessObservation(observation).ok()) {
-    return manyforge::core::Result<void>::Err(
-        {"invalid_request", "Manager-liveness observation is invalid", {}});
+    return manyforge::core::Result<void>::Err(manyforge::core::MakeError(
+        "invalid_request",
+        manyforge::core::ErrorReason::manager_liveness_observation_invalid));
   }
   const auto result = impl_->KernelLivenessLaneCall<std::monostate>(
       manyforge::link::HostLivenessAdmissionCommand::cell_admission_publish_liveness,

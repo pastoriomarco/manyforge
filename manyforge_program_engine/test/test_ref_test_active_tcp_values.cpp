@@ -102,7 +102,10 @@ TEST(ActiveTcpValuesReference, SetTcpCurrentCapturesTheBoundTargetValue) {
   request.derived_active_tcp_key = kKey;
   auto missing = ResolveAttemptInputs(*store, catalog, request);
   ASSERT_TRUE(std::holds_alternative<NodeFailure>(missing));
-  EXPECT_EQ(Member(PresentedDetails(std::get<NodeFailure>(missing)), "source_reference"), Text(kKey));
+  const auto *details = std::get<NodeFailure>(missing).error().details_as_program_node();
+  ASSERT_NE(details, nullptr);
+  ASSERT_NE(details->source_reference(), nullptr);
+  EXPECT_EQ(details->source_reference()->value()->string_view(), kKey);
   bool declared = false;
   ASSERT_TRUE(std::holds_alternative<InputWrite>(WriteEntry(*store, "robot", "arm", Entry(), declared)));
   auto resolved = ResolveAttemptInputs(*store, catalog, request);
@@ -122,7 +125,7 @@ TEST(ActiveTcpValuesReference, SetTcpAcceptsATcpEntryFromABlackboardKey) {
   request.value_sources.push_back(FromKey(request, "tcp", kKey, link::ProgramValueType::tcp_entry));
   auto resolved = ResolveAttemptInputs(*store, catalog, request);
   ASSERT_TRUE(std::holds_alternative<AttemptInputs>(resolved))
-      << std::get<NodeFailure>(resolved).code() << ": " << std::get<NodeFailure>(resolved).message();
+      << ErrorJson(std::get<NodeFailure>(resolved));
   // OD-499 (62) B4: the entry converts typed to the selector's `kind: entry`.
   Object selector = Entry().as_object();
   selector.emplace_back("kind", Text("entry"));

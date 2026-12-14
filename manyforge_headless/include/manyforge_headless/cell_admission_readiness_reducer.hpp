@@ -1,10 +1,18 @@
 #pragma once
 
 #include <manyforge_core/types/cell_admission.hpp>
+#include <manyforge_core/types/error_code.hpp>
 
 #include <cstdint>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <utility>
 
 namespace manyforge::headless {
+
+/// The Manager daemon produces the contact-loss facts of its own readiness.
+inline constexpr std::string_view kContactLossProducer = "component_manager";
 
 struct ManagerCellAdmissionReadinessFacts final {
   bool program_cycle_status_current{};
@@ -21,27 +29,30 @@ struct ManagerCellAdmissionReadinessFacts final {
 
 /// Attribute one failed contact to a previously qualified active cycle.
 /// Does not classify readiness, liveness expiry, or physical settlement.
-/// `fault_code` is the Runner fault's own code for `program_runner_fault`;
-/// every other predicate is a lost contact and carries
-/// `program_runner_contact_lost` (OD-296 (a)).
+/// `fault` is the Runner's own typed error for `program_runner_fault` (its
+/// code, reason, details and external text); every other predicate is a lost
+/// contact and carries `program_runner_contact_lost` (OD-296 (a)).
 [[nodiscard]] inline std::optional<manyforge::core::ProgramRunnerContactLossDTO>
 MakeProgramRunnerContactLoss(
     const std::optional<manyforge::core::ProgramCycleStatusDTO>
         &established_cycle,
-    const std::string_view predicate, const std::string_view message,
-    const std::optional<std::string_view> fault_code = std::nullopt) {
+    const std::string_view predicate,
+    std::optional<manyforge::core::ErrorDTO> fault = std::nullopt) {
   if (!established_cycle)
     return std::nullopt;
+  auto error = fault.has_value()
+                   ? std::move(*fault)
+                   : manyforge::core::MakeError(
+                         manyforge::core::kProgramRunnerContactLostCode);
+  error.producer = std::string(kContactLossProducer);
   manyforge::core::ProgramRunnerContactLossDTO loss{
-      *established_cycle, std::string(predicate),
-      std::string(message.substr(0U, 1024U)),
-      fault_code ? std::optional<std::string>(*fault_code)
-      : predicate == "program_runner_fault"
-          ? std::nullopt
-          : std::optional<std::string>(
-                manyforge::core::kProgramRunnerContactLostCode)};
+      *established_cycle, std::string(predicate), std::move(error)};
   if (!manyforge::core::ValidateProgramRunnerContactLoss(loss).ok()) {
-    loss.message = "Program Runner contact failed";
+    if (loss.error.code == manyforge::core::kProgramRunnerContactLostCode)
+      return std::nullopt;
+    loss.error = manyforge::core::MakeError(
+        manyforge::core::kProgramRunnerContactLostCode);
+    loss.error.producer = std::string(kContactLossProducer);
     if (!manyforge::core::ValidateProgramRunnerContactLoss(loss).ok())
       return std::nullopt;
   }

@@ -31,6 +31,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <variant>
 
 namespace manyforge::program_engine {
 
@@ -44,8 +45,9 @@ class ModelLinkPort final : public RequestSender {
  public:
   /// `connect`: one connect to `model-receiver.sock` (main:
   /// `PinnedRunRoot(manager_run_root).Connect(kModelReceiverSocketName,
-  /// connect_limit)`); returns the connected descriptor or throws.
-  ModelLinkPort(std::function<int()> connect, std::string application_start_id,
+  /// connect_limit)`); the connected descriptor, or the gateway's typed error
+  /// when the connect was refused (main converts its `GatewayError`).
+  ModelLinkPort(std::function<std::variant<int, TypedError>()> connect, std::string application_start_id,
                 EventLoop &loop);
   ~ModelLinkPort() override;
   ModelLinkPort(const ModelLinkPort &) = delete;
@@ -69,7 +71,7 @@ class ModelLinkPort final : public RequestSender {
   void Close() noexcept;
 
  private:
-  std::function<int()> connect_;
+  std::function<std::variant<int, TypedError>()> connect_;
   std::string application_start_id_;
   EventLoop &loop_;
   std::unique_ptr<EngineLinkPort> port_;

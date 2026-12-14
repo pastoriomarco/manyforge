@@ -20,6 +20,7 @@ import {
   publicationSupersedesDeployment,
   DEPLOYMENT_RECHECKING_REASON,
   withSharedDeploymentAuthoring,
+  type LocalFenceSnapshot,
 } from '../state/authoringWorkspace';
 import type {
   ApplyCommandRow,
@@ -185,17 +186,26 @@ export function useDeploymentWorkspace(
     if (stale) void refresh();
   }, [published, refresh, workspace]);
 
+  // The fences read only the admission and the start: keyed on those, the
+  // controller keeps its identity across other publications.
+  const fenceAdmission = snapshot?.authoringAdmission ?? null;
+  const fenceApplicationStartId = snapshot?.applicationStartId ?? null;
+  const fenceSnapshot = useMemo<LocalFenceSnapshot | null>(() => (
+    fenceAdmission === null || fenceApplicationStartId === null
+      ? null
+      : { authoringAdmission: fenceAdmission, applicationStartId: fenceApplicationStartId }
+  ), [fenceAdmission, fenceApplicationStartId]);
   const fence = useCallback((
     kind: 'edit' | 'document',
   ): LocalWorkspaceFenceRequest | null => {
     if (
       (kind === 'edit' ? mutationUnavailableReason : documentUnavailableReason) !== null
-      || snapshot === null
+      || fenceSnapshot === null
       || published === null
       || workspace === null
     ) return null;
-    return deploymentLocalFence(published, snapshot, newRequestKey());
-  }, [documentUnavailableReason, mutationUnavailableReason, published, snapshot, workspace]);
+    return deploymentLocalFence(published, fenceSnapshot, newRequestKey());
+  }, [documentUnavailableReason, fenceSnapshot, mutationUnavailableReason, published, workspace]);
 
   const run = useCallback(async (
     operation: (requestFence: LocalWorkspaceFenceRequest) => Promise<DeploymentWorkspaceResponse>,
@@ -206,7 +216,7 @@ export function useDeploymentWorkspace(
   ) => {
     if (action && deploymentActionUnavailableReason(workspace, action, mutationUnavailableReason) !== null) return null;
     const requestFence = fence(kind);
-    if (requestFence === null || snapshot === null || inFlight.current) return null;
+    if (requestFence === null || fenceSnapshot === null || inFlight.current) return null;
     if (!authoring.beginMutation(kind, command)) return null;
     inFlight.current = true;
     setBusy(true);
@@ -222,7 +232,7 @@ export function useDeploymentWorkspace(
         // admission fence (a Draft edit takes no claim and consumes none).
         if (kind === 'document') {
           setCompletedAdmission({
-            applicationStartId: snapshot.applicationStartId,
+            applicationStartId: fenceSnapshot.applicationStartId,
             generation: requestFence.expectedAdmissionGeneration,
           });
         }
@@ -258,7 +268,7 @@ export function useDeploymentWorkspace(
       inFlight.current = false;
       if (mounted.current) setBusy(false);
     }
-  }, [authoring, fence, refresh, snapshot, workspace, mutationUnavailableReason]);
+  }, [authoring, fence, fenceSnapshot, refresh, workspace, mutationUnavailableReason]);
 
   /**
    * The one server-side Apply: the server disables, applies
@@ -515,7 +525,15 @@ export function useDeploymentWorkspace(
     cancelApplyConfirmation: () => openConfirmation(false),
   }), [applyPreview, applyPreviewKind, mutationUnavailableReason, openConfirmation, revertPreviewUnavailableReason, preview, run, sendApply, showPreview, workspace]);
 
-  return {
+  const busyOperation = withApplyStep(authoring.operation, snapshot?.applyCommands);
+  const clearFeedback = useCallback(() => setFeedback(null), []);
+  const dismissError = useCallback(() => {
+    setError(null);
+    setErrorCauseCode(null);
+  }, []);
+  // One controller object per change of what it holds: the Scene workspace
+  // passes it to memoized viewer parts.
+  return useMemo(() => ({
     workspace,
     deploymentDraftInputResetEpoch,
     scenarioDraftInputResetEpoch,
@@ -526,7 +544,7 @@ export function useDeploymentWorkspace(
     errorCauseCode,
     feedback,
     /** The authoring operation in progress (busy label and tooltip), or null. */
-    busyOperation: withApplyStep(authoring.operation, snapshot?.applyCommands),
+    busyOperation,
     applyConfirmationOpen,
     /** The last Apply or Revert command's end: `succeeded` when it is Applied. */
     applyEnd,
@@ -537,13 +555,15 @@ export function useDeploymentWorkspace(
     documentUnavailableReason,
     comparisonUnavailableReason,
     refresh,
-    clearFeedback: () => setFeedback(null),
-    dismissError: () => {
-      setError(null);
-      setErrorCauseCode(null);
-    },
+    clearFeedback,
+    dismissError,
     ...actions,
-  };
+  }), [
+    actions, applyConfirmationOpen, applyEnd, applyPreview, applyPreviewKind, applying, busy,
+    busyOperation, clearFeedback, comparisonUnavailableReason, deploymentDraftInputResetEpoch,
+    dismissError, documentUnavailableReason, error, errorCauseCode, feedback, loading,
+    mutationAvailable, mutationUnavailableReason, refresh, scenarioDraftInputResetEpoch, workspace,
+  ]);
 }
 
 export type DeploymentWorkspaceController = ReturnType<typeof useDeploymentWorkspace>;

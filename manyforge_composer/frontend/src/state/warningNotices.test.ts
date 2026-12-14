@@ -1,4 +1,5 @@
 import { createElement } from 'react';
+import { errorCatalogRow } from './commandRefusal';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it, vi } from 'vitest';
 
@@ -67,12 +68,7 @@ describe('warnings: what blocks nothing stays until acknowledged', () => {
     const notice = activationFailureNotice('activation.b:1', '3f9a/apply2', {
       state: 'failed',
       failureAcknowledgement: 'unavailable',
-      failure: {
-        code: 'manager_apply_preflight_refused', message: 'Candidate preflight was refused.',
-        phase: 'accepted', effectDisposition: 'known',
-        causeCode: 'typed_cause_code', causeDetails: {}, producer: 'component_manager',
-        effectBoundary: 'before_effect',
-      },
+      failure: { error: { code: 'apply_admission_failed', reason: null, details: {}, producer: 'component_manager', cause: { code: 'typed_cause_code', reason: null, producer: 'component_manager' } }, phase: 'accepted', effectDisposition: 'known', effectBoundary: 'before_effect' },
     }, true, { busy: false, error: null, outcomeUnknown: false, run, dismiss });
     expect(notice).not.toBeNull();
     // A failed Apply is an error: never a warning, never locally acknowledgeable as one.
@@ -151,7 +147,7 @@ describe('warnings: what blocks nothing stays until acknowledged', () => {
 describe('e-stop: an amber notice while the cell latch reports it', () => {
   const stopCause = {
     component_id: 'lite6', kind: 'stop' as const,
-    stop: { code: 'estop' as const, message: 'Emergency stop reported by the robot controller', vendor_code: 'C2', since_ns: 1 },
+    stop: { code: 'estop' as const, vendor_code: 'C2', since_ns: 1 },
   };
 
   it('shows each e-stopped robot controller with Open Components and no Acknowledge', () => {
@@ -163,7 +159,7 @@ describe('e-stop: an amber notice while the cell latch reports it', () => {
     expect(notices).toHaveLength(1);
     expect(notices[0]).toMatchObject({
       id: 'estop.lite6', severity: 'warning', domain: 'recovery', title: 'E-stop: lite6',
-      message: 'Emergency stop reported by the robot controller (C2)',
+      message: `${errorCatalogRow('estop')?.[0] ?? 'estop'} (C2)`,
     });
     expect(labels(notices[0])).toEqual(['Open Components']);
     expect(acknowledgeActions(notices)).toEqual([]);

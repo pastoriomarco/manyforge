@@ -25,6 +25,23 @@ _MAX_CAPTURE_TIMEOUT_S: Final = 2.0
 _STREAM_CHUNK_BYTES: Final = 64 * 1024
 
 
+def _composer_cause(response: httpx.Response) -> dict[str, str] | None:
+    """Composer's typed refusal body ``{"detail": {"code", "message"}}`` as
+    the cause (C18): its code, produced by Composer; the message is
+    ManyForge's own text, rendered from the code at presentation. None when
+    the body is not that."""
+
+    try:
+        response.read()
+        detail = response.json().get("detail")
+    except (httpx.HTTPError, ValueError, AttributeError):
+        return None
+    code = detail.get("code") if isinstance(detail, dict) else None
+    if not isinstance(code, str) or not code or len(code.encode("utf-8")) > 256:
+        return None
+    return {"code": code, "producer": "composer"}
+
+
 class ComposerProgramSnapshotSource:
     """Capture one owner-fenced viewer frame as an inline data URL."""
 
@@ -141,6 +158,7 @@ class ComposerProgramSnapshotSource:
                         raise ProgramSnapshotSourceError(
                             "model_snapshot_observer_unavailable",
                             "no generation-matched viewer snapshot is available",
+                            _composer_cause(response),
                         )
                     if response.status_code < 200 or response.status_code >= 300:
                         raise ProgramSnapshotSourceError(

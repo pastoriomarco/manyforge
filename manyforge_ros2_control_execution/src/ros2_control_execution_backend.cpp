@@ -14,21 +14,30 @@
 #include <stdexcept>
 #include <utility>
 
+#include <manyforge_core/types/typed_error.hpp>
+
 namespace manyforge::ros2_control_execution {
 namespace {
 using namespace core;
 
-ExecutionPortCommandResultDTO refused(ExecutionPortRefusal reason,
-                                      std::string detail) {
-  return {ExecutionPortDispatch::kNotDispatched, reason,
-          ErrorDTO{"execution_rejected", std::move(detail), {}}};
+ExecutionPortCommandResultDTO refused(ExecutionPortRefusal refusal,
+                                      ErrorReason reason) {
+  return {ExecutionPortDispatch::kNotDispatched, refusal,
+          MakeError("execution_rejected", reason,
+                    link::ErrorDetailsKernelRefusalT{})};
 }
 ExecutionPortCommandResultDTO sent() {
   return {ExecutionPortDispatch::kDispatched, std::nullopt, std::nullopt};
 }
-ExecutionPortCommandResultDTO uncertain(std::string detail) {
+ExecutionPortCommandResultDTO uncertain(ErrorReason reason) {
   return {ExecutionPortDispatch::kEffectUncertain, std::nullopt,
-          ErrorDTO{"execution_effect_uncertain", std::move(detail), {}}};
+          MakeError("execution_effect_uncertain", reason)};
+}
+// The ROS client library threw while sending: its text is outside text.
+ExecutionPortCommandResultDTO uncertain(const std::exception &error) {
+  auto out = MakeError("execution_effect_uncertain");
+  SetExternalText(out, error.what());
+  return {ExecutionPortDispatch::kEffectUncertain, std::nullopt, std::move(out)};
 }
 template <class Stamp> TimePoint nanoseconds(const Stamp &stamp) {
   return static_cast<TimePoint>(stamp.sec) * 1'000'000'000 + stamp.nanosec;
@@ -743,16 +752,16 @@ ExecutionPortCommandResultDTO Ros2ControlExecutionBackend::SendGoal(
   if (start) {
     if (!state_->config.lane_facts.supports_scheduled_replacement)
       return refused(ExecutionPortRefusal::kUnsupported,
-                     "This lane does not support scheduled replacement");
+                     ErrorReason::scheduled_replacement_unsupported);
     if (start->binding_epoch != state_->config.binding_epoch)
       return refused(ExecutionPortRefusal::kStaleKey,
-                     "Scheduled replacement names another binding epoch");
+                     ErrorReason::scheduled_replacement_epoch_mismatch);
     if (!active_key || start->controller_start_stamp_ns <= 0 ||
         start->controller_start_stamp_ns / 1'000'000'000 >
             std::numeric_limits<std::int32_t>::max())
       return refused(
           ExecutionPortRefusal::kInvalidInput,
-          "Scheduled replacement has no representable controller start stamp");
+          ErrorReason::scheduled_replacement_start_unrepresentable);
   }
   Action::Goal goal;
   if (!key.nonzero() ||
@@ -760,7 +769,7 @@ ExecutionPortCommandResultDTO Ros2ControlExecutionBackend::SendGoal(
                  state_->config.trajectory_joint_names, goal,
                  active_key.has_value()))
     return refused(ExecutionPortRefusal::kInvalidInput,
-                   "Invalid full-PVA trajectory or goal key");
+                   ErrorReason::trajectory_or_goal_key_invalid);
   if (start) {
     goal.trajectory.header.stamp.sec = static_cast<std::int32_t>(
         start->controller_start_stamp_ns / 1'000'000'000);
@@ -771,18 +780,18 @@ ExecutionPortCommandResultDTO Ros2ControlExecutionBackend::SendGoal(
   {
     std::lock_guard facts_lock(state_->mutex);
     if (state_->goals.contains(key))
-      return refused(ExecutionPortRefusal::kStaleKey, "Goal key already used");
+      return refused(ExecutionPortRefusal::kStaleKey, ErrorReason::goal_key_already_used);
     if (!state_->ready())
       return refused(ExecutionPortRefusal::kNotReady,
-                     "Binding is not active and bound");
+                     ErrorReason::binding_not_active);
     if (state_->records_full())
       return refused(ExecutionPortRefusal::kNotReady,
-                     "Both goal records are unfinished");
+                     ErrorReason::goal_records_unfinished);
     client = state_->action_client.lock();
   }
   if (!client)
     return refused(ExecutionPortRefusal::kNotReady,
-                   "FJT action server is not discovered");
+                   ErrorReason::fjt_action_server_not_discovered);
   const auto *const experiment =
       start && start->experiment ? &*start->experiment : nullptr;
   VolatileMotionTrace::TokenPtr trace_token;
@@ -794,12 +803,12 @@ ExecutionPortCommandResultDTO Ros2ControlExecutionBackend::SendGoal(
     if (!state_->ready() || state_->goals.contains(key) || state_->records_full() ||
         state_->action_client.lock() != client)
       return refused(ExecutionPortRefusal::kNotReady,
-                     "Binding or goal reservation changed before send");
+                     ErrorReason::goal_reservation_changed_before_send);
     if (active_key && (!state_->current || *state_->current != *active_key ||
                        state_->goals.at(*active_key).observation.phase ==
                            ExecutionGoalPhase::kTerminal))
       return refused(ExecutionPortRefusal::kStaleKey,
-                     "Replacement goal is no longer current");
+                     ErrorReason::replacement_goal_not_current);
     state_->make_record_room();
     State::Goal record;
     cancel_attempt = std::make_shared<CancelAttempt>();
@@ -890,7 +899,7 @@ ExecutionPortCommandResultDTO Ros2ControlExecutionBackend::SendGoal(
   if (!server_ready) {
     retire_unsent();
     return refused(ExecutionPortRefusal::kNotReady,
-                   "FJT action server is not discovered");
+                   ErrorReason::fjt_action_server_not_discovered);
   }
   const auto send_ns = experiment ? state_->clock.now() : TimePoint{0};
   bool fenced = false;
@@ -918,12 +927,12 @@ ExecutionPortCommandResultDTO Ros2ControlExecutionBackend::SendGoal(
               ExecutionPortDispatch::kEffectUncertain, trace_garbage,
               active_key.has_value(), start); } catch (...) {}
     }
-    return uncertain(error.what());
+    return uncertain(error);
   }
   if (fenced) {
     retire_unsent();
     return refused(ExecutionPortRefusal::kStaleKey,
-                   "Goal reservation was fenced before send");
+                   ErrorReason::goal_reservation_fenced);
   }
   const auto sent_stamp = state_->clock.now();
   {
@@ -997,7 +1006,7 @@ Ros2ControlExecutionBackend::ReplaceImpl(const ControllerGoalId &active_key,
         state_->goals.at(active_key).observation.phase ==
             ExecutionGoalPhase::kTerminal)
       return refused(ExecutionPortRefusal::kStaleKey,
-                     "Replacement keys do not name current and unused goals");
+                     ErrorReason::replacement_keys_not_current);
   }
   // Core owns the approved ManyMove-shaped past samples and all correction.
   // Preserve supplied time/PVA exactly; no clamp, synthetic pin or rescaling.
@@ -1016,7 +1025,7 @@ ExecutionPortCommandResultDTO Ros2ControlExecutionBackend::ReplaceScheduledImpl(
         state_->goals.at(active_key).observation.phase ==
             ExecutionGoalPhase::kTerminal)
       return refused(ExecutionPortRefusal::kStaleKey,
-                     "Replacement keys do not name current and unused goals");
+                     ErrorReason::replacement_keys_not_current);
   }
   // The header and the unchanged signed-time/PVA payload cross the SDK
   // boundary together, under the same epoch's command serialization.
@@ -1036,13 +1045,13 @@ Ros2ControlExecutionBackend::CancelImpl(
     }
     if (!cursor)
       return refused(ExecutionPortRefusal::kStaleKey,
-                     "Cancel key is not current");
+                     ErrorReason::cancel_key_not_current);
     auto &goal = state_->goals.at(key);
     if (goal.observation.phase == ExecutionGoalPhase::kTerminal)
-      return refused(ExecutionPortRefusal::kStaleKey, "Goal already ended");
+      return refused(ExecutionPortRefusal::kStaleKey, ErrorReason::goal_already_ended);
     if (!state_->ready())
       return refused(ExecutionPortRefusal::kNotReady,
-                     "Binding is not active and bound");
+                     ErrorReason::binding_not_active);
     state_->stop_fence.fetch_add(1, std::memory_order_acq_rel);
     // Core owns the newest-first chain walk and the shared cancel slot for
     // each exact key. This port must never fan one request out to other keys.
@@ -1055,17 +1064,17 @@ Ros2ControlExecutionBackend::CancelImpl(
     MANYFORGE_LEAF_DEFERRED_LOCK(leaf, state_->action_send_mutex,
                                 detail::LeafEntity::kMotionStopBarrier);
     if (!leaf.try_lock_until(deadline))
-      return uncertain("Cancel deadline expired waiting for the action client");
+      return uncertain(ErrorReason::cancel_deadline_expired);
   }
   {
     std::lock_guard facts_lock(state_->mutex);
     const auto found = state_->goals.find(key);
     if (found == state_->goals.end() || found->second.cancel_attempt != attempt ||
         found->second.retired || found->second.observation.phase == ExecutionGoalPhase::kTerminal)
-      return uncertain("Goal changed before exact cancellation was sent");
+      return uncertain(ErrorReason::goal_changed_before_cancel_sent);
     auto &goal = found->second;
     if (!goal.handle)
-      return uncertain("Cancel intent retained until goal acceptance; not sent yet");
+      return uncertain(ErrorReason::cancel_retained_until_acceptance);
     // One cancel per exact goal is in flight at a time: a repeat joins it
     // without a second request. A prior exact ACK already satisfies the
     // repeat, so it joins that cancel too. After a rejection or a non-exact
@@ -1105,19 +1114,19 @@ Ros2ControlExecutionBackend::SendCancel(const std::shared_ptr<State> &state,
     const auto found = state->goals.find(key);
     if (found == state->goals.end())
       return refused(ExecutionPortRefusal::kNotReady,
-                     "Cancel binding retired before send");
+                     ErrorReason::cancel_binding_retired);
     attempt = found->second.cancel_attempt;
     if (!state->ready() || found->second.retired) {
       if (attempt->retired && (!state->closed || attempt->shutdown_tracked))
         enqueue_retired = true;
       else
         return refused(ExecutionPortRefusal::kNotReady,
-                       "Cancel binding retired before send");
+                       ErrorReason::cancel_binding_retired);
     }
     if (!enqueue_retired) {
     client = state->action_client.lock();
     if (!client)
-      return uncertain("Cancel transport no longer exists");
+      return uncertain(ErrorReason::cancel_transport_gone);
     auto &goal = found->second;
     handle_generation = attempt->handle_generation.load(std::memory_order_acquire);
     cancel_sequence = ++goal.cancel_sequence;
@@ -1127,7 +1136,7 @@ Ros2ControlExecutionBackend::SendCancel(const std::shared_ptr<State> &state,
   }
   if (enqueue_retired) {
     QueueAutomaticCancel(state, key, handle, attempt);
-    return uncertain("Exact cancel retained after readiness retirement");
+    return uncertain(ErrorReason::cancel_retained_after_retirement);
   }
   std::weak_ptr<State> weak = state;
   bool owner_failed = false;
@@ -1162,7 +1171,7 @@ Ros2ControlExecutionBackend::SendCancel(const std::shared_ptr<State> &state,
     // SDK send threw: no definite dispatched receipt is manufactured.
     std::lock_guard facts_lock(state->mutex);
     close_undispatched();
-    return uncertain(error.what());
+    return uncertain(error);
   }
   if (deadline_expired) {
     bool enqueue_loss = false;
@@ -1187,7 +1196,7 @@ Ros2ControlExecutionBackend::SendCancel(const std::shared_ptr<State> &state,
       }
     }
     if (enqueue_loss) QueueAutomaticCancel(state, key, handle, attempt);
-    return uncertain("Cancel deadline expired waiting for the action client");
+    return uncertain(ErrorReason::cancel_deadline_expired);
   }
   if (owner_failed) {
     std::lock_guard lock(state->mutex);
@@ -1199,7 +1208,7 @@ Ros2ControlExecutionBackend::SendCancel(const std::shared_ptr<State> &state,
       attempt->shutdown_failed = true;
       state->shutdown_cv.notify_all();
     }
-    return refused(ExecutionPortRefusal::kNotReady, "Cancel owner has failed");
+    return refused(ExecutionPortRefusal::kNotReady, ErrorReason::cancel_owner_failed);
   }
   if (stale_handle) {
     std::lock_guard lock(state->mutex);
@@ -1211,7 +1220,7 @@ Ros2ControlExecutionBackend::SendCancel(const std::shared_ptr<State> &state,
       attempt->shutdown_failed = true;
       state->shutdown_cv.notify_all();
     }
-    return uncertain("Exact cancel handle changed before admission");
+    return uncertain(ErrorReason::cancel_handle_changed_before_admission);
   }
   if (goal_terminal) {
     std::lock_guard lock(state->mutex);
@@ -1220,7 +1229,7 @@ Ros2ControlExecutionBackend::SendCancel(const std::shared_ptr<State> &state,
       attempt->shutdown_done = true;
       state->shutdown_cv.notify_all();
     }
-    return refused(ExecutionPortRefusal::kStaleKey, "Goal ended before cancel admission");
+    return refused(ExecutionPortRefusal::kStaleKey, ErrorReason::goal_ended_before_cancel_admission);
   }
   // Conservative certification boundary: only samples after the SDK call
   // returned and the leaf was released can prove post-cancel state.
@@ -1283,19 +1292,19 @@ Ros2ControlExecutionBackend::SetScaleImpl(double value, std::uint64_t sequence) 
   std::uint64_t admission_generation;
   if (!std::isfinite(value) || value < 0.0 || value > 1.0)
     return refused(ExecutionPortRefusal::kInvalidInput,
-                   "Scale must be finite in [0,1]");
+                   ErrorReason::scale_out_of_range);
   {
     std::lock_guard facts_lock(state_->mutex);
     if (!state_->config.lane_facts.supports_scale)
       return refused(ExecutionPortRefusal::kUnsupported,
-                     "Binding does not support scale input");
+                     ErrorReason::scale_input_unsupported);
     if (!state_->ready())
       return refused(ExecutionPortRefusal::kNotReady,
-                     "Binding is not active and bound");
+                     ErrorReason::binding_not_active);
     publisher = scale_pub_;
     if (!publisher)
       return refused(ExecutionPortRefusal::kNotReady,
-                     "Scale publisher is unavailable");
+                     ErrorReason::scale_publisher_unavailable);
     admission_generation = state_->scale_admission_generation.load(std::memory_order_acquire);
   }
   control_msgs::msg::SpeedScalingFactor message;
@@ -1321,11 +1330,11 @@ Ros2ControlExecutionBackend::SetScaleImpl(double value, std::uint64_t sequence) 
       }
     }
   } catch (const std::exception &error) {
-    return uncertain(error.what());
+    return uncertain(error);
   }
   if (stale)
     return refused(ExecutionPortRefusal::kStaleKey,
-                   "Scale command was superseded or its owner retired");
+                   ErrorReason::scale_command_superseded);
   if (state_->config.motion_trace) {
     try { state_->config.motion_trace->PublishedScale(state_->config.action_name,
         state_->config.binding_epoch, state_->clock.now(), value); } catch (...) {}

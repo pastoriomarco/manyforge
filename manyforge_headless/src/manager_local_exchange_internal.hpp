@@ -12,6 +12,7 @@
 #include <system_error>
 #include <utility>
 
+#include <manyforge_core/types/typed_error.hpp>
 #include <manyforge_private_stream/packet_framing.hpp>
 
 namespace manyforge::headless::detail {
@@ -64,8 +65,7 @@ bool SendLocalRequest(const int connection, const std::string_view request,
                       const std::string &label, const std::size_t maximum_bytes,
                       Wait &&wait) {
   if (private_stream::AtomicResponseCapacity(connection, maximum_bytes) < request.size())
-    throw std::runtime_error("Manager daemon: " + label +
-                             " request exceeds the connection's packet size");
+    throw core::ProblemError(label, core::ProblemKind::too_large);
   for (;;) {
     const auto sent = ::send(connection, request.data(), request.size(),
                              MSG_NOSIGNAL | MSG_DONTWAIT);
@@ -76,7 +76,7 @@ bool SendLocalRequest(const int connection, const std::string_view request,
       return false;
     }
     if (sent < 0 && (errno == EPIPE || errno == ECONNRESET)) return false;
-    throw std::runtime_error("Manager daemon: " + label + " request was not sent exactly");
+    throw core::ProblemError(label, core::ProblemKind::mismatch);
   }
 }
 

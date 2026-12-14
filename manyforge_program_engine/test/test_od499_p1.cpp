@@ -111,7 +111,7 @@ TEST(Od499P1, NodeAvailabilityReadsTheSelectionItNamesAndAnswers) {
                       cycle_rig::CompletedResult(LinkId::kExecutionHost, targets.arm, CycleRig::TargetsOf(false, 5, false))));
   rig.engine.Settle();
   for (const auto &[reply, refusal] : rig.replies.refused)
-    ADD_FAILURE() << "refused " << reply << ": " << refusal.code() << " " << refusal.message();
+    ADD_FAILURE() << "refused " << reply << ": " << ErrorJson(refusal);
   ASSERT_EQ(rig.replies.answered.size(), 1U);
   const CanonicalValue &value = rig.replies.answered.back().second;
   const CanonicalValue *availability = value.find_object_member("availability");

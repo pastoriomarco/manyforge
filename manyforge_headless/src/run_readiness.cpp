@@ -1,13 +1,17 @@
 // The one RunReadiness computation; see run_readiness.hpp. A port of
 // manyforge_headless_api/component_model.py `run_readiness` (and its
 // `latch_summary`, `program_not_executable`, `rule_hold_meets_program`):
-// same reasons, messages and order.
+// same reasons and order. A reason is typed (l2.fbs ReadinessReason): its
+// code, the ids it names and the typed cause; no text (OD-516 (3.2)), the
+// presentation renders it from the catalog.
 
 #include "manyforge_headless/run_readiness.hpp"
 
 #include "manyforge_headless/operator_alarm_owner.hpp"
 
 #include <manyforge_content_identity/canonical_value.hpp>
+#include <manyforge_core/types/error_catalog.generated.hpp>
+#include <manyforge_core/types/typed_error.hpp>
 
 #include <algorithm>
 #include <cstddef>
@@ -22,14 +26,16 @@ namespace manyforge::headless {
 namespace {
 
 using content_identity::CanonicalValue;
+namespace core = manyforge::core;
 
 constexpr std::string_view kInvalid = "execution_command_response_invalid";
 constexpr std::string_view kIdleCycleState = "idle_after_reset";
 constexpr std::string_view kResumeCommand = "program_resume_halt";
 
-[[noreturn]] void Invalid(const std::string &message) {
-  throw OperatorAlarmError(std::string(kInvalid),
-                           "component model " + message);
+/// A malformed component-model answer: the answer's field path.
+[[noreturn]] void Invalid(std::string path, const core::ProblemKind kind) {
+  throw OperatorAlarmError(core::ProblemError(std::move(path), kind)
+                               .AsError(std::string(kInvalid)));
 }
 
 const CanonicalValue *Member(const CanonicalValue &object,
@@ -45,9 +51,14 @@ const CanonicalValue::Array &Rows(const CanonicalValue &model,
   const auto *value = Member(model, name);
   if (value == nullptr && !required) return kEmpty;
   if (value == nullptr || !value->is_array())
-    Invalid(std::string(name) + " must be a list of objects");
-  for (const auto &row : value->as_array())
-    if (!row.is_object()) Invalid(std::string(name) + " must be a list of objects");
+    Invalid(std::string(name), core::ProblemKind::wrong_type);
+  std::size_t index = 0U;
+  for (const auto &row : value->as_array()) {
+    if (!row.is_object())
+      Invalid(std::string(name) + "[" + std::to_string(index) + "]",
+              core::ProblemKind::wrong_type);
+    ++index;
+  }
   return value->as_array();
 }
 
@@ -56,10 +67,15 @@ std::vector<std::string> Texts(const CanonicalValue &model,
   std::vector<std::string> result;
   const auto *value = Member(model, name);
   if (value == nullptr) return result;
-  if (!value->is_array()) Invalid(std::string(name) + " is invalid");
+  if (!value->is_array())
+    Invalid(std::string(name), core::ProblemKind::wrong_type);
+  std::size_t index = 0U;
   for (const auto &item : value->as_array()) {
-    if (!item.is_string()) Invalid(std::string(name) + " is invalid");
+    if (!item.is_string())
+      Invalid(std::string(name) + "[" + std::to_string(index) + "]",
+              core::ProblemKind::wrong_type);
     result.push_back(item.as_string());
+    ++index;
   }
   return result;
 }
@@ -72,19 +88,11 @@ std::string Text(const CanonicalValue *value, const std::string_view fallback) {
   return content_identity::canonical_json(*value);
 }
 
-/// A truthy text (Python `x or default`): a non-empty string.
-const std::string *NonEmptyText(const CanonicalValue *value) {
-  return value != nullptr && value->is_string() && !value->as_string().empty()
-             ? &value->as_string()
-             : nullptr;
-}
-
 const std::string &RequiredText(const CanonicalValue &object,
-                                const std::string_view name,
-                                const std::string_view label) {
+                                const std::string_view name) {
   const auto *value = Member(object, name);
   if (value == nullptr || !value->is_string())
-    Invalid(std::string(label) + " has no " + std::string(name));
+    Invalid(std::string(name), core::ProblemKind::missing);
   return value->as_string();
 }
 
@@ -97,10 +105,8 @@ bool HasCapability(const CanonicalValue &state, const std::string_view name) {
                      });
 }
 
-CanonicalValue Reason(std::string code, std::string message,
-                      CanonicalValue::Object ids = {}) {
+CanonicalValue Reason(std::string code, CanonicalValue::Object ids = {}) {
   ids.emplace_back("code", CanonicalValue(std::move(code)));
-  ids.emplace_back("message", CanonicalValue(std::move(message)));
   return CanonicalValue(std::move(ids));
 }
 
@@ -108,24 +114,58 @@ const std::string &ReasonCode(const CanonicalValue &reason) {
   return reason.find_object_member("code")->as_string();
 }
 
-/// "N errors require attention · <leading cause>" (or the single cause).
-std::string LatchSummary(const std::vector<const CanonicalValue *> &causes) {
-  if (causes.empty()) return "Cell latched";
-  const auto &first = *causes.front();
-  std::string lead = RequiredText(first, "component_id", "cell latch cause") + ": ";
-  if (const auto *fault = Member(first, "fault"))
-    lead += RequiredText(*fault, "message", "cell latch fault");
-  else if (const auto *stop = Member(first, "stop"))
-    lead += RequiredText(*stop, "message", "cell latch stop");
-  else {
-    const auto &kind = RequiredText(first, "kind", "cell latch cause");
-    lead += kind == "offline"            ? std::string("offline")
-            : kind == "activity_unknown" ? std::string("activity unknown")
-                                         : kind;
+/// A component's Fault or Stop as the typed cause of a reason (C18, l2.fbs
+/// ReadinessReason.cause; Fault and Stop carry no text since OD-518 D-C4): a
+/// fault as `component_fault` with its facts (the kernel's
+/// `component_fault_error` form), a Stop as `stopped_by_estop`; the
+/// controller's own text stays the cause's `external_text`.
+CanonicalValue StateCause(const std::string &component_id,
+                          const CanonicalValue *fault,
+                          const CanonicalValue &fault_or_stop) {
+  CanonicalValue::Object cause;
+  CanonicalValue::Object details;
+  if (fault != nullptr) {
+    // The fault's own details are the component_fault arm (fault_process_exited).
+    if (const auto *own = Member(*fault, "details"); own != nullptr && own->is_object())
+      for (const auto &[name, value] : own->as_object())
+        if (name != "component_id" && name != "fault_code" && name != "fault_reason")
+          details.emplace_back(name, value);
+    details.emplace_back("component_id", CanonicalValue(component_id));
+    details.emplace_back("fault_code", CanonicalValue(RequiredText(*fault, "code")));
+    if (const auto *reason = Member(*fault, "reason"); reason != nullptr && reason->is_string())
+      details.emplace_back("fault_reason", *reason);
+    cause.emplace_back("code", CanonicalValue(std::string(core::error_codes::kComponentFault)));
+    cause.emplace_back("reason", CanonicalValue(std::string("component_fault")));
+  } else {
+    // `reason` is omittable, never null: a Stop names none.
+    cause.emplace_back("code", CanonicalValue(std::string(core::error_codes::kStoppedByEstop)));
   }
-  if (causes.size() == 1U) return lead;
-  return std::to_string(causes.size()) +
-         " errors require attention \xC2\xB7 " + lead;
+  cause.emplace_back("details", CanonicalValue(std::move(details)));
+  cause.emplace_back("producer", CanonicalValue(std::string("component_manager")));
+  if (const auto *external = Member(fault_or_stop, "external_text"))
+    cause.emplace_back("external_text", *external);
+  return CanonicalValue(std::move(cause));
+}
+
+/// The ids and typed cause of one component's reason: its id, and its Stop
+/// or fault when it reports one.
+CanonicalValue::Object ComponentIds(const std::string &component_id,
+                                    const CanonicalValue &row) {
+  CanonicalValue::Object ids{{"component_id", CanonicalValue(component_id)}};
+  if (const auto *stop = Member(row, "stop"))
+    ids.emplace_back("cause", StateCause(component_id, nullptr, *stop));
+  else if (const auto *fault = Member(row, "fault"))
+    ids.emplace_back("cause", StateCause(component_id, fault, *fault));
+  return ids;
+}
+
+/// `cell_latched`, naming the leading blocking cause (its component and its
+/// Stop or fault); none for an unexplained latch.
+CanonicalValue LatchReason(const std::vector<const CanonicalValue *> &causes) {
+  if (causes.empty()) return Reason("cell_latched");
+  const auto &first = *causes.front();
+  return Reason("cell_latched",
+                ComponentIds(RequiredText(first, "component_id"), first));
 }
 
 /// The applied Program's binding problem, from its status (null: unknown).
@@ -140,38 +180,17 @@ std::optional<CanonicalValue> ProgramNotExecutable(const CanonicalValue &status)
        (executable->is_string() && !executable->as_string().empty()) ||
        (executable->is_number() && executable->as_number() != 0.0)))
     return std::nullopt;
-  std::string targets;
-  const auto *outcome = Member(status, "non_executable");
-  const auto *rows = outcome != nullptr ? Member(*outcome, "unresolved_targets")
-                                        : nullptr;
-  if (rows != nullptr && rows->is_array()) {
-    for (const auto &row : rows->as_array()) {
-      const auto *target = Member(row, "target");
-      if (target == nullptr || !target->is_object()) continue;
-      if (!targets.empty()) targets += ", ";
-      targets += Text(Member(*target, "component_id"), "None") + " / " +
-                 Text(Member(*target, "command_target_id"), "None");
-    }
-  }
-  const auto *message_value = NonEmptyText(Member(status, "message"));
-  std::string message = message_value != nullptr
-                            ? *message_value
-                            : "The applied Program can't run in this Deployment";
-  return Reason("program_not_executable",
-                targets.empty() ? message : message + " (" + targets + ")");
+  return Reason("program_not_executable");
 }
 
-std::vector<std::string> SplitIds(const std::string &text) {
+/// A rule hold's execution-group components: its typed `component_ids`
+/// array (resource_addressed_kernel_global_io_rules.cpp ReadRuleHolds).
+std::vector<std::string> HoldComponentIds(const CanonicalValue &details) {
   std::vector<std::string> ids;
-  std::size_t start = 0U;
-  for (;;) {
-    const auto end = text.find(',', start);
-    auto part = text.substr(start, end == std::string::npos ? std::string::npos
-                                                            : end - start);
-    if (!part.empty()) ids.push_back(std::move(part));
-    if (end == std::string::npos) break;
-    start = end + 1U;
-  }
+  const auto *value = Member(details, "component_ids");
+  if (value == nullptr || !value->is_array()) return ids;
+  for (const auto &id : value->as_array())
+    if (id.is_string()) ids.push_back(id.as_string());
   return ids;
 }
 
@@ -185,20 +204,24 @@ bool RuleHoldMeetsProgram(const CanonicalValue &details,
       scope != nullptr && scope->is_string() ? scope->as_string() : "";
   if (scope_text == "all_motion") return !motion.empty();
   if (scope_text == "execution_groups") {
-    for (const auto &id : SplitIds(Text(Member(details, "component_ids"), "")))
+    for (const auto &id : HoldComponentIds(details))
       if (motion.contains(id)) return true;
     return false;
   }
   return true;
 }
 
-std::string CycleUnknownMessage(const std::string &code) {
-  if (code == "program_control_state_synchronizing")
-    return "The Program state is still synchronizing";
-  if (code == "program_control_source_unavailable")
-    return "The Program state is unavailable";
-  throw OperatorAlarmError("run_readiness_request_invalid",
-                           "unknown Program cycle reason " + code);
+/// A cycle-unknown reason this build knows; another is refused.
+void CheckCycleUnknown(const std::string &code) {
+  if (code == "program_control_state_synchronizing" ||
+      code == "program_control_source_unavailable")
+    return;
+  // The cycle status named a reason this build does not know: the peer's code
+  // is its data, so it travels as the marked outside text.
+  throw OperatorAlarmError(
+      core::ProblemError("program_cycle_status.reason",
+                         core::ProblemKind::unsupported, code)
+          .AsError("run_readiness_request_invalid"));
 }
 
 }  // namespace
@@ -206,8 +229,8 @@ std::string CycleUnknownMessage(const std::string &code) {
 RunCycleFacts RunCycleFactsOf(const CanonicalValue &program_cycle) {
   const auto *state = Member(program_cycle, "state");
   if (state == nullptr || !state->is_string())
-    throw OperatorAlarmError("program_runner_response_invalid",
-                             "Program cycle status has no state");
+    throw OperatorAlarmError(core::ProblemError("state", core::ProblemKind::missing)
+                                 .AsError("program_runner_response_invalid"));
   RunCycleFacts facts{state->as_string(), false};
   const auto *commands = Member(program_cycle, "allowed_commands");
   if (commands != nullptr && commands->is_array())
@@ -242,7 +265,8 @@ CanonicalValue RunReadiness(const CanonicalValue &model,
   const auto &states = Rows(model, "component_states", true);
   const auto *latch = Member(model, "cell_latch");
   const auto *latched = latch != nullptr ? Member(*latch, "latched") : nullptr;
-  if (latched == nullptr || !latched->is_bool()) Invalid("cell_latch is invalid");
+  if (latched == nullptr || !latched->is_bool())
+    Invalid("cell_latch.latched", core::ProblemKind::wrong_type);
   const auto &causes = Rows(*latch, "causes", true);
   const auto &samples = Rows(model, "signal_samples", true);
   const auto &holds = Rows(model, "rule_holds", true);
@@ -253,16 +277,17 @@ CanonicalValue RunReadiness(const CanonicalValue &model,
 
   CanonicalValue::Array reasons;
   const auto *unknown = std::get_if<RunCycleUnknown>(&cycle);
-  if (unknown != nullptr)
-    reasons.push_back(Reason(unknown->code, CycleUnknownMessage(unknown->code)));
+  if (unknown != nullptr) {
+    CheckCycleUnknown(unknown->code);
+    reasons.push_back(Reason(unknown->code));
+  }
   if (manual_operation_in_progress)
-    reasons.push_back(Reason("manual_operation_in_progress",
-                             "A manual operation is in progress; wait for it or Stop it"));
+    reasons.push_back(Reason("manual_operation_in_progress"));
 
   std::set<std::string> simulator_ids;
   std::set<std::string> owners;
   for (const auto &state : states) {
-    const auto &id = RequiredText(state, "component_id", "component state");
+    const auto &id = RequiredText(state, "component_id");
     if (HasCapability(state, "sim_reset")) simulator_ids.insert(id);
     if (const auto *owner = Member(state, "owner_id"); owner != nullptr)
       owners.insert(Text(owner, "None"));
@@ -275,15 +300,14 @@ CanonicalValue RunReadiness(const CanonicalValue &model,
   // Ignore a simulator-only cause from a mixed-version runtime too, while
   // keeping every ordinary component cause (and an unexplained latch).
   if (latched->as_bool() && (!blocking_causes.empty() || causes.empty()))
-    reasons.push_back(Reason("cell_latched", LatchSummary(blocking_causes)));
+    reasons.push_back(LatchReason(blocking_causes));
   for (const auto &block : blocks) {
     CanonicalValue::Object ids;
     if (const auto *details = Member(block, "details"))
       if (const auto *component = Member(*details, "component_id");
           component != nullptr && component->is_string())
         ids.emplace_back("component_id", *component);
-    reasons.push_back(Reason(Text(Member(block, "code"), "None"),
-                             Text(Member(block, "message"), ""), std::move(ids)));
+    reasons.push_back(Reason(Text(Member(block, "code"), "None"), std::move(ids)));
   }
   if (auto problem = ProgramNotExecutable(applied_status))
     reasons.push_back(std::move(*problem));
@@ -291,24 +315,13 @@ CanonicalValue RunReadiness(const CanonicalValue &model,
     // `sim_reset` is the simulator discriminator. Its own offline/fault
     // state is visible but does not block Execute.
     if (HasCapability(state, "sim_reset")) continue;
-    const auto &id = RequiredText(state, "component_id", "component state");
-    const auto &lifecycle = RequiredText(state, "lifecycle", "component state");
+    const auto &id = RequiredText(state, "component_id");
+    const auto &lifecycle = RequiredText(state, "lifecycle");
     if (simulator_ids.contains(id)) continue;
-    const auto *stop = Member(state, "stop");
-    const auto *fault = Member(state, "fault");
     const auto *reason = Member(state, "reason");
-    if (stop != nullptr || lifecycle == "fault" || lifecycle == "offline") {
-      std::string detail;
-      if (stop != nullptr)
-        detail = RequiredText(*stop, "message", "component stop");
-      else if (fault != nullptr)
-        detail = RequiredText(*fault, "message", "component fault");
-      else
-        detail = Text(reason != nullptr ? Member(*reason, "message") : nullptr,
-                      lifecycle);
-      reasons.push_back(Reason("component_unhealthy",
-                               id + " is " + lifecycle + ": " + detail,
-                               {{"component_id", CanonicalValue(id)}}));
+    if (Member(state, "stop") != nullptr || lifecycle == "fault" ||
+        lifecycle == "offline") {
+      reasons.push_back(Reason("component_unhealthy", ComponentIds(id, state)));
       continue;
     }
     const auto *reason_code = reason != nullptr ? Member(*reason, "code") : nullptr;
@@ -318,7 +331,7 @@ CanonicalValue RunReadiness(const CanonicalValue &model,
          reason_code->as_string() == "simulation_stopped");
     if (lifecycle != "enabled" &&
         !(lifecycle == "prepared" && (owners.contains(id) || not_playing)))
-      reasons.push_back(Reason("component_not_enabled", id + " is not enabled",
+      reasons.push_back(Reason("component_not_enabled",
                                {{"component_id", CanonicalValue(id)}}));
   }
   // Every hold is shown with its scope; only one meeting the Program's
@@ -329,7 +342,6 @@ CanonicalValue RunReadiness(const CanonicalValue &model,
     const auto *details_value = Member(hold, "details");
     const auto &details = details_value != nullptr ? *details_value : kNoDetails;
     const auto rule_id = Text(Member(details, "rule_id"), "");
-    const auto *message = NonEmptyText(Member(hold, "message"));
     CanonicalValue::Object ids{
         {"rule_id", CanonicalValue(rule_id)},
         {"scope", CanonicalValue(Text(Member(details, "scope"), "everything"))}};
@@ -337,14 +349,11 @@ CanonicalValue RunReadiness(const CanonicalValue &model,
     if (scope != nullptr && scope->is_string() &&
         scope->as_string() == "execution_groups") {
       CanonicalValue::Array components;
-      for (auto &id : SplitIds(Text(Member(details, "component_ids"), "")))
+      for (auto &id : HoldComponentIds(details))
         components.emplace_back(std::move(id));
       ids.emplace_back("component_ids", CanonicalValue(std::move(components)));
     }
-    auto row = Reason("rule_holds",
-                      message != nullptr ? *message
-                                         : "Rule " + rule_id + " holds its scope",
-                      std::move(ids));
+    auto row = Reason("rule_holds", std::move(ids));
     (RuleHoldMeetsProgram(details, motion) ? reasons : other_holds)
         .push_back(std::move(row));
   }
@@ -358,7 +367,7 @@ CanonicalValue RunReadiness(const CanonicalValue &model,
     }
     const auto *fresh = sample != nullptr ? Member(*sample, "fresh") : nullptr;
     if (fresh == nullptr || !fresh->is_bool() || !fresh->as_bool())
-      reasons.push_back(Reason("input_not_fresh", signal_id + " has no fresh value",
+      reasons.push_back(Reason("input_not_fresh",
                                {{"signal_id", CanonicalValue(signal_id)}}));
   }
 
@@ -366,12 +375,9 @@ CanonicalValue RunReadiness(const CanonicalValue &model,
   const bool resume_allowed = facts != nullptr && facts->resume_halt_allowed;
   CanonicalValue::Array run_reasons = reasons;
   if (facts != nullptr && facts->state != kIdleCycleState) {
-    run_reasons.push_back(Reason("run_in_progress",
-                                 "A Program run is in progress; Reset it first"));
+    run_reasons.push_back(Reason("run_in_progress"));
     if (facts->state == "running" && !resume_allowed)
-      run_reasons.push_back(Reason(
-          "program_motion_running",
-          "The Program run isn't stopped; Resume needs a stopped run"));
+      run_reasons.push_back(Reason("program_motion_running"));
   }
   const bool can_execute = run_reasons.empty();
   // A rule hold gates only its own scope; the kernel refuses motion in that

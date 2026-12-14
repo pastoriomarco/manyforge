@@ -495,7 +495,7 @@ export function IoSignalOutputFields({
       </div>
       <p className="field-help">
         {draft.profile === 'ros2_control_gpio'
-          ? 'A write is submitted only: the gpio command controller gives no acknowledgement, so it has no acknowledgement timeout. Every command message carries all channels of the group ManyForge has written.'
+          ? 'A write is submitted only: the gpio command controller gives no acknowledgement, so it has no output service time. Every command message carries all channels of the group ManyForge has written.'
           : `A write completes when the source accepts it (${draft.profile === 'mock_output' ? 'the Mock acknowledges it' : 'the SetBool response'}), not on the physical effect.`}
         {' '}To read the state back, declare a separate input signal.
       </p>

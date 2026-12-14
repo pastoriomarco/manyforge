@@ -207,8 +207,8 @@ void Hold(OwnerRig &rig, const HoldSpec &spec) {
   Accept(rig, submit);
   PostAssessment(rig, submit, spec);
   Answer(rig, submit, {{"outcome", Text("failed")},
-                       {"terminal_error", Obj({{"code", Text("planning_failed")}, {"message", Text("no path")},
-                                               {"details", Obj({})}})}});
+                       {"terminal_error", Obj({{"code", Text("planning_failed")},
+                                               {"details", Obj({})}, {"producer", Text("kernel")}})}});
   if (spec.answer_stop)
     for (const auto *stop : rig.Sent("stop_program_selection"))
       rig.engine.Answer(stop->request_id);

@@ -17,17 +17,23 @@ LAUNCHER = REPOSITORY_ROOT / "scripts" / "compose-dev.sh"
 def _copy_retention_helper(launcher: Path) -> None:
     target = launcher.parent / "lib/export_retention.py"
     target.parent.mkdir(exist_ok=True)
-    target.write_text((REPOSITORY_ROOT / "scripts/lib/export_retention.py").read_text())
-    (target.parent / "workbench_session.py").write_text(
-        (REPOSITORY_ROOT / "scripts/lib/workbench_session.py").read_text()
-    )
-    (target.parent / "startup_progress.py").write_text(
-        (REPOSITORY_ROOT / "scripts/lib/startup_progress.py").read_text()
-    )
+    for name in (
+        "export_retention.py",
+        "workbench_session.py",
+        "startup_progress.py",
+        "collect_bundle.py",
+        "launcher_helper.py",
+    ):
+        (target.parent / name).write_text(
+            (REPOSITORY_ROOT / "scripts/lib" / name).read_text()
+        )
     # The session helper loads the shared run selection by file.
     shared = launcher.parents[1] / "manyforge_operator/run_session.py"
     shared.parent.mkdir(exist_ok=True)
     shared.write_text((REPOSITORY_ROOT / "manyforge_operator/run_session.py").read_text())
+    history = launcher.parents[1] / "manyforge_headless_api/history_export.py"
+    history.parent.mkdir(exist_ok=True)
+    history.write_text((REPOSITORY_ROOT / "manyforge_headless_api/history_export.py").read_text())
 
 
 def _copy_writable_launcher(tmp_path: Path) -> Path:
@@ -60,6 +66,9 @@ case "$command" in
     [[ ${FAKE_CONTAINER_PRESENT:-true} == true || -e ${FAKE_DOCKER_STARTED:-/nonexistent} || ${1:-} == other-owned-container ]] || exit 1
     if [[ ${1:-} == --format && ${2:-} == '{{json .}}' ]]; then
       python3 -c 'import json,os;print(json.dumps({"Id":os.environ.get("FAKE_ACTUAL_ID","d"*64),"Image":os.environ["MANYFORGE_DEV_IMAGE"],"Config":{"Labels":{"manyforge.launch-instance":os.environ.get("FAKE_ACTUAL_INSTANCE",os.environ.get("MANYFORGE_DEV_LAUNCH_INSTANCE_ID","")),"manyforge.launch-input-digest":os.environ.get("MANYFORGE_DEV_LAUNCH_INPUT_DIGEST","")}},"State":{"Running":os.environ.get("FAKE_EXIT_AFTER_RUN")!="true" and os.environ.get("FAKE_INITIAL_EXITED")!="true" and not os.path.exists(os.environ["FAKE_DOCKER_STOPPED"])}}))'
+    elif [[ ${1:-} == --format && ${2:-} == '{{json .}}'*launch-instance* ]]; then
+      # One inspection: the JSON line, then running|id|image|digest|instance.
+      python3 -c 'import json,os;r=os.environ.get("FAKE_EXIT_AFTER_RUN")!="true" and os.environ.get("FAKE_INITIAL_EXITED")!="true" and not os.path.exists(os.environ["FAKE_DOCKER_STOPPED"]);i=os.environ.get("FAKE_ACTUAL_ID","d"*64);n=os.environ.get("FAKE_ACTUAL_INSTANCE",os.environ.get("MANYFORGE_DEV_LAUNCH_INSTANCE_ID",""));g=os.environ.get("MANYFORGE_DEV_LAUNCH_INPUT_DIGEST","");im=os.environ["MANYFORGE_DEV_IMAGE"];print(json.dumps({"Id":i,"Image":im,"Config":{"Labels":{"manyforge.launch-instance":n,"manyforge.launch-input-digest":g}},"State":{"Running":r}}));print("|".join(["true" if r else "false",i,im,g,n]))'
     elif [[ ${1:-} == -f && ${2:-} == *manyforge.product* ]]; then
       printf '%s\\n' "${FAKE_PRODUCT_LABEL:-false}"
     elif [[ ${1:-} == -f && ${2:-} == *Config.Labels* ]]; then
@@ -72,8 +81,12 @@ case "$command" in
       fi
     elif [[ ${1:-} == --format && ${2:-} == '{{.Id}}' ]]; then
       printf '%s\\n' "${FAKE_ACTUAL_ID:-dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd}"
-    elif [[ ${1:-} == --format && ${2:-} == '{{json .Mounts}}' ]]; then
-      python3 -c 'import json,os; root=os.environ.get("FAKE_ACTUAL_STATE_ROOT"); print(json.dumps(([{"Type":"bind","Source":root,"Destination":"/tmp/manyforge-state"}] if root else [])+[{"Type":"bind","Source":os.environ["FAKE_WORKSPACE"],"Destination":"/workspace"}]))'
+    elif [[ ${1:-} == --format && ${2:-} == *'range .Mounts'* && "$reference" == other-owned-container ]]; then
+      printf '%s\\n' "$FAKE_BOUND_STATE_ROOT"
+    elif [[ ${1:-} == --format && ${2:-} == *'range .Mounts'* ]]; then
+      if [[ -n ${FAKE_ACTUAL_STATE_ROOT:-} ]]; then
+        printf '%s\\n' "$FAKE_ACTUAL_STATE_ROOT"
+      fi
     elif [[ ${1:-} == --format ]]; then
       python3 -c 'import json,os,sys;root=os.environ.get("FAKE_ACTUAL_STATE_ROOT");mounts=([{"Type":"bind","Source":root,"Destination":"/tmp/manyforge-state"}] if root else [])+[{"Type":"bind","Source":os.environ["FAKE_WORKSPACE"],"Destination":"/workspace"}]; print(json.dumps({"container_id":os.environ.get("FAKE_ACTUAL_ID","d"*64),"manyforge_export_kind":"console_tail" if "console_tail" in sys.argv[1] else "legacy_state","image":"sha256:test","mounts":mounts,"state":{"status":"exited","running":os.environ.get("FAKE_SUMMARY_RUNNING")=="true","exit_code":0,"finished_at":"time"}},separators=(",",":")))' "$2"
       [[ ${FAKE_SUMMARY_FAIL:-false} != true ]] || exit 1
@@ -103,19 +116,64 @@ case "$command" in
     ;;
   image)
     # Absent until pulled; `-f {{.Id}}` reads the ID.
+    if [[ ${FAKE_HELPER_IMAGE_ABSENT:-false} == true && "$*" == *-f* ]]; then
+      exit 1
+    fi
     [[ ${FAKE_IMAGE_ABSENT:-false} != true || -e "$FAKE_DOCKER_CALLS.pulled" ]] || exit 1
-    printf '%s\\n' "$MANYFORGE_DEV_IMAGE" ;;
+    printf '%s\\n' "${MANYFORGE_DEV_IMAGE:-sha256:0000000000000000000000000000000000000000000000000000000000000000}" ;;
   pull) : > "$FAKE_DOCKER_CALLS.pulled" ;;
   run)
     if [[ ${1:-} == --rm ]]; then
+      # Dispatch scripts.lib.launcher_helper invocations in-process for unit tests.
+      args=("$@")
+      for ((i = 0; i < ${#args[@]}; i++)); do
+        if [[ "${args[i]}" == "-m" && "${args[i+1]:-}" == "scripts.lib.launcher_helper" ]]; then
+          helper_tmpdir=${TMPDIR:-}
+          for ((j = 0; j < i; j++)); do
+            if [[ "${args[j]}" == "-e" && "${args[j+1]:-}" == TMPDIR=* ]]; then
+              helper_tmpdir=${args[j+1]#TMPDIR=}
+            fi
+          done
+          [[ ${FAKE_EVIDENCE_WRITE_FAIL:-false} != true ]] || ulimit -f 16
+          if [[ -n "$helper_tmpdir" ]]; then
+            PYTHONPATH="$FAKE_WORKSPACE" TMPDIR="$helper_tmpdir" python3 -m scripts.lib.launcher_helper "${args[@]:i+2}"
+          else
+            PYTHONPATH="$FAKE_WORKSPACE" python3 -m scripts.lib.launcher_helper "${args[@]:i+2}"
+          fi
+          exit $?
+        fi
+      done
       printf 'native build output\\n'
       [[ ${FAKE_NATIVE_BUILD_FAIL:-false} != true ]] || exit 69
       exit 0
     fi
     : > "$FAKE_DOCKER_STARTED"
+    args=("$@")
+    mounted_state=""
+    for ((i = 0; i < ${#args[@]}; i++)); do
+      if [[ "${args[i]}" == "-v" && "${args[i+1]:-}" == *:/tmp/manyforge-state ]]; then
+        mounted_state="${args[i+1]%:/tmp/manyforge-state}"
+      fi
+    done
+    printf '%s\\n' "$mounted_state" > "$FAKE_DOCKER_STARTED.root"
     printf '%s\\n' "${FAKE_ACTUAL_ID:-dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd}"
     ;;
   exec)
+    args=("$@")
+    for ((i = 0; i < ${#args[@]}; i++)); do
+      if [[ "${args[i]}" == "python3" && "${args[i+1]:-}" == "-m" && "${args[i+2]:-}" == "scripts.lib.launcher_helper" ]]; then
+        sub_args=("${args[@]:i+3}")
+        if [[ "${sub_args[0]:-}" == "bind-container" && "${sub_args[1]:-}" == "/tmp/manyforge-state" ]]; then
+          actual_root=""
+          if [[ -f "$FAKE_DOCKER_STARTED.root" ]]; then
+            actual_root=$(<"$FAKE_DOCKER_STARTED.root")
+          fi
+          sub_args[1]="${actual_root:-${MANYFORGE_DEV_RUNTIME_STATE_ROOT:-$FAKE_ACTUAL_STATE_ROOT}}"
+        fi
+        PYTHONPATH="$FAKE_WORKSPACE" python3 -m scripts.lib.launcher_helper "${sub_args[@]}"
+        exit $?
+      fi
+    done
     # frontend_ready: the frontend port check inside the container.
     [[ ${FAKE_FRONTEND_DOWN:-false} != true || "$*" != *create_connection* ]] || exit 1
     if [[ -n ${FAKE_EXEC_STATUS:-} ]]; then
@@ -143,9 +201,10 @@ case "$command" in
     fi
     [[ ${FAKE_LOGS_FAIL:-false} != true ]] || exit 1
     if [[ ${FAKE_EVIDENCE_WRITE_FAIL:-false} == true ]]; then
-      # The launcher streams these logs into <mount>/evidence/<partial>/.docker.log.next;
-      # occupying that path makes the evidence write fail after a successful logs read.
-      mkdir -p "$FAKE_ACTUAL_STATE_ROOT/evidence/.mounted-${FAKE_ACTUAL_ID:-dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd}.partial/.docker.log.next"
+      # More log than the capture helper may write (its file-size limit is set
+      # where it runs, below): its tail write fails after the summary is kept.
+      python3 -c 'import sys;sys.stdout.buffer.write(b"x"*65536)'
+      exit 0
     fi
     if [[ -n ${FAKE_LOG_BYTES:-} ]]; then
       python3 -c 'import os,sys;sys.stdout.buffer.write(b"x"*int(os.environ["FAKE_LOG_BYTES"])+b"END")'
@@ -433,8 +492,27 @@ case "$1" in
   image) printf 'sha256:test\\n' ;;
   container) ;;
   run)
-    [[ $2 != --rm ]] || exit 0
+    if [[ $2 == --rm ]]; then
+      shift
+      args=("$@")
+      for ((i = 0; i < ${#args[@]}; i++)); do
+        if [[ "${args[i]}" == "-m" && "${args[i+1]:-}" == "scripts.lib.launcher_helper" ]]; then
+          PYTHONPATH="$FAKE_WORKSPACE" python3 -m scripts.lib.launcher_helper "${args[@]:i+2}"
+          exit $?
+        fi
+      done
+      exit 0
+    fi
     : > "$FAKE_DOCKER_STARTED"
+    shift
+    args=("$@")
+    mounted_state=""
+    for ((i = 0; i < ${#args[@]}; i++)); do
+      if [[ "${args[i]}" == "-v" && "${args[i+1]:-}" == *:/tmp/manyforge-state ]]; then
+        mounted_state="${args[i+1]%:/tmp/manyforge-state}"
+      fi
+    done
+    printf '%s\\n' "$mounted_state" > "$FAKE_DOCKER_STARTED.root"
     printf '%s\\n' "${FASTDDS_BUILTIN_TRANSPORTS-unset}" > "$FAKE_DOCKER_STARTED.transports"
     printf '%s\\n' "${MANYFORGE_MOTION_TRACE_DIR-unset}" > "$FAKE_DOCKER_STARTED.trace"
     printf 'dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd\\n' ;;
@@ -443,6 +521,19 @@ case "$1" in
     printf 'true\\n'
     ;;
   exec)
+    shift
+    args=("$@")
+    for ((i = 0; i < ${#args[@]}; i++)); do
+      if [[ "${args[i]}" == "python3" && "${args[i+1]:-}" == "-m" && "${args[i+2]:-}" == "scripts.lib.launcher_helper" ]]; then
+        sub_args=("${args[@]:i+3}")
+        if [[ "${sub_args[0]:-}" == "bind-container" && "${sub_args[1]:-}" == "/tmp/manyforge-state" ]]; then
+          actual_root=$(<"$FAKE_DOCKER_STARTED.root")
+          sub_args[1]="$actual_root"
+        fi
+        PYTHONPATH="$FAKE_WORKSPACE" python3 -m scripts.lib.launcher_helper "${sub_args[@]}"
+        exit $?
+      fi
+    done
     if [[ "$*" == *"scripts/dev-workbench.py"* ]]; then
       printf '{"ready":true,"unavailable_reasons":[]}\\n'
     fi
@@ -626,7 +717,7 @@ def test_developer_start_refuses_unavailable_site_settings(
     assert completed.returncode == 64
     assert "Development site settings" in completed.stderr
     calls = Path(environment["FAKE_DOCKER_CALLS"]).read_text().splitlines()
-    assert not any(call.startswith("run ") for call in calls)
+    assert not any(call.startswith("run -d ") for call in calls)
 @pytest.mark.parametrize("same_root", [False, True])
 def test_start_refuses_shared_live_state_but_allows_another_root(tmp_path: Path, same_root: bool) -> None:
     launcher = LAUNCHER if same_root else _copy_writable_launcher(tmp_path)
@@ -641,7 +732,7 @@ def test_start_refuses_shared_live_state_but_allows_another_root(tmp_path: Path,
     if same_root:
         assert completed.returncode == 69
         assert "Refusing overlapping live ManyForge state root" in completed.stderr
-        assert not any(call.startswith("run ") for call in calls)
+        assert not any(call.startswith("run -d ") for call in calls)
         assert not state_root.exists()
     else:
         assert completed.returncode == 0, completed.stderr
@@ -727,7 +818,7 @@ def test_start_refuses_unavailable_project_folders(tmp_path: Path, folder: str) 
     assert "project_folder_invalid" in completed.stderr
     assert "existing absolute directory" in completed.stderr
     assert not any(
-        line.startswith("run ") for line in Path(environment["FAKE_DOCKER_CALLS"]).read_text().splitlines()
+        line.startswith("run -d ") for line in Path(environment["FAKE_DOCKER_CALLS"]).read_text().splitlines()
     )
 
 
@@ -755,7 +846,7 @@ def test_start_refuses_project_folder_names_unsupported_by_root_encoding(
     assert "project_folder_invalid" in completed.stderr
     assert "':'" in completed.stderr
     assert not any(
-        line.startswith("run ") for line in Path(environment["FAKE_DOCKER_CALLS"]).read_text().splitlines()
+        line.startswith("run -d ") for line in Path(environment["FAKE_DOCKER_CALLS"]).read_text().splitlines()
     )
 
 
@@ -777,7 +868,7 @@ def test_start_refuses_colon_in_project_folder_parent(tmp_path: Path) -> None:
     assert completed.returncode == 64
     assert "project_folder_invalid" in completed.stderr and "':'" in completed.stderr
     assert not any(
-        line.startswith("run ") for line in Path(environment["FAKE_DOCKER_CALLS"]).read_text().splitlines()
+        line.startswith("run -d ") for line in Path(environment["FAKE_DOCKER_CALLS"]).read_text().splitlines()
     )
 
 
@@ -804,7 +895,7 @@ def test_start_refuses_invalid_project_folder_site_settings(tmp_path: Path, cont
     if contents == "{invalid json":
         assert "site settings file must be JSON" in completed.stderr
     assert not any(
-        line.startswith("run ") for line in Path(environment["FAKE_DOCKER_CALLS"]).read_text().splitlines()
+        line.startswith("run -d ") for line in Path(environment["FAKE_DOCKER_CALLS"]).read_text().splitlines()
     )
 
 
@@ -828,7 +919,7 @@ def test_start_refuses_duplicate_project_folders(tmp_path: Path) -> None:
     assert completed.returncode == 64
     assert "project_folder_invalid" in completed.stderr and "project_folders repeats" in completed.stderr
     assert not any(
-        line.startswith("run ") for line in Path(environment["FAKE_DOCKER_CALLS"]).read_text().splitlines()
+        line.startswith("run -d ") for line in Path(environment["FAKE_DOCKER_CALLS"]).read_text().splitlines()
     )
 
 
@@ -837,7 +928,7 @@ def test_start_does_not_infer_unique_state_root_from_failed_inspection(tmp_path:
         FAKE_CONTAINER_PRESENT="false", FAKE_BOUND_STATE_ROOT=str(tmp_path / "another-state"),
         FAKE_RUNNING_INSPECT_FAIL="true")
     assert completed.returncode == 69
-    assert not any(call.startswith("run ") for call in Path(environment["FAKE_DOCKER_CALLS"]).read_text().splitlines())
+    assert not any(call.startswith("run -d ") for call in Path(environment["FAKE_DOCKER_CALLS"]).read_text().splitlines())
 
 
 @pytest.mark.parametrize("binding", ["same", "ancestor", "descendant", "prefix_sibling"])
@@ -869,7 +960,7 @@ def test_cold_start_requires_no_overlapping_live_bind_before_session_rotation(tm
         assert "overlapping live ManyForge state root" in result.stderr
         assert protected.read_bytes() == b"old cycle including unresolved effects"
         assert not (root / "current").exists()
-        assert not any(call.startswith("run ") for call in calls)
+        assert not any(call.startswith("run -d ") for call in calls)
 
 
 def test_plain_container_removal_keeps_live_durable_state_files(tmp_path: Path) -> None:
@@ -962,7 +1053,7 @@ def test_g_export_failure_keeps_container_and_never_starts_replacement(tmp_path,
     assert "capture failed, container retained" in completed.stderr
     calls = Path(environment["FAKE_DOCKER_CALLS"]).read_text().splitlines()
     assert "logs --timestamps " + "d" * 64 in calls
-    assert not any(c.startswith(("rm ", "run ")) for c in calls)
+    assert not any(c.startswith(("rm ", "run -d ")) for c in calls)
     assert not Path(environment["FAKE_DOCKER_REMOVED"]).exists()
     assert len(list((tmp_path / "container/manyforge-state/evidence").glob("*.partial"))) == 1
 
@@ -1203,7 +1294,7 @@ def test_nonrunning_active_root_users_refuse_start_and_rotation(tmp_path,status)
     completed,environment=_run_launcher(tmp_path,"start",FAKE_CONTAINER_PRESENT="false",
         MANYFORGE_DEV_IMAGE="sha256:"+"e"*64,FAKE_BOUND_STATE_ROOT=str(root),FAKE_BOUND_STATUS=status)
     assert completed.returncode==69 and "overlapping live ManyForge state root" in completed.stderr
-    assert "run " not in Path(environment["FAKE_DOCKER_CALLS"]).read_text()
+    assert "run -d " not in Path(environment["FAKE_DOCKER_CALLS"]).read_text()
     assert (root/"protected-artifact").read_bytes()==b"active root"
     calls=Path(environment["FAKE_DOCKER_CALLS"]).read_text()
     assert "status=paused" in calls and "status=restarting" in calls
@@ -1326,7 +1417,8 @@ def test_start_completes_mounted_stopped_predecessor_capture_and_preserves_durab
     assert completed.returncode == 0, completed.stderr
     calls = Path(environment['FAKE_DOCKER_CALLS']).read_text().splitlines()
     position = lambda command: next(index for index, call in enumerate(calls) if call.startswith(command+' '))
-    assert position('stop') < position('logs') < position('rm') < position('run --rm') < position('run -d')
+    build_pos = next(index for index, call in enumerate(calls) if call.startswith('run --rm ') and 'dev-workbench.py build' in call)
+    assert position('stop') < position('logs') < position('rm') < build_pos < position('run -d')
     archived = list((root / "previous-runs").iterdir())
     assert len(archived) == 1
     archived_durable = archived[0] / "execution-state/operation-journal.sqlite3"
@@ -1528,7 +1620,7 @@ def test_run_starts_the_prebuilt_image_as_operator_mode_without_building(
     assert sum(call.startswith("image inspect") for call in calls) == (2 if absent else 1)
     assert (f"pull {reference}" in calls) == absent
     # Nothing is built: the image holds the programs and the built GUI.
-    assert not any(call.startswith("run --rm ") for call in calls)
+    assert not any(call.startswith("run --rm ") and "dev-workbench.py build" in call for call in calls)
     serve = next(call for call in calls if call.startswith("run -d "))
     cache = tmp_path / "cache/images/test"
     for part in ("--label manyforge.product=true", "--network host",
@@ -1811,7 +1903,9 @@ def test_start_waits_for_the_ready_line_and_reads_the_status_once(tmp_path: Path
     calls = Path(environment["FAKE_DOCKER_CALLS"]).read_text().splitlines()
     serve = next(index for index, call in enumerate(calls) if call.startswith("run -d "))
     assert "-e PYTHONPYCACHEPREFIX=/tmp/manyforge-pycache" in calls[serve]
-    assert calls[serve + 1:] == [
+    # The session binds the container ID inside the running container (OD-542).
+    assert calls[serve + 1].startswith("exec " + "d" * 64 + " python3 -m scripts.lib.launcher_helper bind-container ")
+    assert calls[serve + 2:] == [
         "logs --follow " + "d" * 64,
         "exec " + "d" * 64 + " python3 -c import socket; socket.create_connection("
         '("127.0.0.1", 3000), timeout=0.5).close()',
@@ -1856,7 +1950,7 @@ def test_start_takes_only_the_ready_line_and_ends_with_the_container(
     assert "preserved log" in completed.stderr
     assert "bounded startup timeout" not in completed.stderr
     calls = Path(environment["FAKE_DOCKER_CALLS"]).read_text().splitlines()
-    assert not any(call.startswith("exec ") for call in calls)
+    assert not any(call.startswith("exec ") and "bind-container" not in call for call in calls)
     assert "logs --timestamps --tail 200 " + "d" * 64 in calls
 
 
@@ -1868,7 +1962,7 @@ def test_start_reports_the_timeout_when_no_ready_line_comes(tmp_path: Path) -> N
     assert completed.returncode == 69
     assert "did not become ready before its bounded startup timeout" in completed.stderr
     calls = Path(environment["FAKE_DOCKER_CALLS"]).read_text().splitlines()
-    assert not any(call.startswith("exec ") for call in calls)
+    assert not any(call.startswith("exec ") and "bind-container" not in call for call in calls)
 
 
 # Startup A8: one inspection serves the ownership check, the running state
@@ -1878,10 +1972,13 @@ def test_product_status_inspects_the_container_once(tmp_path: Path) -> None:
         tmp_path, "status", MANYFORGE_DEV_IMAGE="sha256:test", FAKE_PRODUCT_LABEL="true")
     assert completed.returncode == 0, completed.stderr
     calls = Path(environment["FAKE_DOCKER_CALLS"]).read_text().splitlines()
-    status = calls.index("inspect --format {{json .}} manyforge-development-workbench")
-    assert calls[status + 1:] == [
-        "exec manyforge-development-workbench python3 scripts/dev-workbench.py status "
-        "--operator-runtime --composer-port 9000"]
+    status = calls.index("inspect --format {{json .}}{{\"\\n\"}}{{.State.Running}}|{{.Id}}|{{.Image}}|{{index .Config.Labels \"manyforge.launch-input-digest\"}}|{{index .Config.Labels \"manyforge.launch-instance\"}} manyforge-development-workbench")
+    after = calls[status + 1:]
+    assert after[0] == ("exec manyforge-development-workbench python3 scripts/dev-workbench.py status "
+                        "--operator-runtime --composer-port 9000")
+    # The status row is rendered inside the running container (OD-542).
+    assert len(after) == 2 and after[1].startswith(
+        "exec manyforge-development-workbench python3 -m scripts.lib.launcher_helper operator-status ")
 
 
 # As 0.4.1 (decision 124, OD-470 (bi)): a summary that is not a stopped
@@ -1890,7 +1987,7 @@ def test_capture_refuses_a_summary_of_a_running_container_before_preparing(tmp_p
     completed, environment = _run_launcher(tmp_path, "stop", "--keep-evidence", FAKE_SUMMARY_RUNNING="true")
     assert completed.returncode == 69
     assert "Container is no longer stopped" in completed.stderr
-    assert "Could not inspect the stopped-container capture." in completed.stderr
+    assert "Could not inspect the stopped-container capture" in completed.stderr
     assert "capture failed, container retained" in completed.stderr
     assert "Could not prepare" not in completed.stderr
     evidence = tmp_path / "container/manyforge-state/evidence"
@@ -1922,3 +2019,192 @@ def test_full_entrypoint_takes_the_first_pinocchio_match(tmp_path: Path) -> None
     assert completed.returncode == 0, completed.stderr
     prefix = str(Path(first).parents[2])
     assert completed.stdout.startswith(f"/usr/local:{prefix}:")
+
+
+def test_od542_run_uses_one_helper_container_and_exec_bind(tmp_path: Path) -> None:
+    launcher = _copy_writable_launcher(tmp_path)
+    (launcher.parents[1] / "VERSION").write_text("0.5.0\n")
+    environment = _fake_docker_environment(
+        tmp_path,
+        FAKE_WORKSPACE=str(launcher.parents[1]),
+        MANYFORGE_DEV_IMAGE="sha256:test",
+        FAKE_CONTAINER_PRESENT="false",
+        MANYFORGE_DEV_RUNTIME_STATE_ROOT=str(tmp_path / "runtime"),
+    )
+    completed = subprocess.run(
+        ["bash", str(launcher), "run"],
+        cwd=tmp_path, env=environment, capture_output=True, text=True, check=False,
+    )
+    assert completed.returncode == 0, completed.stderr
+    calls = Path(environment["FAKE_DOCKER_CALLS"]).read_text().splitlines()
+    helpers = [c for c in calls if c.startswith("run --rm ") and "scripts.lib.launcher_helper" in c]
+    assert len(helpers) == 1, helpers
+    assert "--network none" in helpers[0]
+    assert "--read-only" in helpers[0]
+    assert "--locked-identity " in helpers[0]
+    assert "start-prep" in helpers[0]
+    exec_binds = [c for c in calls if c.startswith("exec ") and "bind-container" in c]
+    assert len(exec_binds) == 1, exec_binds
+    assert "--locked-identity " in exec_binds[0]
+
+
+def test_od542_missing_image_fails_fast_without_host_python_fallback(tmp_path: Path) -> None:
+    launcher = _copy_writable_launcher(tmp_path)
+    environment = _fake_docker_environment(
+        tmp_path,
+        FAKE_WORKSPACE=str(launcher.parents[1]),
+        MANYFORGE_DEV_IMAGE="ghcr.io/pastoriomarco/manyforge:0.5.0",
+        FAKE_HELPER_IMAGE_ABSENT="true",
+        MANYFORGE_DEV_RUNTIME_STATE_ROOT=str(tmp_path / "runtime"),
+    )
+    completed = subprocess.run(
+        ["bash", str(launcher), "collect", "--list"],
+        cwd=tmp_path, env=environment, capture_output=True, text=True, check=False,
+    )
+    assert completed.returncode == 69
+    assert "docker pull ghcr.io/pastoriomarco/manyforge:0.5.0" in completed.stderr
+
+
+def test_od543_rtprio_constant_covers_every_configured_thread_priority(tmp_path: Path) -> None:
+    launcher_text = LAUNCHER.read_text(encoding="utf-8")
+    match = re.search(r"^readonly rtprio_limit=([0-9]+)$", launcher_text, re.M)
+    assert match is not None, "compose-dev.sh must define readonly rtprio_limit=<N>"
+    rtprio_limit = int(match.group(1))
+    assert 50 <= rtprio_limit <= 90
+
+    # Every configured thread_priority in lane settings or controller YAML must be <= rtprio_limit.
+    configured: list[tuple[Path, int]] = []
+    for path in list(REPOSITORY_ROOT.rglob("*.yaml")) + list(REPOSITORY_ROOT.rglob("*.yml")):
+        if ".git" in path.parts or "node_modules" in path.parts:
+            continue
+        text = path.read_text(encoding="utf-8", errors="ignore")
+        for m in re.finditer(r"^\s*thread_priority:\s*\"?([0-9]+)\"?", text, re.M):
+            configured.append((path, int(m.group(1))))
+    assert configured, "expected at least one configured thread_priority"
+    for path, value in configured:
+        assert value <= rtprio_limit, f"{path}: thread_priority {value} exceeds rtprio_limit {rtprio_limit}"
+
+    # docker-compose.yaml must grant the same rtprio constant.
+    compose_text = (REPOSITORY_ROOT / "docker-compose.yaml").read_text(encoding="utf-8")
+    compose_rtprios = [int(x) for x in re.findall(r"^\s*rtprio:\s*([0-9]+)\s*$", compose_text, re.M)]
+    assert compose_rtprios and all(v == rtprio_limit for v in compose_rtprios)
+
+    # Launcher passes --ulimit rtprio=<limit>:<limit> and never --cpu-rt-runtime.
+    launcher = _copy_writable_launcher(tmp_path)
+    (launcher.parents[1] / "VERSION").write_text("0.5.0\n")
+    environment = _fake_docker_environment(
+        tmp_path,
+        FAKE_WORKSPACE=str(launcher.parents[1]),
+        MANYFORGE_DEV_IMAGE="sha256:test",
+        FAKE_CONTAINER_PRESENT="false",
+        MANYFORGE_DEV_RUNTIME_STATE_ROOT=str(tmp_path / "runtime"),
+    )
+    completed = subprocess.run(
+        ["bash", str(launcher), "run"],
+        cwd=tmp_path, env=environment, capture_output=True, text=True, check=False,
+    )
+    assert completed.returncode == 0, completed.stderr
+    serve = next(c for c in Path(environment["FAKE_DOCKER_CALLS"]).read_text().splitlines() if c.startswith("run -d "))
+    assert f"--ulimit rtprio={rtprio_limit}:{rtprio_limit}" in serve
+    assert "--cpu-rt-runtime" not in serve
+
+
+@pytest.mark.parametrize(
+    ("rmw", "range_value", "warns"),
+    [
+        ("", "LOCALHOST", True),
+        ("rmw_fastrtps_cpp", "LOCALHOST", True),
+        ("rmw_fastrtps_dynamic_cpp", "LOCALHOST", True),
+        ("rmw_cyclonedds_cpp", "LOCALHOST", False),
+        ("rmw_fastrtps_cpp", "SYSTEM_DEFAULT", False),
+    ],
+)
+def test_localhost_shared_memory_warning(
+    tmp_path: Path, rmw: str, range_value: str, warns: bool,
+) -> None:
+    launcher = _copy_writable_launcher(tmp_path)
+    (launcher.parents[1] / "VERSION").write_text("0.5.0\n")
+    environment = _fake_docker_environment(
+        tmp_path,
+        FAKE_WORKSPACE=str(launcher.parents[1]),
+        MANYFORGE_DEV_IMAGE="sha256:test",
+        FAKE_CONTAINER_PRESENT="false",
+        MANYFORGE_DEV_RUNTIME_STATE_ROOT=str(tmp_path / "runtime"),
+        RMW_IMPLEMENTATION=rmw,
+        ROS_AUTOMATIC_DISCOVERY_RANGE=range_value,
+        FASTDDS_BUILTIN_TRANSPORTS="UDPv4",
+    )
+    if not rmw:
+        del environment["RMW_IMPLEMENTATION"]
+    completed = subprocess.run(
+        ["bash", str(launcher), "run"],
+        cwd=tmp_path, env=environment, capture_output=True, text=True, check=False,
+    )
+    assert completed.returncode == 0, completed.stderr
+    assert ("enables Fast DDS shared memory" in completed.stderr) is warns
+    calls = Path(environment["FAKE_DOCKER_CALLS"]).read_text().splitlines()
+    serve = next(call for call in calls if call.startswith("run -d "))
+    assert "--env ROS_AUTOMATIC_DISCOVERY_RANGE" in serve
+    assert "--env FASTDDS_BUILTIN_TRANSPORTS" in serve
+
+
+def test_od542_operator_wrapper_local_and_remote_docker_host(tmp_path: Path) -> None:
+    fake_home = tmp_path / "home"
+    (fake_home / ".ssh").mkdir(parents=True)
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    calls_file = tmp_path / "calls.txt"
+    docker = fake_bin / "docker"
+    docker.write_text(
+        f"""#!/usr/bin/env bash
+set -euo pipefail
+printf '%s\\n' "$*" >> "{calls_file}"
+if [[ "${{1:-}}" == "image" ]]; then
+  printf 'sha256:optest\\n'
+fi
+""",
+        encoding="utf-8",
+    )
+    docker.chmod(0o755)
+    env = {
+        "PATH": f"{fake_bin}:{os.environ.get('PATH', '')}",
+        "HOME": str(fake_home),
+        "MANYFORGE_OPERATOR_IMAGE": "sha256:optest",
+    }
+    # Local Docker host: --network none, no SSH mount.
+    res_local = subprocess.run(
+        ["bash", str(REPOSITORY_ROOT / "scripts/manyforge-operator"), "--help"],
+        cwd=tmp_path, env=env, capture_output=True, text=True, check=False,
+    )
+    assert res_local.returncode == 0, res_local.stderr
+    local_run = [l for l in calls_file.read_text().splitlines() if l.startswith("run ")][-1]
+    assert "--network none" in local_run
+    assert "--read-only" in local_run
+    assert ".ssh" not in local_run
+
+    # Remote Docker host: --network host, DOCKER_HOST forwarded, ~/.ssh mounted :ro.
+    calls_file.write_text("")
+    env_remote = {**env, "DOCKER_HOST": "ssh://isaac-host"}
+    res_remote = subprocess.run(
+        ["bash", str(REPOSITORY_ROOT / "scripts/manyforge-operator"), "--help"],
+        cwd=tmp_path, env=env_remote, capture_output=True, text=True, check=False,
+    )
+    assert res_remote.returncode == 0, res_remote.stderr
+    remote_run = [l for l in calls_file.read_text().splitlines() if l.startswith("run ")][-1]
+    assert "--network host" in remote_run
+    assert "-e DOCKER_HOST=ssh://isaac-host" in remote_run
+    assert f"-v {fake_home / '.ssh'}:/tmp/.ssh:ro" in remote_run
+
+
+@pytest.mark.parametrize("same_root", [False, True])
+def test_capture_rotates_unless_a_running_container_uses_the_same_state_folder(tmp_path: Path, same_root: bool) -> None:
+    root = tmp_path / "container/manyforge-state"
+    root.mkdir(parents=True)
+    bound = root if same_root else tmp_path / "another-state"
+    completed, environment = _run_launcher(
+        tmp_path, "stop", FAKE_ACTUAL_STATE_ROOT=str(root), FAKE_BOUND_STATE_ROOT=str(bound))
+    assert completed.returncode == 0, completed.stderr
+    calls = Path(environment["FAKE_DOCKER_CALLS"]).read_text().splitlines()
+    capture = next(call for call in calls if call.startswith("run --rm ") and "stop-capture" in call)
+    assert ("--rotate" in capture) is (not same_root)
+    assert ("retention skipped: state root has another live user" in completed.stderr) is same_root

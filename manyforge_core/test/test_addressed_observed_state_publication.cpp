@@ -7,6 +7,7 @@
 #include <chrono>
 #include <future>
 #include <manyforge_core/addressed_observed_state_publication.hpp>
+#include <manyforge_core/types/typed_error.hpp>
 #include <shared_mutex>
 #include <stdexcept>
 #include <string>
@@ -96,7 +97,7 @@ TEST(AddressedObservedStatePublicationTest, PreservesMixedAngularAndLinearUnitsA
   ASSERT_TRUE(published.complete);
 
   const auto state = publication.current_state(publication.query_context(), 1'000'000);
-  ASSERT_TRUE(state.ok()) << state.error().message;
+  ASSERT_TRUE(state.ok()) << ErrorJson(state.error());
   ASSERT_EQ(state.value().positions.size(), 2U);
   EXPECT_DOUBLE_EQ(std::get<AngularPositionDTO>(state.value().positions[0]).value_rad, 0.25);
   EXPECT_DOUBLE_EQ(std::get<LinearPositionDTO>(state.value().positions[1]).value_m, 0.0081);
@@ -129,7 +130,7 @@ TEST(AddressedObservedStatePublicationTest,
   const auto at_100 =
       publication.publication_at(publication.query_context().control_binding_id,
                                  publication.query_context().control_binding_revision, 100);
-  ASSERT_TRUE(at_100.ok()) << at_100.error().message;
+  ASSERT_TRUE(at_100.ok()) << ErrorJson(at_100.error());
   EXPECT_EQ(at_100.value().publication_sequence, first.sequence);
   EXPECT_EQ(at_100.value().snapshot.received_timestamp_ns, 100);
   EXPECT_TRUE(validate_observed_state_publication(at_100.value(), 100).ok());
@@ -138,8 +139,7 @@ TEST(AddressedObservedStatePublicationTest,
       publication.publication_at(publication.query_context().control_binding_id,
                                  publication.query_context().control_binding_revision, 99);
   ASSERT_FALSE(before_first.ok());
-  EXPECT_EQ(before_first.error().details.at("reason"),
-            "observed_state_unavailable_at_evaluation_time");
+  EXPECT_TRUE(HasReason(before_first.error(), ErrorReason::observed_state_unavailable_at_evaluation_time));
 
   const auto at_101 =
       publication.publication_at(publication.query_context().control_binding_id,
@@ -170,7 +170,7 @@ TEST(AddressedObservedStatePublicationTest,
 
   const auto state = publication.current_state(publication.query_context(), 100);
 
-  ASSERT_TRUE(state.ok()) << state.error().message;
+  ASSERT_TRUE(state.ok()) << ErrorJson(state.error());
   EXPECT_EQ(state.value().received_timestamp_ns, 100);
   EXPECT_DOUBLE_EQ(std::get<AngularPositionDTO>(state.value().positions[0]).value_rad, 0.1);
 }
@@ -189,11 +189,11 @@ TEST(AddressedObservedStatePublicationTest, RejectsForeignContextAndStaleMeasure
   foreign.control_route_id = ControlRouteId("other-route");
   const auto mismatched = publication.current_state(foreign, 30);
   ASSERT_FALSE(mismatched.ok());
-  EXPECT_EQ(mismatched.error().details.at("reason"), "observed_state_query_context_mismatch");
+  EXPECT_TRUE(HasReason(mismatched.error(), ErrorReason::observed_state_query_context_mismatch));
 
   const auto stale = publication.current_state(publication.query_context(), 121);
   ASSERT_FALSE(stale.ok());
-  EXPECT_EQ(stale.error().details.at("reason"), "observation_stale");
+  EXPECT_TRUE(HasReason(stale.error(), ErrorReason::observation_stale));
 }
 
 TEST(AddressedObservedStatePublicationTest,
@@ -211,7 +211,7 @@ TEST(AddressedObservedStatePublicationTest,
                     .published);
   }
   const auto state = publication.current_state(publication.query_context(), 100);
-  ASSERT_TRUE(state.ok()) << state.error().message;
+  ASSERT_TRUE(state.ok()) << ErrorJson(state.error());
   EXPECT_EQ(state.value().received_timestamp_ns, 105);
 }
 
@@ -235,7 +235,7 @@ TEST(AddressedObservedStatePublicationTest, AsOfCannotResurrectSupersededIncompl
   ASSERT_FALSE(after.ok());
   // Missing coordinates are represented as invalid numeric slots, so the
   // coordinate validator rejects before the completeness check.
-  EXPECT_EQ(after.error().details.at("reason"), "coordinate_position_nonfinite");
+  EXPECT_TRUE(HasReason(after.error(), ErrorReason::coordinate_position_nonfinite));
   EXPECT_FALSE(publication
                    .publication_at(publication.query_context().control_binding_id,
                                    publication.query_context().control_binding_revision, 101)
@@ -299,8 +299,7 @@ TEST(AddressedObservedStatePublicationTest, RebindCannotRefreshAnExpiredSourceSa
       EXPECT_EQ(publication.numeric_publication().acquire_latest().received_timestamp_ns(),
                 std::max<std::int64_t>(transition, 100));
     } else {
-      EXPECT_EQ(rebound.error().details.at("reason"),
-                "observed_state_route_rebind_source_not_current");
+      EXPECT_TRUE(HasReason(rebound.error(), ErrorReason::observed_state_route_rebind_source_not_current));
       EXPECT_EQ(publication.query_context(), original);
       EXPECT_EQ(publication.numeric_publication().acquire_latest().received_timestamp_ns(), 100);
     }
@@ -318,8 +317,7 @@ TEST(AddressedObservedStatePublicationTest,
                            {}, 100, 100)
                   .published);
   EXPECT_TRUE(publication.numeric_publication().acquire_as_of(100));
-  EXPECT_EQ(publication.current_state(query, 100).error().details.at("reason"),
-            "observed_state_route_context_busy");
+  EXPECT_TRUE(HasReason(publication.current_state(query, 100).error(), ErrorReason::observed_state_route_context_busy));
   EXPECT_FALSE(
       publication.publication(query.control_binding_id, query.control_binding_revision).ok());
   EXPECT_FALSE(
@@ -439,7 +437,7 @@ TEST(AddressedObservedStatePublicationTest,
   ASSERT_TRUE(publication.rebind_route_context(std::move(rebound), 110).ok());
 
   const auto rebound_state = publication.current_state(publication.query_context(), 110);
-  ASSERT_TRUE(rebound_state.ok()) << rebound_state.error().message;
+  ASSERT_TRUE(rebound_state.ok()) << ErrorJson(rebound_state.error());
   EXPECT_EQ(rebound_state.value().control_route_id, ControlRouteId("route-b"));
   EXPECT_EQ(rebound_state.value().received_timestamp_ns, 110);
   EXPECT_DOUBLE_EQ(std::get<AngularPositionDTO>(rebound_state.value().positions.front()).value_rad,
@@ -459,7 +457,7 @@ TEST(AddressedObservedStatePublicationTest,
                            new_velocity, 111, 111)
                   .published);
   const auto current = publication.current_state(publication.query_context(), 111);
-  ASSERT_TRUE(current.ok()) << current.error().message;
+  ASSERT_TRUE(current.ok()) << ErrorJson(current.error());
   EXPECT_EQ(current.value().control_route_id, ControlRouteId("route-b"));
   EXPECT_DOUBLE_EQ(std::get<AngularPositionDTO>(current.value().positions.front()).value_rad, 0.2);
 }
@@ -483,8 +481,7 @@ TEST(AddressedObservedStatePublicationTest,
   EXPECT_EQ(publication.query_context().control_route_id, ControlRouteId("route-b"));
   const auto stranded = publication.current_state(publication.query_context(), 110);
   ASSERT_FALSE(stranded.ok());
-  EXPECT_EQ(stranded.error().details.at("reason"),
-            "observed_state_context_not_current_at_evaluation_time");
+  EXPECT_TRUE(HasReason(stranded.error(), ErrorReason::observed_state_context_not_current_at_evaluation_time));
   EXPECT_FALSE(publication
                    .publication(publication.query_context().control_binding_id,
                                 publication.query_context().control_binding_revision)
@@ -495,7 +492,7 @@ TEST(AddressedObservedStatePublicationTest,
   other.control_route_id = ControlRouteId("route-c");
   const auto refused = publication.rebind_route_context(other, -1);
   ASSERT_FALSE(refused.ok());
-  EXPECT_EQ(refused.error().details.at("reason"), "observed_state_route_rebind_not_permitted");
+  EXPECT_TRUE(HasReason(refused.error(), ErrorReason::observed_state_route_rebind_not_permitted));
 
   const std::array fresh{0.2};
   ASSERT_TRUE(publication
@@ -503,7 +500,7 @@ TEST(AddressedObservedStatePublicationTest,
                            std::span<const double>{}, 112, 112)
                   .published);
   const auto current = publication.current_state(publication.query_context(), 112);
-  ASSERT_TRUE(current.ok()) << current.error().message;
+  ASSERT_TRUE(current.ok()) << ErrorJson(current.error());
   EXPECT_EQ(current.value().control_route_id, ControlRouteId("route-b"));
   EXPECT_EQ(current.value().received_timestamp_ns, 112);
   EXPECT_DOUBLE_EQ(std::get<AngularPositionDTO>(current.value().positions.front()).value_rad, 0.2);

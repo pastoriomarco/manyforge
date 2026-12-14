@@ -26,7 +26,7 @@ import {
 } from './IoSignalConfigurationSection';
 import {
   LIFECYCLE_TIMEOUT_HELP,
-  IO_DEVICE_PROVISIONAL_OUTPUT_ACK_TIMEOUT_S,
+  IO_DEVICE_DEFAULT_OUTPUT_SERVICE_LOST_AFTER_S,
   declaredIoInputs,
   declaredIoOutputs,
   ioDeviceComponentValue,
@@ -38,7 +38,7 @@ import {
   isIoProviderComponent,
   lifecycleTimeoutProblem,
   newIoDeviceDraft,
-  outputAckTimeoutProblem,
+  outputServiceLostAfterProblem,
   validateIoDeviceDraft,
   withIoDirection,
   type IoDeviceDraft,
@@ -2816,7 +2816,7 @@ function IoDeviceEditor({ controller, device, disabled }: {
   const current = ioProviderDeviceTimeout(device.runtimeConfiguration, device.componentId);
   const rosOutputs = ioDeviceHasAcknowledgedOutput(device.runtimeConfiguration);
   const gpioOutputs = ioDeviceHasGpioOutput(device.runtimeConfiguration);
-  const shownAck = current.outputAckTimeoutS ?? IO_DEVICE_PROVISIONAL_OUTPUT_ACK_TIMEOUT_S;
+  const shownAck = current.outputServiceLostAfterS ?? IO_DEVICE_DEFAULT_OUTPUT_SERVICE_LOST_AFTER_S;
   const [text, setText] = useState(String(current.timeoutS));
   const [ackText, setAckText] = useState(String(shownAck));
   const [error, setError] = useState<string | null>(null);
@@ -2828,8 +2828,8 @@ function IoDeviceEditor({ controller, device, disabled }: {
     setAckText(String(shownAck));
     setError(null);
   }, [shownAck]);
-  // Writes the device's one row; the acknowledgement timeout is kept only
-  // while the device has ROS SetBool outputs.
+  // Writes the device's one row; the output service lost-after time is kept
+  // only while the device has ROS SetBool outputs.
   const commitRow = async (timeoutS: number, ackS: number | null) => {
     setError(null);
     // A refusal shows once, in the yellow Deployment notice row.
@@ -2847,17 +2847,17 @@ function IoDeviceEditor({ controller, device, disabled }: {
     }
     const value = Number(text.trim());
     if (current.exact && current.authored && value === current.timeoutS) return;
-    await commitRow(value, current.outputAckTimeoutS);
+    await commitRow(value, current.outputServiceLostAfterS);
   };
   const commitAck = async () => {
-    const problem = outputAckTimeoutProblem(ackText);
+    const problem = outputServiceLostAfterProblem(ackText);
     if (problem !== null) {
       setError(problem);
       return;
     }
     const value = Number(ackText.trim());
-    if (current.exact && current.outputAckTimeoutS === value) return;
-    if (current.outputAckTimeoutS === null && value === IO_DEVICE_PROVISIONAL_OUTPUT_ACK_TIMEOUT_S) return;
+    if (current.exact && current.outputServiceLostAfterS === value) return;
+    if (current.outputServiceLostAfterS === null && value === IO_DEVICE_DEFAULT_OUTPUT_SERVICE_LOST_AFTER_S) return;
     await commitRow(current.timeoutS, value);
   };
   return (
@@ -2880,11 +2880,11 @@ function IoDeviceEditor({ controller, device, disabled }: {
           </label>
           {rosOutputs && (
             <label className="deployment-focused-field">
-              <span>Output acknowledgement timeout</span>
+              <span>Output service lost after</span>
               <span className="deployment-number-with-unit">
-                <input aria-label={`${device.componentId} output acknowledgement timeout`} inputMode="decimal"
+                <input aria-label={`${device.componentId} output service lost after`} inputMode="decimal"
                   value={ackText} disabled={disabled}
-                  title="How long a ROS SetBool output write waits for the service's acceptance. Without it in time the write's effect is unknown and the output stays blocked until the device is re-synced."
+                  title="How long a sent ROS SetBool output write may stay unanswered before its service counts as lost. The write then ends unknown and the output stays blocked until the device is re-synced."
                   onChange={(event) => { setAckText(event.target.value); setError(null); }}
                   onBlur={() => { void commitAck(); }}
                   onKeyDown={(event) => { if (event.key === 'Enter') event.currentTarget.blur(); }} />
@@ -2897,11 +2897,11 @@ function IoDeviceEditor({ controller, device, disabled }: {
       {!current.authored && device.runtimeConfiguration !== null && (
         <p className="field-help">Not authored: the default {current.timeoutS} s applies.</p>
       )}
-      {rosOutputs && current.outputAckTimeoutS === null && device.runtimeConfiguration !== null && (
-        <p className="field-help">Output acknowledgement: provisional {IO_DEVICE_PROVISIONAL_OUTPUT_ACK_TIMEOUT_S} s (to be measured on the live lanes); Mock outputs are immediate.</p>
+      {rosOutputs && current.outputServiceLostAfterS === null && device.runtimeConfiguration !== null && (
+        <p className="field-help">Output service: lost after the default {IO_DEVICE_DEFAULT_OUTPUT_SERVICE_LOST_AFTER_S} s without an answer; Mock outputs are immediate.</p>
       )}
       {gpioOutputs && device.runtimeConfiguration !== null && (
-        <p className="field-help">ros2_control GPIO outputs are submitted only: the gpio command controller gives no acknowledgement, so they have no acknowledgement timeout.</p>
+        <p className="field-help">ros2_control GPIO outputs are submitted only: the gpio command controller gives no acknowledgement, so they have no output service time.</p>
       )}
       {error !== null && <p className="deployment-field-error inline-message severity-error" role="alert">{error}</p>}
       <div className="button-row">

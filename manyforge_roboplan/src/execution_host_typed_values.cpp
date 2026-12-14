@@ -5,6 +5,7 @@
 #include <manyforge_core/types/io_motion_rule.hpp>
 #include <manyforge_core/types/request_key.hpp>
 #include <manyforge_core/types/stop_event.hpp>
+#include <manyforge_core/types/typed_error.hpp>
 #include <manyforge_link_schema/link_catalog.generated.hpp>
 #include <manyforge_link_schema/schema_json.hpp>
 #include <manyforge_content_identity/content_identity.hpp>
@@ -72,82 +73,12 @@ flatbuffers::Optional<T> Opt(const std::optional<T> &value) {
 
 std::uint64_t U64(const std::int64_t value) { return static_cast<std::uint64_t>(value < 0 ? 0 : value); }
 
-/// `text` cut to at most `limit` bytes at a UTF-8 character boundary.
-std::string_view Cut(const std::string_view text, const std::size_t limit, bool &cut) noexcept {
-  if (text.size() <= limit)
-    return text;
-  cut = true;
-  std::size_t end = limit;
-  while (end > 0U && (static_cast<unsigned char>(text[end]) & 0xC0U) == 0x80U)
-    --end;
-  return text.substr(0U, end);
-}
-
-// error_details.fbs / execution_error_details.fbs capacities: code and
-// producer "identity", message "message"; a rest entry's key "identity", its
-// value "text", at most 64 entries.
-constexpr std::size_t kIdentityBytes = static_cast<std::size_t>(link::TextCapacity::identity);
-constexpr std::size_t kTextBytes = static_cast<std::size_t>(link::TextCapacity::text);
-constexpr std::size_t kMessageBytes = static_cast<std::size_t>(link::TextCapacity::message);
-constexpr std::size_t kRestEntries = 64U;
-
-/// The error's canonical form (ErrorValue / ErrorValue(error, producer)).
-CanonicalValue ErrorJson(const core::ErrorDTO &error, const std::optional<std::string_view> producer) {
-  CanonicalValue::Object details;
-  details.reserve(error.details.size());
-  for (const auto &[key, value] : error.details)
-    details.emplace_back(key, CanonicalValue(value));
-  CanonicalValue::Object object{
-      {"code", CanonicalValue(error.code)},
-      {"details", CanonicalValue(std::move(details))},
-      {"message", CanonicalValue(error.message)},
-  };
-  if (producer)
-    object.emplace_back("producer", CanonicalValue(std::string(*producer)));
-  return CanonicalValue(std::move(object));
-}
-
-/// Whether the generated reader writes `json` as table `table` (tried in a
-/// scratch builder, so a refusal leaves the caller's builder untouched).
-bool ReaderAccepts(const int table, const CanonicalValue &json) {
-  thread_local Fbb scratch(1024U);
-  scratch.Clear();
-  try {
-    static_cast<void>(sj::FromCanonicalValue(scratch, table, json));
-    return true;
-  } catch (const sj::SchemaJsonError &) {
-    return false;
-  }
-}
-
-/// Every details member as a text rest entry, each cut to its capacity, at
-/// most kRestEntries (the fallback arm of both unions).
-flatbuffers::Offset<flatbuffers::Vector<flatbuffers::Offset<link::ExecutionErrorDetailEntry>>>
-RestEntries(Fbb &fbb, const core::ErrorDTO &error, bool &cut) {
-  if (error.details.empty())
-    return 0;
-  if (error.details.size() > kRestEntries)
-    cut = true;
-  const std::size_t count = std::min(error.details.size(), kRestEntries);
-  auto entry = error.details.begin();
-  return TableVector<link::ExecutionErrorDetailEntry>(fbb, count, [&](std::size_t) {
-    const auto &[key, value] = *entry++;
-    const auto key_offset = fbb.CreateString(Cut(key, kIdentityBytes, cut));
-    const auto value_offset = fbb.CreateString(Cut(value, kTextBytes, cut));
-    return link::CreateExecutionErrorDetailEntry(fbb, key_offset, value_offset);
-  });
-}
-
 /// OD-511 (a): a rule row's, sample's, evaluation's or source loss's error,
 /// its code and reason only (shared.fbs ErrorCodeReason); the whole error
 /// stays once in the participant's terminal_error / terminal_fact.error.
 flatbuffers::Offset<link::ErrorCodeReason> WriteErrorCodeReason(Fbb &fbb, const core::ErrorDTO &error) {
-  bool cut = false;
-  const auto code = fbb.CreateString(Cut(error.code, kIdentityBytes, cut));
-  const auto found = error.details.find("reason");
-  const auto reason = found == error.details.end() ? flatbuffers::Offset<flatbuffers::String>()
-                                                   : fbb.CreateString(Cut(found->second, kTextBytes, cut));
-  return link::CreateErrorCodeReason(fbb, code, reason);
+  const auto code = fbb.CreateString(error.code);
+  return link::CreateErrorCodeReason(fbb, code, error.reason);
 }
 
 flatbuffers::Offset<link::NodeAddress> WriteNodeAddress(Fbb &fbb, const core::ProgramNodeExecutionScopeDTO &scope) {
@@ -585,14 +516,14 @@ WriteParticipant(Fbb &fbb, const core::OperationParticipantStateDTO &participant
                                       [&](const std::size_t i) -> const std::string & {
                                         return participant.resources[i].value();
                                       });
-  const auto terminal_error = participant.terminal_error ? WriteExecutionError(fbb, *participant.terminal_error)
-                                                         : flatbuffers::Offset<link::ExecutionError>();
+  const auto terminal_error = participant.terminal_error ? WriteLinkError(fbb, *participant.terminal_error)
+                                                         : flatbuffers::Offset<link::LinkError>();
   const auto stop = participant.stop ? WriteParticipantStop(fbb, *participant.stop)
                                      : flatbuffers::Offset<link::ParticipantStopObservation>();
   flatbuffers::Offset<link::ParticipantTerminalFact> terminal_fact;
   if (participant.terminal_fact) {
     const auto &fact = *participant.terminal_fact;
-    const auto error = fact.error ? WriteExecutionError(fbb, *fact.error) : flatbuffers::Offset<link::ExecutionError>();
+    const auto error = fact.error ? WriteLinkError(fbb, *fact.error) : flatbuffers::Offset<link::LinkError>();
     terminal_fact = link::CreateParticipantTerminalFact(
         fbb, EnumOf<link::ParticipantExecutionFactKind>("ParticipantExecutionFactKind", core::to_string(fact.kind)),
         EnumOf<link::ParticipantEffectKnowledge>("ParticipantEffectKnowledge", core::to_string(fact.effect)), error);
@@ -658,8 +589,8 @@ flatbuffers::Offset<link::OperationState> WriteState(Fbb &fbb, const core::Opera
   flatbuffers::Offset<link::MotionTakeover> takeover;
   if (state.motion_takeover) {
     const auto &decision = *state.motion_takeover;
-    const auto cause = decision.cause ? WriteExecutionError(fbb, *decision.cause)
-                                      : flatbuffers::Offset<link::ExecutionError>();
+    const auto cause = decision.cause ? WriteLinkError(fbb, *decision.cause)
+                                      : flatbuffers::Offset<link::LinkError>();
     takeover = link::CreateMotionTakeover(
         fbb, decision.incumbent_operation_id.value(),
         EnumOf<link::MotionTakeoverPath>("MotionTakeoverPath", core::to_string(decision.path)), cause,
@@ -726,46 +657,22 @@ CoveredVector(Fbb &fbb, const core::StopEventStatusDTO &status, F &&create) {
 
 }  // namespace
 
-flatbuffers::Offset<link::ExecutionError> WriteExecutionError(Fbb &fbb, const core::ErrorDTO &error,
-                                                              const std::string_view producer) {
-  static const int table = sj::TableIndex("ExecutionError");
-  const auto json = ErrorJson(error, producer.empty() ? std::nullopt : std::optional(producer));
-  if (ReaderAccepts(table, json))
-    return flatbuffers::Offset<link::ExecutionError>(sj::FromCanonicalValue(fbb, table, json).o);
-  // A details shape the code's arm does not hold, or a text over its
-  // capacity: every member kept as text in the fallback arm, texts and the
-  // entry count cut to their capacities and marked (OD-491 (157)).
-  bool cut = false;
-  const auto code = fbb.CreateString(Cut(error.code, kIdentityBytes, cut));
-  const auto rest = RestEntries(fbb, error, cut);
-  link::ExecutionErrorDetailsFallbackBuilder fallback_builder(fbb);
-  if (!rest.IsNull())
-    fallback_builder.add_rest_members(rest);
-  const auto fallback = fallback_builder.Finish();
-  const auto message = fbb.CreateString(Cut(error.message, kMessageBytes, cut));
-  const auto producer_offset = producer.empty() ? flatbuffers::Offset<flatbuffers::String>()
-                                                : fbb.CreateString(Cut(producer, kIdentityBytes, cut));
-  return link::CreateExecutionError(fbb, code, link::ExecutionErrorDetails::fallback, fallback.Union(), message,
-                                    producer_offset, cut ? flatbuffers::Optional<bool>(true) : flatbuffers::nullopt);
-}
-
 flatbuffers::Offset<link::LinkError> WriteLinkError(Fbb &fbb, const core::ErrorDTO &error,
                                                     const std::string_view producer) {
-  static const int table = sj::TableIndex("LinkError");
-  const auto json = ErrorJson(error, producer);
-  if (ReaderAccepts(table, json))
-    return flatbuffers::Offset<link::LinkError>(sj::FromCanonicalValue(fbb, table, json).o);
-  bool cut = false;
-  const auto code = fbb.CreateString(Cut(error.code, kIdentityBytes, cut));
-  const auto message = fbb.CreateString(Cut(error.message, kMessageBytes, cut));
-  const auto rest = RestEntries(fbb, error, cut);
-  link::HistErrorDetailsFallbackBuilder fallback_builder(fbb);
-  if (!rest.IsNull())
-    fallback_builder.add_rest_members(rest);
-  const auto fallback = fallback_builder.Finish();
-  const auto producer_offset = fbb.CreateString(Cut(producer, kIdentityBytes, cut));
-  return link::CreateLinkError(fbb, code, message, link::HistErrorDetails::fallback, fallback.Union(),
-                               producer_offset, cut ? flatbuffers::Optional<bool>(true) : flatbuffers::nullopt);
+  // The error is the generated LinkError in memory (OD-516 (3.2)): its
+  // members are written as they are; nothing is cut or recoded here (outside
+  // text was cut where it entered, C19).
+  const auto code = fbb.CreateString(error.code);
+  const auto details = error.details.Pack(fbb);
+  const auto producer_offset = fbb.CreateString(!error.producer.empty() ? std::string_view(error.producer)
+                                                : !producer.empty()     ? producer
+                                                                        : std::string_view("kernel"));
+  const auto cause = error.cause ? link::ErrorCause::Pack(fbb, error.cause.get())
+                                 : flatbuffers::Offset<link::ErrorCause>();
+  const auto external_text = error.external_text ? link::ExternalText::Pack(fbb, error.external_text.get())
+                                                 : flatbuffers::Offset<link::ExternalText>();
+  return link::CreateLinkError(fbb, code, error.reason, error.details.type, details, producer_offset, cause,
+                               external_text);
 }
 
 flatbuffers::Offset<link::OperationState> WriteOperationState(Fbb &fbb, const core::OperationStateDTO &state) {
@@ -955,7 +862,7 @@ std::span<const std::uint8_t> FinishExecutionReply(Fbb &fbb, const ReplyOutcome 
                                       true, value->type, value->value, 0);
   } else {
     const auto &refusal = std::get<ReplyRefusal>(outcome);
-    const auto error = WriteExecutionError(fbb, refusal.error, refusal.producer);
+    const auto error = WriteLinkError(fbb, refusal.error, refusal.producer);
     link::ExecutionRefusalBuilder builder(fbb);
     builder.add_error(error);
     if (refusal.refused_command)
@@ -1021,7 +928,7 @@ WriteProgramSelectionAccepted(Fbb &fbb, const core::ProgramExecutionSelectionAcc
 }
 
 flatbuffers::Offset<link::PlanningJob> WritePlanningJob(Fbb &fbb, const PlanningJobSnapshot &job) {
-  flatbuffers::Offset<link::ExecutionError> error;
+  flatbuffers::Offset<link::LinkError> error;
   flatbuffers::Offset<link::PickPlacePlanningResult> result;
   if (job.outcome && job.state == PlanningJobState::kDone) {
     if (const auto *planned = std::get_if<core::PickPlacePlanningResultDTO>(job.outcome.get()))
@@ -1030,7 +937,7 @@ flatbuffers::Offset<link::PlanningJob> WritePlanningJob(Fbb &fbb, const Planning
           *planned);
   } else if (job.outcome && job.state == PlanningJobState::kFailed) {
     if (const auto *failure = std::get_if<PlanningJobFailure>(job.outcome.get()))
-      error = WriteExecutionError(fbb, failure->error, failure->producer);
+      error = WriteLinkError(fbb, failure->error, failure->producer);
   }
   const auto job_id = fbb.CreateString(job.job_id);
   const auto schema_version = fbb.CreateString(std::string_view("manyforge.planning_job.v1"));
@@ -1263,7 +1170,7 @@ WriteRecoveryParticipants(Fbb &fbb, const std::vector<core::OperationRecoveryPar
 
 flatbuffers::Offset<link::RecoveryActionResult> WriteRecoveryActionResult(
     Fbb &fbb, const core::KernelRecoveryActionResultDTO &result) {
-  const auto error = result.error ? WriteExecutionError(fbb, *result.error) : flatbuffers::Offset<link::ExecutionError>();
+  const auto error = result.error ? WriteLinkError(fbb, *result.error) : flatbuffers::Offset<link::LinkError>();
   const auto request_key = fbb.CreateString(core::RequestKeyText(result.request_key));
   const auto assessment = WriteRecoveryAssessment(fbb, result.resulting_assessment);
   link::RecoveryActionResultBuilder builder(fbb);
@@ -1283,7 +1190,7 @@ WriteRuntimeScaleControlStatus(Fbb &fbb, const core::RuntimeScaleControlStatusDT
   const auto binding_revision = OptionalString(fbb, status.control_binding_revision);
   const auto domain = OptionalString(fbb, status.control_domain_id);
   const auto domain_revision = OptionalString(fbb, status.control_domain_revision);
-  const auto reason = status.reason ? WriteExecutionError(fbb, *status.reason) : flatbuffers::Offset<link::ExecutionError>();
+  const auto reason = status.reason ? WriteLinkError(fbb, *status.reason) : flatbuffers::Offset<link::LinkError>();
   const auto scaling_domain = OptionalString(fbb, status.scaling_domain_id);
   const auto selector = WriteRuntimeScaleControlSelector(fbb, status.selector);
   // Written only when the selector names a group (as the JSON form).
@@ -1419,8 +1326,10 @@ flatbuffers::Offset<link::MotionPathPreview> WriteMotionPathPreview(Fbb &fbb, co
 
 namespace {
 
-void CheckReceipt(const bool condition, const char *detail) {
-  if (!condition) throw std::runtime_error(std::string("Execution host: ") + detail);
+/// A receipt's shape, refused as the typed problem of `path` (the caller's
+/// boundary names the code).
+void CheckReceipt(const bool condition, const std::string_view path, const core::ProblemKind kind) {
+  if (!condition) throw core::ProblemError(std::string(path), kind);
 }
 
 /// A receipt's `receipt_digest` while it is written: the digest's own length.
@@ -1440,7 +1349,7 @@ flatbuffers::Offset<Receipt> SealReceiptDigest(Fbb &fbb, const flatbuffers::Offs
   std::erase_if(members, [](const auto &member) { return member.first == "receipt_digest"; });
   const auto digest = content_identity::sha256_digest(content_identity::canonical_json(CanonicalValue(std::move(members))));
   const auto *slot = table->receipt_digest();
-  CheckReceipt(digest.size() == slot->size(), "preview receipt digest has an unexpected form");
+  CheckReceipt(digest.size() == slot->size(), "preview_receipt.receipt_digest", core::ProblemKind::not_canonical);
   std::memcpy(const_cast<char *>(slot->c_str()), digest.data(), digest.size());
   return receipt;
 }
@@ -1452,26 +1361,27 @@ flatbuffers::Offset<link::MotionPreviewReceipt> WriteMotionPreviewReceipt(
     const std::string_view intent_digest, const core::RuntimeParticipantBindingDTO &binding,
     const flatbuffers::Offset<link::MotionPathPreview> path_preview) {
   // The receipt's shape (checked by its former JSON builder).
-  CheckReceipt(preview.resolved_tcp.has_value(), "motion preview has no exact Active TCP capture");
+  CheckReceipt(preview.resolved_tcp.has_value(), "motion_preview_receipt.resolved_tcp",
+               core::ProblemKind::missing);
   const auto &tcp = *preview.resolved_tcp;
   constexpr std::uint64_t kMaxExactJsonInteger = 9007199254740991ULL;
   CheckReceipt(tcp.registration_generation > 0U && tcp.registration_generation <= kMaxExactJsonInteger &&
                    tcp.sequence <= kMaxExactJsonInteger,
-               "motion preview Active TCP capture is not representable");
+               "motion_preview_receipt.resolved_tcp", core::ProblemKind::out_of_range);
   const auto &final_state = preview.final_controlled_state;
   const std::size_t count = binding.resources.size();
   CheckReceipt(final_state.resources.size() == count && final_state.joint_names.size() == count &&
                    final_state.positions.size() == count && preview.start_state.joint_names.size() == count &&
                    preview.start_state.positions_rad.size() == count,
-               "motion preview result crosses its direct-control resource shape");
+               "motion_preview_receipt.binding", core::ProblemKind::cardinality);
   for (std::size_t index = 0U; index < count; ++index) {
     const auto &resource = binding.resources[index];
     CheckReceipt(resource.source_joint_name.has_value() && final_state.resources[index] == resource.resource_id &&
                      final_state.joint_names[index] == resource.compiled_resource_name &&
                      preview.start_state.joint_names[index] == resource.compiled_resource_name,
-                 "motion preview result crosses its source-local binding");
+                 "motion_preview_receipt.binding", core::ProblemKind::mismatch);
     CheckReceipt(std::holds_alternative<core::AngularPositionDTO>(final_state.positions[index]),
-                 "joint motion preview returned a non-angular terminal state");
+                 "motion_preview_receipt.final_controlled_state", core::ProblemKind::wrong_type);
   }
   const auto world = link::CreateCollisionWorldRevision(
       fbb, fbb.CreateString(preview.collision_world_revision.content_hash), preview.collision_world_revision.revision_id);
@@ -1533,7 +1443,8 @@ flatbuffers::Offset<link::CapabilityCommandPreviewReceipt> WriteCapabilityComman
     const std::string_view intent_digest, const std::optional<RetainedGripperPositionLimits> &limits) {
   const auto &binding = preview.binding;
   // The receipt's shape (checked by its former JSON builder).
-  CheckReceipt(binding.resources.size() == 1U, "capability-command preview has no exact scalar resource");
+  CheckReceipt(binding.resources.size() == 1U, "capability_command_preview_receipt.binding",
+               core::ProblemKind::cardinality);
   const auto &resource = binding.resources.front();
   const bool model_backed = resource.source_joint_name.has_value();
   CheckReceipt(binding.command_schema.has_value() &&
@@ -1546,7 +1457,7 @@ flatbuffers::Offset<link::CapabilityCommandPreviewReceipt> WriteCapabilityComman
                      limits->lower_position <= preview.command_request.target_position &&
                      preview.command_request.target_position <= limits->upper_position)) &&
                    std::isfinite(preview.command_request.target_position),
-               "capability-command preview crosses its direct-control binding");
+               "capability_command_preview_receipt.command_request", core::ProblemKind::mismatch);
   const auto schema_id = fbb.CreateString(binding.command_schema->command_schema_id.value());
   const auto schema_revision = fbb.CreateString(binding.command_schema->command_schema_revision.value());
   const auto graph = fbb.CreateString(binding.graph_revision.value());
@@ -1623,7 +1534,7 @@ WritePickPlacePlanningResult(Fbb &fbb, const std::string_view sequence_id, const
         TableVector<link::PickCandidateStageReport>(fbb, report.stages.size(), [&](const std::size_t s) {
           const auto &stage = report.stages[s];
           const auto error =
-              stage.error ? WriteExecutionError(fbb, *stage.error) : flatbuffers::Offset<link::ExecutionError>();
+              stage.error ? WriteLinkError(fbb, *stage.error) : flatbuffers::Offset<link::LinkError>();
           return link::CreatePickCandidateStageReport(
               fbb, error, EnumOf<link::PickCandidateStage>("PickCandidateStage", core::to_string(stage.stage)),
               stage.succeeded, stage.trajectory_duration_s, stage.trajectory_waypoint_count);
@@ -1730,7 +1641,7 @@ flatbuffers::Offset<link::IoSignalObservation> WriteIoSignalObservation(Fbb &fbb
   const auto source_sequence = sample ? fbb.CreateString(std::to_string(sample->publication.source_sequence))
                                       : flatbuffers::Offset<flatbuffers::String>();
   const auto continuity = fbb.CreateString(std::to_string(value.continuity_loss_generation));
-  const auto error_value = error ? WriteExecutionError(fbb, *error) : flatbuffers::Offset<link::ExecutionError>();
+  const auto error_value = error ? WriteLinkError(fbb, *error) : flatbuffers::Offset<link::LinkError>();
   link::IoSignalObservationBuilder builder(fbb);
   if (!liveness.IsNull()) builder.add_liveness(liveness);
   builder.add_signal_name(signal_name);
@@ -1794,19 +1705,18 @@ flatbuffers::Offset<link::IoWatchResult> WriteIoWatchResult(Fbb &fbb, const core
 }
 
 flatbuffers::Offset<link::IoOutputWriteResult> WriteIoOutputWriteResult(Fbb &fbb, const core::ActionOutcome outcome,
-                                                                        const std::optional<core::ActionError> &error) {
-  const auto error_value = error ? link::CreateIoOutputWriteErrorDirect(fbb, error->code.c_str(), error->message.c_str())
-                                 : flatbuffers::Offset<link::IoOutputWriteError>();
+                                                                        const std::optional<core::ErrorDTO> &error) {
+  const auto error_value = error ? WriteLinkError(fbb, *error) : flatbuffers::Offset<link::LinkError>();
   return link::CreateIoOutputWriteResult(fbb, error_value,
                                          EnumOf<link::ActionOutcome>("ActionOutcome", core::to_string(outcome)));
 }
 
 flatbuffers::Offset<link::ComponentStop> WriteComponentStop(Fbb &fbb, const core::ComponentStop &stop) {
-  const auto message = fbb.CreateString(stop.message);
   const auto vendor_code = stop.vendor_code ? fbb.CreateString(*stop.vendor_code) : flatbuffers::Offset<flatbuffers::String>();
-  const auto vendor_text = stop.vendor_text ? fbb.CreateString(*stop.vendor_text) : flatbuffers::Offset<flatbuffers::String>();
+  const auto external_text = stop.external_text ? link::ExternalText::Pack(fbb, &*stop.external_text)
+                                                : flatbuffers::Offset<link::ExternalText>();
   return link::CreateComponentStop(fbb, EnumOf<link::ComponentStopCode>("ComponentStopCode", core::to_string(stop.code)),
-                                   message, U64(stop.since_ns), U64(stop.since_utc_ns), vendor_code, vendor_text);
+                                   U64(stop.since_ns), U64(stop.since_utc_ns), vendor_code, external_text);
 }
 
 flatbuffers::Offset<link::RuntimeScaleControlSelector>
@@ -1918,59 +1828,55 @@ StringOffset OptionalString(Fbb &fbb, const std::optional<std::string> &text) {
 }
 
 /// Every check InterruptRuleEventMetadataFields makes, run before a byte is
-/// written (a refusal leaves the builder usable).
-void RequireCanonical(const bool condition, const char *message) {
-  if (!condition)
-    throw std::runtime_error(message);
+/// written (a refusal leaves the builder usable): the refused schema path and
+/// its problem, as the host's boundaries report them.
+void RequireCanonical(const bool condition, const std::string_view path, const core::ProblemKind kind) {
+  if (!condition) throw core::ProblemError(std::string(path), kind);
 }
 
 flatbuffers::Offset<link::ComponentFault> ComponentFault(Fbb &fbb, const core::Fault &fault) {
-  const auto message = fbb.CreateString(fault.message);
   const auto vendor_code = OptionalString(fbb, fault.vendor_code);
-  const auto vendor_text = OptionalString(fbb, fault.vendor_text);
   flatbuffers::Offset<flatbuffers::Vector<StringOffset>> concerns;
   if (!fault.concerns.empty())
     concerns = StringVector(fbb, fault.concerns.size(), [&](const std::size_t i) { return fault.concerns[i]; });
-  // json_map: sorted by key, as the std::map holds them.
-  flatbuffers::Offset<flatbuffers::Vector<flatbuffers::Offset<link::ComponentFaultDetail>>> details;
-  if (!fault.details.empty()) {
-    auto entry = fault.details.begin();
-    details = TableVector<link::ComponentFaultDetail>(fbb, fault.details.size(), [&](std::size_t) {
-      const auto &[key, value] = *entry++;
-      const auto key_offset = fbb.CreateString(key);
-      return link::CreateComponentFaultDetail(fbb, key_offset, fbb.CreateString(value));
-    });
-  }
+  const auto external_text = fault.external_text ? link::ExternalText::Pack(fbb, &*fault.external_text)
+                                                 : flatbuffers::Offset<link::ExternalText>();
+  const auto details = fault.details.Pack(fbb);
   link::ComponentFaultBuilder builder(fbb);
   builder.add_clearable(fault.clearable);
   builder.add_code(EnumOf<link::FaultCode>("FaultCode", core::to_string(fault.code)));
-  builder.add_message(message);
   builder.add_operator_action(
       EnumOf<link::FaultOperatorAction>("FaultOperatorAction", core::to_string(fault.operator_action)));
   builder.add_since_ns(U64(fault.since_ns));
   builder.add_since_utc_ns(U64(fault.since_utc_ns));
   if (!vendor_code.IsNull())
     builder.add_vendor_code(vendor_code);
-  if (!vendor_text.IsNull())
-    builder.add_vendor_text(vendor_text);
   if (!concerns.IsNull())
     builder.add_concerns(concerns);
-  if (!details.IsNull())
+  if (fault.reason)
+    builder.add_reason(*fault.reason);
+  if (!external_text.IsNull())
+    builder.add_external_text(external_text);
+  if (fault.details.type != link::ErrorDetails::NONE) {
+    builder.add_details_type(fault.details.type);
     builder.add_details(details);
+  }
   return builder.Finish();
 }
 
 flatbuffers::Offset<link::ComponentReason> Reason(Fbb &fbb, const core::ComponentStateReason &reason) {
   const auto code = fbb.CreateString(reason.code);
-  return link::CreateComponentReason(fbb, code, fbb.CreateString(reason.message));
+  return link::CreateComponentReason(fbb, code);
 }
 
 flatbuffers::Offset<link::ComponentActionError> ActionError(Fbb &fbb, const core::ActionError &error) {
   const auto code = fbb.CreateString(error.code);
-  const auto message = fbb.CreateString(error.message);
   const auto vendor_code = OptionalString(fbb, error.vendor_code);
-  const auto vendor_text = OptionalString(fbb, error.vendor_text);
-  return link::CreateComponentActionError(fbb, code, message, vendor_code, vendor_text);
+  const auto external_text = error.external_text ? link::ExternalText::Pack(fbb, &*error.external_text)
+                                                 : flatbuffers::Offset<link::ExternalText>();
+  const auto cause = error.cause ? link::ErrorCause::Pack(fbb, &*error.cause)
+                                 : flatbuffers::Offset<link::ErrorCause>();
+  return link::CreateComponentActionError(fbb, code, vendor_code, Opt(error.reason), external_text, cause);
 }
 
 flatbuffers::Offset<link::ComponentActionResult> ActionResult(Fbb &fbb, const core::ActionResult &result) {
@@ -2072,10 +1978,10 @@ flatbuffers::Offset<link::CellLatch> CellLatch(Fbb &fbb, const core::CellLatch &
   return link::CreateCellLatch(fbb, causes, latch.latched);
 }
 
-flatbuffers::Offset<flatbuffers::Vector<flatbuffers::Offset<link::ExecutionError>>>
+flatbuffers::Offset<flatbuffers::Vector<flatbuffers::Offset<link::LinkError>>>
 Errors(Fbb &fbb, const std::vector<core::ErrorDTO> &errors) {
-  return TableVector<link::ExecutionError>(fbb, errors.size(),
-                                           [&](const std::size_t i) { return WriteExecutionError(fbb, errors[i]); });
+  return TableVector<link::LinkError>(fbb, errors.size(),
+                                           [&](const std::size_t i) { return WriteLinkError(fbb, errors[i]); });
 }
 
 link::SignalSampleSource SampleSourceOf(const core::IoSignalSampleSource source) {
@@ -2148,7 +2054,9 @@ flatbuffers::Offset<link::OperationTableEntry> TableEntry(Fbb &fbb, const core::
           flatbuffers::Offset<link::OperationTableParticipantError> error;
           if (participant.terminal_error)
             error = link::CreateOperationTableParticipantError(
-                fbb, OptionalString(fbb, participant.terminal_error_reason));
+                fbb, participant.terminal_error_reason
+                         ? fbb.CreateString(link::EnumNameErrorReason(*participant.terminal_error_reason))
+                         : flatbuffers::Offset<flatbuffers::String>());
           flatbuffers::Offset<link::OperationTableTerminalFact> fact;
           if (participant.terminal_fact)
             fact = link::CreateOperationTableTerminalFact(
@@ -2168,9 +2076,7 @@ flatbuffers::Offset<link::OperationTableEntry> TableEntry(Fbb &fbb, const core::
     if (entry.terminal_error) {
       const auto &error = *entry.terminal_error;
       const auto code = fbb.CreateString(error.code);
-      const auto message = fbb.CreateString(error.message);
-      terminal_error = link::CreateOperationTableError(fbb, code, message, error.message_truncated,
-                                                       OptionalString(fbb, error.reason));
+      terminal_error = link::CreateOperationTableError(fbb, code, Opt(error.reason));
     }
     alarm = link::CreateOperationTableAlarmFacts(
         fbb, participants, binding,
@@ -2233,7 +2139,7 @@ void RequireAppliedContext(const core::IoRuleAppliedContextDTO &context) {
   RequireCanonical(identity(context.retained_bundle_id) && identity(context.graph_revision) &&
                        context.active_publication_generation.nonzero() &&
                        context.active_publication_generation.value() <= 9'007'199'254'740'991ULL,
-                   "rule metadata has no exact successful Applied context");
+                   "interrupt_rule_catalog.context", core::ProblemKind::missing);
 }
 
 void RequireRules(const std::vector<core::IoActivationRulePolicyBindingDTO> &rules, const bool waiting_only) {
@@ -2241,17 +2147,17 @@ void RequireRules(const std::vector<core::IoActivationRulePolicyBindingDTO> &rul
   for (const auto &rule : rules) {
     RequireCanonical(!rule.policy_id.empty() && rule.policy_id.value().find('\0') == std::string::npos &&
                          (!previous || *previous < rule.policy_id),
-                     "rule catalog IDs are not canonical");
+                     "interrupt_rule_catalog.rules.policy_id", core::ProblemKind::not_canonical);
     previous = rule.policy_id;
     RequireCanonical(!waiting_only || (!rule.waiting_for_program_keys.empty() && rule.required_signal_sources.empty()),
-                     "no-service waiting rule has an actual signal dependency");
+                     "waiting_rule.required_signal_sources", core::ProblemKind::not_allowed);
     if (rule.waiting_for_program_keys.empty())
       continue;
-    RequireCanonical(!rule.condition, "waiting rule has a checked condition");
+    RequireCanonical(!rule.condition, "waiting_rule.condition", core::ProblemKind::not_allowed);
     std::string previous_key;
     for (const auto &key : rule.waiting_for_program_keys) {
       RequireCanonical(!key.empty() && key.find('\0') == std::string::npos && previous_key < key,
-                       "waiting rule keys are not canonical");
+                       "waiting_rule.waiting_for_program_keys", core::ProblemKind::not_canonical);
       previous_key = key;
     }
   }
@@ -2316,8 +2222,8 @@ flatbuffers::Offset<link::GlobalRuleState> RuleState(Fbb &fbb, const core::IoRul
     acquisition = link::CreateRuleTriggeringAcquisition(fbb, source_id, epoch, sequence,
                                                         WriteIoSourceCursor(fbb, a.source_cursor));
   }
-  const auto unavailable = row.unavailable_reason ? WriteExecutionError(fbb, *row.unavailable_reason)
-                                                  : flatbuffers::Offset<link::ExecutionError>();
+  const auto unavailable = row.unavailable_reason ? WriteLinkError(fbb, *row.unavailable_reason)
+                                                  : flatbuffers::Offset<link::LinkError>();
   return link::CreateGlobalRuleState(
       fbb, rule_id, EnumOf<link::GlobalRuleStateKind>("GlobalRuleStateKind", core::io_global_rule_state_token(row.state)),
       acquisition, unavailable);
@@ -2352,7 +2258,7 @@ flatbuffers::Offset<link::RuntimeFaults> WriteRuntimeFaults(Fbb &fbb, const Runt
   if (faults.operation_journal_write_fault) {
     const auto &fault = *faults.operation_journal_write_fault;
     const auto write_kind = fbb.CreateString(fault.write_kind);
-    const auto error = WriteExecutionError(fbb, fault.error);
+    const auto error = WriteLinkError(fbb, fault.error);
     const auto request_key =
         fault.request_key ? fbb.CreateString(core::RequestKeyText(*fault.request_key)) : event_writers::StringOffset();
     const auto scope = fault.execution_scope ? WriteNodeAddress(fbb, *fault.execution_scope)
@@ -2378,7 +2284,7 @@ flatbuffers::Offset<link::RuntimeFaults> WriteRuntimeFaults(Fbb &fbb, const Runt
   if (faults.program_runner_loss) {
     const auto &loss = *faults.program_runner_loss;
     if (!core::ValidateProgramRunnerContactLoss(loss).ok())
-      throw std::runtime_error("Program Runner loss snapshot is invalid");
+      throw core::ProblemError("runtime_faults.program_runner_loss", core::ProblemKind::invalid_value);
     const auto &cycle = loss.established_cycle;
     // As ProgramRunnerLossValue: the settlement reference and the accepted
     // reset are not carried (null).
@@ -2392,14 +2298,14 @@ flatbuffers::Offset<link::RuntimeFaults> WriteRuntimeFaults(Fbb &fbb, const Runt
     const auto established = cycle_builder.Finish();
     const auto start = fbb.CreateString(core::FormatApplicationStartId(faults.application_start_id).data(), 16U);
     const auto predicate = fbb.CreateString(loss.failure_predicate);
-    const auto message = fbb.CreateString(loss.message);
-    const auto fault_code = event_writers::OptionalString(fbb, loss.fault_code);
-    runner = link::CreateProgramRunnerLoss(fbb, start, predicate, message, fault_code, established);
+    const auto error = WriteLinkError(fbb, loss.error);
+    runner = link::CreateProgramRunnerLoss(fbb, start, predicate, established, error);
   }
   flatbuffers::Offset<link::KernelInternalFault> internal;
   if (faults.kernel_internal_fault)
-    internal = link::CreateKernelInternalFault(fbb, fbb.CreateString(faults.kernel_internal_fault->reason_code),
-                                               faults.kernel_internal_fault->later_count);
+    internal = link::CreateKernelInternalFault(
+        fbb, EnumOf<link::ErrorReason>("ErrorReason", faults.kernel_internal_fault->reason_code),
+        faults.kernel_internal_fault->later_count);
   return link::CreateRuntimeFaults(fbb, journal, runner, internal);
 }
 
@@ -2412,7 +2318,7 @@ InterruptRuleOffsets WriteInterruptRuleFields(Fbb &fbb,
     const auto &waiting = *actual->waiting_for_program;
     RequireCanonical(actual->status == core::IoRuleStateProjectionStatusDTO::kPending && !actual->catalog &&
                          !actual->baseline && !actual->verified_empty && !waiting.rules.empty(),
-                     "waiting rule projection has an incompatible state snapshot");
+                     "interrupt_rule_state_projection", core::ProblemKind::mismatch);
     event_writers::RequireAppliedContext(waiting.context);
     event_writers::RequireRules(waiting.rules, true);
     const auto lists = event_writers::WriteRules(fbb, waiting.rules);
@@ -2425,44 +2331,49 @@ InterruptRuleOffsets WriteInterruptRuleFields(Fbb &fbb,
   if (actual->verified_empty) {
     RequireCanonical(actual->status == core::IoRuleStateProjectionStatusDTO::kReady && !actual->catalog &&
                          !actual->baseline,
-                     "verified-empty rule projection has no exact successful Applied context");
+                     "interrupt_rule_state_projection.verified_empty", core::ProblemKind::missing);
     event_writers::RequireAppliedContext(*actual->verified_empty);
     return {event_writers::AppliedCatalog(fbb, *actual->verified_empty,
                                           link::InterruptRuleCatalogStatus::verified_empty, {}),
             {}};
   }
-  RequireCanonical(actual->catalog != nullptr, "rule projection has no actual catalog");
+  RequireCanonical(actual->catalog != nullptr, "interrupt_rule_catalog", core::ProblemKind::missing);
   const auto &catalog = *actual->catalog;
   const auto &context = catalog.context;
-  RequireCanonical(!core::io_rule_state_context_field_error(context), "rule catalog context is invalid");
+  RequireCanonical(!core::io_rule_state_context_field_error(context), "interrupt_rule_catalog.context",
+                   core::ProblemKind::invalid_value);
   event_writers::RequireRules(catalog.rules, false);
   const bool waiting = std::any_of(catalog.rules.begin(), catalog.rules.end(),
                                    [](const auto &rule) { return !rule.waiting_for_program_keys.empty(); });
   RequireCanonical(!waiting || (!catalog.program_binding_id &&
                                 actual->status == core::IoRuleStateProjectionStatusDTO::kPending),
-                   "waiting rules have an Applied Program or a fabricated ready cut");
+                   "interrupt_rule_catalog.program_binding_id", core::ProblemKind::not_allowed);
   {
     std::string previous_key;
     for (const auto &key : catalog.referenced_program_blackboard_keys) {
       RequireCanonical(!key.empty() && key.find('\0') == std::string::npos && previous_key < key,
-                       "rule catalog key union is not canonical");
+                       "interrupt_rule_catalog.referenced_program_blackboard_keys",
+                       core::ProblemKind::not_canonical);
       previous_key = key;
     }
   }
   const bool pending = actual->status == core::IoRuleStateProjectionStatusDTO::kPending;
   if (pending) {
-    RequireCanonical(!actual->baseline, "pending rule projection has a ready baseline");
+    RequireCanonical(!actual->baseline, "interrupt_rule_state_projection.baseline",
+                     core::ProblemKind::not_allowed);
   } else {
     RequireCanonical(actual->status == core::IoRuleStateProjectionStatusDTO::kReady && actual->baseline &&
                          actual->baseline->context == context &&
                          !core::io_rule_state_baseline_field_error(*actual->baseline),
-                     "ready rule baseline does not match its catalog");
+                     "interrupt_rule_state_baseline", core::ProblemKind::mismatch);
     const auto &states = actual->baseline->states;
-    RequireCanonical(states.size() == catalog.rules.size(), "rule baseline omits actual catalog rows");
+    RequireCanonical(states.size() == catalog.rules.size(), "interrupt_rule_state_baseline.states",
+                     core::ProblemKind::incomplete);
     for (std::size_t index = 0; index < states.size(); ++index) {
       RequireCanonical(states[index].rule_id == catalog.rules[index].policy_id,
-                       "rule baseline relabels catalog membership");
-      RequireCanonical(!core::io_rule_state_field_error(context, states[index]), "global rule state is invalid");
+                       "interrupt_rule_state_baseline.states", core::ProblemKind::mismatch);
+      RequireCanonical(!core::io_rule_state_field_error(context, states[index]),
+                       "interrupt_rule_state_baseline.states", core::ProblemKind::invalid_value);
     }
   }
   // Checked: written.
@@ -2520,7 +2431,7 @@ flatbuffers::Offset<link::OperationEvent> WriteOperationEvent(Fbb &fbb, const co
   // (identity-digested by payload_digest), read here at the disk edge.
   auto payload = content_identity::parse_canonical_json(event.payload_json);
   if (content_identity::canonical_json(payload) != event.payload_json)
-    throw std::runtime_error("durable operation event payload is not canonical JSON");
+    throw core::ProblemError("operation_event.payload_json", core::ProblemKind::not_canonical);
   CanonicalValue::Object row{
       {"occurred_at_ns", content_identity::nonnegative_int64_value(event.occurred_at_ns)},
       {"occurred_at_wall", CanonicalValue(event.occurred_at_wall)},

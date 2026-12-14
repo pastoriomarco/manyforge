@@ -1,5 +1,6 @@
 """The live candidate wrapper is read-only and refuses incomplete closure inputs."""
 
+import json
 from pathlib import Path
 
 import pytest
@@ -94,13 +95,26 @@ def test_real_candidate_is_immutable_and_preserves_program_format_error() -> Non
     candidate = _model_free_candidate()
     with pytest.raises(AttributeError):
         candidate.bundle = object()
-    with pytest.raises(core.ProgramContractError) as raised:
-        candidate.validate_program_references('{"api_version":"manyforge.program.v2"}', False)
-    assert raised.value.code == "program_format_unsupported"
-    assert raised.value.details == {
-        "actual_api_version": "manyforge.program.v2",
-        "supported_api_version": "manyforge.program.v5",
-    }
+    # OD-549 (1): a refusal is the checker's answer, returned typed.
+    encoded, refusal = candidate.validate_program_references(
+        '{"api_version":"manyforge.program.v2"}', False)
+    assert encoded is None
+    error = json.loads(refusal)
+    assert error["code"] == "program_format_unsupported"
+    assert error["details"]["actual_api_version"] == "manyforge.program.v2"
+    assert error["details"]["supported_api_version"] == "manyforge.program.v5"
+
+
+def test_real_candidate_returns_a_helper_refusal_typed() -> None:
+    # Formerly an uncaught ValueError (the validator's `invalid` helper): the
+    # checker's own code with the problem as its details.
+    encoded, refusal = _model_free_candidate().validate_program_references(
+        '{"api_version":"manyforge.program.v5","scene":"x","tree":{}}', False)
+    assert encoded is None
+    error = json.loads(refusal)
+    assert error["code"] == "program_reference_validation_failed"
+    assert error["details"]["problem"]["path"] == "program.scene"
+    assert error["details"]["problem"]["problem"] == "wrong_type"
 
 
 def test_real_candidate_selector_facts_are_stable_and_candidate_owned() -> None:
@@ -135,7 +149,9 @@ def test_real_candidate_reports_node_parameter_for_unavailable_target_capability
     program["program_revision"] = compute_content_identity(
         program, own_field="program_revision", identity_domain="program-revision",
         api_version="manyforge.program.v5")
-    refusal = json.loads(_model_free_candidate().validate_program_references(json.dumps(program), False))
+    encoded, refused = _model_free_candidate().validate_program_references(json.dumps(program), False)
+    assert refused is None
+    refusal = json.loads(encoded)
     rows = [row for row in refusal["diagnostics"]
             if row["location"]["node_instance_id"] == "set_tcp"
             and row["location"]["parameter"] == "target"]

@@ -169,14 +169,12 @@ struct Fixture {
     kept = Applied();
     return starter->Describe(5U, TypedStart(Members()), kept, rule_catalog);
   }
-  std::string Refusal() {
+  /// Describe's refusal (empty when it described the run).
+  TypedError Refusal() {
     auto described = Describe();
-    if (auto *refused = std::get_if<TypedError>(&described)) {
-      message = refused->message();
-      return std::string(refused->code());
-    }
-    message.clear();
-    return "described";
+    if (auto *refused = std::get_if<TypedError>(&described))
+      return std::move(*refused);
+    return {};
   }
 
   CanonicalValue program;
@@ -190,7 +188,6 @@ struct Fixture {
   std::unique_ptr<ProgramRunStarter> starter;
   /// The Applied Program Describe read (kept for Admitted and Build).
   AppliedProgram kept;
-  std::string message;
 };
 
 /// The run start's `targets` reply: the host serves `graph` of the captured
@@ -233,6 +230,24 @@ void Admit(ProgramRunStarter &starter, const RunId run, const std::string &graph
                    *cell.as<link::HostRuntimeCapacities>());
 }
 
+/// A start refusal: `program_run_admission_failed` with `reason` and, when it
+/// names one, the finding at the value it refused.
+void ExpectAdmission(const TypedError &refused, const ErrorReason reason,
+                     const std::optional<std::pair<std::string_view, ProblemKind>> problem = std::nullopt) {
+  ASSERT_FALSE(refused.empty());
+  EXPECT_EQ(refused.code(), codes::kProgramRunAdmissionFailed);
+  EXPECT_EQ(refused.reason(), std::optional<ErrorReason>(reason));
+  const auto *details = refused.error().details_as_program_run();
+  ASSERT_NE(details, nullptr);
+  if (problem.has_value()) {
+    ASSERT_NE(details->problem(), nullptr);
+    EXPECT_EQ(details->problem()->path()->string_view(), problem->first);
+    EXPECT_EQ(details->problem()->problem(), problem->second);
+  } else {
+    EXPECT_EQ(details->problem(), nullptr);
+  }
+}
+
 // --- Describe's refusals, in order. ---
 
 // runtime.py `start_run`: the simulator requirement, then the admission
@@ -243,19 +258,18 @@ TEST(RunStarterDescribe, RefusesTheSimulatorFirstThenTheFormatThenUnknownRules) 
                                     Node("step", "simulation.step")});
   // The simulator node needs the Manager graph: refused before the format.
   Fixture simulator(ProgramOf(tree, {}, "manyforge.program.v4"));
-  EXPECT_EQ(simulator.Refusal(), codes::kProgramRunAdmissionFailed);
-  EXPECT_EQ(simulator.message, "Program simulation dependency has no fresh captured Manager graph");
+  ExpectAdmission(simulator.Refusal(), ErrorReason::simulation_dependency_graph_unavailable);
 
   const CanonicalValue rules_only = Node("root", "sequence", {Node("rule", "rules.set_active", {}, {{"rule_id", Text("door")}})});
   Fixture v4(ProgramOf(rules_only, {}, "manyforge.program.v4"));
-  EXPECT_EQ(v4.Refusal(), codes::kProgramFormatUnsupported);
+  EXPECT_EQ(v4.Refusal().code(), codes::kProgramFormatUnsupported);
 
   Fixture unknown(ProgramOf(rules_only));
-  EXPECT_EQ(unknown.Refusal(), codes::kRuleUnknown);
+  EXPECT_EQ(unknown.Refusal().code(), codes::kRuleUnknown);
   // F6's catalog (`applied.rule_catalog`) names the Deployment's rules.
   Fixture known(ProgramOf(rules_only));
   known.rule_catalog = {{"door", {}}};
-  EXPECT_EQ(known.Refusal(), "described");
+  EXPECT_TRUE(known.Refusal().empty());
 }
 
 // `simulator_component`: the Scenario holds a simulator component (OD-427),
@@ -305,12 +319,10 @@ TEST(RunStarterDescribe, RefusesTheSimulatorFirstThenTheFormatThenUnknownRules) 
 TEST(RunStarterDescribe, ASimulatorNodeNeedsAnIsaacComponentOfTheAppliedCell) {
   Fixture isaac(ProgramOf(Node("root", "sequence", {Node("step", "simulation.step")})));
   isaac.manager_graph = Graph("isaac");
-  EXPECT_EQ(isaac.Refusal(), "described");
+  EXPECT_TRUE(isaac.Refusal().empty());
   Fixture none(ProgramOf(Node("root", "sequence", {Node("step", "simulation.step")})));
   none.manager_graph = Graph("none");
-  EXPECT_EQ(none.Refusal(), codes::kProgramRunAdmissionFailed);
-  EXPECT_EQ(none.message,
-            "Cannot start Program: required simulator is unavailable for the applied cell or configured owner");
+  ExpectAdmission(none.Refusal(), ErrorReason::required_simulator_unavailable);
 }
 
 // OD-427: the simulator owner is the Scenario's simulator component; without
@@ -318,9 +330,7 @@ TEST(RunStarterDescribe, ASimulatorNodeNeedsAnIsaacComponentOfTheAppliedCell) {
 TEST(RunStarterDescribe, ASimulatorNodeNeedsTheScenariosSimulatorComponent) {
   Fixture without(ProgramOf(Node("root", "sequence", {Node("step", "simulation.step")})));
   without.manager_graph = Graph("isaac", false);
-  EXPECT_EQ(without.Refusal(), codes::kProgramRunAdmissionFailed);
-  EXPECT_EQ(without.message,
-            "Cannot start Program: required simulator is unavailable for the applied cell or configured owner");
+  ExpectAdmission(without.Refusal(), ErrorReason::required_simulator_unavailable);
   const OwnedTable with("ManagerGraphProjection", Graph("isaac"));
   EXPECT_TRUE(ScenarioHasSimulator(with.as<link::ManagerGraphProjection>()));
   EXPECT_FALSE(ScenarioHasSimulator(nullptr));
@@ -370,64 +380,68 @@ struct Query {
 
   /// The port's bind, which the starter's Build makes after the claim and
   /// the capture, as the runner's bind ran at the host run's start.
-  [[nodiscard]] std::string Refusal(std::string *message = nullptr) const {
+  [[nodiscard]] TypedError Refusal() const {
     const CanonicalValue program =
         ProgramOf(Node("root", "sequence", {Node("ask", "assistant.query_model", {}, parameters)}),
                   {Key("answer", output_type, fields)});
-    const auto refused = RequireAssistantBind(Document(program), projection.is_null() ? nullptr : &projection);
-    if (message != nullptr)
-      *message = refused.has_value() ? std::string(refused->message()) : std::string();
-    return refused.has_value() ? std::string(refused->code()) : "described";
+    auto refused = RequireAssistantBind(Document(program), projection.is_null() ? nullptr : &projection);
+    return refused.has_value() ? std::move(*refused) : TypedError{};
   }
 };
 
 TEST(RunStarterAssistantBind, AWellFormedQueryIsDescribed) {
-  EXPECT_EQ(Query{}.Refusal(), "described");
+  EXPECT_TRUE(Query{}.Refusal().empty());
 }
 
-TEST(RunStarterAssistantBind, EachRefusalKeepsThePortsCodeAndText) {
-  const auto refused = [](const Query &query) {
-    std::string message;
-    EXPECT_EQ(query.Refusal(&message), codes::kProgramRunAdmissionFailed);
-    return message;
-  };
+TEST(RunStarterAssistantBind, EachRefusalKeepsThePortsCodeAndReason) {
   Query no_projection;
   no_projection.projection = CanonicalValue();
-  EXPECT_EQ(refused(no_projection), "query_model has no retained assistant projection");
+  ExpectAdmission(no_projection.Refusal(), ErrorReason::assistant_projection_missing);
 
   Query endpoint;
   endpoint.parameters[0].second = Text("slow");
-  EXPECT_EQ(refused(endpoint), "query_model references an unretained endpoint or template");
+  ExpectAdmission(endpoint.Refusal(), ErrorReason::query_model_invalid,
+                  std::pair<std::string_view, ProblemKind>{"query_model", ProblemKind::unknown_reference});
 
   Query variables;
   variables.parameters[3].second = Obj({{"shade", Text("red")}});
-  EXPECT_EQ(refused(variables), "query_model template_variables differ from the variables of its prompt template");
+  ExpectAdmission(variables.Refusal(), ErrorReason::query_model_template_mismatch,
+                  std::pair<std::string_view, ProblemKind>{"query_model.template_variables",
+                                                           ProblemKind::mismatch});
 
   Query typed;
   typed.parameters[3].second = Obj({{"colour", Num(3)}});
-  EXPECT_EQ(refused(typed),
-            "query_model template variable 'colour' is not the string value its prompt template declares");
+  ExpectAdmission(typed.Refusal(), ErrorReason::query_model_template_mismatch,
+                  std::pair<std::string_view, ProblemKind>{"colour", ProblemKind::wrong_type});
 
   Query output;
   output.output_type = "string";
-  EXPECT_EQ(refused(output), "query_model output key is not one declared model_response");
+  ExpectAdmission(output.Refusal(), ErrorReason::query_model_invalid,
+                  std::pair<std::string_view, ProblemKind>{"query_model.output_key",
+                                                           ProblemKind::unknown_reference});
 
   Query fields;
   fields.fields = {};
-  EXPECT_EQ(refused(fields), "query_model output key has no closed response fields");
+  ExpectAdmission(fields.Refusal(), ErrorReason::query_model_invalid,
+                  std::pair<std::string_view, ProblemKind>{"query_model.output_key", ProblemKind::missing});
 
   Query confidence;
   confidence.fields = {Field("confidence", "string")};
   confidence.parameters.emplace_back("min_confidence", Num(0.5));
-  EXPECT_EQ(refused(confidence), "query_model confidence threshold has no numeric output field");
+  ExpectAdmission(confidence.Refusal(), ErrorReason::query_model_invalid,
+                  std::pair<std::string_view, ProblemKind>{"query_model.min_confidence",
+                                                           ProblemKind::invalid_value});
 
   Query mode;
   mode.projection = Projection(true);
-  EXPECT_EQ(refused(mode), "query_model response mode is unsupported by its endpoint");
+  ExpectAdmission(mode.Refusal(), ErrorReason::query_model_invalid,
+                  std::pair<std::string_view, ProblemKind>{"query_model", ProblemKind::unsupported});
 
   Query image;
   image.parameters.emplace_back("scene_attachment", Text("snapshot_image"));
-  EXPECT_EQ(refused(image), "query_model image transport is unsupported by its endpoint");
+  ExpectAdmission(image.Refusal(), ErrorReason::query_model_invalid,
+                  std::pair<std::string_view, ProblemKind>{"query_model.scene_snapshot_transport",
+                                                           ProblemKind::unsupported});
   // OD-499 (62) B10: `scene_attachment: video` is not expressible (a closed
   // enum since OD-493), so its "scene attachment is invalid" case is dropped.
 }
@@ -514,7 +528,7 @@ TEST(RunStarterCapture, AFormulaIntoAFieldOfAReferencedSchemaIsTypedByThatField)
                                                           {"expression", Text("key.offset_x")}})}})}});
   const CanonicalValue program = ProgramOf(Node("root", "sequence", {place}), {Key("offset_x", "float64")});
   auto values = ReadProgramValues(Document(program), &CatalogParameterRules::Build());
-  ASSERT_TRUE(std::holds_alternative<ProgramValuesInput>(values)) << std::get<TypedError>(values).message();
+  ASSERT_TRUE(std::holds_alternative<ProgramValuesInput>(values)) << ErrorJson(std::get<TypedError>(values));
   const auto &expressions = std::get<ProgramValuesInput>(values).value_expressions;
   ASSERT_EQ(expressions.size(), 1U);
   EXPECT_EQ(expressions[0].path, "pose.position_m[0]");
@@ -587,16 +601,14 @@ TEST(RunStarterBuild, AHostServingAnotherDeploymentRefusesAtBuild) {
   Admit(*fixture.starter, 5U, "sha256:other");
   auto built = fixture.starter->Build(5U, owner, keys);
   ASSERT_TRUE(std::holds_alternative<TypedError>(built));
-  EXPECT_EQ(std::get<TypedError>(built).code(), codes::kProgramRunAdmissionFailed);
-  EXPECT_EQ(std::get<TypedError>(built).message(), "native execution owner and captured Program deployment disagree");
+  ExpectAdmission(std::get<TypedError>(built), ErrorReason::execution_owner_deployment_mismatch);
 }
 
-// OD-506 (83) L1, C16: the run open checks that a typed refusal at the
-// host's capacities (its `cell` fact's, OD-510 (6)) fits every link's answer
-// bound. A cell of realistic size (non-zero capacities, as the host fills
-// them) builds; one whose capacities push the refusal past the bound is
-// refused before anything is reserved from them.
-TEST(RunStarterBuild, TheHostsCapacitiesMustLetATypedRefusalFitTheAnswerBound) {
+// OD-547: a typed error's bound is a constant (lean details, the cause by
+// reference), so no run is refused for the host's capacities (its `cell`
+// fact's, OD-510 (6)): a cell of realistic size (non-zero capacities, as the
+// host fills them) builds.
+TEST(RunStarterBuild, ACellOfRealisticCapacitiesBuilds) {
   const auto build = [](CanonicalValue capacities) {
     Fixture fixture(ProgramOf(Node("root", "sequence",
                                    {Node("first", "logic.set_value", {}, {{"key", Text("a")}, {"value", Flag(true)}})}),
@@ -613,10 +625,9 @@ TEST(RunStarterBuild, TheHostsCapacitiesMustLetATypedRefusalFitTheAnswerBound) {
     RunOwner owner(std::move(setup.owner), requests, keys, progress, sink);
     Admit(*fixture.starter, 5U, kGraph, std::move(capacities));
     auto built = fixture.starter->Build(5U, owner, keys);
-    std::string refusal;
     if (const auto *error = std::get_if<TypedError>(&built))
-      refusal = std::string(error->message());
-    return refusal;
+      return *error;
+    return TypedError{};
   };
   // Two arms with their I/O, controller and tool targets.
   CanonicalValue cell = Obj({{"components", Int(6)},
@@ -637,8 +648,7 @@ TEST(RunStarterBuild, TheHostsCapacitiesMustLetATypedRefusalFitTheAnswerBound) {
                              {"target_joints", Int(14)},
                              {"planning_capabilities", Int(4)},
                              {"control_domains", Int(2)}});
-  EXPECT_EQ(build(std::move(cell)), "");
-  EXPECT_NE(build(CellCapacities(1 << 20)).find("exceed the link's answer bound"), std::string::npos);
+  EXPECT_TRUE(build(std::move(cell)).empty());
 }
 
 TEST(RunStarterBuild, ATwoNodeProgramRunsToItsEnd) {
@@ -659,7 +669,7 @@ TEST(RunStarterBuild, ATwoNodeProgramRunsToItsEnd) {
   RunOwner owner(std::move(setup.owner), requests, keys, progress, sink);
   Admit(*fixture.starter, 5U);
   auto built = fixture.starter->Build(5U, owner, keys);
-  ASSERT_TRUE(std::holds_alternative<RunSetup>(built)) << std::get<TypedError>(built).message();
+  ASSERT_TRUE(std::holds_alternative<RunSetup>(built)) << ErrorJson(std::get<TypedError>(built));
   RunSetup run = std::get<RunSetup>(std::move(built));
   EXPECT_EQ(run.minimum_background_cycle, 10 * kMillisecond);
   EXPECT_EQ(run.root.kind, NodeKind::kSequence);
@@ -701,8 +711,7 @@ TEST(RunStarterBuild, TheAssistantBindRefusesAtBuildNotAtDescribe) {
   Admit(*fixture.starter, 5U);
   auto built = fixture.starter->Build(5U, owner, keys);
   ASSERT_TRUE(std::holds_alternative<TypedError>(built));
-  EXPECT_EQ(std::get<TypedError>(built).code(), codes::kProgramRunAdmissionFailed);
-  EXPECT_EQ(std::get<TypedError>(built).message(), "query_model has no retained assistant projection");
+  ExpectAdmission(std::get<TypedError>(built), ErrorReason::assistant_projection_missing);
 }
 
 // --- The Applied Program's stored-value facts. ---
@@ -789,7 +798,7 @@ TEST(AppliedSceneTargets, TheInitialSceneIsTheProgramsRowsWithPickObjectsLast) {
   };
   AppliedSceneTargets source;
   auto target = source.FromApplied(applied_with({row("a", table, false), row("b", cell, true), row("c", cell, false)}));
-  ASSERT_TRUE(std::holds_alternative<SceneTarget>(target)) << std::get<TypedError>(target).message();
+  ASSERT_TRUE(std::holds_alternative<SceneTarget>(target)) << ErrorJson(std::get<TypedError>(target));
   const auto &scene = std::get<SceneTarget>(target);
   EXPECT_EQ(scene.capture.applied_record_digest, kRecord);
   EXPECT_EQ(scene.capture.program_binding_id, kBinding);
@@ -839,7 +848,7 @@ TEST(RunStarterBuild, TheRunsValueSourceIsSubscribedToTheRuleKeysAndSendsItsBase
   RunOwner owner(std::move(setup.owner), requests, keys, progress, sink);
   Admit(*fixture.starter, 5U);
   auto built = fixture.starter->Build(5U, owner, keys);
-  ASSERT_TRUE(std::holds_alternative<RunSetup>(built)) << std::get<TypedError>(built).message();
+  ASSERT_TRUE(std::holds_alternative<RunSetup>(built)) << ErrorJson(std::get<TypedError>(built));
   engine.Settle();
   bool baseline = false;
   for (const auto &request : engine.host.sent)
@@ -869,7 +878,7 @@ TEST(RunStarterBuild, ARunsPendingSourceSendsItsBaselineOnTheReadyFact) {
   RunOwner owner(std::move(setup.owner), requests, keys, progress, sink);
   Admit(*fixture.starter, 5U);
   auto built = fixture.starter->Build(5U, owner, keys);
-  ASSERT_TRUE(std::holds_alternative<RunSetup>(built)) << std::get<TypedError>(built).message();
+  ASSERT_TRUE(std::holds_alternative<RunSetup>(built)) << ErrorJson(std::get<TypedError>(built));
   const auto frames = [&engine] {
     std::vector<const SentRequest *> out;
     for (const auto &request : engine.host.sent)
@@ -878,8 +887,7 @@ TEST(RunStarterBuild, ARunsPendingSourceSendsItsBaselineOnTheReadyFact) {
     return out;
   };
   ASSERT_EQ(frames().size(), 1U);
-  Deliver(engine.loop, RefusalFrame(LinkId::kExecutionHost, frames()[0]->request_id, "bb_source_not_ready", {},
-                                    "the Apply is still installing"));
+  Deliver(engine.loop, RefusalFrame(LinkId::kExecutionHost, frames()[0]->request_id, "bb_source_not_ready", {}));
   engine.Settle();
   ASSERT_NE(owner.store()->publisher(), nullptr);
   EXPECT_TRUE(owner.store()->publisher()->pending());
@@ -952,7 +960,7 @@ TEST(RunStarterPreview, TheCaptureThenTheHeldAttemptAreCheckedAndTheReplyNamesTh
   EXPECT_EQ(code(request, true, 6U), codes::kProgramRunNotFound);
 
   auto previewed = fixture.starter->PreviewNodeCorrection(5U, 4U, true, request);
-  ASSERT_TRUE(std::holds_alternative<NodePreviewReply>(previewed)) << std::get<TypedError>(previewed).message();
+  ASSERT_TRUE(std::holds_alternative<NodePreviewReply>(previewed)) << ErrorJson(std::get<TypedError>(previewed));
   const Object &reply = std::get<NodePreviewReply>(previewed).members;
   EXPECT_EQ(Member(reply, "schema_version"), Text("manyforge.program_node_correction_preview_intent.v3"));
   EXPECT_EQ(Member(reply, "request_key"), Text(request.request_key));
@@ -970,7 +978,7 @@ TEST(RunStarterPreview, TheCaptureThenTheHeldAttemptAreCheckedAndTheReplyNamesTh
   EXPECT_TRUE(Member(reply, "target").is_null());
   // The 16th member, `operation`, is typed (OD-470 (bl) 137): none is null.
   EXPECT_FALSE(std::get<NodePreviewReply>(previewed).operation.has_value());
-  EXPECT_EQ(Member(Member(reply, "unavailable_reason").as_object(), "code"),
+  EXPECT_EQ(Member(Member(Member(reply, "unavailable_reason").as_object(), "error").as_object(), "code"),
             Text(std::string(codes::kNodeMotionPreviewUnsupported)));
   EXPECT_EQ(reply.size(), 15U);
   // Nothing was written, nothing was sent.
@@ -999,14 +1007,20 @@ TEST(RunStarterDescribe, MalformedFrameFactsRefuseTheStart_OD470x) {
   };
   Fixture valid(ProgramOf(tree));
   valid.frame_facts = facts({row("arm", 1.0)});
-  EXPECT_EQ(valid.Refusal(), "described") << valid.message;
+  EXPECT_TRUE(valid.Refusal().empty());
   Fixture unlisted(ProgramOf(tree));
   unlisted.frame_facts = facts({row("tool", 1.0)});
-  EXPECT_EQ(unlisted.Refusal(), codes::kProgramAppliedSelectionInvalid);
-  EXPECT_EQ(unlisted.message, "the Applied Program selection committed program frame facts are malformed");
+  const TypedError malformed = unlisted.Refusal();
+  ASSERT_FALSE(malformed.empty());
+  EXPECT_EQ(malformed.code(), codes::kProgramAppliedSelectionInvalid);
+  const auto *finding = malformed.error().details_as_validation_problem();
+  ASSERT_NE(finding, nullptr);
+  ASSERT_NE(finding->problem(), nullptr);
+  EXPECT_EQ(finding->problem()->path()->string_view(), "program_frame_facts");
+  EXPECT_EQ(finding->problem()->problem(), ProblemKind::invalid_value);
   Fixture three(ProgramOf(tree));
   three.frame_facts = facts({row("arm", 3.0)});
-  EXPECT_EQ(three.Refusal(), codes::kProgramAppliedSelectionInvalid);
+  EXPECT_EQ(three.Refusal().code(), codes::kProgramAppliedSelectionInvalid);
 }
 
 // OD-470 (be): a catalog requirement with `when {parameter, equals}` applies
@@ -1041,8 +1055,11 @@ TEST(RunStarterSimulatorDependency, AConditionalRequirementAppliesWhenItsConditi
   const auto refused = RequireSimulatorDependency(program, *binding.as<link::ProgramBindingDocument>(),
                                                   graph.as<link::ManagerGraphProjection>(), kBundle, kGraph);
   ASSERT_TRUE(refused.has_value());
-  EXPECT_EQ(refused->code(), codes::kProgramRunAdmissionFailed);
-  EXPECT_EQ(refused->message(), "Program simulation dependency component is not current");
+  ExpectAdmission(*refused, ErrorReason::simulation_dependency_not_current);
+  const auto *details = refused->error().details_as_program_run();
+  ASSERT_NE(details, nullptr);
+  ASSERT_NE(details->component_id(), nullptr);
+  EXPECT_EQ(details->component_id()->string_view(), "ghost");
 }
 
 TEST(RunStarterSimulatorDependency, AConditionalRequirementDoesNotApplyWhenItsConditionDoesNotHold_OD470be) {

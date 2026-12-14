@@ -9,25 +9,52 @@
 
 namespace manyforge::roboplan_backend {
 
+/// An exited controller launch, as the fault's typed details carry it
+/// (C19, S4 ruling): its process id, whether it dumped core, and the
+/// digests of the description and controllers it ran. Empty members when
+/// the launch failed without an observed exit.
+struct Ros2ControlProcessExit final {
+  std::int64_t pid{-1};
+  bool core_dumped{};
+  std::string robot_description_sha256;
+  std::string controllers_sha256;
+
+  friend bool operator==(const Ros2ControlProcessExit &, const Ros2ControlProcessExit &) = default;
+};
+
 /// What a ros2_control component's controller manager and controllers report
 /// right now (ROS-free; `RetainedRos2ControlRuntimeHandle::ReadObservation`
 /// fills it). Nothing here is inferred by ManyForge: it is the controller's
 /// own report.
+/// One observed fault, typed: why (where ManyForge knows it) and the outside
+/// text it carries (a ROS library's exception text, an exited process's last
+/// output lines). Text is the catalog's (C19).
+struct Ros2ControlFault final {
+  std::optional<core::ErrorReason> reason;
+  std::optional<core::ExternalText> external_text;
+  /// fault_process_exited only: the exit's typed details.
+  std::optional<Ros2ControlProcessExit> process_exit;
+
+  friend bool operator==(const Ros2ControlFault &, const Ros2ControlFault &) = default;
+};
+
 struct Ros2ControlObservation final {
-  /// The exact owner and task of the current ROS owner stall, if any.
-  std::optional<std::string> owner_stalled;
-  /// The component's launch exited by itself.
-  std::optional<std::string> process_fault;
-  /// With `process_fault`: the launch's `output_tail` fault detail.
-  std::string process_output_tail;
+  /// A ROS owner of the component is stalled (its owner and task are on the
+  /// stall's fault line, ros2_transport_resources.cpp).
+  bool owner_stalled{};
+  /// The component's launch exited by itself; its external_text is the
+  /// launch's last output lines (1 KiB, marked when cut).
+  std::optional<Ros2ControlFault> process_fault;
   /// One of its ROS transport executors failed (or its rebuild is not yet
-  /// qualified); Recover rebuilds the transport.
-  std::optional<std::string> transport_fault;
-  /// A lane guard's fault awaiting Recover (the Isaac command-age guard).
-  std::optional<std::string> guard_fault;
+  /// qualified); Recover rebuilds the transport. Its external_text is the
+  /// executor's exception text.
+  std::optional<Ros2ControlFault> transport_fault;
+  /// A lane guard's fault awaiting Recover (a duplicate component instance,
+  /// an unresolved required goal cancel).
+  std::optional<Ros2ControlFault> guard_fault;
   /// A vendor tool-context call that may have changed the controller without
   /// confirmation; Recover ends it.
-  std::optional<std::string> tool_context_fault;
+  std::optional<Ros2ControlFault> tool_context_fault;
   /// The controller manager on its `~/activity` topic: matched, and at least
   /// one sample received.
   bool controller_manager_present{};

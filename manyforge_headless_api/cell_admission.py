@@ -20,6 +20,7 @@ import socket
 import struct
 from typing import Any, Final
 
+from .error_render import TypedFailure
 from .private_transport import (
     PinnedRunRoot,
     PrivateTransportCapabilityError,
@@ -40,23 +41,22 @@ _NOT_SENT_CODES: Final = frozenset(
 )
 
 
-class CellAdmissionError(RuntimeError):
-    """Stable native admission failure preserving the native diagnostic."""
+class CellAdmissionError(TypedFailure):
+    """Stable native admission failure preserving the native diagnostic.
+
+    ``outcome_unknown``: the answer to a sent command was lost."""
 
     def __init__(
         self,
         code: str,
-        message: str,
+        message: str | None = None,
         details: Mapping[str, Any] | None = None,
         *,
         outcome_unknown: bool = False,
-        producer: str | None = None,
+        **members: Any,
     ) -> None:
-        super().__init__(message)
-        self.code = code
-        self.details = dict(details or {})
+        super().__init__(code, message, details=details, **members)
         self.outcome_unknown = outcome_unknown
-        self.producer = producer
 
 
 class CellAdmissionClient:
@@ -96,13 +96,11 @@ class CellAdmissionClient:
             response = self._gateway.host(command, members)
         except self._gateway_error as error:
             _LOGGER.warning(
-                "Cell-admission call failed: command=%s code=%s message=%s",
-                command, error.code, error.message,
+                "Cell-admission call failed: command=%s code=%s reason=%s",
+                command, error.code, error.reason,
             )
-            raise CellAdmissionError(
-                error.code, error.message, error.details,
-                outcome_unknown=error.code not in _NOT_SENT_CODES,
-                producer=error.producer,
+            raise CellAdmissionError.from_typed(
+                error, outcome_unknown=error.code not in _NOT_SENT_CODES
             ) from error
         return _result(command, response)
 
@@ -173,9 +171,7 @@ class CellAdmissionClient:
         try:
             encoded = self._core.encode_execution_command(packet)
         except self._gateway_error as error:
-            raise CellAdmissionError(
-                error.code, error.message, error.details, producer=error.producer
-            ) from error
+            raise CellAdmissionError.from_typed(error) from error
         socket_file = EXECUTION_COMPONENT_SOCKET_FILE
         operation = "resolve_socket"
         peer_pid: int | None = None
@@ -254,10 +250,7 @@ class CellAdmissionClient:
         try:
             return self._core.decode_execution_reply(payload)
         except self._gateway_error as error:
-            raise CellAdmissionError(
-                error.code, error.message, error.details,
-                outcome_unknown=True, producer=error.producer,
-            ) from error
+            raise CellAdmissionError.from_typed(error, outcome_unknown=True) from error
 
 
 _RESULT_MEMBERS: Final = {
@@ -272,8 +265,5 @@ def _result(command: str, response: dict[str, Any]) -> dict[str, Any]:
 
     if response["ok"] is not True:
         error = response["error"]
-        raise CellAdmissionError(
-            error["code"], error["message"], error.get("details"),
-            producer=error.get("producer", "kernel"),
-        )
+        raise CellAdmissionError.from_typed({"producer": "kernel", **error})
     return response[_RESULT_MEMBERS.get(command, "authoring_admission")]

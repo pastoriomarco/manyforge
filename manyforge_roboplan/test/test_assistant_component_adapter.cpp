@@ -59,7 +59,11 @@ class FakeProcess final : public IComponentProcess {
     if (log_->on_exited) log_->on_exited();
     return log_->exit;
   }
-  std::string output_tail() const override { return log_->output_tail; }
+  core::ExternalText output_tail() const override {
+    core::ExternalText tail;
+    tail.text = log_->output_tail;
+    return tail;
+  }
 
  private:
   std::shared_ptr<ProcessLog> log_;
@@ -267,17 +271,21 @@ TEST(AssistantComponentAdapter, HostExitIsAFaultThatRecoverClears) {
   f.log->exit = "exit code 3";
   auto state = f.adapter.State(f.clock->now());
   EXPECT_EQ(state.lifecycle, core::ComponentLifecycle::kFault);
-  ASSERT_TRUE(state.fault.has_value());
+  ASSERT_TRUE(state.fault != nullptr);
   EXPECT_EQ(state.fault->code, core::FaultCode::kProcessExited);
-  EXPECT_EQ(state.fault->message, "The assistant host exited: exit code 3");
   EXPECT_EQ(state.fault->operator_action, core::FaultOperatorAction::kRecover);
   EXPECT_TRUE(state.fault->clearable);
   EXPECT_TRUE(state.endpoints.empty());
-  EXPECT_TRUE(state.fault->details.empty());
+  // A silent exit still reports why it exited, as the fault's outside text.
+  ASSERT_TRUE(state.fault->external_text.has_value());
+  EXPECT_EQ(state.fault->external_text->text, "exit code 3");
+  EXPECT_FALSE(state.fault->external_text->cut);
   // The host's last output lines, when it left any.
   f.log->output_tail = "assistant host crashed";
-  EXPECT_EQ(f.adapter.State(f.clock->now()).fault->details,
-            (std::map<std::string, std::string>{{"output_tail", "assistant host crashed"}}));
+  const auto crashed = f.adapter.State(f.clock->now()).fault->external_text;
+  ASSERT_TRUE(crashed.has_value());
+  EXPECT_EQ(crashed->text, "assistant host crashed");
+  EXPECT_FALSE(crashed->cut);
   EXPECT_EQ(f.adapter.Run(core::ComponentAction::kEnable, {}).error->code,
             "component_not_prepared");
   f.log->exit.reset();
@@ -341,20 +349,20 @@ TEST(AssistantComponentState, BridgeStreamIsFreshStaleOrNone) {
   const AssistantHostObservation answered{kUrl, false, 9 * kSecond};
   const auto budget = 5 * kSecond;
   auto state =
-      AssistantComponentState(true, std::nullopt, "", false, answered, budget, 10 * kSecond);
+      AssistantComponentState(true, std::nullopt, core::ExternalText(), false, answered, budget, 10 * kSecond);
   EXPECT_EQ(state.lifecycle, core::ComponentLifecycle::kPrepared);
   EXPECT_EQ(state.streams.front().freshness, core::StreamFreshness::kNone);
-  state = AssistantComponentState(true, std::nullopt, "", true, none, budget, 10 * kSecond);
+  state = AssistantComponentState(true, std::nullopt, core::ExternalText(), true, none, budget, 10 * kSecond);
   EXPECT_EQ(state.streams.front().freshness, core::StreamFreshness::kStale);
-  state = AssistantComponentState(true, std::nullopt, "", true, answered, budget, 10 * kSecond);
+  state = AssistantComponentState(true, std::nullopt, core::ExternalText(), true, answered, budget, 10 * kSecond);
   EXPECT_EQ(state.streams.front().freshness, core::StreamFreshness::kFresh);
   EXPECT_EQ(state.streams.front().age_ns, kSecond);
-  state = AssistantComponentState(true, std::nullopt, "", true, answered, budget, 20 * kSecond);
+  state = AssistantComponentState(true, std::nullopt, core::ExternalText(), true, answered, budget, 20 * kSecond);
   EXPECT_EQ(state.streams.front().freshness, core::StreamFreshness::kStale);
   EXPECT_EQ(state.lifecycle, core::ComponentLifecycle::kEnabled);
-  EXPECT_FALSE(state.fault.has_value());
+  EXPECT_FALSE(state.fault != nullptr);
   // Serving without an endpoint (the host stopped the bridge) is prepared.
-  state = AssistantComponentState(true, std::nullopt, "", true, {"", false, 9 * kSecond}, budget,
+  state = AssistantComponentState(true, std::nullopt, core::ExternalText(), true, {"", false, 9 * kSecond}, budget,
                                   10 * kSecond);
   EXPECT_EQ(state.lifecycle, core::ComponentLifecycle::kPrepared);
   EXPECT_EQ(state.streams.front().freshness, core::StreamFreshness::kNone);

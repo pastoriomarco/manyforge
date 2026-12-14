@@ -34,7 +34,7 @@ class FailingObservations final : public IManagerLivenessObservationPort {
     if (fail_next) {
       fail_next = false;
       return Result<void>::Err(
-          ErrorDTO{"internal_error", "injected observation failure", {}});
+          MakeError("internal_error"));
     }
     return Result<void>::Ok();
   }
@@ -186,8 +186,7 @@ TEST(ManagerLivenessReceiver,
   const auto reconciled = reconciliation.get();
   ASSERT_FALSE(reconciled.ok());
   EXPECT_EQ(reconciled.error().code, "invalid_state_transition");
-  EXPECT_EQ(reconciled.error().details.at("reason"),
-            "manager_liveness_reconciliation_superseded");
+  EXPECT_TRUE(HasReason(reconciled.error(), ErrorReason::manager_liveness_reconciliation_superseded));
   EXPECT_EQ(receiver.status().state, ManagerLivenessStateDTO::kUnreconciled);
   EXPECT_TRUE(receiver.status().command_fenced);
 }

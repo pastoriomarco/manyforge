@@ -64,8 +64,6 @@ namespace manyforge::program_engine {
 
 /// The runner's identity in its own answers (runtime.py `owner_id`).
 inline constexpr std::string_view kEngineOwnerId = "program-runner";
-/// The producer the engine's own errors carry on P1 and P2.
-inline constexpr std::string_view kEngineProducer = "program_runner";
 
 /// What refuses every operator command at once (the liveness fence and the
 /// engine's internal fault, P3). Any thread; memory only.
@@ -160,7 +158,7 @@ class StatusPort final : public StatusPublisher, public StatusSequence, public L
   // --- StatusPublisher (the cycle owner, on the loop). ---
   /// Nothing while no greeted Manager is connected (its snapshot will carry
   /// the state).
-  [[nodiscard]] std::optional<link::P2EventClass> Prepare() override;
+  [[nodiscard]] std::optional<StatusChange> Prepare() override;
   void Publish() override;
 
   // --- StatusSequence (P1's replies). ---
@@ -197,9 +195,12 @@ class StatusPort final : public StatusPublisher, public StatusSequence, public L
   /// A send's outcome: the writability watch, or the connection's end.
   void Sent(PendingSends::Outcome outcome, bool watched);
   /// An error frame, then the close (kViolation).
-  void SendErrorFrame(std::string_view code, const std::string &message);
-  /// The connection ends (cause logged and latched unless closed here).
-  void Drop(engine_link::CloseCause cause, std::string_view detail) noexcept;
+  void SendErrorFrame(const TypedError &error);
+  /// The connection ends (cause logged and latched unless closed here);
+  /// `peer` is the Manager's error frame, the link error's cause, and
+  /// `external_text` the operating system's own text.
+  void Drop(engine_link::CloseCause cause, const TypedError *peer = nullptr,
+            std::string_view external_text = {}) noexcept;
 
   const int listener_;
   EventLoop &loop_;

@@ -2,6 +2,7 @@
 #include <cmath>
 #include <limits>
 #include <manyforge_core/observed_robot_state_publication.hpp>
+#include <manyforge_core/types/typed_error.hpp>
 #include <manyforge_core/time/received_sample_age.hpp>
 #include <stdexcept>
 #include <utility>
@@ -182,7 +183,7 @@ ObservedRobotStatePublication::ObservedRobotStatePublication(
       joint_order_token_(make_joint_order_token(canonical_joint_names_)),
       max_source_joint_count_(max_source_joint_count) {
   if (canonical_joint_names_.empty()) {
-    throw std::invalid_argument("observed robot state publication requires canonical joints");
+    throw ProblemError("canonical_joint_names", ProblemKind::empty);
   }
   for (std::size_t i = 0; i < canonical_joint_names_.size(); ++i) {
     if (canonical_joint_names_[i].empty() ||
@@ -190,16 +191,14 @@ ObservedRobotStatePublication::ObservedRobotStatePublication(
                   canonical_joint_names_.begin() + static_cast<std::ptrdiff_t>(i),
                   canonical_joint_names_[i]) !=
             canonical_joint_names_.begin() + static_cast<std::ptrdiff_t>(i)) {
-      throw std::invalid_argument(
-          "observed robot state canonical joints must be non-empty and unique");
+      throw ProblemError("canonical_joint_names[" + std::to_string(i) + "]", ProblemKind::duplicate);
     }
   }
   if (precedence.empty()) {
-    throw std::invalid_argument("observed robot state publication requires source precedence");
+    throw ProblemError("precedence", ProblemKind::empty);
   }
   if (max_source_joint_count_ < canonical_joint_names_.size()) {
-    throw std::invalid_argument(
-        "observed robot state source-joint bound is smaller than canonical order");
+    throw ProblemError("max_source_joint_count", ProblemKind::out_of_range);
   }
   lanes_.reserve(precedence.size());
   for (std::size_t i = 0; i < precedence.size(); ++i) {
@@ -209,14 +208,13 @@ ObservedRobotStatePublication::ObservedRobotStatePublication(
     }
     if (source.freshness_budget_ns < 0 || (source.freshness_budget_ns == 0 &&
                                            !source_may_be_non_expiring(source.authority_profile))) {
-      throw std::invalid_argument(
-          "measured observed-state sources require a positive freshness budget");
+      throw ProblemError("precedence[" + std::to_string(i) + "].freshness_budget_ns", ProblemKind::out_of_range);
     }
     const auto duplicate =
         std::find_if(precedence.begin(), precedence.begin() + static_cast<std::ptrdiff_t>(i),
                      [&source](const auto& prior) { return prior.kind == source.kind; });
     if (duplicate != precedence.begin() + static_cast<std::ptrdiff_t>(i)) {
-      throw std::invalid_argument("observed robot state source precedence contains duplicates");
+      throw ProblemError("precedence[" + std::to_string(i) + "].kind", ProblemKind::duplicate);
     }
     lanes_.push_back(
         std::make_unique<SourceLane>(std::move(source), canonical_joint_names_.size()));
@@ -235,27 +233,27 @@ ObservedRobotStatePublishResult ObservedRobotStatePublication::publish(
     }
   }
   if (lane == nullptr) {
-    return {false, false, false, 0, "source_not_configured"};
+    return {false, false, false, 0, ErrorReason::source_not_configured};
   }
   if (received_timestamp_ns < 0) {
     rejected_total_.fetch_add(1, std::memory_order_relaxed);
-    return {false, false, false, 0, "invalid_received_timestamp"};
+    return {false, false, false, 0, ErrorReason::invalid_received_timestamp};
   }
   if (source_joint_names.size() > max_source_joint_count_) {
     rejected_total_.fetch_add(1, std::memory_order_relaxed);
-    return {false, false, false, 0, "source_joint_count_exceeds_bound"};
+    return {false, false, false, 0, ErrorReason::source_joint_count_exceeds_bound};
   }
   if (lane->writer.test_and_set(std::memory_order_acquire)) {
     writer_busy_total_.fetch_add(1, std::memory_order_relaxed);
     lane->writer_busy_total.fetch_add(1, std::memory_order_relaxed);
-    return {false, false, false, 0, "source_writer_busy"};
+    return {false, false, false, 0, ErrorReason::source_writer_busy};
   }
   AtomicFlagGuard writer_guard(lane->writer);
 
   const auto latest_received = lane->latest_received_timestamp_ns.load(std::memory_order_acquire);
   if (latest_received >= 0 && received_timestamp_ns < latest_received) {
     rejected_total_.fetch_add(1, std::memory_order_relaxed);
-    return {false, false, false, 0, "received_timestamp_regressed"};
+    return {false, false, false, 0, ErrorReason::received_timestamp_regressed};
   }
 
   const int current = lane->published_slot.load(std::memory_order_acquire);
@@ -275,7 +273,7 @@ ObservedRobotStatePublishResult ObservedRobotStatePublication::publish(
   }
   if (target == nullptr) {
     slot_exhausted_total_.fetch_add(1, std::memory_order_relaxed);
-    return {false, false, false, 0, "publication_slots_exhausted"};
+    return {false, false, false, 0, ErrorReason::publication_slots_exhausted};
   }
 
   // One writer owns this lane. Publish the history gap before overwriting
@@ -338,8 +336,9 @@ ObservedRobotStatePublishResult ObservedRobotStatePublication::publish(
     lane->incomplete_total.fetch_add(1, std::memory_order_relaxed);
   }
   published_total_.fetch_add(1, std::memory_order_relaxed);
-  return {true, complete, velocities_complete, target->sequence,
-          complete ? "" : "incomplete_or_invalid_sample"};
+  // Published: no refusal reason. An incomplete sample is told by `complete`
+  // (the channel reports it as retained_state_publication_failed, as before).
+  return {true, complete, velocities_complete, target->sequence, std::nullopt};
 }
 
 ObservedRobotStatePublication::ReadView ObservedRobotStatePublication::acquire_slot(

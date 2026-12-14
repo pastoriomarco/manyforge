@@ -1,7 +1,8 @@
 #pragma once
 
 #include <cstdint>
-#include <map>
+#include <manyforge_core/types/error_code.hpp>
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -91,11 +92,16 @@ enum class FaultOperatorAction : std::uint8_t {
 
 struct Fault final {
   FaultCode code{FaultCode::kVendorFault};
-  std::string message;
+  /// Why the fault happened within its code, where ManyForge knows it (e.g.
+  /// the stalled task of kOwnerStalled); text is the catalog's (C19).
+  std::optional<ErrorReason> reason;
   bool clearable{};
   FaultOperatorAction operator_action{FaultOperatorAction::kNone};
   std::optional<std::string> vendor_code;
-  std::optional<std::string> vendor_text;
+  /// The one outside text of the fault (OD-518 C-5): the controller's text
+  /// (cut at 256 B) or an exited process's last output lines (1 KiB); the two
+  /// are exclusive by code. Marked when cut.
+  std::optional<ExternalText> external_text;
   /// On an owner's fault, the members it concerns (e.g.
   /// C33 the controller I/O member; an e-stop every member); empty otherwise.
   std::vector<std::string> concerns;
@@ -103,9 +109,10 @@ struct Fault final {
   /// The UTC time (ns since the Unix epoch) of the same instant as
   /// `since_ns`, set by the core coordinator when it first publishes the fault.
   std::int64_t since_utc_ns{};
-  /// Typed facts of the fault, e.g. `output_tail` (the last lines of an
-  /// exited launch's output); empty otherwise.
-  std::map<std::string, std::string> details{};
+  /// The fault's typed details, its code's arm (HOST D-H10: the
+  /// component_fault arm of fault_process_exited carries pid, core_dumped and
+  /// the two sha256 values); unset (NONE) when the producer has none.
+  link::ErrorDetailsUnion details{};
 
   friend bool operator==(const Fault&, const Fault&) = default;
 };
@@ -115,9 +122,9 @@ enum class StopCode : std::uint8_t { kEstop = 0 };
 /// An observed stop condition, distinct from a component fault.
 struct ComponentStop final {
   StopCode code{StopCode::kEstop};
-  std::string message;
   std::optional<std::string> vendor_code;
-  std::optional<std::string> vendor_text;
+  /// The controller's text, cut at 256 B and marked when cut.
+  std::optional<ExternalText> external_text;
   std::int64_t since_ns{};
   /// The UTC time of `since_ns`, as on `Fault`.
   std::int64_t since_utc_ns{};
@@ -128,7 +135,6 @@ struct ComponentStop final {
 /// Why a component is offline or not prepared (e.g. `shutdown_by_operator`).
 struct ComponentStateReason final {
   std::string code;
-  std::string message;
 
   friend bool operator==(const ComponentStateReason&, const ComponentStateReason&) = default;
 };
@@ -151,9 +157,13 @@ struct ComponentActionInProgress final {
 
 struct ActionError final {
   std::string code;
-  std::string message;
+  std::optional<ErrorReason> reason;
   std::optional<std::string> vendor_code;
-  std::optional<std::string> vendor_text;
+  /// The controller's or library's text, bounded and marked when cut.
+  std::optional<ExternalText> external_text;
+  /// The inner typed error the action failed on (C18, one level deep; HOST
+  /// D-H6, e.g. Recover's late_cancel_handoff_failed): `AsCause(inner)`.
+  std::optional<ErrorCause> cause{};
 
   friend bool operator==(const ActionError&, const ActionError&) = default;
 };
@@ -203,8 +213,9 @@ struct ComponentState final {
   std::optional<std::string> owner_id;
   std::optional<std::string> role;
   ComponentLifecycle lifecycle{ComponentLifecycle::kOffline};
-  /// Present exactly when `lifecycle == kFault`.
-  std::optional<Fault> fault;
+  /// Present (non-null) exactly when `lifecycle == kFault`. Shared immutable so
+  /// the Kernel's Stop hot path retains it by refcount increment (0 allocs).
+  std::shared_ptr<const Fault> fault;
   std::optional<ComponentStateReason> reason;
   ComponentActivity activity{ComponentActivity::kUnknown};
   std::vector<ComponentStream> streams;
@@ -219,7 +230,17 @@ struct ComponentState final {
   std::int64_t observed_at_ns{};
   std::optional<ComponentStop> stop{};
 
-  friend bool operator==(const ComponentState&, const ComponentState&) = default;
+  friend bool operator==(const ComponentState& lhs, const ComponentState& rhs) {
+    const bool faults_equal =
+        lhs.fault == rhs.fault || (lhs.fault && rhs.fault && *lhs.fault == *rhs.fault);
+    return lhs.component_id == rhs.component_id && lhs.owner_id == rhs.owner_id &&
+           lhs.role == rhs.role && lhs.lifecycle == rhs.lifecycle && faults_equal &&
+           lhs.reason == rhs.reason && lhs.activity == rhs.activity &&
+           lhs.streams == rhs.streams && lhs.capabilities == rhs.capabilities &&
+           lhs.action == rhs.action && lhs.last_action == rhs.last_action &&
+           lhs.details == rhs.details && lhs.endpoints == rhs.endpoints &&
+           lhs.observed_at_ns == rhs.observed_at_ns && lhs.stop == rhs.stop;
+  }
 };
 
 enum class CellLatchCauseKind : std::uint8_t {

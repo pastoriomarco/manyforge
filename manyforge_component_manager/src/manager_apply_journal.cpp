@@ -1,6 +1,7 @@
 #include "manyforge_component_manager/manager_apply_journal.hpp"
 
 #include <manyforge_core/types/projection_common.hpp>
+#include <manyforge_core/types/typed_error.hpp>
 #include <manyforge_content_identity/content_identity.hpp>
 #include <manyforge_deployment/apply_fence_qualification.hpp>
 
@@ -12,6 +13,7 @@
 #include <manyforge_core/runtime_contract_manifest_codec.hpp>
 
 #include "embedded_manager_apply_journal_schema.hpp"
+#include "manager_apply_journal_v25_internal.hpp"
 #include "kernel_apply_fence_rpc_internal.hpp"
 #include <manyforge_component_manager/kernel_cell_admission_rpc_internal.hpp>
 #include "sqlite_store_startup_internal.hpp"
@@ -26,6 +28,7 @@
 
 #include <algorithm>
 #include <array>
+#include <unordered_set>
 #include <chrono>
 #include <limits>
 #include <iterator>
@@ -121,35 +124,44 @@ constexpr std::string_view kFenceReleaseIntentDigestDomain =
 constexpr std::string_view kFenceReleasedDigestDomain =
     "manyforge.component-manager-fence-released.v1";
 constexpr std::string_view kTerminalOutcomeDigestDomain =
-    "manyforge.component-manager-terminal-outcome.v4";
+    "manyforge.component-manager-terminal-outcome.v5";
 constexpr std::string_view kDigestApiVersion =
     "manyforge.component-manager-apply-journal.v2";
 constexpr int kBusyTimeoutMilliseconds = 10000;
 constexpr std::int64_t kWalCheckpointTargetBytes = 16LL * 1024LL * 1024LL;
+/// The 0.4.2 store version the first open migrates to the current one
+/// (OD-518 U): one version bump per store, migrated once.
+constexpr std::int64_t kMigratedManagerApplyJournalSchemaVersion = 25;
 constexpr std::int64_t kExpectedSchemaObjectCardinality = 27;
 
 [[noreturn]] void ThrowSqlite(sqlite3 *database, const int result,
-                              const std::string_view context) {
+                              const std::string_view operation) {
   const std::string detail =
       database == nullptr ? sqlite3_errstr(result) : sqlite3_errmsg(database);
   if (result == SQLITE_FULL || result == SQLITE_TOOBIG) {
     throw ManagerApplyJournalLimitError(
-        std::string(context) + ": SQLite storage ceiling exhausted: " + detail);
+        std::string(operation), core::ProblemKind::too_large, std::nullopt,
+        detail);
   }
   if (result == SQLITE_BUSY || result == SQLITE_LOCKED) {
-    throw ManagerApplyJournalBusyError(std::string(context) + ": " + detail);
+    throw ManagerApplyJournalBusyError(
+        std::string(operation), core::ProblemKind::not_allowed, std::nullopt,
+        detail);
   }
   if (result == SQLITE_CONSTRAINT) {
-    throw ManagerApplyJournalConflictError(std::string(context) + ": " +
-                                           detail);
+    throw ManagerApplyJournalConflictError(
+        std::string(operation), core::ProblemKind::mismatch, std::nullopt,
+        detail);
   }
-  throw ManagerApplyJournalError(std::string(context) + ": " + detail);
+  throw ManagerApplyJournalError(
+      std::string(operation), core::ProblemKind::integrity_failed,
+      std::nullopt, detail);
 }
 
 void Check(sqlite3 *database, const int result,
-           const std::string_view context) {
+           const std::string_view operation) {
   if (result != SQLITE_OK && result != SQLITE_DONE && result != SQLITE_ROW) {
-    ThrowSqlite(database, result, context);
+    ThrowSqlite(database, result, operation);
   }
 }
 
@@ -223,15 +235,23 @@ void Exec(sqlite3 *database, const std::string_view sql) {
         error == nullptr ? sqlite3_errmsg(database) : error;
     sqlite3_free(error);
     if (result == SQLITE_FULL || result == SQLITE_TOOBIG) {
-      throw ManagerApplyJournalLimitError(detail);
+      throw ManagerApplyJournalLimitError("sqlite.exec",
+                                          core::ProblemKind::too_large,
+                                          std::nullopt, detail);
     }
     if (result == SQLITE_BUSY || result == SQLITE_LOCKED) {
-      throw ManagerApplyJournalBusyError(detail);
+      throw ManagerApplyJournalBusyError("sqlite.exec",
+                                         core::ProblemKind::not_allowed,
+                                         std::nullopt, detail);
     }
     if (result == SQLITE_CONSTRAINT) {
-      throw ManagerApplyJournalConflictError(detail);
+      throw ManagerApplyJournalConflictError("sqlite.exec",
+                                             core::ProblemKind::mismatch,
+                                             std::nullopt, detail);
     }
-    throw ManagerApplyJournalError(detail);
+    throw ManagerApplyJournalError("sqlite.exec",
+                                   core::ProblemKind::integrity_failed,
+                                   std::nullopt, detail);
   }
 }
 
@@ -244,7 +264,7 @@ public:
     const auto result = sqlite3_prepare_v2(database_, std::string(sql).c_str(), -1,
                                           &statement_, nullptr);
     if (timing_) CaptureJournalTiming("manager_apply_sql_prepare", started);
-    Check(database_, result, "prepare SQLite statement");
+    Check(database_, result, "sqlite.prepare");
   }
 
   ~Statement() {
@@ -262,23 +282,23 @@ public:
     Check(database_,
           sqlite3_bind_text(statement_, index, value.data(),
                             static_cast<int>(value.size()), SQLITE_TRANSIENT),
-          "bind SQLite text");
+          "sqlite.bind");
   }
 
   void Bind(const int index, const std::int64_t value) {
     Check(database_, sqlite3_bind_int64(statement_, index, value),
-          "bind SQLite integer");
+          "sqlite.bind");
   }
 
   void BindBlob(const int index, const std::string_view value) {
     Check(database_,
           sqlite3_bind_blob(statement_, index, value.data(),
                             static_cast<int>(value.size()), SQLITE_TRANSIENT),
-          "bind SQLite blob");
+          "sqlite.bind");
   }
 
   void BindNull(const int index) {
-    Check(database_, sqlite3_bind_null(statement_, index), "bind SQLite null");
+    Check(database_, sqlite3_bind_null(statement_, index), "sqlite.bind");
   }
 
   [[nodiscard]] bool Step() {
@@ -296,18 +316,16 @@ public:
     if (result == SQLITE_DONE) {
       return false;
     }
-    ThrowSqlite(database_, result, "step SQLite statement");
+    ThrowSqlite(database_, result, "sqlite.step");
   }
 
   [[nodiscard]] std::string Text(const int column) const {
     if (sqlite3_column_type(statement_, column) != SQLITE_TEXT) {
-      throw ManagerApplyJournalIntegrityError(
-          "stored Apply-journal text column has an invalid SQLite type");
+      throw ManagerApplyJournalIntegrityError("sqlite.column", core::ProblemKind::wrong_type);
     }
     const auto *text = sqlite3_column_text(statement_, column);
     if (text == nullptr) {
-      throw ManagerApplyJournalIntegrityError(
-          "stored Apply-journal text column is null");
+      throw ManagerApplyJournalIntegrityError("sqlite.column", core::ProblemKind::missing);
     }
     return {
         reinterpret_cast<const char *>(text),
@@ -325,8 +343,7 @@ public:
 
   [[nodiscard]] std::int64_t Integer(const int column) const {
     if (sqlite3_column_type(statement_, column) != SQLITE_INTEGER) {
-      throw ManagerApplyJournalIntegrityError(
-          "stored Apply-journal integer column has an invalid SQLite type");
+      throw ManagerApplyJournalIntegrityError("sqlite.column", core::ProblemKind::wrong_type);
     }
     return sqlite3_column_int64(statement_, column);
   }
@@ -337,14 +354,12 @@ public:
 
   [[nodiscard]] std::string Blob(const int column) const {
     if (sqlite3_column_type(statement_, column) != SQLITE_BLOB) {
-      throw ManagerApplyJournalIntegrityError(
-          "stored Apply-journal blob column has an invalid SQLite type");
+      throw ManagerApplyJournalIntegrityError("sqlite.column", core::ProblemKind::wrong_type);
     }
     const auto *bytes = sqlite3_column_blob(statement_, column);
     const auto size = sqlite3_column_bytes(statement_, column);
     if (bytes == nullptr || size <= 0) {
-      throw ManagerApplyJournalIntegrityError(
-          "stored Apply-journal blob column is empty");
+      throw ManagerApplyJournalIntegrityError("sqlite.column", core::ProblemKind::empty);
     }
     return {static_cast<const char *>(bytes), static_cast<std::size_t>(size)};
   }
@@ -410,12 +425,11 @@ private:
 std::int64_t ScalarInteger(sqlite3 *database, const std::string_view sql) {
   Statement statement(database, sql);
   if (!statement.Step()) {
-    throw ManagerApplyJournalIntegrityError("SQLite scalar row is missing");
+    throw ManagerApplyJournalIntegrityError("sqlite", core::ProblemKind::missing);
   }
   const auto result = statement.Integer(0);
   if (statement.Step()) {
-    throw ManagerApplyJournalIntegrityError(
-        "SQLite scalar query returned multiple rows");
+    throw ManagerApplyJournalIntegrityError("sqlite", core::ProblemKind::cardinality);
   }
   return result;
 }
@@ -446,9 +460,7 @@ SchemaObjects ReadSchemaObjects(sqlite3 *database) {
   while (statement.Step()) {
     ++count;
     if (count > kExpectedSchemaObjectCardinality) {
-      throw ManagerApplyJournalIntegrityError(
-          "Apply-journal schema object cardinality exceeds the "
-          "versioned artifact");
+      throw ManagerApplyJournalIntegrityError("sqlite.schema", core::ProblemKind::cardinality);
     }
     objects.emplace(std::make_pair(statement.Text(0), statement.Text(1)),
                     NormalizedSql(statement.Text(2)));
@@ -456,43 +468,54 @@ SchemaObjects ReadSchemaObjects(sqlite3 *database) {
   return objects;
 }
 
+/// The schema objects `schema` creates in an empty database.
+SchemaObjects SchemaObjectsOf(const std::string_view schema) {
+  sqlite3 *database = nullptr;
+  const auto result =
+      sqlite3_open_v2(":memory:", &database,
+                      SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, nullptr);
+  if (result != SQLITE_OK) {
+    const std::string detail = database == nullptr ? sqlite3_errstr(result)
+                                                   : sqlite3_errmsg(database);
+    if (database != nullptr) {
+      sqlite3_close(database);
+    }
+    throw ManagerApplyJournalError(
+        "database_path", core::ProblemKind::integrity_failed, std::nullopt,
+        detail);
+  }
+  try {
+    Exec(database, schema);
+    auto objects = ReadSchemaObjects(database);
+    if (objects.size() !=
+        static_cast<std::size_t>(kExpectedSchemaObjectCardinality)) {
+      throw ManagerApplyJournalError("sqlite.schema", core::ProblemKind::cardinality);
+    }
+    sqlite3_close(database);
+    return objects;
+  } catch (...) {
+    sqlite3_close(database);
+    throw;
+  }
+}
+
 const SchemaObjects &ExpectedSchemaObjects() {
-  static const SchemaObjects expected = [] {
-    sqlite3 *database = nullptr;
-    const auto result =
-        sqlite3_open_v2(":memory:", &database,
-                        SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, nullptr);
-    if (result != SQLITE_OK) {
-      const std::string detail = database == nullptr ? sqlite3_errstr(result)
-                                                     : sqlite3_errmsg(database);
-      if (database != nullptr) {
-        sqlite3_close(database);
-      }
-      throw ManagerApplyJournalError("open in-memory Apply schema validator: " +
-                                     detail);
-    }
-    try {
-      Exec(database, detail::kEmbeddedManagerApplyJournalSchema);
-      auto objects = ReadSchemaObjects(database);
-      if (objects.size() !=
-          static_cast<std::size_t>(kExpectedSchemaObjectCardinality)) {
-        throw ManagerApplyJournalError(
-            "embedded Apply schema object cardinality is invalid");
-      }
-      sqlite3_close(database);
-      return objects;
-    } catch (...) {
-      sqlite3_close(database);
-      throw;
-    }
-  }();
+  static const SchemaObjects expected =
+      SchemaObjectsOf(detail::kEmbeddedManagerApplyJournalSchema);
+  return expected;
+}
+
+/// The 0.4.2 store's schema objects (v25).
+const SchemaObjects &ExpectedV25SchemaObjects() {
+  static const SchemaObjects expected =
+      SchemaObjectsOf(detail::kEmbeddedManagerApplyJournalV25Schema);
   return expected;
 }
 
 void ValidateBoundedIdentity(const ApplyId value, const std::string_view label) {
   constexpr std::uint64_t kMaximumSafeInteger = 9007199254740991ULL;
   if (!value.nonzero() || value.value() > kMaximumSafeInteger)
-    throw std::invalid_argument(std::string(label) + " must be a positive safe integer");
+    throw core::ProblemError(std::string(label), core::ProblemKind::out_of_range);
 }
 
 void ValidateBoundedIdentity(const std::string_view value,
@@ -503,9 +526,7 @@ void ValidateBoundedIdentity(const std::string_view value,
         const auto byte = static_cast<unsigned char>(character);
         return byte < 0x21U || byte > 0x7EU;
       })) {
-    throw std::invalid_argument(
-        std::string(label) +
-        " must be a bounded non-empty printable ASCII identity");
+    throw core::ProblemError(std::string(label), core::ProblemKind::invalid_identifier);
   }
 }
 
@@ -517,17 +538,14 @@ void ValidateBoundedText(const std::string_view value,
         const auto byte = static_cast<unsigned char>(character);
         return byte < 0x20U || byte == 0x7FU;
       })) {
-    throw std::invalid_argument(
-        std::string(label) +
-        " must be bounded, non-empty, and contain no control bytes");
+    throw core::ProblemError(std::string(label), core::ProblemKind::invalid_value);
   }
 }
 
 void ValidateDigest(const std::string_view value,
                     const std::string_view label) {
   if (!core::IsExactLowercaseSha256Digest(value)) {
-    throw std::invalid_argument(std::string(label) +
-                                " must be a lowercase sha256 digest");
+    throw core::ProblemError(std::string(label), core::ProblemKind::invalid_value);
   }
 }
 
@@ -535,29 +553,13 @@ std::int64_t CheckedSigned(const std::uint64_t value,
                            const std::string_view label) {
   if (value == 0U || value > static_cast<std::uint64_t>(
                                  std::numeric_limits<std::int64_t>::max())) {
-    throw std::invalid_argument(
-        std::string(label) +
-        " must fit the positive signed SQLite int64 range");
+    throw core::ProblemError(std::string(label), core::ProblemKind::out_of_range);
   }
   return static_cast<std::int64_t>(value);
 }
 
 using content_identity::CanonicalValue;
 using content_identity::nonnegative_int64_value;
-
-// Length-prefixed `name=value` storage encoding of the bounded cause
-// details (`EncodeCauseDetails`).
-void AppendField(std::string &record, const std::string_view name,
-                 const std::string_view value) {
-  record.append(std::to_string(name.size()));
-  record.push_back(':');
-  record.append(name);
-  record.push_back('=');
-  record.append(std::to_string(value.size()));
-  record.push_back(':');
-  record.append(value);
-  record.push_back('\n');
-}
 
 [[nodiscard]] CanonicalValue Text(const std::string_view value) {
   return CanonicalValue(std::string(value));
@@ -569,10 +571,9 @@ void AppendField(std::string &record, const std::string_view name,
   return CanonicalValue(std::string(text.data(), text.size()));
 }
 
-// A failure's free text (message, cause detail values) in a digest record:
-// the sha256 of its exact bytes, so any text the failure carries is recorded
-// as it is today (no NFC or UTF-8 precondition on a failed Apply's record)
-// and the digest still binds it.
+// A record's free text (the parent authoring claim) in a digest record: the
+// sha256 of its exact bytes, so the text is recorded as it is today (no NFC
+// or UTF-8 precondition on a stored claim) and the digest still binds it.
 [[nodiscard]] CanonicalValue FreeText(const std::string_view value) {
   return CanonicalValue(content_identity::sha256_digest(value));
 }
@@ -599,64 +600,11 @@ void AppendField(std::string &record, const std::string_view name,
 
 [[nodiscard]] core::RequestKey KeyFromBytes(const std::string &bytes) {
   if (bytes.size() != 16U)
-    throw std::runtime_error("Manager Apply journal request key is not 16 bytes");
+    throw ManagerApplyJournalIntegrityError(
+        "request_key", core::ProblemKind::invalid_value);
   core::RequestKey key;
   std::copy(bytes.begin(), bytes.end(), key.bytes.begin());
   return key;
-}
-
-/// The bounded cause details of a retained failure, length-prefixed in key
-/// order (`AppendField`); empty for no details.
-[[nodiscard]] std::string EncodeCauseDetails(
-    const std::map<std::string, std::string> &details) {
-  std::string encoded;
-  for (const auto &[key, value] : details) {
-    AppendField(encoded, key, value);
-  }
-  return encoded;
-}
-
-[[nodiscard]] std::map<std::string, std::string>
-DecodeCauseDetails(const std::string_view encoded) {
-  const auto length = [&](std::size_t &offset, const char separator) {
-    const auto end = encoded.find(separator, offset);
-    if (end == std::string_view::npos || end == offset || end - offset > 6U) {
-      throw ManagerApplyJournalIntegrityError(
-          "stored terminal Apply cause details are malformed");
-    }
-    std::size_t value = 0U;
-    for (auto index = offset; index < end; ++index) {
-      const auto digit = encoded[index];
-      if (digit < '0' || digit > '9') {
-        throw ManagerApplyJournalIntegrityError(
-            "stored terminal Apply cause details are malformed");
-      }
-      value = value * 10U + static_cast<std::size_t>(digit - '0');
-    }
-    offset = end + 1U;
-    return value;
-  };
-  const auto text = [&](std::size_t &offset, const std::size_t size,
-                        const char terminator) {
-    if (offset + size >= encoded.size() || encoded[offset + size] != terminator) {
-      throw ManagerApplyJournalIntegrityError(
-          "stored terminal Apply cause details are malformed");
-    }
-    std::string value(encoded.substr(offset, size));
-    offset += size + 1U;
-    return value;
-  };
-  std::map<std::string, std::string> details;
-  std::size_t offset = 0U;
-  while (offset < encoded.size()) {
-    auto key = text(offset, length(offset, ':'), '=');
-    auto value = text(offset, length(offset, ':'), '\n');
-    if (!details.emplace(std::move(key), std::move(value)).second) {
-      throw ManagerApplyJournalIntegrityError(
-          "stored terminal Apply cause details repeat a key");
-    }
-  }
-  return details;
 }
 
 struct EncodedIntent final {
@@ -675,20 +623,30 @@ std::string EncodeParentAuthoringClaim(
 
 core::CellAdmissionClaimDTO DecodeParentAuthoringClaim(
     const std::string_view bytes) {
-  const auto packet = detail::DecodeKernelCellAdmissionRpcResponse(bytes);
+  // A store written by 0.4.2 holds the claim as an MFCA3 packet. A claim
+  // answer's bytes are the same in MFCA4 (only the error branch changed,
+  // OD-516 (3.2)), so the stored claim is read under the current version.
+  constexpr std::string_view k042Magic = "MFCA3";
+  std::string current;
+  std::string_view stored = bytes;
+  if (bytes.substr(0U, k042Magic.size()) == k042Magic) {
+    current = std::string(bytes);
+    current[k042Magic.size() - 1U] = '4';
+    stored = current;
+  }
+  const auto packet = detail::DecodeKernelCellAdmissionRpcResponse(stored);
   const auto *claim =
       std::get_if<core::CellAdmissionClaimDTO>(&packet.response);
   if (packet.command != "cell_admission_acquire" || claim == nullptr ||
       !core::ValidateCellAdmissionClaimIntent(claim->intent).ok()) {
-    throw ManagerApplyJournalIntegrityError(
-        "stored parent authoring claim is invalid");
+    throw ManagerApplyJournalIntegrityError("manager_apply_intents.parent_authoring_claim", core::ProblemKind::integrity_failed);
   }
   return *claim;
 }
 
 EncodedIntent EncodeIntent(const ManagerApplyIntentDTO &intent) {
   if (!intent.valid()) {
-    throw std::invalid_argument("manager Apply intent is invalid");
+    throw core::ProblemError("apply_intent", core::ProblemKind::invalid_value);
   }
   ValidateBoundedText(intent.request_context.source_label,
                       kMaximumManagerApplySourceLabelBytes, "source_label");
@@ -711,8 +669,7 @@ EncodedIntent EncodeIntent(const ManagerApplyIntentDTO &intent) {
   ValidateBoundedIdentity(intent.candidate_graph_revision.value(),
                           "candidate_graph_revision");
   if (!intent.prepared_activation.valid()) {
-    throw std::invalid_argument(
-        "manager Apply intent has no exact prepared activation");
+    throw core::ProblemError("apply_intent.prepared_activation", core::ProblemKind::missing);
   }
   ValidateDigest(intent.prepared_activation.captured_input_digest.value(),
                  "captured_input_digest");
@@ -805,8 +762,7 @@ std::int64_t CheckedNonnegativeSigned(const std::uint64_t value,
                                       const std::string_view label) {
   if (value >
       static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())) {
-    throw std::invalid_argument(std::string(label) +
-                                " must fit the nonnegative SQLite int64 range");
+    throw core::ProblemError(std::string(label), core::ProblemKind::out_of_range);
   }
   return static_cast<std::int64_t>(value);
 }
@@ -824,9 +780,7 @@ std::string EncodeTokens(const std::vector<std::string> &tokens) {
 std::uint64_t ParseCanonicalUnsigned(const std::string_view value,
                                      const std::string_view label) {
   if (value.empty() || (value.size() > 1U && value.front() == '0')) {
-    throw ManagerApplyJournalIntegrityError(
-        std::string("stored ") + std::string(label) +
-        " has a noncanonical integer encoding");
+    throw ManagerApplyJournalIntegrityError(std::string(label), core::ProblemKind::not_canonical);
   }
   std::uint64_t result = 0U;
   for (const char character : value) {
@@ -834,9 +788,7 @@ std::uint64_t ParseCanonicalUnsigned(const std::string_view value,
         result > (std::numeric_limits<std::uint64_t>::max() -
                   static_cast<std::uint64_t>(character - '0')) /
                      10U) {
-      throw ManagerApplyJournalIntegrityError(
-          std::string("stored ") + std::string(label) +
-          " has an invalid integer encoding");
+      throw ManagerApplyJournalIntegrityError(std::string(label), core::ProblemKind::invalid_value);
     }
     result = result * 10U + static_cast<std::uint64_t>(character - '0');
   }
@@ -848,15 +800,12 @@ std::vector<std::string> DecodeTokens(const std::string_view encoding,
                                       const std::string_view label) {
   const auto separator = encoding.find(';');
   if (separator == std::string_view::npos) {
-    throw ManagerApplyJournalIntegrityError(
-        std::string("stored ") + std::string(label) + " encoding is invalid");
+    throw ManagerApplyJournalIntegrityError(std::string(label), core::ProblemKind::syntax);
   }
   const auto count_value =
       ParseCanonicalUnsigned(encoding.substr(0, separator), label);
   if (count_value > maximum_tokens) {
-    throw ManagerApplyJournalIntegrityError(std::string("stored ") +
-                                            std::string(label) +
-                                            " cardinality exceeds its ceiling");
+    throw ManagerApplyJournalIntegrityError(std::string(label), core::ProblemKind::cardinality);
   }
   std::vector<std::string> result;
   result.reserve(static_cast<std::size_t>(count_value));
@@ -864,24 +813,19 @@ std::vector<std::string> DecodeTokens(const std::string_view encoding,
   for (std::uint64_t index = 0U; index < count_value; ++index) {
     const auto colon = encoding.find(':', cursor);
     if (colon == std::string_view::npos) {
-      throw ManagerApplyJournalIntegrityError(
-          std::string("stored ") + std::string(label) + " token is invalid");
+      throw ManagerApplyJournalIntegrityError(std::string(label), core::ProblemKind::syntax);
     }
     const auto size_value =
         ParseCanonicalUnsigned(encoding.substr(cursor, colon - cursor), label);
     if (size_value > encoding.size() - colon - 1U) {
-      throw ManagerApplyJournalIntegrityError(std::string("stored ") +
-                                              std::string(label) +
-                                              " token exceeds its encoding");
+      throw ManagerApplyJournalIntegrityError(std::string(label), core::ProblemKind::too_large);
     }
     const auto size = static_cast<std::size_t>(size_value);
     result.emplace_back(encoding.substr(colon + 1U, size));
     cursor = colon + 1U + size;
   }
   if (cursor != encoding.size() || EncodeTokens(result) != encoding) {
-    throw ManagerApplyJournalIntegrityError(std::string("stored ") +
-                                            std::string(label) +
-                                            " encoding is noncanonical");
+    throw ManagerApplyJournalIntegrityError(std::string(label), core::ProblemKind::not_canonical);
   }
   return result;
 }
@@ -984,16 +928,12 @@ template <typename Revision>
     const std::size_t revision_index, const std::string_view label) {
   if (tokens[presence_index] == "0") {
     if (!tokens[revision_index].empty()) {
-      throw ManagerApplyJournalIntegrityError(std::string("stored ") +
-                                              std::string(label) +
-                                              " absent revision has bytes");
+      throw ManagerApplyJournalIntegrityError(std::string(label), core::ProblemKind::mismatch);
     }
     return std::nullopt;
   }
   if (tokens[presence_index] != "1" || tokens[revision_index].empty()) {
-    throw ManagerApplyJournalIntegrityError(std::string("stored ") +
-                                            std::string(label) +
-                                            " revision presence is invalid");
+    throw ManagerApplyJournalIntegrityError(std::string(label), core::ProblemKind::mismatch);
   }
   return Revision(tokens[revision_index]);
 }
@@ -1016,8 +956,7 @@ ConfigurationFenceScopeDTO DecodeScope(const std::string &components_encoding,
             components_encoding ||
         EncodeBindings(scope.bindings) != bindings_encoding ||
         EncodeResources(scope.resources) != resources_encoding)
-      throw ManagerApplyJournalIntegrityError(
-          "stored provider fence scope is inconsistent");
+      throw ManagerApplyJournalIntegrityError("manager_apply_fence_attempts.scope", core::ProblemKind::mismatch);
     return scope;
   }
   const auto component_tokens = DecodeTokens(
@@ -1029,8 +968,7 @@ ConfigurationFenceScopeDTO DecodeScope(const std::string &components_encoding,
   const auto resource_tokens = DecodeTokens(
       resources_encoding, kMaximumManagerApplyFenceResources, "resources");
   if (domain_tokens.size() % 5U != 0U || binding_tokens.size() % 5U != 0U) {
-    throw ManagerApplyJournalIntegrityError(
-        "stored fence scope tuple cardinality is invalid");
+    throw ManagerApplyJournalIntegrityError("manager_apply_fence_attempts.scope", core::ProblemKind::cardinality);
   }
   std::vector<ControllableComponentId> decoded_components;
   std::vector<ConfigurationFenceDomainScopeDTO> decoded_domains;
@@ -1070,15 +1008,14 @@ ConfigurationFenceScopeDTO DecodeScope(const std::string &components_encoding,
       std::move(decoded_resources),
   };
   if (!scope.valid()) {
-    throw ManagerApplyJournalIntegrityError("stored fence scope is invalid");
+    throw ManagerApplyJournalIntegrityError("manager_apply_fence_attempts.scope", core::ProblemKind::invalid_value);
   }
   return scope;
 }
 
 ApplyFenceBusyDispositionDTO DecodeBusyDisposition(const std::string &value) {
   if (value != "reject_if_affected_busy") {
-    throw ManagerApplyJournalIntegrityError(
-        "stored Apply-fence busy disposition is invalid");
+    throw ManagerApplyJournalIntegrityError("manager_apply_fence_attempts.busy_disposition", core::ProblemKind::invalid_value);
   }
   return ApplyFenceBusyDispositionDTO::kRejectIfAffectedBusy;
 }
@@ -1088,8 +1025,7 @@ DecodeActiveConfigurations(const std::string &encoding) {
   const auto tokens = DecodeTokens(
       encoding, kMaximumManagerApplyFenceDomains * 3U, "active configurations");
   if (tokens.size() % 3U != 0U) {
-    throw ManagerApplyJournalIntegrityError(
-        "stored active-configuration tuple cardinality is invalid");
+    throw ManagerApplyJournalIntegrityError("manager_apply_fence_attempts.active_configurations", core::ProblemKind::cardinality);
   }
   std::vector<DomainActiveControlConfigurationDTO> result;
   for (std::size_t index = 0U; index < tokens.size(); index += 3U) {
@@ -1098,8 +1034,7 @@ DecodeActiveConfigurations(const std::string &encoding) {
     if (generation == 0U ||
         generation > static_cast<std::uint64_t>(
                          std::numeric_limits<std::int64_t>::max())) {
-      throw ManagerApplyJournalIntegrityError(
-          "stored active-configuration generation is invalid");
+      throw ManagerApplyJournalIntegrityError("manager_apply_fence_attempts.active_configurations", core::ProblemKind::invalid_value);
     }
     result.push_back({
         ControlDomainId(tokens[index]),
@@ -1117,9 +1052,7 @@ std::uint64_t ParseCanonicalSqliteUnsigned(const std::string_view value,
   if ((require_nonzero && result == 0U) ||
       result > static_cast<std::uint64_t>(
                    std::numeric_limits<std::int64_t>::max())) {
-    throw ManagerApplyJournalIntegrityError(
-        std::string("stored ") + std::string(label) +
-        " is outside the signed SQLite int64 range");
+    throw ManagerApplyJournalIntegrityError(std::string(label), core::ProblemKind::out_of_range);
   }
   return result;
 }
@@ -1132,15 +1065,13 @@ DecodeAcceptedReplayStatus(const std::string_view value) {
   if (value == "replayed_exact") {
     return RequestReplayStatusDTO::kReplayedExact;
   }
-  throw ManagerApplyJournalIntegrityError(
-      "stored accepted replay status is invalid");
+  throw ManagerApplyJournalIntegrityError("manager_apply_fence_acceptances.status", core::ProblemKind::invalid_value);
 }
 
 std::string EncodeFenceReconciliationEvidence(
     const ConfigurationFenceReconciliationEvidenceDTO &evidence) {
   if (!evidence.valid()) {
-    throw std::invalid_argument(
-        "configuration-fence reconciliation evidence is invalid");
+    throw core::ProblemError("configuration_fence_reconciliation", core::ProblemKind::invalid_value);
   }
   if (evidence.reconciled_scope.controllable_component_ids.size() >
           kMaximumManagerApplyFenceComponents ||
@@ -1150,8 +1081,7 @@ std::string EncodeFenceReconciliationEvidence(
           kMaximumManagerApplyFenceBindings ||
       evidence.reconciled_scope.resources.size() >
           kMaximumManagerApplyFenceResources) {
-    throw ManagerApplyJournalLimitError(
-        "configuration-fence reconciliation scope exceeds a fixed limit");
+    throw ManagerApplyJournalLimitError("configuration_fence_reconciliation", core::ProblemKind::too_large);
   }
   ValidateBoundedIdentity(evidence.execution_host_epoch.runtime_unit_id.value(),
                           "Kernel runtime_unit_id");
@@ -1238,8 +1168,7 @@ ConfigurationFenceReconciliationEvidenceDTO
 DecodeFenceReconciliationEvidence(const std::string &encoding) {
   const auto tokens = DecodeTokens(encoding, 25U, "fence reconciliation");
   if (tokens.size() != 25U) {
-    throw ManagerApplyJournalIntegrityError(
-        "stored fence reconciliation tuple cardinality is invalid");
+    throw ManagerApplyJournalIntegrityError("configuration_fence_reconciliation", core::ProblemKind::cardinality);
   }
   ConfigurationFenceReconciliationEvidenceDTO evidence{
       core::ExecutionHostEpochDTO{
@@ -1280,8 +1209,7 @@ DecodeFenceReconciliationEvidence(const std::string &encoding) {
   };
   if (!evidence.valid() ||
       EncodeFenceReconciliationEvidence(evidence) != encoding) {
-    throw ManagerApplyJournalIntegrityError(
-        "stored fence reconciliation evidence is invalid or noncanonical");
+    throw ManagerApplyJournalIntegrityError("configuration_fence_reconciliation", core::ProblemKind::not_canonical);
   }
   return evidence;
 }
@@ -1289,8 +1217,7 @@ DecodeFenceReconciliationEvidence(const std::string &encoding) {
 std::string
 EncodeFenceReleaseRequest(const ConfigurationFenceReleaseDTO &request) {
   if (!request.valid()) {
-    throw std::invalid_argument(
-        "configuration-fence release request is invalid");
+    throw core::ProblemError("configuration_fence_release_request", core::ProblemKind::invalid_value);
   }
   return EncodeTokens(
       {EncodeFenceReconciliationEvidence(request.reconciliation_evidence)});
@@ -1300,22 +1227,19 @@ ConfigurationFenceReleaseDTO
 DecodeFenceReleaseRequest(const std::string &encoding) {
   const auto tokens = DecodeTokens(encoding, 1U, "fence release request");
   if (tokens.size() != 1U) {
-    throw ManagerApplyJournalIntegrityError(
-        "stored fence release-request tuple cardinality is invalid");
+    throw ManagerApplyJournalIntegrityError("manager_apply_fence_release_intents", core::ProblemKind::cardinality);
   }
   ConfigurationFenceReleaseDTO request{
       DecodeFenceReconciliationEvidence(tokens[0])};
   if (!request.valid() || EncodeFenceReleaseRequest(request) != encoding) {
-    throw ManagerApplyJournalIntegrityError(
-        "stored fence release request is invalid or noncanonical");
+    throw ManagerApplyJournalIntegrityError("manager_apply_fence_release_intents", core::ProblemKind::not_canonical);
   }
   return request;
 }
 
 std::string EncodeFenceReleased(const ConfigurationFenceReleasedDTO &released) {
   if (!released.valid()) {
-    throw std::invalid_argument(
-        "configuration-fence release receipt is invalid");
+    throw core::ProblemError("configuration_fence_release_receipt", core::ProblemKind::invalid_value);
   }
   ValidateDigest(released.release_receipt_digest.value(),
                  "release_receipt_digest");
@@ -1337,8 +1261,7 @@ std::string EncodeFenceReleased(const ConfigurationFenceReleasedDTO &released) {
 ConfigurationFenceReleasedDTO DecodeFenceReleased(const std::string &encoding) {
   const auto tokens = DecodeTokens(encoding, 8U, "fence released receipt");
   if (tokens.size() != 8U) {
-    throw ManagerApplyJournalIntegrityError(
-        "stored fence-released tuple cardinality is invalid");
+    throw ManagerApplyJournalIntegrityError("manager_apply_fence_released_records", core::ProblemKind::cardinality);
   }
   ConfigurationFenceReleasedDTO released{
       DecodeFenceReleaseRequest(tokens[0]),
@@ -1355,8 +1278,7 @@ ConfigurationFenceReleasedDTO DecodeFenceReleased(const std::string &encoding) {
       ContentDigest(tokens[7]),
   };
   if (!released.valid() || EncodeFenceReleased(released) != encoding) {
-    throw ManagerApplyJournalIntegrityError(
-        "stored fence release receipt is invalid or noncanonical");
+    throw ManagerApplyJournalIntegrityError("manager_apply_fence_released_records", core::ProblemKind::not_canonical);
   }
   return released;
 }
@@ -1370,7 +1292,7 @@ struct EncodedFenceReleaseIntent final {
 EncodedFenceReleaseIntent
 EncodeFenceReleaseIntent(const ManagerApplyFenceReleaseIntentDTO &intent) {
   if (!intent.valid()) {
-    throw std::invalid_argument("Manager fence-release intent is invalid");
+    throw core::ProblemError("fence_release_intent", core::ProblemKind::invalid_value);
   }
   ValidateDigest(intent.scene_completion_digest.value(),
                  "scene_completion_digest");
@@ -1406,7 +1328,7 @@ struct EncodedFenceReleasedRecord final {
 EncodedFenceReleasedRecord
 EncodeFenceReleasedRecord(const ManagerApplyFenceReleasedDTO &record_value) {
   if (!record_value.valid()) {
-    throw std::invalid_argument("Manager fence-released record is invalid");
+    throw core::ProblemError("fence_released_record", core::ProblemKind::invalid_value);
   }
   ValidateDigest(record_value.fence_release_intent_digest.value(),
                  "fence_release_intent_digest");
@@ -1433,19 +1355,38 @@ struct EncodedTerminalOutcome final {
   std::int64_t apply_generation;
   std::optional<std::int64_t> candidate_scene_revision_id;
   std::string state;
+  /// The failure's one typed error, canonical, with the bytes of its outside
+  /// texts left out (OD-518 U, R9-6): each text keeps its `cut` mark and
+  /// History id here and its exact bytes in its own column (absent: NULL).
+  std::string failure_error;
+  std::optional<std::string> failure_external_text;
+  std::optional<std::string> failure_cause_external_text;
   std::string digest;
 };
 
-EncodedTerminalOutcome
-EncodeTerminalOutcome(const ManagerApplyTerminalOutcomeDTO &outcome) {
+/// `text` without its bytes (they are stored beside the canonical error, raw),
+/// and the bytes; none when the error has no outside text.
+[[nodiscard]] std::optional<std::string>
+TakeExternalTextBytes(std::unique_ptr<core::ExternalText> &text) {
+  if (text == nullptr) {
+    return std::nullopt;
+  }
+  return std::exchange(text->text, std::string{});
+}
+
+EncodedTerminalOutcome EncodeTerminalOutcome(
+    const ManagerApplyTerminalOutcomeDTO &outcome) {
   if (!outcome.valid()) {
-    throw std::invalid_argument("Manager terminal Apply outcome is invalid");
+    throw core::ProblemError("terminal_outcome", core::ProblemKind::invalid_value);
   }
   ValidateBoundedIdentity(outcome.apply_id, "apply_id");
   EncodedTerminalOutcome encoded{
       CheckedSigned(outcome.apply_generation.value(), "apply_generation"),
       std::nullopt,
       ToString(outcome.state),
+      {},
+      std::nullopt,
+      std::nullopt,
       {},
   };
   CanonicalValue::Object record{
@@ -1486,33 +1427,35 @@ EncodeTerminalOutcome(const ManagerApplyTerminalOutcomeDTO &outcome) {
   } else {
     const auto &failure = *outcome.failure;
     ValidateDigest(failure.intent_digest.value(), "intent_digest");
-    ValidateBoundedText(failure.failure_code,
-                        kMaximumManagerApplyFailureCodeBytes, "failure_code");
-    ValidateBoundedText(failure.failure_message,
-                        kMaximumManagerApplyFailureMessageBytes,
-                        "failure_message");
-    ValidateBoundedText(failure.cause_code,
-                        kMaximumManagerApplyFailureCodeBytes, "cause_code");
-    ValidateBoundedText(failure.producer,
-                        kMaximumManagerApplyFailureProducerBytes, "producer");
-    CanonicalValue::Object cause_details;
-    for (const auto &[key, value] : failure.cause_details) {
-      cause_details.emplace_back(key, FreeText(value));
+    auto canonical_error = failure.error;
+    encoded.failure_external_text =
+        TakeExternalTextBytes(canonical_error.external_text);
+    if (canonical_error.cause != nullptr) {
+      encoded.failure_cause_external_text =
+          TakeExternalTextBytes(canonical_error.cause->external_text);
     }
+    encoded.failure_error = content_identity::canonical_json(
+        core::ErrorCanonicalValue(canonical_error));
     record.insert(
         record.end(),
         {
             {"intent_digest", Text(failure.intent_digest.value())},
             {"failure_phase", Text(ToString(failure.phase))},
-            {"failure_code", Text(failure.failure_code)},
-            {"failure_message", FreeText(failure.failure_message)},
+            {"failure_error", core::ErrorCanonicalValue(canonical_error)},
             {"effect_disposition",
              Text(ToString(failure.effect_disposition))},
-            {"cause_code", Text(failure.cause_code)},
-            {"cause_details", CanonicalValue(std::move(cause_details))},
-            {"producer", Text(failure.producer)},
             {"effect_boundary", Text(ToString(failure.effect_boundary))},
         });
+    // The outside texts' exact bytes, bound by their sha256 (they need not be
+    // NFC or valid UTF-8); a text that is absent has no member.
+    if (encoded.failure_external_text.has_value()) {
+      record.emplace_back("failure_external_text",
+                          FreeText(*encoded.failure_external_text));
+    }
+    if (encoded.failure_cause_external_text.has_value()) {
+      record.emplace_back("failure_cause_external_text",
+                          FreeText(*encoded.failure_cause_external_text));
+    }
   }
   encoded.digest =
       RecordDigest(kTerminalOutcomeDigestDomain, std::move(record));
@@ -1530,8 +1473,7 @@ EncodeTerminalOutcome(const ManagerApplyTerminalOutcomeDTO &outcome) {
   if (value == "unknown_effect") {
     return ManagerApplyTerminalOutcomeState::kUnknownEffect;
   }
-  throw ManagerApplyJournalIntegrityError(
-      "stored terminal Apply outcome has an unknown state");
+  throw ManagerApplyJournalIntegrityError("manager_apply_terminal_outcomes.state", core::ProblemKind::invalid_value);
 }
 
 [[nodiscard]] ManagerApplyPhase ParseManagerApplyPhase(
@@ -1550,8 +1492,7 @@ EncodeTerminalOutcome(const ManagerApplyTerminalOutcomeDTO &outcome) {
       return phase;
     }
   }
-  throw ManagerApplyJournalIntegrityError(
-      "stored terminal Apply failure has an unknown phase");
+  throw ManagerApplyJournalIntegrityError("manager_apply_terminal_outcomes.failure.phase", core::ProblemKind::invalid_value);
 }
 
 [[nodiscard]] ManagerApplyEffectDisposition ParseEffectDisposition(
@@ -1562,8 +1503,7 @@ EncodeTerminalOutcome(const ManagerApplyTerminalOutcomeDTO &outcome) {
   if (value == "unknown") {
     return ManagerApplyEffectDisposition::kUnknown;
   }
-  throw ManagerApplyJournalIntegrityError(
-      "stored terminal Apply failure has an unknown effect disposition");
+  throw ManagerApplyJournalIntegrityError("manager_apply_terminal_outcomes.failure.effect_disposition", core::ProblemKind::invalid_value);
 }
 
 [[nodiscard]] ManagerApplyEffectBoundary ParseEffectBoundary(
@@ -1574,8 +1514,7 @@ EncodeTerminalOutcome(const ManagerApplyTerminalOutcomeDTO &outcome) {
   if (value == "unknown") {
     return ManagerApplyEffectBoundary::kUnknown;
   }
-  throw ManagerApplyJournalIntegrityError(
-      "stored terminal Apply failure has an unknown effect boundary");
+  throw ManagerApplyJournalIntegrityError("manager_apply_terminal_outcomes.failure.effect_boundary", core::ProblemKind::invalid_value);
 }
 
 bool SameFenceIntent(const ApplyConfigurationFenceIntentDTO &lhs,
@@ -1615,11 +1554,10 @@ EncodeAffectedScope(const ContentDigest &intent_digest,
           kMaximumManagerApplyFenceBindings ||
       affected_scope.scope.resources.size() >
           kMaximumManagerApplyFenceResources) {
-    throw ManagerApplyJournalLimitError(
-        "Apply affected scope exceeds a fixed cardinality limit");
+    throw ManagerApplyJournalLimitError("affected_scope", core::ProblemKind::too_large);
   }
   if (!affected_scope.valid()) {
-    throw std::invalid_argument("Apply affected scope is invalid");
+    throw core::ProblemError("affected_scope", core::ProblemKind::invalid_value);
   }
   ValidateDigest(intent_digest.value(), "intent_digest");
   ValidateBoundedIdentity(affected_scope.apply_id, "apply_id");
@@ -1682,11 +1620,10 @@ EncodeFenceAttempt(const ContentDigest &intent_digest,
       intent.scope.domains.size() > kMaximumManagerApplyFenceDomains ||
       intent.scope.bindings.size() > kMaximumManagerApplyFenceBindings ||
       intent.scope.resources.size() > kMaximumManagerApplyFenceResources) {
-    throw ManagerApplyJournalLimitError(
-        "Apply configuration-fence scope exceeds a fixed cardinality limit");
+    throw ManagerApplyJournalLimitError("configuration_fence_intent.scope", core::ProblemKind::too_large);
   }
   if (!intent.valid()) {
-    throw std::invalid_argument("Apply configuration-fence intent is invalid");
+    throw core::ProblemError("configuration_fence_intent", core::ProblemKind::invalid_value);
   }
   ValidateDigest(intent_digest.value(), "intent_digest");
   ValidateDigest(affected_scope_digest.value(), "affected_scope_digest");
@@ -1766,11 +1703,10 @@ EncodeFenceAcceptance(const ApplyId &apply_id,
           kMaximumManagerApplyFenceBindings ||
       accepted.captured_scope.resources.size() >
           kMaximumManagerApplyFenceResources) {
-    throw ManagerApplyJournalLimitError(
-        "accepted configuration-fence scope exceeds a fixed limit");
+    throw ManagerApplyJournalLimitError("configuration_fence_acceptance.scope", core::ProblemKind::too_large);
   }
   if (!accepted.valid()) {
-    throw std::invalid_argument("configuration-fence acceptance is invalid");
+    throw core::ProblemError("configuration_fence_acceptance", core::ProblemKind::invalid_value);
   }
   ValidateBoundedIdentity(apply_id, "apply_id");
   ValidateDigest(fence_attempt_digest.value(), "fence_attempt_digest");
@@ -1834,7 +1770,7 @@ std::string EncodeRuntimePlanRows(
   tokens.reserve(runtime_units.size() * 27U);
   for (const auto &row : runtime_units) {
     if (!row.valid()) {
-      throw std::invalid_argument("runtime convergence plan row is invalid");
+      throw core::ProblemError("runtime_convergence_plan", core::ProblemKind::invalid_value);
     }
     tokens.push_back(row.runtime_unit_id.value());
     tokens.push_back(row.runtime_profile_id.value());
@@ -1869,8 +1805,7 @@ std::string EncodeRuntimePlanRows(
         core::EncodeRuntimeContractRequirement(
             row.runtime_contract_requirement);
     if (!requirement.ok()) {
-      throw std::invalid_argument(
-          "runtime convergence requirement encoding failed");
+      throw core::ProblemError("runtime_convergence_requirement", core::ProblemKind::invalid_value);
     }
     tokens.push_back(row.runtime_contract_offer_digest.value());
     tokens.push_back(requirement.value());
@@ -1886,8 +1821,7 @@ DecodeRuntimeLifecycleControl(const std::string_view value) {
   if (value == "externally_managed") {
     return core::RuntimeLifecycleControl::kExternallyManaged;
   }
-  throw ManagerApplyJournalIntegrityError(
-      "stored runtime lifecycle control is invalid");
+  throw ManagerApplyJournalIntegrityError("manager_apply_runtime_convergence_intents.lifecycle_control", core::ProblemKind::invalid_value);
 }
 
 RuntimeUnitCandidateDisposition
@@ -1898,8 +1832,7 @@ DecodeRuntimeCandidateDisposition(const std::string_view value) {
   if (value == "retained_exact") {
     return RuntimeUnitCandidateDisposition::kRetainedExact;
   }
-  throw ManagerApplyJournalIntegrityError(
-      "stored runtime candidate disposition is invalid");
+  throw ManagerApplyJournalIntegrityError("manager_apply_runtime_convergence_intents.candidate_disposition", core::ProblemKind::invalid_value);
 }
 
 std::vector<RuntimeUnitConvergencePlanRowDTO>
@@ -1909,8 +1842,7 @@ DecodeRuntimePlanRows(const std::string &encoding) {
       DecodeTokens(encoding, kMaximumRuntimeUnits * kFieldsPerRow,
                    "runtime convergence plan");
   if (tokens.size() % kFieldsPerRow != 0U) {
-    throw ManagerApplyJournalIntegrityError(
-        "stored runtime convergence plan tuple cardinality is invalid");
+    throw ManagerApplyJournalIntegrityError("manager_apply_runtime_convergence_intents", core::ProblemKind::cardinality);
   }
   std::vector<RuntimeUnitConvergencePlanRowDTO> result;
   result.reserve(tokens.size() / kFieldsPerRow);
@@ -1931,13 +1863,11 @@ DecodeRuntimePlanRows(const std::string &encoding) {
     std::optional<ContentDigest> launchable_digest;
     if (tokens[index + 20U] == "1") {
       if (tokens[index + 21U].empty()) {
-        throw ManagerApplyJournalIntegrityError(
-            "stored runtime launchable digest is absent");
+        throw ManagerApplyJournalIntegrityError("manager_apply_runtime_convergence_intents.launchable_digest", core::ProblemKind::missing);
       }
       launchable_digest.emplace(tokens[index + 21U]);
     } else if (tokens[index + 20U] != "0" || !tokens[index + 21U].empty()) {
-      throw ManagerApplyJournalIntegrityError(
-          "stored runtime launchable presence is invalid");
+      throw ManagerApplyJournalIntegrityError("manager_apply_runtime_convergence_intents.launchable_digest", core::ProblemKind::mismatch);
     }
     RuntimeUnitConvergencePlanRowDTO row{
         RuntimeUnitId(tokens[index]),
@@ -1969,16 +1899,14 @@ DecodeRuntimePlanRows(const std::string &encoding) {
           const auto requirement = core::DecodeRuntimeContractRequirement(
               tokens[index + 26U]);
           if (!requirement.ok()) {
-            throw ManagerApplyJournalIntegrityError(
-                "stored runtime contract requirement is invalid");
+            throw ManagerApplyJournalIntegrityError("manager_apply_runtime_convergence_intents.contract_requirements", core::ProblemKind::invalid_value);
           }
           return requirement.value();
         }(),
         core::RuntimeContractOfferDigest(tokens[index + 25U]),
     };
     if (!row.valid()) {
-      throw ManagerApplyJournalIntegrityError(
-          "stored runtime convergence plan row is invalid");
+      throw ManagerApplyJournalIntegrityError("manager_apply_runtime_convergence_intents", core::ProblemKind::invalid_value);
     }
     result.push_back(std::move(row));
   }
@@ -1991,7 +1919,7 @@ std::string EncodeDependencyEpochs(
   tokens.reserve(dependencies.size() * 2U);
   for (const auto &dependency : dependencies) {
     if (!dependency.valid()) {
-      throw std::invalid_argument("runtime dependency epoch is invalid");
+      throw core::ProblemError("runtime_dependency_epoch", core::ProblemKind::invalid_value);
     }
     tokens.push_back(dependency.runtime_unit_id.value());
     tokens.push_back(dependency.runtime_epoch.value());
@@ -2005,7 +1933,7 @@ std::string EncodeRuntimeStagedReadyRows(
   tokens.reserve(runtime_units.size() * 19U);
   for (const auto &row : runtime_units) {
     if (!row.valid()) {
-      throw std::invalid_argument("runtime staged-ready row is invalid");
+      throw core::ProblemError("runtime_staged_ready_row", core::ProblemKind::invalid_value);
     }
     tokens.push_back(row.runtime_unit_id.value());
     tokens.emplace_back(core::to_string(row.lifecycle_control));
@@ -2034,16 +1962,14 @@ RuntimeSourcePhase DecodeRuntimeSourcePhase(const std::string_view value) {
   if (value == "serving") {
     return RuntimeSourcePhase::kServing;
   }
-  throw ManagerApplyJournalIntegrityError(
-      "stored staged-ready source phase is invalid");
+  throw ManagerApplyJournalIntegrityError("manager_apply_runtime_staged_ready_sets.source_phase", core::ProblemKind::invalid_value);
 }
 
 RuntimeSourceHealth DecodeRuntimeSourceHealth(const std::string_view value) {
   if (value == "healthy") {
     return RuntimeSourceHealth::kHealthy;
   }
-  throw ManagerApplyJournalIntegrityError(
-      "stored staged-ready source health is invalid");
+  throw ManagerApplyJournalIntegrityError("manager_apply_runtime_staged_ready_sets.source_health", core::ProblemKind::invalid_value);
 }
 
 ManagedCommandSurfaceState
@@ -2051,8 +1977,7 @@ DecodeRuntimeCommandSurface(const std::string_view value) {
   if (value == "closed_no_active_effect") {
     return ManagedCommandSurfaceState::kClosedNoActiveEffect;
   }
-  throw ManagerApplyJournalIntegrityError(
-      "stored staged-ready command surface is invalid");
+  throw ManagerApplyJournalIntegrityError("manager_apply_runtime_staged_ready_sets.command_surface", core::ProblemKind::invalid_value);
 }
 
 std::vector<RuntimeUnitStagedReadyEvidenceDTO>
@@ -2062,8 +1987,7 @@ DecodeRuntimeStagedReadyRows(const std::string &encoding) {
       DecodeTokens(encoding, kMaximumRuntimeUnits * kFieldsPerRow,
                    "runtime staged-ready evidence");
   if (tokens.size() % kFieldsPerRow != 0U) {
-    throw ManagerApplyJournalIntegrityError(
-        "stored runtime staged-ready tuple cardinality is invalid");
+    throw ManagerApplyJournalIntegrityError("manager_apply_runtime_staged_ready_sets", core::ProblemKind::cardinality);
   }
   std::vector<RuntimeUnitStagedReadyEvidenceDTO> result;
   result.reserve(tokens.size() / kFieldsPerRow);
@@ -2075,8 +1999,7 @@ DecodeRuntimeStagedReadyRows(const std::string &encoding) {
         DecodeTokens(tokens[index + 14U], kMaximumDependencies * 2U,
                      "runtime staged-ready dependency epochs");
     if (dependency_tokens.size() % 2U != 0U) {
-      throw ManagerApplyJournalIntegrityError(
-          "stored runtime dependency-epoch tuple cardinality is invalid");
+      throw ManagerApplyJournalIntegrityError("manager_apply_runtime_staged_ready_sets.dependencies", core::ProblemKind::cardinality);
     }
     std::vector<RuntimeRoleId> roles;
     std::vector<RuntimeUnitDependencyEpochDTO> dependencies;
@@ -2113,8 +2036,7 @@ DecodeRuntimeStagedReadyRows(const std::string &encoding) {
         core::RuntimeContractOfferDigest(tokens[index + 18U]),
     };
     if (!row.valid()) {
-      throw ManagerApplyJournalIntegrityError(
-          "stored runtime staged-ready row is invalid");
+      throw ManagerApplyJournalIntegrityError("manager_apply_runtime_staged_ready_sets", core::ProblemKind::invalid_value);
     }
     result.push_back(std::move(row));
   }
@@ -2132,7 +2054,7 @@ EncodedRuntimeConvergenceIntent EncodeRuntimeConvergenceIntent(
     const ContentDigest &intent_digest,
     const ManagerApplyRuntimeConvergenceIntentDTO &intent) {
   if (!intent.valid()) {
-    throw std::invalid_argument("runtime convergence intent is invalid");
+    throw core::ProblemError("runtime_convergence_intent", core::ProblemKind::invalid_value);
   }
   ValidateDigest(intent_digest.value(), "intent_digest");
   EncodedRuntimeConvergenceIntent encoded{
@@ -2175,7 +2097,7 @@ struct EncodedRuntimeStagedReady final {
 EncodedRuntimeStagedReady EncodeRuntimeStagedReady(
     const ManagerApplyRuntimeStagedReadyDTO &staged_ready) {
   if (!staged_ready.valid()) {
-    throw std::invalid_argument("runtime staged-ready set is invalid");
+    throw core::ProblemError("runtime_staged_ready_set", core::ProblemKind::invalid_value);
   }
   EncodedRuntimeStagedReady encoded{
       CheckedSigned(staged_ready.apply_generation.value(), "apply_generation"),
@@ -2215,8 +2137,7 @@ struct EncodedPrivateMaterialization final {
 EncodedPrivateMaterialization EncodePrivateMaterialization(
     const ManagerApplyPrivateMaterializationDTO &materialization) {
   if (!materialization.valid()) {
-    throw std::invalid_argument(
-        "private selected-bundle materialization is invalid");
+    throw core::ProblemError("private_materialization", core::ProblemKind::invalid_value);
   }
   EncodedPrivateMaterialization encoded{
       CheckedSigned(materialization.apply_generation.value(),
@@ -2265,14 +2186,14 @@ struct EncodedPublicationReceipt final {
 EncodedPublicationReceipt
 EncodePublicationReceipt(const ManagerApplyPublicationReceiptDTO &publication) {
   if (!publication.valid()) {
-    throw std::invalid_argument("Manager Apply publication receipt is invalid");
+    throw core::ProblemError("apply_publication_receipt", core::ProblemKind::invalid_value);
   }
   const auto &receipt = publication.publication_receipt;
   const auto *transaction = std::get_if<NamedApplyPublicationTransactionDTO>(
       &receipt.request.transaction_ref);
   if (transaction == nullptr ||
       !receipt.request.expected_previous_publication_generation.has_value()) {
-    throw std::invalid_argument("Manager Apply publication is not named-Apply");
+    throw core::ProblemError("apply_publication.transaction", core::ProblemKind::invalid_value);
   }
   EncodedPublicationReceipt encoded{
       CheckedSigned(transaction->apply_generation.value(), "apply_generation"),
@@ -2314,29 +2235,24 @@ EncodePublicationReceipt(const ManagerApplyPublicationReceiptDTO &publication) {
 
 std::filesystem::path ValidateDatabasePath(std::filesystem::path path) {
   if (path.empty()) {
-    throw std::invalid_argument(
-        "manager Apply-journal database path cannot be empty");
+    throw core::ProblemError("database_path", core::ProblemKind::empty);
   }
   std::error_code error;
   const auto status = std::filesystem::symlink_status(path, error);
   if (!error && status.type() != std::filesystem::file_type::not_found) {
     if (std::filesystem::is_symlink(status) ||
         !std::filesystem::is_regular_file(status)) {
-      throw std::invalid_argument(
-          "manager Apply-journal database must be a non-symlink regular "
-          "file");
+      throw core::ProblemError("database_path", core::ProblemKind::wrong_type);
     }
     const auto size = std::filesystem::file_size(path, error);
     if (error ||
         size > static_cast<std::uintmax_t>(
                    kMaximumManagerApplyJournalDatabasePageImageBytes)) {
-      throw ManagerApplyJournalLimitError(
-          "Apply-journal database file exceeds its ceiling");
+      throw ManagerApplyJournalLimitError("database_path", core::ProblemKind::too_large);
     }
   } else if (error && error != std::make_error_code(
                                    std::errc::no_such_file_or_directory)) {
-    throw std::invalid_argument(
-        "cannot inspect manager Apply-journal database path");
+    throw core::ProblemError("database_path", core::ProblemKind::integrity_failed);
   }
 
   error.clear();
@@ -2344,7 +2260,7 @@ std::filesystem::path ValidateDatabasePath(std::filesystem::path path) {
       path.has_parent_path() ? path.parent_path() : std::filesystem::path{"."};
   if (!std::filesystem::exists(parent, error) ||
       !std::filesystem::is_directory(parent, error)) {
-    throw std::invalid_argument("Apply-journal database parent must exist");
+    throw core::ProblemError("database_path", core::ProblemKind::missing);
   }
   return path;
 }
@@ -2352,18 +2268,16 @@ std::filesystem::path ValidateDatabasePath(std::filesystem::path path) {
 void ValidateApplyJournalMetadata(sqlite3 *database, const CellId &cell_id) {
   Statement row(database, "SELECT * FROM apply_journal_metadata");
   if (!row.Step()) {
-    throw ManagerApplyJournalIntegrityError(
-        "Apply-journal metadata singleton is missing");
+    throw ManagerApplyJournalIntegrityError("apply_journal_metadata", core::ProblemKind::missing);
   }
   if (row.Integer(0) != 1 || row.Text(1) != kManagerApplyJournalSchemaId ||
       row.Integer(2) != kManagerApplyJournalSchemaVersion ||
       row.Text(3) != content_identity::sha256_digest(
                          detail::kEmbeddedManagerApplyJournalSchema)) {
-    throw ManagerApplyJournalIntegrityError("Apply-journal metadata mismatch");
+    throw ManagerApplyJournalIntegrityError("apply_journal_metadata", core::ProblemKind::mismatch);
   }
   if (row.Text(4) != cell_id.value()) {
-    throw ManagerApplyJournalConflictError(
-        "Apply journal belongs to a different cell");
+    throw ManagerApplyJournalConflictError("cell_id", core::ProblemKind::mismatch);
   }
   if (row.Integer(5) !=
           static_cast<std::int64_t>(kMaximumManagerApplyIntents) ||
@@ -2394,53 +2308,79 @@ void ValidateApplyJournalMetadata(sqlite3 *database, const CellId &cell_id) {
       row.Integer(18) !=
           static_cast<std::int64_t>(kMaximumManagerApplyTerminalOutcomes) ||
       row.Integer(19) != kMaximumManagerApplyJournalDatabasePageImageBytes) {
-    throw ManagerApplyJournalIntegrityError(
-        "Apply-journal resource-limit metadata mismatch");
+    throw ManagerApplyJournalIntegrityError("apply_journal_metadata.limits", core::ProblemKind::mismatch);
   }
   if (row.Step()) {
-    throw ManagerApplyJournalIntegrityError(
-        "Apply-journal metadata singleton is invalid");
+    throw ManagerApplyJournalIntegrityError("apply_journal_metadata", core::ProblemKind::cardinality);
   }
 }
 
-void ValidateApplyJournalIdentityAndSchema(
+/// The v25 store this journal migrates on first open (OD-518 U): exactly
+/// 0.4.2's schema objects (normalized SQL), and metadata that names schema 25
+/// and this cell. The caller has checked the SQLite identity.
+void ValidateV25StoreForMigration(sqlite3 *database, const CellId &cell_id) {
+  if (ReadSchemaObjects(database) != ExpectedV25SchemaObjects()) {
+    throw ManagerApplyJournalIntegrityError("sqlite.schema",
+                                            core::ProblemKind::mismatch);
+  }
+  Statement row(database,
+                "SELECT singleton,schema_id,schema_version,cell_id "
+                "FROM apply_journal_metadata");
+  if (!row.Step()) {
+    throw ManagerApplyJournalIntegrityError("apply_journal_metadata",
+                                            core::ProblemKind::missing);
+  }
+  if (row.Integer(0) != 1 ||
+      row.Text(1) != "manyforge.internal.component-manager.apply-journal.v25" ||
+      row.Integer(2) != 25) {
+    throw ManagerApplyJournalIntegrityError("apply_journal_metadata",
+                                            core::ProblemKind::mismatch);
+  }
+  if (row.Text(3) != cell_id.value()) {
+    throw ManagerApplyJournalConflictError("cell_id",
+                                           core::ProblemKind::mismatch);
+  }
+  if (row.Step()) {
+    throw ManagerApplyJournalIntegrityError("apply_journal_metadata",
+                                            core::ProblemKind::cardinality);
+  }
+}
+
+/// Checks the SQLite identity, then the schema version and objects. With
+/// `allow_v25`, a 0.4.2 store (v25) passes too, after its own schema check;
+/// returns whether it is one.
+bool ValidateApplyJournalIdentityAndSchema(
     sqlite3 *database, const CellId &cell_id,
-    const std::filesystem::path &source_path = {}) {
+    const bool allow_v25 = false) {
   const auto existing = ReadSchemaObjects(database);
   const auto application_id = ScalarInteger(database, "PRAGMA application_id");
   const auto user_version = ScalarInteger(database, "PRAGMA user_version");
   if (existing.empty()) {
     if (application_id != 0 || user_version != 0) {
-      throw ManagerApplyJournalIntegrityError(
-          "schema-empty Apply-journal database has foreign SQLite "
-          "identity");
+      throw ManagerApplyJournalIntegrityError("sqlite.application_id", core::ProblemKind::mismatch);
     }
-    return;
+    return false;
   }
   if (application_id != kManagerApplyJournalSqliteApplicationId) {
-    throw ManagerApplyJournalIntegrityError(
-        "Apply-journal SQLite application ID mismatch");
+    throw ManagerApplyJournalIntegrityError("sqlite.application_id", core::ProblemKind::mismatch);
+  }
+  if (allow_v25 && user_version == kMigratedManagerApplyJournalSchemaVersion) {
+    ValidateV25StoreForMigration(database, cell_id);
+    return true;
   }
   if (user_version != kManagerApplyJournalSchemaVersion) {
-    throw ManagerApplyJournalIntegrityError(
-        "Manager Apply journal " +
-        (source_path.empty()
-             ? std::string(sqlite3_db_filename(database, "main"))
-             : source_path.string()) +
-        " has format version " + std::to_string(user_version) +
-        "; expected v" + std::to_string(kManagerApplyJournalSchemaVersion) +
-        ". Preserve this file, including interrupted operations; "
-        "reconcile the original operations with their owner and retained "
-        "evidence "
-        "before explicitly selecting a fresh journal. No migration, "
-        "conversion "
-        "or deletion is performed");
+    auto problem = core::ProblemError::Problem(
+        "sqlite.user_version", core::ProblemKind::version_unsupported);
+    link::ExpectedLimitT limit;
+    limit.limit = static_cast<std::uint64_t>(kManagerApplyJournalSchemaVersion);
+    problem.expected.Set(std::move(limit));
+    throw ManagerApplyJournalIntegrityError(std::move(problem));
   }
   if (existing != ExpectedSchemaObjects()) {
-    throw ManagerApplyJournalIntegrityError(
-        "SQLite schema objects differ from the versioned Apply artifact");
+    throw ManagerApplyJournalIntegrityError("sqlite.schema", core::ProblemKind::mismatch);
   }
   ValidateApplyJournalMetadata(database, cell_id);
+  return false;
 }
 
 void PreflightApplyJournal(const std::filesystem::path &database_path,
@@ -2454,14 +2394,14 @@ void PreflightApplyJournal(const std::filesystem::path &database_path,
             static_cast<std::uintmax_t>(
                 kMaximumManagerApplyJournalDatabasePageImageBytes),
         },
-        [&cell_id, &database_path](sqlite3 *database) {
-          ValidateApplyJournalIdentityAndSchema(database, cell_id,
-                                                database_path);
+        [&cell_id](sqlite3 *database) {
+          static_cast<void>(
+              ValidateApplyJournalIdentityAndSchema(database, cell_id, true));
         }));
   } catch (const persistence::SqliteReadOnlyPreflightError &error) {
     throw ManagerApplyJournalIntegrityError(
-        "Apply-journal read-only preflight failed: " +
-        std::string(error.what()));
+        "sqlite.preflight", core::ProblemKind::integrity_failed, std::nullopt,
+        error.what());
   }
 }
 
@@ -2470,24 +2410,6 @@ constexpr std::size_t kSqliteLengthLimitBytes = 1024U * 1024U;
 constexpr std::int64_t kMaximumStoredAdmissionGeneration = 9007199254740991LL;
 constexpr std::size_t kMaximumComponentDeltaCharacters = 262144U;
 
-// SQLite's refusals that a record passing every C++ check can still meet.
-// Memory decides them now, with the text SQLite gave.
-constexpr std::string_view kSqliteTooBig =
-    ": SQLite storage ceiling exhausted: string or blob too big";
-constexpr std::string_view kAdmissionGenerationCheckFailed =
-    "step SQLite statement: CHECK constraint failed: "
-    "expected_admission_generation IS NULL\n"
-    "            OR (\n"
-    "                expected_admission_generation > 0\n"
-    "                AND expected_admission_generation <= 9007199254740991\n"
-    "            )";
-constexpr std::string_view kComponentDeltaCheckFailed =
-    "step SQLite statement: CHECK constraint failed: "
-    "length(component_delta_encoding) BETWEEN 2 AND 262144";
-constexpr std::string_view kFenceAcceptanceUniqueFailed =
-    "step SQLite statement: UNIQUE constraint failed: "
-    "manager_apply_fence_acceptances.configuration_fence_id, "
-    "manager_apply_fence_acceptances.configuration_fence_generation";
 
 // One value bound to a posted statement.
 struct SqlValue final {
@@ -2526,10 +2448,7 @@ struct SqlWrite final {
 void ThrowIfValueTooBig(const std::vector<SqlValue> &values) {
   for (const auto &value : values) {
     if (value.bytes.size() > kSqliteLengthLimitBytes) {
-      throw ManagerApplyJournalLimitError(
-          std::string(value.kind == SqlValue::Kind::kBlob ? "bind SQLite blob"
-                                                          : "bind SQLite text") +
-          std::string(kSqliteTooBig));
+      throw ManagerApplyJournalLimitError("sqlite", core::ProblemKind::too_large);
     }
   }
 }
@@ -2594,8 +2513,7 @@ std::uint64_t ThrowIfRecordTooBig(const std::vector<SqlValue> &columns) {
     }
   }
   if (header + body > kSqliteLengthLimitBytes) {
-    throw ManagerApplyJournalLimitError("step SQLite statement" +
-                                        std::string(kSqliteTooBig));
+    throw ManagerApplyJournalLimitError("sqlite", core::ProblemKind::too_large);
   }
   return header + body;
 }
@@ -2829,6 +2747,54 @@ bool ManagerApplyIntentDTO::valid() const noexcept {
          !candidate_graph_revision.empty() && prepared_activation.valid();
 }
 
+/// The stored v25 cause-details stream: length-prefixed `name=value` lines in
+/// stored order. Read only by the one-time v25 migration; a malformed stream
+/// refuses the migration.
+[[nodiscard]] std::vector<std::pair<std::string, std::string>>
+DecodeV25CauseDetails(const std::string_view encoded) {
+  std::vector<std::pair<std::string, std::string>> details;
+  std::size_t offset = 0U;
+  const auto invalid = [] {
+    return ManagerApplyJournalIntegrityError(
+        "manager_apply_terminal_outcomes.failure.cause_details",
+        core::ProblemKind::invalid_value);
+  };
+  const auto parse_length = [&](const char separator) {
+    const auto end = encoded.find(separator, offset);
+    if (end == std::string_view::npos || end == offset || end - offset > 6U) {
+      throw invalid();
+    }
+    std::size_t value = 0U;
+    for (std::size_t index = offset; index < end; ++index) {
+      const auto digit = encoded[index];
+      if (digit < '0' || digit > '9') {
+        throw invalid();
+      }
+      value = value * 10U + static_cast<std::size_t>(digit - '0');
+    }
+    offset = end + 1U;
+    return value;
+  };
+  while (offset < encoded.size()) {
+    const auto name_length = parse_length(':');
+    if (offset + name_length >= encoded.size() ||
+        encoded[offset + name_length] != '=') {
+      throw invalid();
+    }
+    std::string name(encoded.substr(offset, name_length));
+    offset += name_length + 1U;
+    const auto value_length = parse_length(':');
+    if (offset + value_length >= encoded.size() ||
+        encoded[offset + value_length] != '\n') {
+      throw invalid();
+    }
+    std::string value(encoded.substr(offset, value_length));
+    offset += value_length + 1U;
+    details.emplace_back(std::move(name), std::move(value));
+  }
+  return details;
+}
+
 class SqliteManagerApplyJournal::Impl final {
 public:
   // (Apply number, Apply generation): the file's key order.
@@ -2853,15 +2819,13 @@ public:
         cell_id_(std::move(cell_id)), writer_(record_writer) {
     ValidateBoundedIdentity(cell_id_.value(), "cell_id");
     if (sqlite3_libversion_number() < 3037000) {
-      throw ManagerApplyJournalError(
-          "manyforge_component_manager requires SQLite 3.37.0 or newer");
+      throw ManagerApplyJournalError("sqlite.version", core::ProblemKind::unsupported);
     }
     auto startup_lock =
         sqlite_startup_internal::TryAcquireManagerSqliteStoreStartupLock(
             std::chrono::milliseconds(kBusyTimeoutMilliseconds));
     if (!startup_lock.owns_lock()) {
-      throw ManagerApplyJournalBusyError(
-          "timed out waiting for process-local Apply-journal startup");
+      throw ManagerApplyJournalBusyError("startup_lock", core::ProblemKind::not_allowed);
     }
     PreflightApplyJournal(database_path_, cell_id_);
     const int flags = SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE |
@@ -2876,22 +2840,44 @@ public:
         sqlite3_close(database_);
         database_ = nullptr;
       }
-      throw ManagerApplyJournalError("cannot open Apply-journal database: " +
-                                     error);
+      throw ManagerApplyJournalError(
+          "database_path", core::ProblemKind::integrity_failed, std::nullopt,
+          error);
     }
     try {
       Check(database_,
             sqlite3_busy_timeout(database_, kBusyTimeoutMilliseconds),
-            "configure SQLite busy timeout");
+            "sqlite.busy_timeout");
       Configure();
       // Read schema and SQLite identity from one serialized WAL snapshot.  A
       // non-transactional first-open check can otherwise interleave those
       // reads with a peer's schema commit and misclassify that legitimate
-      // initializer as a foreign database.
-      Transaction validation(database_, "BEGIN EXCLUSIVE");
-      ValidateApplyJournalIdentityAndSchema(database_, cell_id_,
-                                            database_path_);
-      validation.Commit();
+      // initializer as a foreign database. A 0.4.2 store (v25) is migrated
+      // in the same exclusive transaction (OD-518 U). SQLite ignores a
+      // foreign_keys change inside a transaction, so a store that looks like
+      // v25 before it has enforcement off for this transaction only.
+      const bool looks_v25 =
+          ScalarInteger(database_, "PRAGMA user_version") ==
+          kMigratedManagerApplyJournalSchemaVersion;
+      if (looks_v25) {
+        SetForeignKeysLocked(false);
+      }
+      try {
+        Transaction validation(database_, "BEGIN EXCLUSIVE");
+        if (ValidateApplyJournalIdentityAndSchema(database_, cell_id_,
+                                                  looks_v25)) {
+          MigrateV25StoreLocked();
+        }
+        validation.Commit();
+      } catch (...) {
+        if (looks_v25) {
+          SetForeignKeysLocked(true);
+        }
+        throw;
+      }
+      if (looks_v25) {
+        SetForeignKeysLocked(true);
+      }
       InitializeOrValidateSchema();
       Transaction transaction(database_, "BEGIN");
       {
@@ -2926,7 +2912,7 @@ public:
 
   void RequireOpen() const {
     if (closed_ || database_ == nullptr) {
-      throw ManagerApplyJournalClosedError("manager Apply journal is closed");
+      throw ManagerApplyJournalClosedError("journal", core::ProblemKind::not_allowed);
     }
   }
 
@@ -2945,7 +2931,7 @@ public:
                               nullptr, nullptr);
     const auto result = sqlite3_close(database_);
     if (result != SQLITE_OK) {
-      ThrowSqlite(database_, result, "close Apply-journal database");
+      ThrowSqlite(database_, result, "sqlite.close");
     }
     database_ = nullptr;
     closed_ = true;
@@ -2954,19 +2940,17 @@ public:
   void Configure() {
     Exec(database_, "PRAGMA foreign_keys = ON");
     if (ScalarInteger(database_, "PRAGMA foreign_keys") != 1) {
-      throw ManagerApplyJournalIntegrityError(
-          "SQLite foreign-key enforcement is required");
+      throw ManagerApplyJournalIntegrityError("sqlite.foreign_keys", core::ProblemKind::not_allowed);
     }
     Check(database_, sqlite3_busy_timeout(database_, kBusyTimeoutMilliseconds),
-          "configure SQLite busy timeout");
+          "sqlite.busy_timeout");
     const auto deadline = std::chrono::steady_clock::now() +
                           std::chrono::milliseconds(kBusyTimeoutMilliseconds);
     while (true) {
       try {
         Statement journal_mode(database_, "PRAGMA journal_mode = WAL");
         if (!journal_mode.Step() || journal_mode.Text(0) != "wal") {
-          throw ManagerApplyJournalIntegrityError(
-              "SQLite WAL journal mode is required");
+          throw ManagerApplyJournalIntegrityError("sqlite.journal_mode", core::ProblemKind::not_allowed);
         }
         break;
       } catch (const ManagerApplyJournalBusyError &) {
@@ -2978,53 +2962,602 @@ public:
     }
     Exec(database_, "PRAGMA synchronous = NORMAL");
     if (ScalarInteger(database_, "PRAGMA synchronous") != 1) {
-      throw ManagerApplyJournalIntegrityError(
-          "SQLite NORMAL synchronous mode is required");
+      throw ManagerApplyJournalIntegrityError("sqlite.synchronous", core::ProblemKind::not_allowed);
     }
     Exec(database_, "PRAGMA trusted_schema = OFF");
     if (ScalarInteger(database_, "PRAGMA trusted_schema") != 0) {
-      throw ManagerApplyJournalIntegrityError(
-          "SQLite untrusted-schema mode is required");
+      throw ManagerApplyJournalIntegrityError("sqlite.trusted_schema", core::ProblemKind::not_allowed);
     }
     Exec(database_, "PRAGMA recursive_triggers = OFF");
     if (ScalarInteger(database_, "PRAGMA recursive_triggers") != 0) {
-      throw ManagerApplyJournalIntegrityError(
-          "SQLite recursive triggers must remain disabled");
+      throw ManagerApplyJournalIntegrityError("sqlite.recursive_triggers", core::ProblemKind::not_allowed);
     }
     Exec(database_, "PRAGMA wal_autocheckpoint = 1000");
     if (ScalarInteger(database_, "PRAGMA wal_autocheckpoint") != 1000) {
-      throw ManagerApplyJournalIntegrityError(
-          "SQLite WAL autocheckpoint policy is required");
+      throw ManagerApplyJournalIntegrityError("sqlite.wal_autocheckpoint", core::ProblemKind::not_allowed);
     }
     const auto journal_size_limit =
         ScalarInteger(database_, "PRAGMA journal_size_limit = " +
                                      std::to_string(kWalCheckpointTargetBytes));
     if (journal_size_limit != kWalCheckpointTargetBytes) {
-      throw ManagerApplyJournalIntegrityError(
-          "SQLite WAL journal-size policy is required");
+      throw ManagerApplyJournalIntegrityError("sqlite.journal_size_limit", core::ProblemKind::not_allowed);
     }
     const auto page_size = ScalarInteger(database_, "PRAGMA page_size");
     if (page_size <= 0) {
-      throw ManagerApplyJournalIntegrityError("SQLite page size is invalid");
+      throw ManagerApplyJournalIntegrityError("sqlite.page_size", core::ProblemKind::invalid_value);
     }
     const auto maximum_pages = std::max<std::int64_t>(
         1, kMaximumManagerApplyJournalDatabasePageImageBytes / page_size);
     const auto page_count = ScalarInteger(database_, "PRAGMA page_count");
     if (page_count < 0 || page_count > maximum_pages) {
-      throw ManagerApplyJournalLimitError(
-          "SQLite main database page image exceeds its ceiling");
+      throw ManagerApplyJournalLimitError("sqlite.page_image", core::ProblemKind::too_large);
     }
     const auto effective_maximum_pages = ScalarInteger(
         database_, "PRAGMA max_page_count = " + std::to_string(maximum_pages));
     if (effective_maximum_pages != maximum_pages) {
-      throw ManagerApplyJournalLimitError(
-          "SQLite main database page ceiling could not be enforced");
+      throw ManagerApplyJournalLimitError("sqlite.max_page_count", core::ProblemKind::too_large);
     }
     sqlite3_limit(database_, SQLITE_LIMIT_LENGTH, 1024 * 1024);
     page_size_ = static_cast<std::uint64_t>(page_size);
     file_byte_budget_ =
         static_cast<std::uint64_t>(maximum_pages * page_size -
                                    kManagerApplyJournalReservedFileBytes);
+  }
+
+  /// Foreign-key enforcement on or off (only outside a transaction: SQLite
+  /// ignores the change inside one).
+  void SetForeignKeysLocked(const bool on) {
+    Exec(database_, on ? "PRAGMA foreign_keys = ON" : "PRAGMA foreign_keys = OFF");
+    if (ScalarInteger(database_, "PRAGMA foreign_keys") != (on ? 1 : 0)) {
+      throw ManagerApplyJournalIntegrityError("sqlite.foreign_keys",
+                                              core::ProblemKind::not_allowed);
+    }
+  }
+
+  /// A stored record digest holds: it is the one its row's encoding yields
+  /// today or, while a v25 store is migrated, one that was recomputed from
+  /// its own row under the 0.4.2 rules and found equal.
+  [[nodiscard]] bool StoredDigestHolds(const std::string &recomputed,
+                                       const std::string &stored) const {
+    return recomputed == stored || v25_verified_digests_.contains(stored);
+  }
+
+  void RequireStoredDigest(const std::string &recomputed,
+                           const std::string &stored,
+                           const std::string_view path) const {
+    if (!StoredDigestHolds(recomputed, stored)) {
+      throw ManagerApplyJournalIntegrityError(std::string(path),
+                                              core::ProblemKind::mismatch);
+    }
+  }
+
+  /// The v25 -> v27 migration (OD-518 U, R9-A), inside the open's exclusive
+  /// transaction, after the SQLite identity and the v25 schema were checked,
+  /// with foreign-key enforcement off. First the store is verified as 0.4.2
+  /// verified it on every open: its references, and every record digest
+  /// recomputed from its row under the 0.4.2 rules; a store that does not
+  /// verify is refused and left as it is. Then each retained failure becomes
+  /// one typed error: the v25 cause keeps its code and its producer, and its
+  /// message and stored cause details become its marked outside text; it is
+  /// the failure itself when its code is the phase failure code, else the
+  /// typed cause of a component_manager error with that code (R2-9A-5). Every
+  /// record digest is recomputed under the current rules, and the metadata
+  /// names v27. Every other stored version is refused before this runs.
+  void MigrateV25StoreLocked() {
+    {
+      Statement foreign_keys(database_, "PRAGMA foreign_key_check");
+      if (foreign_keys.Step()) {
+        throw ManagerApplyJournalIntegrityError(
+            "migration.v25.foreign_keys", core::ProblemKind::integrity_failed);
+      }
+    }
+    v25_verified_digests_ =
+        detail::VerifyV25RecordDigests(database_, cell_id_.value());
+    struct ClearVerified final {
+      std::unordered_set<std::string> &digests;
+      ~ClearVerified() { digests.clear(); }
+    } clear_verified{v25_verified_digests_};
+
+    // The v25 terminal rows, converted before the table is rebuilt.
+    std::map<ApplyKey, ManagerApplyTerminalOutcomeDTO> terminal_outcomes;
+    {
+      Statement rows(
+          database_,
+          "SELECT apply_id,apply_generation,fence_released_digest,"
+          "scene_completion_digest,publication_receipt_digest,"
+          "candidate_retained_bundle_id,candidate_graph_revision,"
+          "candidate_scene_id,candidate_scene_revision_id,"
+          "candidate_scene_content_hash,intent_digest,failure_phase,"
+          "failure_code,failure_message,effect_disposition,cause_code,"
+          "cause_details,producer,effect_boundary,outcome_state "
+          "FROM manager_apply_terminal_outcomes");
+      while (rows.Step()) {
+        const auto apply_id =
+            ApplyId(static_cast<std::uint64_t>(rows.Integer(0)));
+        const auto apply_generation = rows.Integer(1);
+        const auto state = ParseTerminalOutcomeState(rows.Text(19));
+        ManagerApplyTerminalOutcomeDTO outcome{
+            apply_id,
+            ApplyGeneration(static_cast<std::uint64_t>(apply_generation)),
+            std::nullopt,
+            std::nullopt,
+            std::nullopt,
+            std::nullopt,
+            state,
+            std::nullopt,
+        };
+        if (state == ManagerApplyTerminalOutcomeState::kSucceeded) {
+          outcome.candidate_projection_revision = ProjectionRevisionDTO{
+              RetainedBundleId(rows.Text(5)),
+              GraphRevision(rows.Text(6)),
+              SceneRevision{
+                  SceneId(rows.Text(7)),
+                  static_cast<std::uint64_t>(rows.Integer(8)),
+                  ContentDigest(rows.Text(9)),
+              },
+          };
+          outcome.fence_released_digest = ContentDigest(rows.Text(2));
+          outcome.scene_completion_digest = ContentDigest(rows.Text(3));
+          outcome.publication_receipt_digest = ContentDigest(rows.Text(4));
+        } else {
+          // A producer belongs to the error it is on: the v25 producer is
+          // the cause's. When the cause's code is the phase failure code the
+          // cause is the failure itself and is used as it is; otherwise the
+          // failure is Manager's, with the v25 failure as its typed cause.
+          const auto failure_code = rows.Text(12);
+          const auto failure_message = rows.Text(13);
+          auto cause = core::MakeError(rows.Text(15));
+          cause.producer = rows.Text(17);
+          std::string cause_text = failure_message;
+          for (const auto &[key, value] :
+               DecodeV25CauseDetails(rows.Text(16))) {
+            if (!cause_text.empty()) {
+              cause_text.push_back('\n');
+            }
+            cause_text += key;
+            cause_text.push_back('=');
+            cause_text += value;
+          }
+          if (!cause_text.empty()) {
+            core::SetExternalText(cause, cause_text);
+          }
+          auto error = std::move(cause);
+          if (error.code != failure_code) {
+            auto outer = core::MakeError(failure_code);
+            outer.producer = "component_manager";
+            core::SetCause(outer, std::move(error));
+            error = std::move(outer);
+          }
+          outcome.failure = ManagerApplyFailureEvidenceDTO{
+              ContentDigest(rows.Text(10)),
+              ParseManagerApplyPhase(rows.Text(11)),
+              std::move(error),
+              ParseEffectDisposition(rows.Text(14)),
+              ParseEffectBoundary(rows.Text(18)),
+          };
+        }
+        terminal_outcomes.emplace(
+            ApplyKey{apply_id.value(), apply_generation}, std::move(outcome));
+      }
+    }
+
+    // The v25 metadata row: the limits and records_lost are kept.
+    std::array<std::int64_t, 16> metadata{};
+    {
+      Statement row(database_, "SELECT * FROM apply_journal_metadata");
+      if (!row.Step()) {
+        throw ManagerApplyJournalIntegrityError("apply_journal_metadata",
+                                                core::ProblemKind::missing);
+      }
+      for (std::size_t index = 0U; index < metadata.size(); ++index) {
+        metadata[index] = row.Integer(static_cast<int>(index + 5U));
+      }
+      if (row.Step()) {
+        throw ManagerApplyJournalIntegrityError("apply_journal_metadata",
+                                                core::ProblemKind::cardinality);
+      }
+    }
+
+    const auto drop_update_triggers = [this] {
+      constexpr std::array<std::string_view, 11> kDrops{
+          "DROP TRIGGER IF EXISTS manager_apply_intents_no_update",
+          "DROP TRIGGER IF EXISTS manager_apply_affected_scopes_no_update",
+          "DROP TRIGGER IF EXISTS manager_apply_fence_attempts_no_update",
+          "DROP TRIGGER IF EXISTS manager_apply_fence_acceptances_no_update",
+          "DROP TRIGGER IF EXISTS "
+          "manager_apply_runtime_convergence_intents_no_update",
+          "DROP TRIGGER IF EXISTS "
+          "manager_apply_runtime_staged_ready_sets_no_update",
+          "DROP TRIGGER IF EXISTS "
+          "manager_apply_private_materializations_no_update",
+          "DROP TRIGGER IF EXISTS manager_apply_publication_receipts_no_update",
+          "DROP TRIGGER IF EXISTS manager_apply_fence_release_intents_no_update",
+          "DROP TRIGGER IF EXISTS manager_apply_fence_released_records_no_update",
+          "DROP TRIGGER IF EXISTS manager_apply_failed_release_one_completion",
+      };
+      for (const auto sql : kDrops) {
+        Exec(database_, sql);
+      }
+    };
+
+    Exec(database_, "DROP TABLE manager_apply_terminal_outcomes");
+    Exec(database_, "DROP TABLE apply_journal_metadata");
+    drop_update_triggers();
+    Exec(database_, detail::kEmbeddedManagerApplyJournalSchema);
+    // The schema restored the immutability triggers; this rewrite is the
+    // one authorised update of these records.
+    drop_update_triggers();
+    {
+      Statement row(
+          database_,
+          "INSERT INTO apply_journal_metadata ("
+          "singleton,schema_id,schema_version,schema_artifact_digest,cell_id,"
+          "maximum_apply_intents,maximum_fence_attempts,"
+          "maximum_affected_scopes,maximum_fence_components,"
+          "maximum_fence_domains,maximum_fence_bindings,"
+          "maximum_fence_resources,maximum_runtime_convergence_intents,"
+          "maximum_runtime_staged_ready_sets,"
+          "maximum_private_materializations,"
+          "maximum_publication_receipts,"
+          "maximum_fence_release_intents,maximum_fence_released_records,"
+          "maximum_terminal_outcomes,"
+          "maximum_main_database_page_image_bytes,records_lost"
+          ") VALUES (1,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)");
+      int parameter = 1;
+      row.Bind(parameter++, kManagerApplyJournalSchemaId);
+      row.Bind(parameter++,
+               static_cast<std::int64_t>(
+                   kManagerApplyJournalSchemaVersion));
+      row.Bind(parameter++,
+               content_identity::sha256_digest(
+                   detail::kEmbeddedManagerApplyJournalSchema));
+      row.Bind(parameter++, cell_id_.value());
+      for (const auto value : metadata) {
+        row.Bind(parameter++, value);
+      }
+      static_cast<void>(row.Step());
+    }
+    MigrateV25RecordsLocked(terminal_outcomes);
+    Exec(database_, detail::kEmbeddedManagerApplyJournalSchema);
+    {
+      Statement foreign_keys(database_, "PRAGMA foreign_key_check");
+      if (foreign_keys.Step()) {
+        throw ManagerApplyJournalIntegrityError(
+            "sqlite.foreign_keys", core::ProblemKind::integrity_failed);
+      }
+    }
+  }
+
+  /// Recompute every record digest of the v25 store under the current
+  /// domains, rewriting each record's stored parent references with it.
+  void MigrateV25RecordsLocked(
+      std::map<ApplyKey, ManagerApplyTerminalOutcomeDTO> &terminal_outcomes) {
+    std::vector<ApplyKey> applies;
+    {
+      Statement rows(database_,
+                     "SELECT apply_id,apply_generation "
+                     "FROM manager_apply_intents "
+                     "ORDER BY apply_id,apply_generation");
+      while (rows.Step()) {
+        applies.emplace_back(static_cast<std::uint64_t>(rows.Integer(0)),
+                             rows.Integer(1));
+      }
+    }
+    const auto update_digest = [this](const std::string_view sql,
+                                      const std::string_view digest,
+                                      const ApplyId apply_id,
+                                      const std::int64_t generation) {
+      Statement update(database_, sql);
+      update.Bind(1, digest);
+      update.Bind(2, apply_id.value());
+      update.Bind(3, generation);
+      static_cast<void>(update.Step());
+    };
+    for (const auto &key : applies) {
+      const ApplyId apply_id(key.first);
+      const std::int64_t generation = key.second;
+      const auto intent = IntentUncachedLocked(apply_id, generation);
+      if (!intent.has_value()) {
+        throw ManagerApplyJournalIntegrityError("manager_apply_intents",
+                                                core::ProblemKind::missing);
+      }
+      const auto new_intent = EncodeIntent(intent->intent).intent_digest;
+
+      const auto scope = AffectedScopeUncachedLocked(apply_id, generation);
+      std::string new_scope;
+      if (scope.has_value()) {
+        new_scope =
+            EncodeAffectedScope(ContentDigest(new_intent),
+                                scope->affected_scope)
+                .digest;
+      }
+      const auto attempt = FenceAttemptUncachedLocked(apply_id, generation);
+      std::string new_attempt;
+      if (attempt.has_value()) {
+        new_attempt =
+            EncodeFenceAttempt(ContentDigest(new_intent),
+                               ContentDigest(new_scope),
+                               attempt->fence_intent)
+                .digest;
+      }
+      const auto acceptance = FenceAcceptanceUncachedLocked(apply_id, generation);
+      std::string new_acceptance;
+      if (acceptance.has_value()) {
+        new_acceptance =
+            EncodeFenceAcceptance(
+                apply_id, ApplyGeneration(static_cast<std::uint64_t>(generation)),
+                ContentDigest(new_attempt), acceptance->accepted_fence)
+                .digest;
+      }
+      const auto convergence =
+          RuntimeConvergenceIntentUncachedLocked(apply_id, generation);
+      std::string new_convergence;
+      if (convergence.has_value()) {
+        auto dto = convergence->runtime_convergence_intent;
+        dto.fence_acceptance_digest = ContentDigest(new_acceptance);
+        new_convergence =
+            EncodeRuntimeConvergenceIntent(ContentDigest(new_intent), dto)
+                .digest;
+      }
+      std::vector<std::pair<std::int64_t, std::string>> staged_ready;
+      {
+        Statement rows(database_,
+                       "SELECT staged_ready_generation "
+                       "FROM manager_apply_runtime_staged_ready_sets "
+                       "WHERE apply_id=? AND apply_generation=? "
+                       "ORDER BY staged_ready_generation");
+        rows.Bind(1, apply_id.value());
+        rows.Bind(2, generation);
+        while (rows.Step()) {
+          staged_ready.emplace_back(rows.Integer(0), std::string{});
+        }
+      }
+      for (auto &entry : staged_ready) {
+        const auto staged =
+            RuntimeStagedReadyUncachedLocked(apply_id, generation, entry.first);
+        if (!staged.has_value()) {
+          throw ManagerApplyJournalIntegrityError(
+              "manager_apply_runtime_staged_ready_sets",
+              core::ProblemKind::missing);
+        }
+        auto dto = staged->staged_ready;
+        dto.runtime_convergence_intent_digest = ContentDigest(new_convergence);
+        entry.second = EncodeRuntimeStagedReady(dto).digest;
+      }
+      const auto materialization =
+          PrivateMaterializationUncachedLocked(apply_id, generation);
+      std::string new_materialization;
+      if (materialization.has_value()) {
+        new_materialization =
+            EncodePrivateMaterialization(materialization->private_materialization)
+                .digest;
+      }
+      const auto publication =
+          PublicationReceiptUncachedLocked(apply_id, generation);
+      std::string new_publication;
+      if (publication.has_value()) {
+        auto dto = publication->publication;
+        dto.private_materialization_content_digest =
+            ContentDigest(new_materialization);
+        dto.publication_receipt.request.private_materialization_content_digest =
+            ContentDigest(new_materialization);
+        new_publication = EncodePublicationReceipt(dto).digest;
+      }
+      const auto release_intent =
+          FenceReleaseIntentUncachedLocked(apply_id, generation);
+      std::string new_release_intent;
+      if (release_intent.has_value()) {
+        auto dto = release_intent->fence_release_intent;
+        dto.scene_completion_digest = ContentDigest(new_publication);
+        dto.fence_acceptance_digest = ContentDigest(new_acceptance);
+        new_release_intent = EncodeFenceReleaseIntent(dto).digest;
+      }
+      const auto released = FenceReleasedUncachedLocked(apply_id, generation);
+      std::string new_released;
+      if (released.has_value()) {
+        auto dto = released->fence_released;
+        dto.fence_release_intent_digest = ContentDigest(new_release_intent);
+        new_released = EncodeFenceReleasedRecord(dto).digest;
+      }
+
+      update_digest(
+          "UPDATE manager_apply_intents SET intent_digest=? "
+          "WHERE apply_id=? AND apply_generation=?",
+          new_intent, apply_id, generation);
+      if (scope.has_value()) {
+        Statement update(
+            database_,
+            "UPDATE manager_apply_affected_scopes "
+            "SET intent_digest=?,affected_scope_digest=? "
+            "WHERE apply_id=? AND apply_generation=?");
+        update.Bind(1, new_intent);
+        update.Bind(2, new_scope);
+        update.Bind(3, apply_id.value());
+        update.Bind(4, generation);
+        static_cast<void>(update.Step());
+      }
+      if (attempt.has_value()) {
+        Statement update(
+            database_,
+            "UPDATE manager_apply_fence_attempts "
+            "SET intent_digest=?,affected_scope_digest=?,"
+            "fence_attempt_digest=? "
+            "WHERE apply_id=? AND apply_generation=?");
+        update.Bind(1, new_intent);
+        update.Bind(2, new_scope);
+        update.Bind(3, new_attempt);
+        update.Bind(4, apply_id.value());
+        update.Bind(5, generation);
+        static_cast<void>(update.Step());
+      }
+      if (acceptance.has_value()) {
+        Statement update(
+            database_,
+            "UPDATE manager_apply_fence_acceptances "
+            "SET fence_attempt_digest=?,acceptance_digest=? "
+            "WHERE apply_id=? AND apply_generation=?");
+        update.Bind(1, new_attempt);
+        update.Bind(2, new_acceptance);
+        update.Bind(3, apply_id.value());
+        update.Bind(4, generation);
+        static_cast<void>(update.Step());
+      }
+      if (convergence.has_value()) {
+        Statement update(
+            database_,
+            "UPDATE manager_apply_runtime_convergence_intents "
+            "SET intent_digest=?,fence_acceptance_digest=?,"
+            "runtime_convergence_intent_digest=? "
+            "WHERE apply_id=? AND apply_generation=?");
+        update.Bind(1, new_intent);
+        update.Bind(2, new_acceptance);
+        update.Bind(3, new_convergence);
+        update.Bind(4, apply_id.value());
+        update.Bind(5, generation);
+        static_cast<void>(update.Step());
+      }
+      for (const auto &entry : staged_ready) {
+        Statement update(
+            database_,
+            "UPDATE manager_apply_runtime_staged_ready_sets "
+            "SET runtime_convergence_intent_digest=?,staged_ready_digest=? "
+            "WHERE apply_id=? AND apply_generation=? "
+            "AND staged_ready_generation=?");
+        update.Bind(1, new_convergence);
+        update.Bind(2, entry.second);
+        update.Bind(3, apply_id.value());
+        update.Bind(4, generation);
+        update.Bind(5, entry.first);
+        static_cast<void>(update.Step());
+      }
+      if (materialization.has_value()) {
+        update_digest(
+            "UPDATE manager_apply_private_materializations "
+            "SET private_materialization_content_digest=? "
+            "WHERE apply_id=? AND apply_generation=?",
+            new_materialization, apply_id, generation);
+      }
+      if (publication.has_value()) {
+        Statement update(
+            database_,
+            "UPDATE manager_apply_publication_receipts "
+            "SET private_materialization_content_digest=?,"
+            "publication_receipt_digest=? "
+            "WHERE apply_id=? AND apply_generation=?");
+        update.Bind(1, new_materialization);
+        update.Bind(2, new_publication);
+        update.Bind(3, apply_id.value());
+        update.Bind(4, generation);
+        static_cast<void>(update.Step());
+      }
+      if (release_intent.has_value()) {
+        Statement update(
+            database_,
+            "UPDATE manager_apply_fence_release_intents "
+            "SET scene_completion_digest=?,fence_acceptance_digest=?,"
+            "fence_release_intent_digest=? "
+            "WHERE apply_id=? AND apply_generation=?");
+        update.Bind(1, new_publication);
+        update.Bind(2, new_acceptance);
+        update.Bind(3, new_release_intent);
+        update.Bind(4, apply_id.value());
+        update.Bind(5, generation);
+        static_cast<void>(update.Step());
+      }
+      if (released.has_value()) {
+        Statement update(
+            database_,
+            "UPDATE manager_apply_fence_released_records "
+            "SET fence_release_intent_digest=?,fence_released_digest=? "
+            "WHERE apply_id=? AND apply_generation=?");
+        update.Bind(1, new_release_intent);
+        update.Bind(2, new_released);
+        update.Bind(3, apply_id.value());
+        update.Bind(4, generation);
+        static_cast<void>(update.Step());
+      }
+
+      const auto terminal = terminal_outcomes.find(key);
+      if (terminal == terminal_outcomes.end()) {
+        continue;
+      }
+      auto outcome = terminal->second;
+      if (outcome.state == ManagerApplyTerminalOutcomeState::kSucceeded) {
+        outcome.fence_released_digest = ContentDigest(new_released);
+        outcome.scene_completion_digest = ContentDigest(new_publication);
+        outcome.publication_receipt_digest = ContentDigest(new_publication);
+      } else {
+        outcome.failure->intent_digest = ContentDigest(new_intent);
+      }
+      const auto encoded = EncodeTerminalOutcome(outcome);
+      Statement insert(
+          database_,
+          "INSERT INTO manager_apply_terminal_outcomes ("
+          "apply_id,apply_generation,fence_released_digest,"
+          "scene_completion_digest,publication_receipt_digest,"
+          "candidate_retained_bundle_id,candidate_graph_revision,"
+          "candidate_scene_id,candidate_scene_revision_id,"
+          "candidate_scene_content_hash,intent_digest,failure_phase,"
+          "failure_error,effect_disposition,outcome_state,"
+          "terminal_outcome_digest,effect_boundary,failure_external_text,"
+          "failure_cause_external_text) "
+          "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)");
+      insert.Bind(1, apply_id.value());
+      insert.Bind(2, generation);
+      if (outcome.state == ManagerApplyTerminalOutcomeState::kSucceeded) {
+        const auto &candidate = *outcome.candidate_projection_revision;
+        insert.Bind(3, outcome.fence_released_digest->value());
+        insert.Bind(4, outcome.scene_completion_digest->value());
+        insert.Bind(5, outcome.publication_receipt_digest->value());
+        insert.Bind(6, candidate.retained_bundle_id.value());
+        insert.Bind(7, candidate.graph_revision.value());
+        insert.Bind(8, candidate.scene_revision.scene_id.value());
+        insert.Bind(9, *encoded.candidate_scene_revision_id);
+        insert.Bind(10, candidate.scene_revision.content_hash.value());
+        insert.BindNull(17);
+        insert.BindNull(18);
+        insert.BindNull(19);
+      } else {
+        insert.Bind(11, outcome.failure->intent_digest.value());
+        insert.Bind(12, ToString(outcome.failure->phase));
+        insert.Bind(13, encoded.failure_error);
+        insert.Bind(14, ToString(outcome.failure->effect_disposition));
+        insert.Bind(17, ToString(outcome.failure->effect_boundary));
+        if (encoded.failure_external_text.has_value()) {
+          insert.Bind(18, *encoded.failure_external_text);
+        } else {
+          insert.BindNull(18);
+        }
+        if (encoded.failure_cause_external_text.has_value()) {
+          insert.Bind(19, *encoded.failure_cause_external_text);
+        } else {
+          insert.BindNull(19);
+        }
+      }
+      insert.Bind(15, encoded.state);
+      insert.Bind(16, encoded.digest);
+      static_cast<void>(insert.Step());
+      Statement update(
+          database_,
+          "UPDATE manager_apply_failed_release SET terminal_outcome_digest=? "
+          "WHERE apply_id=? AND apply_generation=?");
+      update.Bind(1, encoded.digest);
+      update.Bind(2, apply_id.value());
+      update.Bind(3, generation);
+      static_cast<void>(update.Step());
+      if (acceptance.has_value()) {
+        Statement acceptance_update(
+            database_,
+            "UPDATE manager_apply_failed_release "
+            "SET fence_acceptance_digest=? "
+            "WHERE apply_id=? AND apply_generation=? "
+            "AND fence_acceptance_digest IS NOT NULL");
+        acceptance_update.Bind(1, new_acceptance);
+        acceptance_update.Bind(2, apply_id.value());
+        acceptance_update.Bind(3, generation);
+        static_cast<void>(acceptance_update.Step());
+      }
+    }
   }
 
   void InitializeOrValidateSchema() {
@@ -3034,9 +3567,7 @@ public:
     if (existing.empty()) {
       if (ScalarInteger(database_, "PRAGMA application_id") != 0 ||
           ScalarInteger(database_, "PRAGMA user_version") != 0) {
-        throw ManagerApplyJournalIntegrityError(
-            "schema-empty Apply-journal database has foreign SQLite "
-            "identity");
+        throw ManagerApplyJournalIntegrityError("sqlite.application_id", core::ProblemKind::mismatch);
       }
       Exec(database_, detail::kEmbeddedManagerApplyJournalSchema);
       Statement metadata(
@@ -3088,13 +3619,11 @@ public:
       metadata.Bind(19, kMaximumManagerApplyJournalDatabasePageImageBytes);
       static_cast<void>(metadata.Step());
     } else if (!existing.contains({"table", "apply_journal_metadata"})) {
-      throw ManagerApplyJournalIntegrityError(
-          "non-empty database lacks Apply-journal metadata");
+      throw ManagerApplyJournalIntegrityError("apply_journal_metadata", core::ProblemKind::missing);
     }
     ValidateMetadataLocked();
     if (ReadSchemaObjects(database_) != ExpectedSchemaObjects()) {
-      throw ManagerApplyJournalIntegrityError(
-          "SQLite schema objects differ from the versioned Apply artifact");
+      throw ManagerApplyJournalIntegrityError("sqlite.schema", core::ProblemKind::mismatch);
     }
     transaction.Commit();
   }
@@ -3102,13 +3631,11 @@ public:
   void ValidateMetadataLocked() const {
     if (ScalarInteger(database_, "PRAGMA application_id") !=
         kManagerApplyJournalSqliteApplicationId) {
-      throw ManagerApplyJournalIntegrityError(
-          "Apply-journal SQLite application ID mismatch");
+      throw ManagerApplyJournalIntegrityError("sqlite.application_id", core::ProblemKind::mismatch);
     }
     if (ScalarInteger(database_, "PRAGMA user_version") !=
         kManagerApplyJournalSchemaVersion) {
-      throw ManagerApplyJournalIntegrityError(
-          "Apply-journal SQLite user version mismatch");
+      throw ManagerApplyJournalIntegrityError("sqlite.user_version", core::ProblemKind::version_unsupported);
     }
     ValidateApplyJournalMetadata(database_, cell_id_);
   }
@@ -3376,8 +3903,7 @@ public:
   EnsureIntentValueLocked(const ManagerApplyIntentDTO &intent) {
     const auto encoded = EncodeIntent(intent);
     if (intent.cell_id != cell_id_) {
-      throw ManagerApplyJournalConflictError(
-          "Apply intent belongs to a different cell");
+      throw ManagerApplyJournalConflictError("cell_id", core::ProblemKind::mismatch);
     }
 
     if (const auto *existing =
@@ -3386,37 +3912,31 @@ public:
       if (existing->status.intent.intent != intent ||
           existing->status.intent.intent_digest.value() !=
               encoded.intent_digest) {
-        throw ManagerApplyJournalConflictError(
-            "Apply identity conflicts with the durable intent");
+        throw ManagerApplyJournalConflictError("apply_id", core::ProblemKind::mismatch);
       }
       return {existing->status.intent, false};
     }
     if (const auto existing_request =
             RequestLocked(intent.request_context.request_key);
         existing_request.has_value()) {
-      throw ManagerApplyJournalConflictError(
-          "public request identity already names another Apply intent");
+      throw ManagerApplyJournalConflictError("request_key", core::ProblemKind::duplicate);
     }
 
     const auto high_water = GenerationHighWaterLocked(intent.apply_id);
     if (high_water.has_value() &&
         *high_water == std::numeric_limits<std::int64_t>::max()) {
-      throw ManagerApplyJournalLimitError(
-          "Apply generation high-water mark is exhausted");
+      throw ManagerApplyJournalLimitError("apply_generation", core::ProblemKind::too_large);
     }
     const auto expected_generation =
         high_water.has_value() ? *high_water + 1 : 1;
     if (encoded.apply_generation != expected_generation) {
-      throw ManagerApplyJournalConflictError(
-          "Apply generation must advance its durable high-water mark by "
-          "exactly one");
+      throw ManagerApplyJournalConflictError("apply_generation", core::ProblemKind::mismatch);
     }
     std::optional<std::uint64_t> victim;
     if (applies_.size() >= kMaximumManagerApplyIntents) {
       victim = EvictionVictimLocked();
       if (!victim.has_value()) {
-        throw ManagerApplyJournalLimitError(
-            "Apply intent inventory reached its fixed limit");
+        throw ManagerApplyJournalLimitError("accept_intent", core::ProblemKind::too_large);
       }
     }
     // The newest Apply is never evicted, so this stays strictly increasing
@@ -3472,8 +3992,7 @@ public:
     if (encoded.expected_admission_generation.has_value() &&
         *encoded.expected_admission_generation >
             kMaximumStoredAdmissionGeneration) {
-      throw ManagerApplyJournalConflictError(
-          std::string(kAdmissionGenerationCheckFailed));
+      throw ManagerApplyJournalConflictError("admission_generation", core::ProblemKind::mismatch);
     }
     const auto file_bytes = RowFileBytesLocked(
         ThrowIfRecordTooBig(insert.values), UniqueIndexes("manager_apply_intents"));
@@ -3492,8 +4011,7 @@ public:
       if (!writes.empty()) {
         PostLocked(writes);
       }
-      throw ManagerApplyJournalLimitError(
-          "Apply intent inventory reached its fixed limit");
+      throw ManagerApplyJournalLimitError("accept_intent", core::ProblemKind::too_large);
     }
     writes.push_back(std::move(insert));
     PersistedManagerApplyIntent record{intent,
@@ -3667,8 +4185,7 @@ public:
     if (!row.IsNull(16)) {
       const auto stored_admission_generation = row.Integer(16);
       if (stored_admission_generation <= 0) {
-        throw ManagerApplyJournalIntegrityError(
-            "stored Apply admission generation is invalid");
+        throw ManagerApplyJournalIntegrityError("manager_apply_intents.admission_generation", core::ProblemKind::invalid_value);
       }
       expected_admission_generation.emplace(
           static_cast<std::uint64_t>(stored_admission_generation));
@@ -3678,16 +4195,13 @@ public:
     const auto scene_initialization = row.Text(19);
     if (scene_initialization != "preserve" &&
         scene_initialization != "initialize") {
-      throw ManagerApplyJournalIntegrityError(
-          "stored Scene initialization purpose is invalid");
+      throw ManagerApplyJournalIntegrityError("manager_apply_intents.scene_initialization", core::ProblemKind::invalid_value);
     }
     if (row.Step()) {
-      throw ManagerApplyJournalIntegrityError(
-          "Apply intent identity is not unique");
+      throw ManagerApplyJournalIntegrityError("manager_apply_intents.apply_id", core::ProblemKind::duplicate);
     }
     if (stored_generation <= 0 || predecessor_scene_revision_id <= 0) {
-      throw ManagerApplyJournalIntegrityError(
-          "stored Apply intent generation is invalid");
+      throw ManagerApplyJournalIntegrityError("manager_apply_intents.apply_generation", core::ProblemKind::invalid_value);
     }
 
     ManagerApplyIntentDTO intent{
@@ -3727,12 +4241,16 @@ public:
     EncodedIntent encoded;
     try {
       encoded = EncodeIntent(intent);
-    } catch (const std::exception &) {
-      throw ManagerApplyJournalIntegrityError("stored Apply intent is invalid");
-    }
-    if (encoded.intent_digest != stored_digest) {
+    } catch (const core::ProblemError &error) {
       throw ManagerApplyJournalIntegrityError(
-          "stored Apply intent digest is inconsistent");
+          core::ProblemError(error.problem())
+              .Within("manager_apply_intents.request")
+              .problem());
+    } catch (const std::exception &) {
+      throw ManagerApplyJournalIntegrityError("manager_apply_intents", core::ProblemKind::integrity_failed);
+    }
+    if (!StoredDigestHolds(encoded.intent_digest, stored_digest)) {
+      throw ManagerApplyJournalIntegrityError("manager_apply_intents.intent_digest", core::ProblemKind::mismatch);
     }
     return PersistedManagerApplyIntent{std::move(intent),
                                        ContentDigest(stored_digest)};
@@ -3779,8 +4297,7 @@ public:
     const auto stored_digest = row.Text(6);
     const auto component_delta = row.Text(7);
     if (row.Step()) {
-      throw ManagerApplyJournalIntegrityError(
-          "stored Apply affected scope is not unique");
+      throw ManagerApplyJournalIntegrityError("manager_apply_affected_scopes.apply_id", core::ProblemKind::duplicate);
     }
     try {
       ManagerApplyAffectedScopeDTO affected_scope{
@@ -3792,14 +4309,12 @@ public:
       };
       const ContentDigest parent_digest(intent_digest);
       const auto encoded = EncodeAffectedScope(parent_digest, affected_scope);
-      if (encoded.digest != stored_digest) {
-        throw ManagerApplyJournalIntegrityError(
-            "stored Apply affected-scope digest is inconsistent");
+      if (!StoredDigestHolds(encoded.digest, stored_digest)) {
+        throw ManagerApplyJournalIntegrityError("manager_apply_affected_scopes.digest", core::ProblemKind::mismatch);
       }
       const auto parent = IntentLocked(apply_id, apply_generation);
       if (!parent.has_value() || parent->intent_digest != parent_digest) {
-        throw ManagerApplyJournalIntegrityError(
-            "stored Apply affected scope is not bound to its exact intent");
+        throw ManagerApplyJournalIntegrityError("manager_apply_affected_scopes.intent_digest", core::ProblemKind::mismatch);
       }
       return PersistedManagerApplyAffectedScope{
           std::move(affected_scope),
@@ -3808,9 +4323,13 @@ public:
       };
     } catch (const ManagerApplyJournalIntegrityError &) {
       throw;
-    } catch (const std::exception &) {
+    } catch (const core::ProblemError &error) {
       throw ManagerApplyJournalIntegrityError(
-          "stored Apply affected scope contains an invalid value");
+          core::ProblemError(error.problem())
+              .Within("manager_apply_affected_scopes.request")
+              .problem());
+    } catch (const std::exception &) {
+      throw ManagerApplyJournalIntegrityError("manager_apply_affected_scopes", core::ProblemKind::invalid_value);
     }
   }
 
@@ -3857,8 +4376,7 @@ public:
     const auto reason = row.Text(14);
     const auto stored_digest = row.Text(15);
     if (row.Step() || operation_generation < 0 || fence_generation < 0) {
-      throw ManagerApplyJournalIntegrityError(
-          "stored Apply-fence attempt is structurally invalid");
+      throw ManagerApplyJournalIntegrityError("manager_apply_fence_attempts", core::ProblemKind::integrity_failed);
     }
     try {
       const auto configurations =
@@ -3883,9 +4401,8 @@ public:
       const ContentDigest scope_digest(affected_scope_digest);
       const auto encoded =
           EncodeFenceAttempt(parent_digest, scope_digest, intent);
-      if (encoded.digest != stored_digest) {
-        throw ManagerApplyJournalIntegrityError(
-            "stored Apply-fence attempt digest is inconsistent");
+      if (!StoredDigestHolds(encoded.digest, stored_digest)) {
+        throw ManagerApplyJournalIntegrityError("manager_apply_fence_attempts.digest", core::ProblemKind::mismatch);
       }
       const auto parent = IntentLocked(apply_id, apply_generation);
       const auto affected_scope =
@@ -3901,8 +4418,7 @@ public:
                   .retained_bundle_id != intent.expected_retained_bundle_id ||
           parent->intent.expected_active_projection_revision.graph_revision !=
               intent.expected_graph_revision) {
-        throw ManagerApplyJournalIntegrityError(
-            "stored Apply-fence attempt is not bound to its exact intent");
+        throw ManagerApplyJournalIntegrityError("manager_apply_fence_attempts.intent_digest", core::ProblemKind::mismatch);
       }
       return PersistedManagerApplyFenceAttempt{
           std::move(intent),
@@ -3913,8 +4429,7 @@ public:
     } catch (const ManagerApplyJournalIntegrityError &) {
       throw;
     } catch (const std::exception &) {
-      throw ManagerApplyJournalIntegrityError(
-          "stored Apply-fence attempt contains an invalid value");
+      throw ManagerApplyJournalIntegrityError("manager_apply_fence_attempts", core::ProblemKind::invalid_value);
     }
   }
 
@@ -3953,8 +4468,7 @@ public:
     const auto replay_status = row.Text(8);
     const auto stored_digest = row.Text(9);
     if (row.Step() || fence_generation <= 0 || accepted_at_ns < 0) {
-      throw ManagerApplyJournalIntegrityError(
-          "stored Apply-fence acceptance is structurally invalid");
+      throw ManagerApplyJournalIntegrityError("manager_apply_fence_acceptances", core::ProblemKind::integrity_failed);
     }
     try {
       core::RequestReplayStatusDTO status;
@@ -3963,8 +4477,7 @@ public:
       } else if (replay_status == "replayed_exact") {
         status = core::RequestReplayStatusDTO::kReplayedExact;
       } else {
-        throw ManagerApplyJournalIntegrityError(
-            "stored Apply-fence replay status is invalid");
+        throw ManagerApplyJournalIntegrityError("manager_apply_fence_acceptances.status", core::ProblemKind::invalid_value);
       }
       ConfigurationFenceAcceptedDTO accepted{
           ConfigurationFenceId(fence_id),
@@ -3979,16 +4492,14 @@ public:
           apply_id,
           ApplyGeneration(static_cast<std::uint64_t>(apply_generation)),
           parent_digest, accepted);
-      if (encoded.digest != stored_digest) {
-        throw ManagerApplyJournalIntegrityError(
-            "stored Apply-fence acceptance digest is inconsistent");
+      if (!StoredDigestHolds(encoded.digest, stored_digest)) {
+        throw ManagerApplyJournalIntegrityError("manager_apply_fence_acceptances.digest", core::ProblemKind::mismatch);
       }
       const auto attempt = FenceAttemptLocked(apply_id, apply_generation);
       if (!attempt.has_value() ||
           attempt->fence_attempt_digest != parent_digest ||
           !accepted.matches(attempt->fence_intent)) {
-        throw ManagerApplyJournalIntegrityError(
-            "stored Apply-fence acceptance is not bound to its exact attempt");
+        throw ManagerApplyJournalIntegrityError("manager_apply_fence_acceptances.attempt_digest", core::ProblemKind::mismatch);
       }
       return PersistedManagerApplyFenceAcceptance{
           apply_id,
@@ -4000,8 +4511,7 @@ public:
     } catch (const ManagerApplyJournalIntegrityError &) {
       throw;
     } catch (const std::exception &) {
-      throw ManagerApplyJournalIntegrityError(
-          "stored Apply-fence acceptance contains an invalid value");
+      throw ManagerApplyJournalIntegrityError("manager_apply_fence_acceptances", core::ProblemKind::invalid_value);
     }
   }
 
@@ -4040,8 +4550,7 @@ public:
     const auto runtime_units = row.Text(6);
     const auto stored_digest = row.Text(7);
     if (row.Step() || publication_generation <= 0) {
-      throw ManagerApplyJournalIntegrityError(
-          "stored runtime convergence intent is structurally invalid");
+      throw ManagerApplyJournalIntegrityError("manager_apply_runtime_convergence_intents", core::ProblemKind::integrity_failed);
     }
     try {
       ManagerApplyRuntimeConvergenceIntentDTO intent{
@@ -4060,7 +4569,8 @@ public:
           EncodeRuntimeConvergenceIntent(parent_digest, intent);
       const auto parent = IntentLocked(apply_id, apply_generation);
       const auto acceptance = FenceAcceptanceLocked(apply_id, apply_generation);
-      if (encoded.digest != stored_digest || !parent.has_value() ||
+      if (!StoredDigestHolds(encoded.digest, stored_digest) ||
+          !parent.has_value() ||
           parent->intent_digest != parent_digest ||
           parent->intent.candidate_retained_bundle_id !=
               intent.candidate_retained_bundle_id ||
@@ -4068,17 +4578,14 @@ public:
               intent.candidate_graph_revision ||
           !acceptance.has_value() ||
           acceptance->acceptance_digest != intent.fence_acceptance_digest) {
-        throw ManagerApplyJournalIntegrityError(
-            "stored runtime convergence intent is not bound to its exact "
-            "Apply/fence records");
+        throw ManagerApplyJournalIntegrityError("manager_apply_runtime_convergence_intents", core::ProblemKind::mismatch);
       }
       return PersistedManagerApplyRuntimeConvergenceIntent{
           std::move(intent), parent_digest, ContentDigest(stored_digest)};
     } catch (const ManagerApplyJournalIntegrityError &) {
       throw;
     } catch (const std::exception &) {
-      throw ManagerApplyJournalIntegrityError(
-          "stored runtime convergence intent contains an invalid value");
+      throw ManagerApplyJournalIntegrityError("manager_apply_runtime_convergence_intents", core::ProblemKind::invalid_value);
     }
   }
 
@@ -4119,8 +4626,7 @@ public:
     const auto stored_digest = row.Text(5);
     if (row.Step() || staged_ready_generation <= 0 ||
         publication_generation <= 0 || evaluated_at_ns <= 0) {
-      throw ManagerApplyJournalIntegrityError(
-          "stored runtime staged-ready set is structurally invalid");
+      throw ManagerApplyJournalIntegrityError("manager_apply_runtime_staged_ready_sets", core::ProblemKind::integrity_failed);
     }
     try {
       ManagerApplyRuntimeStagedReadyDTO staged_ready{
@@ -4137,7 +4643,8 @@ public:
       const auto encoded = EncodeRuntimeStagedReady(staged_ready);
       const auto intent =
           RuntimeConvergenceIntentLocked(apply_id, apply_generation);
-      if (encoded.digest != stored_digest || !intent.has_value() ||
+      if (!StoredDigestHolds(encoded.digest, stored_digest) ||
+          !intent.has_value() ||
           intent->runtime_convergence_intent_digest !=
               staged_ready.runtime_convergence_intent_digest ||
           intent->runtime_convergence_intent
@@ -4148,9 +4655,7 @@ public:
               staged_ready.predecessor_public_pointer_digest ||
           intent->runtime_convergence_intent.runtime_units.size() !=
               staged_ready.runtime_units.size()) {
-        throw ManagerApplyJournalIntegrityError(
-            "stored runtime staged-ready set is not bound to its exact "
-            "convergence intent");
+        throw ManagerApplyJournalIntegrityError("manager_apply_runtime_staged_ready_sets.convergence_intent_digest", core::ProblemKind::mismatch);
       }
       for (std::size_t index = 0U; index < staged_ready.runtime_units.size();
            ++index) {
@@ -4168,17 +4673,14 @@ public:
             evidence.ready_runtime_role_ids != plan.required_runtime_role_ids ||
             evidence.dependency_runtime_epochs.size() !=
                 plan.dependency_runtime_unit_ids.size()) {
-          throw ManagerApplyJournalIntegrityError(
-              "stored runtime staged-ready row differs from its plan");
+          throw ManagerApplyJournalIntegrityError("manager_apply_runtime_staged_ready_sets", core::ProblemKind::mismatch);
         }
         for (std::size_t dependency = 0U;
              dependency < evidence.dependency_runtime_epochs.size();
              ++dependency) {
           if (evidence.dependency_runtime_epochs[dependency].runtime_unit_id !=
               plan.dependency_runtime_unit_ids[dependency]) {
-            throw ManagerApplyJournalIntegrityError(
-                "stored runtime staged-ready dependency differs from its "
-                "plan");
+            throw ManagerApplyJournalIntegrityError("manager_apply_runtime_staged_ready_sets.dependencies", core::ProblemKind::mismatch);
           }
         }
       }
@@ -4187,8 +4689,7 @@ public:
     } catch (const ManagerApplyJournalIntegrityError &) {
       throw;
     } catch (const std::exception &) {
-      throw ManagerApplyJournalIntegrityError(
-          "stored runtime staged-ready set contains an invalid value");
+      throw ManagerApplyJournalIntegrityError("manager_apply_runtime_staged_ready_sets", core::ProblemKind::invalid_value);
     }
   }
 
@@ -4206,8 +4707,7 @@ public:
     }
     const auto generation = row.Integer(0);
     if (generation <= 0 || row.Step()) {
-      throw ManagerApplyJournalIntegrityError(
-          "runtime staged-ready high-water row is invalid");
+      throw ManagerApplyJournalIntegrityError("manager_apply_runtime_staged_ready_sets.generation", core::ProblemKind::invalid_value);
     }
     return RuntimeStagedReadyLocked(apply_id, apply_generation, generation);
   }
@@ -4251,8 +4751,7 @@ public:
     const auto stored_digest = row.Text(8);
     if (row.Step() || apply_generation <= 0 ||
         candidate_scene_revision <= 0 || canonical_size <= 0) {
-      throw ManagerApplyJournalIntegrityError(
-          "stored private materialization is structurally invalid");
+      throw ManagerApplyJournalIntegrityError("manager_apply_private_materializations", core::ProblemKind::integrity_failed);
     }
     try {
       ManagerApplyPrivateMaterializationDTO materialization{
@@ -4273,7 +4772,8 @@ public:
       };
       const auto encoded = EncodePrivateMaterialization(materialization);
       const auto intent = IntentLocked(apply_id, apply_generation);
-      if (encoded.digest != stored_digest || !intent.has_value() ||
+      if (!StoredDigestHolds(encoded.digest, stored_digest) ||
+          !intent.has_value() ||
           materialization.authoritative_scene_snapshot_digest !=
               materialization.candidate_projection_revision.scene_revision
                   .content_hash ||
@@ -4282,17 +4782,14 @@ public:
                   .retained_bundle_id ||
           intent->intent.candidate_graph_revision !=
               materialization.candidate_projection_revision.graph_revision) {
-        throw ManagerApplyJournalIntegrityError(
-            "stored private materialization is not bound to its exact Apply "
-            "and authoritative Scene snapshot");
+        throw ManagerApplyJournalIntegrityError("manager_apply_private_materializations", core::ProblemKind::mismatch);
       }
       return PersistedManagerApplyPrivateMaterialization{
           std::move(materialization), ContentDigest(stored_digest)};
     } catch (const ManagerApplyJournalIntegrityError &) {
       throw;
     } catch (const std::exception &) {
-      throw ManagerApplyJournalIntegrityError(
-          "stored private materialization contains an invalid value");
+      throw ManagerApplyJournalIntegrityError("manager_apply_private_materializations", core::ProblemKind::invalid_value);
     }
   }
 
@@ -4338,8 +4835,7 @@ public:
         previous_generation == std::numeric_limits<std::int64_t>::max() ||
         publication_generation <= 0 ||
         publication_generation != previous_generation + 1) {
-      throw ManagerApplyJournalIntegrityError(
-          "stored Apply publication receipt is structurally invalid");
+      throw ManagerApplyJournalIntegrityError("manager_apply_publication_receipts", core::ProblemKind::integrity_failed);
     }
     try {
       const ProjectionRevisionDTO candidate{
@@ -4375,20 +4871,18 @@ public:
       const auto encoded = EncodePublicationReceipt(publication);
       const auto materialization =
           PrivateMaterializationLocked(apply_id, apply_generation);
-      if (encoded.digest != stored_digest || !materialization.has_value() ||
+      if (!StoredDigestHolds(encoded.digest, stored_digest) ||
+          !materialization.has_value() ||
           materialization->private_materialization_content_digest !=
               publication.private_materialization_content_digest) {
-        throw ManagerApplyJournalIntegrityError(
-            "stored Apply publication is not bound to its exact predecessor "
-            "records");
+        throw ManagerApplyJournalIntegrityError("manager_apply_publication_receipts", core::ProblemKind::mismatch);
       }
       return PersistedManagerApplyPublicationReceipt{
           std::move(publication), ContentDigest(stored_digest)};
     } catch (const ManagerApplyJournalIntegrityError &) {
       throw;
     } catch (const std::exception &) {
-      throw ManagerApplyJournalIntegrityError(
-          "stored Apply publication contains an invalid value");
+      throw ManagerApplyJournalIntegrityError("manager_apply_publication_receipts", core::ProblemKind::invalid_value);
     }
   }
 
@@ -4419,8 +4913,7 @@ public:
     const auto request_encoding = row.Text(2);
     const auto stored_digest = row.Text(3);
     if (row.Step() || apply_generation <= 0) {
-      throw ManagerApplyJournalIntegrityError(
-          "stored fence-release intent is structurally invalid");
+      throw ManagerApplyJournalIntegrityError("manager_apply_fence_release_intents", core::ProblemKind::integrity_failed);
     }
     try {
       ManagerApplyFenceReleaseIntentDTO intent{
@@ -4433,7 +4926,7 @@ public:
       const auto acceptance = FenceAcceptanceLocked(apply_id, apply_generation);
       const auto publication =
           PublicationReceiptLocked(apply_id, apply_generation);
-      if (encoded.digest != stored_digest ||
+      if (!StoredDigestHolds(encoded.digest, stored_digest) ||
           evidence.owner_transaction.apply_id != apply_id ||
           evidence.owner_transaction.apply_generation.value() !=
               static_cast<std::uint64_t>(apply_generation) ||
@@ -4456,17 +4949,14 @@ public:
           publication->publication.publication_receipt
                   .durable_public_pointer_content_digest !=
               evidence.active_public_pointer_digest) {
-        throw ManagerApplyJournalIntegrityError(
-            "stored fence-release intent is not bound to exact completed, "
-            "fence, and publication evidence");
+        throw ManagerApplyJournalIntegrityError("manager_apply_fence_release_intents", core::ProblemKind::mismatch);
       }
       return PersistedManagerApplyFenceReleaseIntent{
           std::move(intent), ContentDigest(stored_digest)};
     } catch (const ManagerApplyJournalIntegrityError &) {
       throw;
     } catch (const std::exception &) {
-      throw ManagerApplyJournalIntegrityError(
-          "stored fence-release intent contains an invalid value");
+      throw ManagerApplyJournalIntegrityError("manager_apply_fence_release_intents", core::ProblemKind::invalid_value);
     }
   }
 
@@ -4495,8 +4985,7 @@ public:
     const auto released_encoding = row.Text(1);
     const auto stored_digest = row.Text(2);
     if (row.Step() || apply_generation <= 0) {
-      throw ManagerApplyJournalIntegrityError(
-          "stored fence-released record is structurally invalid");
+      throw ManagerApplyJournalIntegrityError("manager_apply_fence_released_records", core::ProblemKind::integrity_failed);
     }
     try {
       ManagerApplyFenceReleasedDTO released{
@@ -4507,7 +4996,7 @@ public:
       const auto intent = FenceReleaseIntentLocked(apply_id, apply_generation);
       const auto &owner = released.released_fence.request
                               .reconciliation_evidence.owner_transaction;
-      if (encoded.digest != stored_digest || owner.apply_id != apply_id ||
+      if (!StoredDigestHolds(encoded.digest, stored_digest) ||
           owner.apply_generation.value() !=
               static_cast<std::uint64_t>(apply_generation) ||
           !intent.has_value() ||
@@ -4515,16 +5004,14 @@ public:
               released.fence_release_intent_digest ||
           intent->fence_release_intent.release_request !=
               released.released_fence.request) {
-        throw ManagerApplyJournalIntegrityError(
-            "stored fence release receipt is not bound to its exact intent");
+        throw ManagerApplyJournalIntegrityError("manager_apply_fence_released_records.intent_digest", core::ProblemKind::mismatch);
       }
       return PersistedManagerApplyFenceReleased{std::move(released),
                                                 ContentDigest(stored_digest)};
     } catch (const ManagerApplyJournalIntegrityError &) {
       throw;
     } catch (const std::exception &) {
-      throw ManagerApplyJournalIntegrityError(
-          "stored fence release receipt contains an invalid value");
+      throw ManagerApplyJournalIntegrityError("manager_apply_fence_released_records", core::ProblemKind::invalid_value);
     }
   }
 
@@ -4545,9 +5032,10 @@ public:
                   "publication_receipt_digest,candidate_retained_bundle_id,"
                   "candidate_graph_revision,candidate_scene_id,"
                   "candidate_scene_revision_id,candidate_scene_content_hash,"
-                  "intent_digest,failure_phase,failure_code,failure_message,"
+                  "intent_digest,failure_phase,failure_error,"
                   "effect_disposition,outcome_state,terminal_outcome_digest,"
-                  "cause_code,cause_details,producer,effect_boundary "
+                  "effect_boundary,failure_external_text,"
+                  "failure_cause_external_text "
                   "FROM manager_apply_terminal_outcomes "
                   "WHERE apply_id=? AND apply_generation=?");
     row.Bind(1, apply_id.value());
@@ -4555,11 +5043,12 @@ public:
     if (!row.Step()) {
       return std::nullopt;
     }
-    const auto state = row.Text(13);
-    const auto stored_digest = row.Text(14);
+    const auto state = row.Text(12);
+    const auto stored_digest = row.Text(13);
+    const auto stored_external_text = row.OptionalText(15);
+    const auto stored_cause_external_text = row.OptionalText(16);
     if (apply_generation <= 0) {
-      throw ManagerApplyJournalIntegrityError(
-          "stored terminal Apply outcome is structurally invalid");
+      throw ManagerApplyJournalIntegrityError("manager_apply_terminal_outcomes", core::ProblemKind::integrity_failed);
     }
     try {
       ManagerApplyTerminalOutcomeDTO outcome{
@@ -4575,8 +5064,7 @@ public:
       if (outcome.state == ManagerApplyTerminalOutcomeState::kSucceeded) {
         const auto candidate_scene_revision = row.Integer(6);
         if (candidate_scene_revision <= 0) {
-          throw ManagerApplyJournalIntegrityError(
-              "stored terminal Apply outcome has an invalid scene revision");
+          throw ManagerApplyJournalIntegrityError("manager_apply_terminal_outcomes.candidate_scene_revision_id", core::ProblemKind::out_of_range);
         }
         outcome.candidate_projection_revision = ProjectionRevisionDTO{
             RetainedBundleId(row.Text(3)),
@@ -4591,33 +5079,63 @@ public:
         outcome.scene_completion_digest = ContentDigest(row.Text(1));
         outcome.fence_released_digest = ContentDigest(row.Text(0));
       } else {
-        const auto disposition = ParseEffectDisposition(row.Text(12));
+        const auto disposition = ParseEffectDisposition(row.Text(11));
         const auto required_disposition =
             outcome.state == ManagerApplyTerminalOutcomeState::kFailed
                 ? ManagerApplyEffectDisposition::kKnown
                 : ManagerApplyEffectDisposition::kUnknown;
         if (disposition != required_disposition) {
-          throw ManagerApplyJournalIntegrityError(
-              "stored terminal Apply failure disposition does not match its "
-              "state");
+          throw ManagerApplyJournalIntegrityError("manager_apply_terminal_outcomes.effect_disposition", core::ProblemKind::mismatch);
         }
         outcome.failure = ManagerApplyFailureEvidenceDTO{
             ContentDigest(row.Text(8)),
             ParseManagerApplyPhase(row.Text(9)),
-            row.Text(10),
-            row.Text(11),
+            core::ErrorFromCanonicalValue(
+                content_identity::parse_canonical_json(row.Text(10))),
             disposition,
-            row.Text(15),
-            DecodeCauseDetails(row.Text(16)),
-            row.Text(17),
-            ParseEffectBoundary(row.Text(18)),
+            ParseEffectBoundary(row.Text(14)),
         };
       }
-      const auto encoded = EncodeTerminalOutcome(outcome);
-      if (encoded.digest != stored_digest) {
+      // The outside texts' bytes go back into the canonical error's text
+      // tables (their `cut` and History id are kept there): a stored text
+      // needs its table, a table needs its stored text.
+      if (outcome.failure.has_value()) {
+        auto &error = outcome.failure->error;
+        const auto restore = [](std::unique_ptr<core::ExternalText> &text,
+                                const std::optional<std::string> &bytes,
+                                const std::string_view path) {
+          if ((text != nullptr) != bytes.has_value()) {
+            throw ManagerApplyJournalIntegrityError(
+                std::string(path), core::ProblemKind::mismatch);
+          }
+          if (text != nullptr) {
+            if (!text->text.empty()) {
+              throw ManagerApplyJournalIntegrityError(
+                  "manager_apply_terminal_outcomes.failure_error",
+                  core::ProblemKind::not_canonical);
+            }
+            text->text = *bytes;
+          }
+        };
+        restore(error.external_text, stored_external_text,
+                "manager_apply_terminal_outcomes.failure_external_text");
+        if (error.cause != nullptr) {
+          restore(error.cause->external_text, stored_cause_external_text,
+                  "manager_apply_terminal_outcomes.failure_cause_external_text");
+        } else if (stored_cause_external_text.has_value()) {
+          throw ManagerApplyJournalIntegrityError(
+              "manager_apply_terminal_outcomes.failure_cause_external_text",
+              core::ProblemKind::mismatch);
+        }
+      } else if (stored_external_text.has_value() ||
+                 stored_cause_external_text.has_value()) {
         throw ManagerApplyJournalIntegrityError(
-            "stored terminal Apply outcome digest is inconsistent");
+            "manager_apply_terminal_outcomes.failure_external_text",
+            core::ProblemKind::mismatch);
       }
+      const auto encoded = EncodeTerminalOutcome(outcome);
+      RequireStoredDigest(encoded.digest, stored_digest,
+                          "manager_apply_terminal_outcomes.terminal_outcome_digest");
       if (outcome.state == ManagerApplyTerminalOutcomeState::kSucceeded) {
         const auto released = FenceReleasedLocked(apply_id, apply_generation);
         const auto publication =
@@ -4632,30 +5150,24 @@ public:
                 outcome.candidate_projection_revision ||
             publication->publication_receipt_digest !=
                 outcome.publication_receipt_digest) {
-          throw ManagerApplyJournalIntegrityError(
-              "stored terminal Apply outcome is not bound to exact completion "
-              "evidence");
+          throw ManagerApplyJournalIntegrityError("manager_apply_terminal_outcomes", core::ProblemKind::mismatch);
         }
       } else {
         const auto intent = IntentLocked(apply_id, apply_generation);
         if (!intent.has_value() ||
             intent->intent_digest != outcome.failure->intent_digest) {
-          throw ManagerApplyJournalIntegrityError(
-              "stored terminal Apply failure is not bound to its exact "
-              "intent");
+          throw ManagerApplyJournalIntegrityError("manager_apply_terminal_outcomes.failure.intent_digest", core::ProblemKind::mismatch);
         }
       }
       if (row.Step()) {
-        throw ManagerApplyJournalIntegrityError(
-            "stored terminal Apply outcome is not unique");
+        throw ManagerApplyJournalIntegrityError("manager_apply_terminal_outcomes", core::ProblemKind::duplicate);
       }
       return PersistedManagerApplyTerminalOutcome{std::move(outcome),
                                                   ContentDigest(stored_digest)};
     } catch (const ManagerApplyJournalIntegrityError &) {
       throw;
     } catch (const std::exception &) {
-      throw ManagerApplyJournalIntegrityError(
-          "stored terminal Apply outcome contains an invalid value");
+      throw ManagerApplyJournalIntegrityError("manager_apply_terminal_outcomes", core::ProblemKind::invalid_value);
     }
   }
 
@@ -4685,13 +5197,13 @@ public:
     if (row.Step() || apply_generation <= 0 || acknowledged < 0 || acknowledged > 1 ||
         (released_encoding && !request) ||
         (acknowledged == 1 && !released_encoding && request))
-      throw ManagerApplyJournalIntegrityError("failed Apply release row is invalid");
+      throw ManagerApplyJournalIntegrityError("manager_apply_failed_release", core::ProblemKind::integrity_failed);
     const auto status = StatusLocked(apply_id, apply_generation);
     if (!status || !IsFailedTerminal(*status) ||
         status->terminal_outcome->terminal_outcome_digest.value() != terminal_digest ||
         (acceptance_digest && (!status->fence_acceptance ||
                                status->fence_acceptance->acceptance_digest.value() != *acceptance_digest)))
-      throw ManagerApplyJournalIntegrityError("failed Apply release has no before-effect owner evidence");
+      throw ManagerApplyJournalIntegrityError("manager_apply_failed_release.owner_evidence", core::ProblemKind::missing);
     if (request) {
       const auto &evidence = request->reconciliation_evidence;
       const auto &intent = status->intent.intent;
@@ -4715,13 +5227,13 @@ public:
           evidence.owner_transaction.apply_generation.value() != static_cast<std::uint64_t>(apply_generation) ||
           !fence_named || !(names_predecessor || names_candidate) ||
           active.scene_revision.scene_id != predecessor.scene_revision.scene_id)
-        throw ManagerApplyJournalIntegrityError("failed Apply release does not name its held predecessor");
+        throw ManagerApplyJournalIntegrityError("manager_apply_failed_release.held_predecessor", core::ProblemKind::missing);
     }
     std::optional<ConfigurationFenceReleasedDTO> released;
     if (released_encoding) {
       released = DecodeFenceReleased(*released_encoding);
       if (released->request != *request)
-        throw ManagerApplyJournalIntegrityError("failed Apply release receipt differs from its request");
+        throw ManagerApplyJournalIntegrityError("manager_apply_failed_release.receipt", core::ProblemKind::mismatch);
     }
     return PersistedFailedApplyRelease{
         ContentDigest(terminal_digest),
@@ -4825,7 +5337,7 @@ public:
          (!status->fence_acceptance ||
           status->fence_acceptance->acceptance_digest !=
               *release.fence_acceptance_digest)))
-      throw ManagerApplyJournalIntegrityError("failed Apply release has no before-effect owner evidence");
+      throw ManagerApplyJournalIntegrityError("manager_apply_failed_release.owner_evidence", core::ProblemKind::missing);
     if (release.request) {
       const auto &evidence = release.request->reconciliation_evidence;
       const auto &intent = status->intent.intent;
@@ -4849,10 +5361,10 @@ public:
           evidence.owner_transaction.apply_generation.value() != static_cast<std::uint64_t>(apply_generation) ||
           !fence_named || !(names_predecessor || names_candidate) ||
           active.scene_revision.scene_id != predecessor.scene_revision.scene_id)
-        throw ManagerApplyJournalIntegrityError("failed Apply release does not name its held predecessor");
+        throw ManagerApplyJournalIntegrityError("manager_apply_failed_release.held_predecessor", core::ProblemKind::missing);
     }
     if (release.released && release.released->request != *release.request)
-      throw ManagerApplyJournalIntegrityError("failed Apply release receipt differs from its request");
+      throw ManagerApplyJournalIntegrityError("manager_apply_failed_release.receipt", core::ProblemKind::mismatch);
   }
 
   // The failed-release record, checked as every read of the row checked it.
@@ -4945,26 +5457,22 @@ public:
     JournalTimingSpan timing("manager_apply_integrity_total_intent_count");
     Statement integrity(database_, "PRAGMA integrity_check");
     if (!integrity.Step() || integrity.Text(0) != "ok" || integrity.Step()) {
-      throw ManagerApplyJournalIntegrityError(
-          "Apply-journal SQLite integrity_check failed");
+      throw ManagerApplyJournalIntegrityError("sqlite", core::ProblemKind::integrity_failed);
     }
     Statement foreign_keys(database_, "PRAGMA foreign_key_check");
     if (foreign_keys.Step()) {
-      throw ManagerApplyJournalIntegrityError(
-          "Apply-journal SQLite foreign-key check failed");
+      throw ManagerApplyJournalIntegrityError("sqlite", core::ProblemKind::integrity_failed);
     }
     ValidateMetadataLocked();
     if (ReadSchemaObjects(database_) != ExpectedSchemaObjects()) {
-      throw ManagerApplyJournalIntegrityError(
-          "SQLite schema objects differ from the versioned Apply artifact");
+      throw ManagerApplyJournalIntegrityError("sqlite.schema", core::ProblemKind::mismatch);
     }
     const auto page_count = ScalarInteger(database_, "PRAGMA page_count");
     const auto page_size = ScalarInteger(database_, "PRAGMA page_size");
     if (page_count < 0 || page_size <= 0 ||
         page_count >
             kMaximumManagerApplyJournalDatabasePageImageBytes / page_size) {
-      throw ManagerApplyJournalLimitError(
-          "SQLite main database page image exceeds its ceiling");
+      throw ManagerApplyJournalLimitError("sqlite.page_image", core::ProblemKind::too_large);
     }
     const auto intent_count =
         ScalarInteger(database_, "SELECT COUNT(*) FROM manager_apply_intents");
@@ -4976,8 +5484,7 @@ public:
     if (intent_count < 0 ||
         intent_count > static_cast<std::int64_t>(kMaximumManagerApplyIntents) ||
         distinct_apply_ids < 0 || distinct_apply_ids > intent_count) {
-      throw ManagerApplyJournalIntegrityError(
-          "stored Apply-journal cardinality is invalid");
+      throw ManagerApplyJournalIntegrityError("manager_apply_journal.counts", core::ProblemKind::cardinality);
     }
 
     Statement rows(
@@ -4992,25 +5499,21 @@ public:
     while (rows.Step()) {
       ++observed;
       if (observed > static_cast<std::int64_t>(kMaximumManagerApplyIntents)) {
-        throw ManagerApplyJournalIntegrityError(
-            "stored Apply intent inventory exceeds its ceiling");
+        throw ManagerApplyJournalIntegrityError("manager_apply_intents", core::ProblemKind::cardinality);
       }
       const auto apply_id = ApplyId(static_cast<std::uint64_t>(rows.Integer(0)));
       const auto generation = rows.Integer(1);
       const auto request_key = KeyFromBytes(rows.Blob(2));
       auto [expected, inserted] = expected_generations.emplace(apply_id, 1);
       if (generation != expected->second) {
-        throw ManagerApplyJournalIntegrityError(
-            "Apply generations are not contiguous for one Apply identity");
+        throw ManagerApplyJournalIntegrityError("manager_apply_intents.apply_generation", core::ProblemKind::incomplete);
       }
       ++expected->second;
       if (!request_identities.emplace(request_key).second) {
-        throw ManagerApplyJournalIntegrityError(
-            "stored Apply request identity is duplicated");
+        throw ManagerApplyJournalIntegrityError("manager_apply_intents.request_key", core::ProblemKind::duplicate);
       }
       if (!IntentLocked(apply_id, generation).has_value()) {
-        throw ManagerApplyJournalIntegrityError(
-            "Apply intent inventory references a missing record");
+        throw ManagerApplyJournalIntegrityError("manager_apply_intents", core::ProblemKind::missing);
       }
       static_cast<void>(inserted);
     }
@@ -5018,8 +5521,7 @@ public:
         expected_generations.size() !=
             static_cast<std::size_t>(distinct_apply_ids) ||
         request_identities.size() != static_cast<std::size_t>(intent_count)) {
-      throw ManagerApplyJournalIntegrityError(
-          "Apply intent inventory is inconsistent");
+      throw ManagerApplyJournalIntegrityError("manager_apply_intents", core::ProblemKind::mismatch);
     }
     const auto affected_scope_count = ScalarInteger(
         database_, "SELECT COUNT(*) FROM manager_apply_affected_scopes");
@@ -5079,8 +5581,7 @@ public:
         private_materialization_count > runtime_staged_ready_count ||
         attempt_count > affected_scope_count ||
         affected_scope_count > intent_count) {
-      throw ManagerApplyJournalIntegrityError(
-          "stored Apply-fence journal cardinality is invalid");
+      throw ManagerApplyJournalIntegrityError("manager_apply_journal.counts", core::ProblemKind::cardinality);
     }
     Statement affected_scopes(
         database_,
@@ -5096,8 +5597,7 @@ public:
           !AffectedScopeLocked(ApplyId(static_cast<std::uint64_t>(affected_scopes.Integer(0))),
                                affected_scopes.Integer(1))
                .has_value()) {
-        throw ManagerApplyJournalIntegrityError(
-            "stored Apply affected-scope inventory is inconsistent");
+        throw ManagerApplyJournalIntegrityError("manager_apply_affected_scopes", core::ProblemKind::mismatch);
       }
     }
     Statement attempts(
@@ -5113,8 +5613,7 @@ public:
               static_cast<std::int64_t>(kMaximumManagerApplyFenceAttempts) ||
           !FenceAttemptLocked(ApplyId(static_cast<std::uint64_t>(attempts.Integer(0))), attempts.Integer(1))
                .has_value()) {
-        throw ManagerApplyJournalIntegrityError(
-            "stored Apply-fence attempt inventory is inconsistent");
+        throw ManagerApplyJournalIntegrityError("manager_apply_fence_attempts", core::ProblemKind::mismatch);
       }
     }
     Statement acceptances(database_,
@@ -5131,15 +5630,13 @@ public:
           !FenceAcceptanceLocked(ApplyId(static_cast<std::uint64_t>(acceptances.Integer(0))),
                                  acceptances.Integer(1))
                .has_value()) {
-        throw ManagerApplyJournalIntegrityError(
-            "stored Apply-fence acceptance inventory is inconsistent");
+        throw ManagerApplyJournalIntegrityError("manager_apply_fence_acceptances", core::ProblemKind::mismatch);
       }
     }
     if (observed_affected_scopes != affected_scope_count ||
         observed_attempts != attempt_count ||
         observed_acceptances != acceptance_count) {
-      throw ManagerApplyJournalIntegrityError(
-          "stored Apply-fence inventory count is inconsistent");
+      throw ManagerApplyJournalIntegrityError("manager_apply_journal.counts", core::ProblemKind::mismatch);
     }
     Statement runtime_intents(database_,
                               "SELECT apply_id,apply_generation "
@@ -5155,8 +5652,7 @@ public:
           !RuntimeConvergenceIntentLocked(ApplyId(static_cast<std::uint64_t>(runtime_intents.Integer(0))),
                                           runtime_intents.Integer(1))
                .has_value()) {
-        throw ManagerApplyJournalIntegrityError(
-            "stored runtime convergence-intent inventory is inconsistent");
+        throw ManagerApplyJournalIntegrityError("manager_apply_runtime_convergence_intents", core::ProblemKind::mismatch);
       }
     }
     Statement staged_ready_sets(
@@ -5181,16 +5677,14 @@ public:
           staged_generation != expected->second ||
           !RuntimeStagedReadyLocked(apply, apply_generation, staged_generation)
                .has_value()) {
-        throw ManagerApplyJournalIntegrityError(
-            "stored runtime staged-ready inventory is inconsistent");
+        throw ManagerApplyJournalIntegrityError("manager_apply_runtime_staged_ready_sets", core::ProblemKind::mismatch);
       }
       ++expected->second;
       static_cast<void>(inserted);
     }
     if (observed_runtime_intents != runtime_intent_count ||
         observed_staged_ready != runtime_staged_ready_count) {
-      throw ManagerApplyJournalIntegrityError(
-          "stored runtime convergence inventory count is inconsistent");
+      throw ManagerApplyJournalIntegrityError("manager_apply_journal.counts", core::ProblemKind::mismatch);
     }
     Statement private_materializations(
         database_, "SELECT apply_id,apply_generation "
@@ -5209,8 +5703,7 @@ public:
                ApplyId(static_cast<std::uint64_t>(private_materializations.Integer(0))),
                private_materializations.Integer(1))
                .has_value()) {
-        throw ManagerApplyJournalIntegrityError(
-            "stored private-materialization inventory is inconsistent");
+        throw ManagerApplyJournalIntegrityError("manager_apply_private_materializations", core::ProblemKind::mismatch);
       }
     }
     Statement publication_receipts(
@@ -5229,14 +5722,12 @@ public:
           !PublicationReceiptLocked(ApplyId(static_cast<std::uint64_t>(publication_receipts.Integer(0))),
                                     publication_receipts.Integer(1))
                .has_value()) {
-        throw ManagerApplyJournalIntegrityError(
-            "stored Apply-publication inventory is inconsistent");
+        throw ManagerApplyJournalIntegrityError("manager_apply_publication_receipts", core::ProblemKind::mismatch);
       }
     }
     if (observed_private_materializations != private_materialization_count ||
         observed_publication_receipts != publication_receipt_count) {
-      throw ManagerApplyJournalIntegrityError(
-          "stored selected-bundle transition inventory is inconsistent");
+      throw ManagerApplyJournalIntegrityError("selected_bundle_transition", core::ProblemKind::mismatch);
     }
     Statement fence_release_intents(
         database_, "SELECT apply_id,apply_generation "
@@ -5254,8 +5745,7 @@ public:
           !FenceReleaseIntentLocked(ApplyId(static_cast<std::uint64_t>(fence_release_intents.Integer(0))),
                                     fence_release_intents.Integer(1))
                .has_value()) {
-        throw ManagerApplyJournalIntegrityError(
-            "stored fence-release intent inventory is inconsistent");
+        throw ManagerApplyJournalIntegrityError("manager_apply_fence_release_intents", core::ProblemKind::mismatch);
       }
     }
     Statement fence_released_records(
@@ -5274,8 +5764,7 @@ public:
           !FenceReleasedLocked(ApplyId(static_cast<std::uint64_t>(fence_released_records.Integer(0))),
                                fence_released_records.Integer(1))
                .has_value()) {
-        throw ManagerApplyJournalIntegrityError(
-            "stored fence-released inventory is inconsistent");
+        throw ManagerApplyJournalIntegrityError("manager_apply_fence_released_records", core::ProblemKind::mismatch);
       }
     }
     Statement terminal_outcomes(database_,
@@ -5292,15 +5781,13 @@ public:
           !TerminalOutcomeLocked(ApplyId(static_cast<std::uint64_t>(terminal_outcomes.Integer(0))),
                                  terminal_outcomes.Integer(1))
                .has_value()) {
-        throw ManagerApplyJournalIntegrityError(
-            "stored terminal Apply outcome inventory is inconsistent");
+        throw ManagerApplyJournalIntegrityError("manager_apply_terminal_outcomes", core::ProblemKind::mismatch);
       }
     }
     if (observed_fence_release_intents != fence_release_intent_count ||
         observed_fence_released != fence_released_count ||
         observed_terminal_outcomes != terminal_outcome_count) {
-      throw ManagerApplyJournalIntegrityError(
-          "stored Apply completion inventory is inconsistent");
+      throw ManagerApplyJournalIntegrityError("manager_apply_terminal_outcomes", core::ProblemKind::mismatch);
     }
     Statement failed_releases(database_,
                               "SELECT apply_id,apply_generation FROM manager_apply_failed_release "
@@ -5310,7 +5797,7 @@ public:
     while (failed_releases.Step()) {
       if (++failed_release_count > kMaximumManagerApplyTerminalOutcomes ||
           !FailedApplyReleaseLocked(ApplyId(static_cast<std::uint64_t>(failed_releases.Integer(0))), failed_releases.Integer(1)))
-        throw ManagerApplyJournalIntegrityError("stored failed Apply release inventory is inconsistent");
+        throw ManagerApplyJournalIntegrityError("manager_apply_failed_release", core::ProblemKind::mismatch);
     }
     // These are table cardinalities already read by the integrity check. The
     // elapsed time is for the whole check, not an individual COUNT query.
@@ -5354,6 +5841,10 @@ public:
   mutable std::mutex mutex_;
   mutable VerifiedReads *verified_reads_{};
   bool closed_{};
+  /// While a v25 store is migrated on first open (and only then): every record
+  /// digest the store holds, each recomputed from its own row under the 0.4.2
+  /// rules and found equal (VerifyV25RecordDigests). Empty otherwise.
+  std::unordered_set<std::string> v25_verified_digests_;
 
   /// Verified records of the last read transactions and the database change
   /// identity they were read under. Guarded by `mutex_`.
@@ -5409,8 +5900,7 @@ SqliteManagerApplyJournal::EnsureIntent(const ManagerApplyIntentDTO &intent) {
   // Preserve the ordinary acceptance/replay semantics and digest bytes.
   static_cast<void>(EncodeIntent(intent));
   if (intent.cell_id != impl_->cell_id_) {
-    throw ManagerApplyJournalConflictError(
-        "Apply intent belongs to a different cell");
+    throw ManagerApplyJournalConflictError("cell_id", core::ProblemKind::mismatch);
   }
   std::lock_guard lock(impl_->mutex_);
   impl_->RequireOpen();
@@ -5503,23 +5993,20 @@ SqliteManagerApplyJournal::EnsureAffectedScope(
   impl_->RequireOpen();
   auto *held = impl_->HeldLocked(affected_scope.apply_id, encoded.apply_generation);
   if (held == nullptr || held->status.intent.intent_digest != intent_digest) {
-    throw ManagerApplyJournalConflictError(
-        "Apply affected scope does not name its exact durable intent");
+    throw ManagerApplyJournalConflictError("affected_scope.intent_digest", core::ProblemKind::mismatch);
   }
   if (const auto &existing = held->status.affected_scope; existing.has_value()) {
     if (existing->intent_digest != intent_digest ||
         existing->affected_scope_digest.value() != encoded.digest ||
         existing->affected_scope != affected_scope) {
-      throw ManagerApplyJournalConflictError(
-          "Apply generation already has a different affected scope");
+      throw ManagerApplyJournalConflictError("manager_apply_affected_scopes.apply_generation", core::ProblemKind::duplicate);
     }
     return {*existing, false};
   }
   if (impl_->CountLocked([](const auto &other) {
         return other.status.affected_scope.has_value();
       }) >= kMaximumManagerApplyAffectedScopes) {
-    throw ManagerApplyJournalLimitError(
-        "Apply affected-scope inventory reached its fixed limit");
+    throw ManagerApplyJournalLimitError("affected_scope", core::ProblemKind::too_large);
   }
   SqlWrite insert{
       "INSERT INTO manager_apply_affected_scopes ("
@@ -5543,8 +6030,7 @@ SqliteManagerApplyJournal::EnsureAffectedScope(
   ThrowIfValueTooBig(insert.values);
   const auto delta_length = SqliteTextLength(encoded.component_delta);
   if (delta_length < 2U || delta_length > kMaximumComponentDeltaCharacters) {
-    throw ManagerApplyJournalConflictError(
-        std::string(kComponentDeltaCheckFailed));
+    throw ManagerApplyJournalConflictError("component_delta", core::ProblemKind::mismatch);
   }
   const auto file_bytes = impl_->RowFileBytesLocked(
       ThrowIfRecordTooBig(insert.values), UniqueIndexes("manager_apply_affected_scopes"));
@@ -5585,8 +6071,7 @@ SqliteManagerApplyJournal::EnsureFenceAttempt(
   impl_->RequireOpen();
   auto *held = impl_->HeldLocked(apply_id, encoded.apply_generation);
   if (held == nullptr || held->status.intent.intent_digest != intent_digest) {
-    throw ManagerApplyJournalConflictError(
-        "Apply-fence attempt does not name its exact durable intent");
+    throw ManagerApplyJournalConflictError("fence_attempt.intent_digest", core::ProblemKind::mismatch);
   }
   const auto *parent = &held->status.intent;
   const auto &affected_scope = held->status.affected_scope;
@@ -5595,32 +6080,28 @@ SqliteManagerApplyJournal::EnsureFenceAttempt(
       affected_scope->affected_scope.scope != fence_intent.scope ||
       affected_scope->affected_scope.busy_disposition !=
           fence_intent.busy_disposition) {
-    throw ManagerApplyJournalConflictError(
-        "Apply-fence attempt conflicts with its durable affected scope");
+    throw ManagerApplyJournalConflictError("fence_attempt.scope_digest", core::ProblemKind::mismatch);
   }
   if (parent->intent.request_context != fence_intent.owner_request_context ||
       parent->intent.expected_active_projection_revision.retained_bundle_id !=
           fence_intent.expected_retained_bundle_id ||
       parent->intent.expected_active_projection_revision.graph_revision !=
           fence_intent.expected_graph_revision) {
-    throw ManagerApplyJournalConflictError(
-        "Apply-fence attempt conflicts with its durable Apply intent");
+    throw ManagerApplyJournalConflictError("fence_attempt.intent", core::ProblemKind::mismatch);
   }
   if (const auto &existing = held->status.fence_attempt; existing.has_value()) {
     if (existing->intent_digest != intent_digest ||
         existing->affected_scope_digest != affected_scope_digest ||
         existing->fence_attempt_digest.value() != encoded.digest ||
         !SameFenceIntent(existing->fence_intent, fence_intent)) {
-      throw ManagerApplyJournalConflictError(
-          "Apply generation already has a different durable fence attempt");
+      throw ManagerApplyJournalConflictError("manager_apply_fence_attempts.apply_generation", core::ProblemKind::duplicate);
     }
     return {*existing, false};
   }
   if (impl_->CountLocked([](const auto &other) {
         return other.status.fence_attempt.has_value();
       }) >= kMaximumManagerApplyFenceAttempts) {
-    throw ManagerApplyJournalLimitError(
-        "Apply-fence attempt inventory reached its fixed limit");
+    throw ManagerApplyJournalLimitError("fence_attempt", core::ProblemKind::too_large);
   }
   SqlWrite insert{
       "INSERT INTO manager_apply_fence_attempts ("
@@ -5696,28 +6177,24 @@ SqliteManagerApplyJournal::EnsureFenceAcceptance(
                             : nullptr;
   if (attempt == nullptr ||
       attempt->fence_attempt_digest != fence_attempt_digest) {
-    throw ManagerApplyJournalConflictError(
-        "Apply-fence acceptance does not name its exact durable attempt");
+    throw ManagerApplyJournalConflictError("fence_acceptance.attempt_digest", core::ProblemKind::mismatch);
   }
   if (!accepted_fence.matches(attempt->fence_intent)) {
-    throw ManagerApplyJournalConflictError(
-        "Apply-fence acceptance does not match its exact attempt");
+    throw ManagerApplyJournalConflictError("fence_acceptance", core::ProblemKind::mismatch);
   }
   if (const auto &existing = held->status.fence_acceptance;
       existing.has_value()) {
     if (existing->fence_attempt_digest != fence_attempt_digest ||
         existing->acceptance_digest.value() != encoded.digest ||
         !SameAcceptedFence(existing->accepted_fence, accepted_fence)) {
-      throw ManagerApplyJournalConflictError(
-          "Apply generation already has different durable fence acceptance");
+      throw ManagerApplyJournalConflictError("manager_apply_fence_acceptances.apply_generation", core::ProblemKind::duplicate);
     }
     return {*existing, false};
   }
   if (impl_->CountLocked([](const auto &other) {
         return other.status.fence_acceptance.has_value();
       }) >= kMaximumManagerApplyFenceAttempts) {
-    throw ManagerApplyJournalLimitError(
-        "Apply-fence acceptance inventory reached its fixed limit");
+    throw ManagerApplyJournalLimitError("fence_acceptance", core::ProblemKind::too_large);
   }
   SqlWrite insert{"INSERT INTO manager_apply_fence_acceptances ("
                   "apply_id,apply_generation,fence_attempt_digest,"
@@ -5752,8 +6229,7 @@ SqliteManagerApplyJournal::EnsureFenceAcceptance(
                        .configuration_fence_generation ==
                    accepted_fence.configuration_fence_generation;
       }) != 0U) {
-    throw ManagerApplyJournalConflictError(
-        std::string(kFenceAcceptanceUniqueFailed));
+    throw ManagerApplyJournalConflictError("fence_acceptance", core::ProblemKind::duplicate);
   }
   const auto file_bytes = impl_->RowFileBytesLocked(
       ThrowIfRecordTooBig(insert.values), UniqueIndexes("manager_apply_fence_acceptances"));
@@ -5797,26 +6273,21 @@ SqliteManagerApplyJournal::EnsureRuntimeConvergenceIntent(
       !held->status.fence_acceptance.has_value() ||
       held->status.fence_acceptance->acceptance_digest !=
           runtime_intent.fence_acceptance_digest) {
-    throw ManagerApplyJournalConflictError(
-        "runtime convergence intent does not name its exact durable "
-        "Apply/fence acceptance");
+    throw ManagerApplyJournalConflictError("runtime_convergence_intent", core::ProblemKind::mismatch);
   }
   if (const auto &existing = held->status.runtime_convergence_intent;
       existing.has_value()) {
     if (existing->intent_digest != intent_digest ||
         existing->runtime_convergence_intent != runtime_intent ||
         existing->runtime_convergence_intent_digest.value() != encoded.digest) {
-      throw ManagerApplyJournalConflictError(
-          "Apply generation already has a different runtime convergence "
-          "intent");
+      throw ManagerApplyJournalConflictError("manager_apply_runtime_convergence_intents.apply_generation", core::ProblemKind::duplicate);
     }
     return {*existing, false};
   }
   if (impl_->CountLocked([](const auto &other) {
         return other.status.runtime_convergence_intent.has_value();
       }) >= kMaximumManagerApplyIntents) {
-    throw ManagerApplyJournalLimitError(
-        "runtime convergence-intent inventory reached its fixed limit");
+    throw ManagerApplyJournalLimitError("runtime_convergence_intent", core::ProblemKind::too_large);
   }
   SqlWrite insert{
       "INSERT INTO manager_apply_runtime_convergence_intents ("
@@ -5885,31 +6356,26 @@ SqliteManagerApplyJournal::EnsureRuntimeStagedReady(
           staged_ready.predecessor_publication_generation ||
       intent->runtime_convergence_intent.predecessor_public_pointer_digest !=
           staged_ready.predecessor_public_pointer_digest) {
-    throw ManagerApplyJournalConflictError(
-        "runtime staged-ready set does not name its exact convergence "
-        "intent/publication");
+    throw ManagerApplyJournalConflictError("runtime_staged_ready_set", core::ProblemKind::mismatch);
   }
   if (const auto existing =
           held->staged_ready.find(encoded.staged_ready_generation);
       existing != held->staged_ready.end()) {
     if (existing->second.staged_ready != staged_ready ||
         existing->second.staged_ready_digest.value() != encoded.digest) {
-      throw ManagerApplyJournalConflictError(
-          "staged-ready generation already has different evidence");
+      throw ManagerApplyJournalConflictError("manager_apply_runtime_staged_ready_sets.generation", core::ProblemKind::duplicate);
     }
     return {existing->second, false};
   }
   if (staged_ready.staged_ready_generation != 1U) {
-    throw ManagerApplyJournalConflictError(
-        "runtime staged-ready generations must be contiguous and bounded");
+    throw ManagerApplyJournalConflictError("runtime_staged_ready_set.generation", core::ProblemKind::incomplete);
   }
   std::size_t count = 0U;
   for (const auto &entry : impl_->applies_) {
     count += entry.second.staged_ready.size();
   }
   if (count >= kMaximumRuntimeStagedReadySets) {
-    throw ManagerApplyJournalLimitError(
-        "runtime staged-ready inventory reached its fixed limit");
+    throw ManagerApplyJournalLimitError("runtime_staged_ready_set", core::ProblemKind::too_large);
   }
   SqlWrite insert{"INSERT INTO manager_apply_runtime_staged_ready_sets ("
                   "apply_id,apply_generation,staged_ready_generation,"
@@ -5978,26 +6444,21 @@ SqliteManagerApplyJournal::EnsurePrivateMaterialization(
       intent->intent.candidate_graph_revision !=
           private_materialization.candidate_projection_revision
               .graph_revision) {
-    throw ManagerApplyJournalConflictError(
-        "private materialization does not match its exact Apply and "
-        "authoritative Scene snapshot");
+    throw ManagerApplyJournalConflictError("private_materialization", core::ProblemKind::mismatch);
   }
   if (const auto &existing = held->status.private_materialization;
       existing.has_value()) {
     if (existing->private_materialization != private_materialization ||
         existing->private_materialization_content_digest.value() !=
             encoded.digest) {
-      throw ManagerApplyJournalConflictError(
-          "Apply generation already has a different private "
-          "materialization");
+      throw ManagerApplyJournalConflictError("manager_apply_private_materializations.apply_generation", core::ProblemKind::duplicate);
     }
     return {*existing, false};
   }
   if (impl_->CountLocked([](const auto &other) {
         return other.status.private_materialization.has_value();
       }) >= kMaximumManagerApplyPrivateMaterializations) {
-    throw ManagerApplyJournalLimitError(
-        "private-materialization inventory reached its fixed limit");
+    throw ManagerApplyJournalLimitError("private_materialization", core::ProblemKind::too_large);
   }
   const auto &candidate = private_materialization.candidate_projection_revision;
   SqlWrite insert{
@@ -6061,7 +6522,7 @@ SqliteManagerApplyJournal::EnsurePublicationReceipt(
   const auto *named = std::get_if<NamedApplyPublicationTransactionDTO>(
       &request.transaction_ref);
   if (named == nullptr) {
-    throw std::invalid_argument("Manager Apply publication is not named-Apply");
+    throw core::ProblemError("apply_publication.transaction", core::ProblemKind::invalid_value);
   }
   std::lock_guard lock(impl_->mutex_);
   impl_->RequireOpen();
@@ -6075,15 +6536,13 @@ SqliteManagerApplyJournal::EnsurePublicationReceipt(
           publication.private_materialization_content_digest ||
       publication.private_materialization_content_digest !=
           request.private_materialization_content_digest) {
-    throw ManagerApplyJournalConflictError(
-        "publication receipt does not match exact private materialization");
+    throw ManagerApplyJournalConflictError("publication_receipt", core::ProblemKind::mismatch);
   }
   if (const auto &existing = held->status.publication_receipt;
       existing.has_value()) {
     if (existing->publication != publication ||
         existing->publication_receipt_digest.value() != encoded.digest) {
-      throw ManagerApplyJournalConflictError(
-          "Apply generation already has a different publication receipt");
+      throw ManagerApplyJournalConflictError("manager_apply_publication_receipts.apply_generation", core::ProblemKind::duplicate);
     }
     return {*existing, false};
   }
@@ -6094,14 +6553,12 @@ SqliteManagerApplyJournal::EnsurePublicationReceipt(
                        .publication_receipt.publication_generation.value()) ==
                    encoded.publication_generation;
       }) != 0U) {
-    throw ManagerApplyJournalConflictError(
-        "publication generation already belongs to another Apply");
+    throw ManagerApplyJournalConflictError("publication_generation", core::ProblemKind::duplicate);
   }
   if (impl_->CountLocked([](const auto &other) {
         return other.status.publication_receipt.has_value();
       }) >= kMaximumManagerApplyPublicationReceipts) {
-    throw ManagerApplyJournalLimitError(
-        "Apply-publication inventory reached its fixed limit");
+    throw ManagerApplyJournalLimitError("publication_receipt", core::ProblemKind::too_large);
   }
   const auto &candidate = request.candidate_projection_revision;
   SqlWrite insert{
@@ -6193,24 +6650,20 @@ SqliteManagerApplyJournal::EnsureFenceReleaseIntent(
       publication->publication.publication_receipt
               .durable_public_pointer_content_digest !=
           evidence.active_public_pointer_digest) {
-    throw ManagerApplyJournalConflictError(
-        "fence-release intent does not match exact completed, fence, and "
-        "publication evidence");
+    throw ManagerApplyJournalConflictError("fence_release_intent", core::ProblemKind::mismatch);
   }
   if (const auto &existing = held->status.fence_release_intent;
       existing.has_value()) {
     if (existing->fence_release_intent != fence_release_intent ||
         existing->fence_release_intent_digest.value() != encoded.digest) {
-      throw ManagerApplyJournalConflictError(
-          "Apply generation already has a different fence-release intent");
+      throw ManagerApplyJournalConflictError("manager_apply_fence_release_intents.apply_generation", core::ProblemKind::duplicate);
     }
     return {*existing, false};
   }
   if (impl_->CountLocked([](const auto &other) {
         return other.status.fence_release_intent.has_value();
       }) >= kMaximumManagerApplyFenceReleaseIntents) {
-    throw ManagerApplyJournalLimitError(
-        "fence-release intent inventory reached its fixed limit");
+    throw ManagerApplyJournalLimitError("fence_release_intent", core::ProblemKind::too_large);
   }
   SqlWrite insert{"INSERT INTO manager_apply_fence_release_intents ("
                   "apply_id,apply_generation,scene_completion_digest,"
@@ -6270,23 +6723,20 @@ SqliteManagerApplyJournal::EnsureFenceReleased(
           fence_released.fence_release_intent_digest ||
       intent->fence_release_intent.release_request !=
           fence_released.released_fence.request) {
-    throw ManagerApplyJournalConflictError(
-        "fence release receipt does not match its exact durable intent");
+    throw ManagerApplyJournalConflictError("fence_released_record", core::ProblemKind::mismatch);
   }
   if (const auto &existing = held->status.fence_released;
       existing.has_value()) {
     if (existing->fence_released != fence_released ||
         existing->fence_released_digest.value() != encoded.digest) {
-      throw ManagerApplyJournalConflictError(
-          "Apply generation already has a different fence release receipt");
+      throw ManagerApplyJournalConflictError("manager_apply_fence_released_records.apply_generation", core::ProblemKind::duplicate);
     }
     return {*existing, false};
   }
   if (impl_->CountLocked([](const auto &other) {
         return other.status.fence_released.has_value();
       }) >= kMaximumManagerApplyFenceReleasedRecords) {
-    throw ManagerApplyJournalLimitError(
-        "fence-released inventory reached its fixed limit");
+    throw ManagerApplyJournalLimitError("fence_released_record", core::ProblemKind::too_large);
   }
   SqlWrite insert{
       "INSERT INTO manager_apply_fence_released_records ("
@@ -6356,8 +6806,7 @@ SqliteManagerApplyJournal::EnsureTerminalOutcome(
             terminal_outcome.candidate_projection_revision ||
         publication->publication_receipt_digest !=
             terminal_outcome.publication_receipt_digest) {
-      throw ManagerApplyJournalConflictError(
-          "terminal Apply outcome does not match exact completion evidence");
+      throw ManagerApplyJournalConflictError("terminal_outcome", core::ProblemKind::mismatch);
     }
   } else {
     // A destructive failure is retained against the exact accepted intent and
@@ -6365,26 +6814,23 @@ SqliteManagerApplyJournal::EnsureTerminalOutcome(
     if (held == nullptr ||
         held->status.intent.intent_digest !=
             terminal_outcome.failure->intent_digest) {
-      throw ManagerApplyJournalConflictError(
-          "terminal Apply failure does not match its exact durable intent");
+      throw ManagerApplyJournalConflictError("terminal_outcome.failure.intent_digest", core::ProblemKind::mismatch);
     }
   }
   if (const auto &existing = held->status.terminal_outcome;
       existing.has_value()) {
     if (existing->terminal_outcome != terminal_outcome ||
         existing->terminal_outcome_digest.value() != encoded.digest) {
-      throw ManagerApplyJournalConflictError(
-          "Apply generation already has a different terminal outcome");
+      throw ManagerApplyJournalConflictError("manager_apply_terminal_outcomes.apply_generation", core::ProblemKind::duplicate);
     }
     return {*existing, false};
   }
   if (impl_->CountLocked([](const auto &other) {
         return other.status.terminal_outcome.has_value();
       }) >= kMaximumManagerApplyTerminalOutcomes) {
-    throw ManagerApplyJournalLimitError(
-        "terminal Apply outcome inventory reached its fixed limit");
+    throw ManagerApplyJournalLimitError("terminal_outcome", core::ProblemKind::too_large);
   }
-  std::vector<SqlValue> values(21U, SqlNull());
+  std::vector<SqlValue> values(19U, SqlNull());
   values[0] = SqlInteger(terminal_outcome.apply_id);
   values[1] = SqlInteger(encoded.apply_generation);
   if (succeeded) {
@@ -6401,27 +6847,28 @@ SqliteManagerApplyJournal::EnsureTerminalOutcome(
     const auto &failure = *terminal_outcome.failure;
     values[10] = SqlText(failure.intent_digest.value());
     values[11] = SqlText(ToString(failure.phase));
-    values[12] = SqlText(failure.failure_code);
-    values[13] = SqlText(failure.failure_message);
-    values[14] = SqlText(ToString(failure.effect_disposition));
-    values[17] = SqlText(failure.cause_code);
-    values[18] = SqlText(EncodeCauseDetails(failure.cause_details));
-    values[19] = SqlText(failure.producer);
-    values[20] = SqlText(ToString(failure.effect_boundary));
+    values[12] = SqlText(encoded.failure_error);
+    values[13] = SqlText(ToString(failure.effect_disposition));
+    values[16] = SqlText(ToString(failure.effect_boundary));
+    if (encoded.failure_external_text.has_value()) {
+      values[17] = SqlText(*encoded.failure_external_text);
+    }
+    if (encoded.failure_cause_external_text.has_value()) {
+      values[18] = SqlText(*encoded.failure_cause_external_text);
+    }
   }
-  values[15] = SqlText(encoded.state);
-  values[16] = SqlText(encoded.digest);
+  values[14] = SqlText(encoded.state);
+  values[15] = SqlText(encoded.digest);
   SqlWrite insert{
       "INSERT INTO manager_apply_terminal_outcomes ("
       "apply_id,apply_generation,fence_released_digest,"
       "scene_completion_digest,publication_receipt_digest,"
       "candidate_retained_bundle_id,candidate_graph_revision,"
       "candidate_scene_id,candidate_scene_revision_id,"
-      "candidate_scene_content_hash,intent_digest,failure_phase,failure_code,"
-      "failure_message,effect_disposition,"
-      "outcome_state,terminal_outcome_digest,cause_code,cause_details,"
-      "producer,effect_boundary) "
-      "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+      "candidate_scene_content_hash,intent_digest,failure_phase,failure_error,"
+      "effect_disposition,outcome_state,terminal_outcome_digest,"
+      "effect_boundary,failure_external_text,failure_cause_external_text) "
+      "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
       std::move(values), std::nullopt};
   ThrowIfValueTooBig(insert.values);
   const auto file_bytes = impl_->RowFileBytesLocked(
@@ -6470,7 +6917,7 @@ void SqliteManagerApplyJournal::BeginFailedApplyRelease(
   if (held == nullptr ||
       !(for_new ? IsFailedTerminal(held->status) : HasFailedApplyReleaseEvidence(held->status)) ||
       (existing && !again))
-    throw ManagerApplyJournalConflictError("failed Apply cannot start another release attempt");
+    throw ManagerApplyJournalConflictError("failed_apply_release", core::ProblemKind::not_allowed);
   const auto &status = held->status;
   const auto terminal_digest =
       again ? existing->terminal_outcome_digest : status.terminal_outcome->terminal_outcome_digest;
@@ -6533,10 +6980,10 @@ void SqliteManagerApplyJournal::CompleteFailedApplyRelease(
   impl_->RequireOpen();
   const auto existing = impl_->HeldFailedReleaseLocked(apply_id, generation);
   if (!existing || existing->request != released.request)
-    throw ManagerApplyJournalConflictError("failed Apply release receipt does not match its attempt");
+    throw ManagerApplyJournalConflictError("failed_apply_release.receipt", core::ProblemKind::mismatch);
   if (existing->released) {
     if (*existing->released != released)
-      throw ManagerApplyJournalConflictError("failed Apply release already has another receipt");
+      throw ManagerApplyJournalConflictError("failed_apply_release", core::ProblemKind::duplicate);
     return;
   }
   auto *held = impl_->HeldLocked(apply_id, generation);
@@ -6568,7 +7015,7 @@ void SqliteManagerApplyJournal::CompleteFailedApplyAcknowledgement(
   const auto existing = impl_->HeldFailedReleaseLocked(apply_id, generation);
   // An attempt that found no held fence has no fence release to complete.
   if (!existing || (existing->request && !existing->released))
-    throw ManagerApplyJournalConflictError("failed Apply has no completed fence release");
+    throw ManagerApplyJournalConflictError("failed_apply_release.terminal_outcome_digest", core::ProblemKind::missing);
   if (existing->acknowledged) {
     return;
   }

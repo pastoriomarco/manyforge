@@ -76,16 +76,17 @@ const CanonicalValue &At(const CanonicalValue &value, const char *name) {
 
 /// `program_node_stop_fence_active` with its hold revision (its own shape).
 TypedError StopFence(const std::int64_t hold_revision) {
-  link::HistErrorDetailsProgramNodeStopFenceActiveIn details;
+  link::ErrorDetailsPreemptionIn details;
   details.hold_revision = hold_revision;
-  return TypedError::Encode("program_node_stop_fence_active", "held", details);
+  return TypedError::Encode("program_node_stop_fence_active", ErrorReason::held_before_admission, details);
 }
 
 // --- An attempt's error is its LinkError (OD-511 (c), decided) -----------
 //
 // History keeps the TypedError's LinkError as the schema's own JSON (the
-// generated converter): code, message as raised, typed details, producer.
-// Each case below checks the record's error member is exactly that.
+// generated converter): code, reason, the code's typed details, producer,
+// cause and external text; there is no message. Each case below checks the
+// record's error member is exactly that.
 
 /// The attempt record with `error`, and the same record with its error
 /// member replaced by the LinkError's JSON: both as canonical JSON.
@@ -123,19 +124,23 @@ TEST(HistoryBytes, AReceiversRefusalWithItsOwnShapeKeepsTodaysBytes) {
   // execution_host_engine_routing.cpp:324-341: engine_link_capacity_exceeded
   // {bound, element}. (A Mock START rides on the L1 result frame beside the
   // error, never in its details: BATCH-050-ROWS-2 B1, OD-499 (59).)
-  link::HistErrorDetailsEngineLinkCapacityExceededIn capacity;
+  link::ErrorDetailsSizeLimitIn capacity;
   capacity.bound = 0;
-  capacity.element = link::HistErrorDetailsEngineLinkCapacityExceededElement::robot;
+  capacity.element = link::ErrorDetailsSizeLimitElement::robot;
+  link::ExternalTextIn outside;
+  outside.text = "the run has no open capacities on this host";
   link::LinkErrorIn in;
   in.code = "engine_link_capacity_exceeded";
-  in.message = "the run has no open capacities on this host";
-  in.details = {link::HistErrorDetails::engine_link_capacity_exceeded, &capacity};
+  in.details = {link::ErrorDetails::size_limit, &capacity};
   in.producer = "kernel";
+  in.external_text = &outside;
   const Refusal refusal = RefusalFrame(in);
   ASSERT_NE(refusal.error, nullptr);
   const TypedError error = TypedError::Of(refusal.frame, *refusal.error);
   EXPECT_EQ(error.code(), "engine_link_capacity_exceeded");
   EXPECT_EQ(error.producer(), "kernel");
+  ASSERT_NE(error.external_text(), nullptr);
+  EXPECT_EQ(error.external_text()->text()->string_view(), "the run has no open capacities on this host");
   EXPECT_EQ(link::schema_json::CanonicalJsonOf(&error.error(), "LinkError"),
             link::schema_json::CanonicalJsonOf(refusal.error, "LinkError"));
   const auto [now, then] = Records(error);
@@ -143,80 +148,59 @@ TEST(HistoryBytes, AReceiversRefusalWithItsOwnShapeKeepsTodaysBytes) {
   EXPECT_EQ(now, then);
 }
 
-TEST(HistoryBytes, AReceiversFallbackRefusalKeepsItsDescribedMessage) {
-  // A kernel ErrorDTO refusal (family A: text members) whose structured cause
-  // and reference describe_owner_failure names in the message.
-  const std::array<link::ExecutionErrorDetailEntryIn, 4> members{
-      link::ExecutionErrorDetailEntryIn{"component_id", "io_main"},
-      link::ExecutionErrorDetailEntryIn{"reason", "device_busy"},
-      link::ExecutionErrorDetailEntryIn{"reference_id", "do_3"},
-      link::ExecutionErrorDetailEntryIn{"reference_type", "io_signal"}};
-  const engine_link::PlainError plain("io_write_refused", "the write was refused", "kernel",
-                                      link::Seq<link::ExecutionErrorDetailEntryIn>{members.data(), members.size()});
-  const Refusal refusal = RefusalFrame(plain.in());
-  ASSERT_NE(refusal.error, nullptr);
-  const TypedError error = TypedError::Of(refusal.frame, *refusal.error);
-  EXPECT_EQ(error.message(), "the write was refused");
-  const Object details{{"component_id", CanonicalValue("io_main")},
-                       {"reason", CanonicalValue("device_busy")},
-                       {"reference_id", CanonicalValue("do_3")},
-                       {"reference_type", CanonicalValue("io_signal")}};
-  const std::string described = DescribeOwnerFailure("the write was refused", details);
-  EXPECT_EQ(described, "the write was refused (device_busy; reference io_signal 'do_3' of component 'io_main')");
-  const auto [now, then] = Records(error);
-  EXPECT_FALSE(now.empty());
-  EXPECT_EQ(now, then);
-}
-
 TEST(HistoryBytes, AnEngineFailureWithItsOwnShapeKeepsTodaysBytes) {
-  // value_store.cpp 0.4.2:89-108 InputFailure: node_input_unavailable with a
-  // null path and a null source reference.
-  link::HistErrorDetailsNodeInputUnavailableIn input;
-  input.input_problem = link::HistErrorDetailsNodeInputUnavailableInputProblem::missing;
+  // value_store.cpp InputFailure: node_input_unavailable with a null path and
+  // a null source reference.
+  link::ErrorDetailsProgramNodeIn input;
+  input.input_problem = link::ErrorDetailsProgramNodeInputProblem::missing;
   input.source_kind = "blackboard_key";
-  const std::string message = "missing input (node inputs) from blackboard_key: no value";
-  const TypedError error = TypedError::Encode("node_input_unavailable", message, input);
+  // As value_store.cpp: the omittable nullable wrappers set, their value null.
+  link::HistNullableStringTextIn path_in;
+  input.path = &path_in;
+  link::HistNullableStringIdentityIn reference_in;
+  input.source_reference = &reference_in;
+  const TypedError error = TypedError::Encode("node_input_unavailable", input);
   EXPECT_TRUE(error.producer().empty());
   EXPECT_EQ(link::schema_json::CanonicalJsonOf(&error.error(), "LinkError"),
             R"({"code":"node_input_unavailable","details":{"input_problem":"missing","path":null,)"
-            R"("source_kind":"blackboard_key","source_reference":null},)"
-            R"("message":"missing input (node inputs) from blackboard_key: no value","producer":""})");
+            R"("source_kind":"blackboard_key","source_reference":null},"producer":""})");
   const auto [now, then] =
       Records(error);
   EXPECT_EQ(now, then);
-  // run_owner.cpp 0.4.2:2441-2442: a stop fence's integer hold revision.
+  // A stop fence's integer hold revision.
   const auto [held, held042] = Records(StopFence(2));
   EXPECT_EQ(held, held042);
 }
 
-TEST(HistoryBytes, AFallbackArmCodeKeepsTodaysBytes) {
-  // A code without a shape of its own and without details: details null.
-  const TypedError error = TypedError::Plain("program_node_failed", "condition is not true");
-  EXPECT_EQ(error.details_type(), link::HistErrorDetails::fallback);
+TEST(HistoryBytes, ACodesOwnArmWithoutMembersKeepsTodaysBytes) {
+  // A code whose arm carries no member: its details are the empty arm.
+  const TypedError error = TypedError::Make("program_node_failed", ErrorReason::condition_false);
+  EXPECT_EQ(error.details_type(), link::ErrorDetails::program_node);
+  EXPECT_TRUE(PresentedDetails(error).empty());
   const auto [now, then] = Records(error);
   EXPECT_EQ(now, then);
 }
 
 TEST(TypedErrorForm, CopiesAssignsAndComparesByTheWholeError) {
-  const TypedError a = TypedError::Plain("program_node_failed", "one");
+  const TypedError a = StopFence(2);
   TypedError held;
   held.Reserve(1024U);
-  held = TypedError::Plain("program_node_failed", "two");
+  held = StopFence(3);
   held = a;
   EXPECT_EQ(held, a);
-  EXPECT_EQ(held.message(), "one");
+  EXPECT_EQ(held.reason(), std::optional<ErrorReason>(ErrorReason::held_before_admission));
+  EXPECT_EQ(held.error().details_as_preemption()->hold_revision(), std::optional<std::int64_t>(2));
   TypedError moved = std::move(held);
   EXPECT_EQ(moved, a);
   EXPECT_TRUE(held.empty());  // NOLINT(bugprone-use-after-move): moved-from is empty
-  EXPECT_FALSE(held == TypedError::Plain("program_node_failed", "two"));
+  EXPECT_FALSE(held == StopFence(3));
   EXPECT_FALSE(held == StopFence(2));
   EXPECT_EQ(StopFence(2), StopFence(2));
   EXPECT_FALSE(StopFence(2) == StopFence(3));
   const TypedError empty;
   EXPECT_TRUE(empty.empty());
   EXPECT_EQ(empty.code(), "");
-  EXPECT_EQ(empty.details_type(), link::HistErrorDetails::NONE);
-  EXPECT_EQ(PresentedMessage(StopFence(2)), "held");
+  EXPECT_EQ(empty.details_type(), link::ErrorDetails::NONE);
 }
 
 TEST(HistoryRecords, AnAttemptKeepsEveryV2MemberAndAddsV3sMembers) {
@@ -258,12 +242,12 @@ TEST(HistoryRecords, AStoppedByEarlierFailureAttemptNamesItsCauseAndOnlyItDoes) 
 TEST(HistoryRecords, AnAttemptCarriesItsErrorExactlyWhenItFailedOrWasInterrupted) {
   EXPECT_TRUE(std::holds_alternative<std::string>(NodeAttemptRecord(Facts(Outcome::failed))));
   AttemptRecordFacts failed = Facts(Outcome::interrupted);
-  failed.error = TypedError::Plain("component_action_interrupted_by_stop", "stopped");
+  failed.error = TypedError::Make("component_action_interrupted_by_stop");
   const auto built = NodeAttemptRecord(failed);
   ASSERT_TRUE(std::holds_alternative<CanonicalValue>(built));
   const CanonicalValue &error = At(std::get<CanonicalValue>(built), "error");
   EXPECT_EQ(At(error, "code"), CanonicalValue("component_action_interrupted_by_stop"));
-  EXPECT_EQ(At(error, "details"), CanonicalValue(Object{}));  // OD-511 (c): the LinkError's own fallback details
+  EXPECT_EQ(At(error, "details"), CanonicalValue(Object{}));  // OD-511 (c): the code's arm without members
   AttemptRecordFacts stray = Facts(Outcome::succeeded);
   stray.error = failed.error;
   EXPECT_TRUE(std::holds_alternative<std::string>(NodeAttemptRecord(stray)));
@@ -476,9 +460,9 @@ TEST(HistoryRecords, EffectsWaitsAndNonSuccessKeepAttemptRows) {
   rig.Attempt("out_1", "io.set_output", Outcome::succeeded, false);
   rig.Attempt("wait_1", "logic.wait_for_value", Outcome::succeeded, false);
   rig.Attempt("check_1", "logic.check_condition", Outcome::failed, true, 100'000,
-              TypedError::Plain("program_node_failed", "condition is not true"));
+              TypedError::Make("program_node_failed", ErrorReason::condition_false));
   rig.Attempt("timer_1", "timer", Outcome::interrupted, true, 100'000,
-              TypedError::Plain("program_node_interrupted", "the running attempt was stopped"));
+              TypedError::Make("program_node_interrupted"));
   std::vector<CanonicalValue> nodes;
   for (const auto &attempt : rig.sink.attempts)
     nodes.push_back(At(attempt, "node_instance_id"));
@@ -503,11 +487,16 @@ TEST(HistoryRecords, FlightRecorderKeepsLast200) {
   for (int i = 0; i < 249; ++i)
     rig.Attempt("set_1", "logic.set_value", Outcome::succeeded, true);
   rig.Attempt("move_1", "motion.move_to_pose", Outcome::failed, false, 100'000,
-              TypedError::Plain("planning_failed", std::string(1000U, 'm')));
+              TypedError::Make("planning_failed", std::nullopt,
+                               {.external_text = std::string(1500U, 'm')}));
   rig.history.SaveFlightRecorder(7U, FlightRecorderTrigger{"failure_pause", "move_1", 250U, std::nullopt,
                                                            "planning_failed"});
-  ASSERT_EQ(rig.sink.attempts.size(), 1U);  // the motion's row keeps 2 KiB of its message
-  EXPECT_EQ(At(At(rig.sink.attempts[0], "error"), "message").as_string().size(), 1000U);
+  // The motion's row carries the error whole: its outside text is cut once, at
+  // the external ceiling.
+  ASSERT_EQ(rig.sink.attempts.size(), 1U);
+  const CanonicalValue &row_error = At(rig.sink.attempts[0], "error");
+  EXPECT_EQ(At(At(row_error, "external_text"), "text").as_string().size(), link::kExternalTextBytes);
+  EXPECT_EQ(At(At(row_error, "external_text"), "cut"), CanonicalValue(true));
   ASSERT_EQ(rig.sink.records.size(), 2U);
   EXPECT_EQ(At(rig.sink.records[0], "reason"), CanonicalValue("flight_recorder"));
   const CanonicalValue &saved = rig.sink.records[1];
@@ -517,7 +506,7 @@ TEST(HistoryRecords, FlightRecorderKeepsLast200) {
   for (std::size_t i = 0U; i < attempts.size(); ++i)
     EXPECT_EQ(At(attempts[i], "node_attempt_id"), CanonicalValue(static_cast<double>(51U + i)));
   EXPECT_EQ(At(attempts.back(), "node_instance_id"), CanonicalValue("move_1"));
-  EXPECT_EQ(At(At(attempts.back(), "error"), "message").as_string().size(), kFlightRecorderMessageBytes);
+  EXPECT_EQ(At(attempts.back(), "error"), row_error);  // the ring keeps the same typed error
   EXPECT_EQ(At(saved, "overwritten"), CanonicalValue(50.0));
   const CanonicalValue &trigger = At(saved, "trigger");
   EXPECT_EQ(At(trigger, "kind"), CanonicalValue("failure_pause"));
@@ -610,7 +599,7 @@ TEST(HistoryRecords, CountRecordFormat) {
 }
 
 // The flight recorder's size does not grow with the Program: 200 attempts
-// (each with a 256-byte node instance id and an error cut to 256 bytes)
+// (each with a 256-byte node instance id and 256 bytes of outside text)
 // saved while a Program at its node bound (100,000 counted nodes,
 // authoring_forest.py) ran every node fit the record bound and are not
 // refused; the nodes go to the companion count records (196 parts).
@@ -626,9 +615,9 @@ TEST(HistoryRecords, AFlightRecorderAtTheProgramBoundFits) {
   for (std::uint64_t i = 1U; i <= kFlightRecorderAttempts; ++i) {
     AttemptRecordFacts attempt = Facts(Outcome::failed);
     attempt.attempt = NodeAttempt{7U, std::string(122U, 'n') + std::to_string(100000U + i), i};
-    // The ring keeps each attempt's error with its message cut to
-    // kFlightRecorderMessageBytes (history_records.cpp FlightRecorderError).
-    attempt.error = TypedError::Plain("program_node_failed", std::string(kFlightRecorderMessageBytes, 'm'));
+    // The ring keeps each attempt's typed error whole.
+    attempt.error = TypedError::Make("program_node_failed", ErrorReason::condition_false,
+                                     {.external_text = std::string(256U, 'e')});
     facts.attempts.push_back(std::move(attempt));
   }
   facts.counts = Window(100'000U);
@@ -663,7 +652,9 @@ TEST(HistoryRecords, TheCountedBytesAreTheStoredFormsBytes) {
     attempt.duration_ms = durations[i];
     attempt.started_at_utc_ns = kUtcAtZero + static_cast<std::int64_t>(i) * 1'000;
     if (i % 2U == 0U)
-      attempt.error = i == 2U ? StopFence(4) : TypedError::Plain("program_node_failed", std::string(300U, 'm'));
+      attempt.error = i == 2U ? StopFence(4)
+                              : TypedError::Make("program_node_failed", ErrorReason::condition_false,
+                                                 {.external_text = std::string(300U, 'm')});
     if (i == 1U) {
       attempt.ended_by = link::P4AttemptEndedBy::end_reached;
       attempt.scene_operation = "attach_carried_object";

@@ -115,7 +115,17 @@ TEST(TcpLowering, CurrentWithoutActiveTcpNamesTheDirectTargetKey) {
   auto resolved = ResolveAttemptInputs(*store, CatalogParameterRules::Build(), request);
   ASSERT_TRUE(std::holds_alternative<NodeFailure>(resolved));
   const auto &failure = std::get<NodeFailure>(resolved);
-  EXPECT_NE(failure.message().find(key), std::string::npos) << failure.message();
+  EXPECT_EQ(failure.code(), "node_input_unavailable");
+  const auto *input = failure.error().details_as_program_node();
+  ASSERT_NE(input, nullptr);
+  ASSERT_NE(input->source_reference(), nullptr);
+  EXPECT_EQ(input->source_reference()->value()->string_view(), key);
+  ASSERT_NE(input->source_kind(), nullptr);
+  EXPECT_EQ(input->source_kind()->string_view(), "blackboard_key");
+  EXPECT_EQ(input->input_problem(),
+            std::optional<link::ErrorDetailsProgramNodeInputProblem>(link::ErrorDetailsProgramNodeInputProblem::missing));
+  ASSERT_NE(input->problem(), nullptr);
+  EXPECT_EQ(input->problem()->problem(), link::ProblemKind::missing);
 }
 
 }  // namespace

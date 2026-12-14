@@ -297,12 +297,42 @@ def _require_canonical_empty_configuration(
             )
 
 
+def _typed_members(value: object, found: dict[str, set[str]]) -> None:
+    if isinstance(value, dict):
+        for key, member in value.items():
+            if isinstance(member, str):
+                found.setdefault(key, set()).add(member)
+            else:
+                _typed_members(member, found)
+    elif isinstance(value, list):
+        for member in value:
+            _typed_members(member, found)
+
+
+def _refusal_matches(
+    expected: str | dict[str, str], stdout: str, stderr: str
+) -> bool:
+    """A text expectation matches the preparer's stderr (sites that still
+    refuse with outside text); a typed one ({"code", "reason", "path",
+    "problem", ...}) matches the one typed refusal the preparer writes on
+    stdout, each member found at any depth of the error."""
+    if isinstance(expected, str):
+        return expected in stderr
+    try:
+        refusal = json.loads(stdout)
+    except json.JSONDecodeError:
+        return False
+    found: dict[str, set[str]] = {}
+    _typed_members(refusal, found)
+    return all(value in found.get(key, set()) for key, value in expected.items())
+
+
 def _run(
     args: argparse.Namespace,
     request: dict[str, object],
     root: Path,
     *,
-    expect_error: str | None = None,
+    expect_error: str | dict[str, str] | None = None,
     expect_diagnostic: str | None = None,
     expected_program_outcome_kind: str = "bound",
     publish_canonical_empty: bool = False,
@@ -332,10 +362,12 @@ def _run(
             raise AssertionError(f"missing reference diagnostic {expect_diagnostic!r}: {refusal!r}")
         return None
     if expect_error is not None:
-        if result.returncode == 0 or expect_error not in result.stderr:
+        if result.returncode == 0 or not _refusal_matches(
+            expect_error, result.stdout, result.stderr
+        ):
             raise AssertionError(
-                f"expected failure containing {expect_error!r}; "
-                f"return={result.returncode}, stderr={result.stderr!r}"
+                f"expected failure {expect_error!r}; return={result.returncode}, "
+                f"stdout={result.stdout!r}, stderr={result.stderr!r}"
             )
         return None
     if result.returncode != 0:
@@ -462,7 +494,7 @@ def _check_scene_meshes(
     )
     _rehash_request(forged)
     _run(args, forged, temporary / "scene-meshes-digest",
-         expect_error="does not match its content digest")
+         expect_error={"path": "scene_mesh_closure.meshes[../isaac_manipulator_scene_light/meshes/World__small_KLT_01_collider_primitives.obj].content_digest", "problem": "integrity_failed"})
 
     unsorted = copy.deepcopy(request)
     unsorted["scene_mesh_closure"]["meshes"].reverse()
@@ -906,33 +938,37 @@ def _require_stop_limits_by_joint_name(
     rejections = {
         "missing": (
             rows[:2] + rows[3:],
-            f"controlled Stop limits miss joint {joints[2]}",
+            {"path": f"configuration.controlled_stop_limits[{joints[2]}]",
+             "problem": "missing"},
         ),
         "unknown": (
             rows[:-1] + [{**rows[-1], "source_joint_name": "not_an_arm_joint"}],
-            "controlled Stop limits name unknown arm joint not_an_arm_joint",
+            {"path": "configuration.controlled_stop_limits[not_an_arm_joint]",
+             "problem": "unknown_reference"},
         ),
         "extra": (
             rows + [{**rows[0], "source_joint_name": "extra_joint"}],
-            "controlled Stop limits name unknown arm joint extra_joint",
+            {"path": "configuration.controlled_stop_limits[extra_joint]",
+             "problem": "unknown_reference"},
         ),
         "duplicate": (
             rows + [rows[1]],
-            f"controlled Stop limits repeat joint {joints[1]}",
+            {"path": f"configuration.controlled_stop_limits[{joints[1]}]",
+             "problem": "duplicate"},
         ),
-        "unnamed": (unnamed, "controlled Stop limit row lacks source_joint_name"),
+        "unnamed": (unnamed, {
+            "path": "configuration.controlled_stop_limits[1].source_joint_name",
+            "problem": "missing"}),
         "below-planning-acceleration": (
             below_planning,
-            f"Stop profile {component_id}.arm.controlled_stop, joint "
-            f"{joints[1]}: Stop deceleration limit 0.5 rad/s^2 "
-            "(max_deceleration_rad_s2) is lower than the normal-motion "
-            "planning acceleration limit 10 rad/s^2",
+            {"path": f"configuration.controlled_stop_limits[{joints[1]}]"
+                     ".max_deceleration_rad_s2",
+             "problem": "out_of_range"},
         ),
     }
-    jerk_message = (
-        f"controlled Stop max_jerk_rad_s3 for joint {joints[2]} "
-        "must be a finite positive number"
-    )
+    jerk_message = {
+        "path": f"configuration.controlled_stop_limits[{joints[2]}].max_jerk_rad_s3",
+        "problem": "out_of_range"}
     for name, value in (("zero", 0.0), ("negative", -1.0), ("text", "fast")):
         invalid = copy.deepcopy(rows)
         invalid[2]["max_jerk_rad_s3"] = value
@@ -1021,7 +1057,7 @@ def _require_gripper_target_semantics(
         _rehash_request(rejected)
         _run(
             args, rejected, root / name,
-            expect_error="has invalid authored gripper target semantics",
+            expect_error={"path": "components[lite_gripper].gripper_target_configurations", "problem": "invalid_value"},
         )
 
 
@@ -1161,7 +1197,7 @@ def _check_tool_split(
               and row["entry"]["frame"]["frame_id"] == "tcp"]
     assert tcp["frame"]["model_instance_id"] == "lite_gripper.model"
 
-    def refused(name: str, edit, expected: str) -> None:
+    def refused(name: str, edit, expected: str | dict[str, str]) -> None:
         variant = copy.deepcopy(document)
         edit(variant["deployment_draft"])
         _run(args, _request(scenario_path, variant, _program(workspace, variant["program_draft"])),
@@ -1177,22 +1213,22 @@ def _check_tool_split(
     refused("tool-split-child-pose",
             lambda value: tool_row(value).update(root_pose_in_cell={
                 "orientation_xyzw": [0.0, 0.0, 0.0, 1.0], "position_m": [0.0, 0.0, 0.0]}),
-            "has unexpected field root_pose_in_cell")
+            {"path": "components[5].root_pose_in_cell", "problem": "unknown_member"})
     refused("tool-split-unknown-interface",
             lambda value: value["attachments"][0]["parent"].update(interface="wrist"),
-            "attachment endpoint selects missing interface 'wrist'")
+            {"path": "$.component_attachments[lite_gripper].parent.attachment_interface_id", "problem": "unknown_reference"})
     refused("tool-split-position-gripper",
             lambda value: gripper_row(value).update(actuation_kind="position_commanded"),
-            "tool_lane_required")
+            {"code": "tool_lane_required"})
     refused("tool-split-no-pneumatic-io",
             lambda value: gripper_row(value).pop("pneumatic_io"),
-            "tool_pneumatic_io_required")
+            {"code": "tool_pneumatic_io_required"})
     refused("tool-split-stream",
             lambda value: tool_row(value)["configuration"]["runtime_configuration"][
                 "component_streams"].append({
                     "budget_ns": 250000000, "controllable_component_id": "lite_gripper",
                     "stream_id": "measured_joints"}),
-            "is a lane-free tool")
+            {"path": "components[lite_gripper].runtime_configuration.component_streams", "problem": "mismatch"})
 
     # Grasp confirmation is authored on the tool's gripper row; its pneumatic
     # evidence is the tool's own `pneumatic_io.inputs.workpiece_grasped`.
@@ -1212,12 +1248,12 @@ def _check_tool_split(
         gripper_row(deployment)["pneumatic_io"].pop("inputs")
 
     refused("tool-split-grasp-source-missing", required_without_input,
-            "grasp_confirmation_source_missing")
+            {"code": "grasp_confirmation_source_missing"})
     refused("tool-split-grasp-window-on-pneumatic",
             lambda value: gripper_row(value).update(grasp_confirmation={
                 "policy": "not_required",
                 "stall_window": {"min_position": 0.0, "max_position": 0.01}}),
-            "grasp_confirmation_invalid")
+            {"code": "grasp_confirmation_invalid"})
 
 
 def _check_passive_tool(
@@ -1408,7 +1444,7 @@ def _check_generated_tool(
     request["program"] = None
     _rehash_request(request)
     _run(args, request, root / "generated-tool-unwired", expected_program_outcome_kind="no_program",
-         expect_error="generated_tool_wiring_missing")
+         expect_error={"code": "generated_tool_wiring_missing"})
 
 
 def _without_pose_sources(value: dict[str, object], key: str) -> dict[str, object]:
@@ -1753,39 +1789,39 @@ def _check_ros_rejections(
     legacy_world["deployment"]["isaac_world"] = "lite6_grf_ros2"
     _rehash_request(legacy_world)
     _run(args, legacy_world, root / "ros-legacy-world-selector",
-         expect_error="isaac_world")
+         expect_error={"path": "root.isaac_world", "problem": "unknown_member"})
     invalid_kind = copy.deepcopy(request)
     _robot(invalid_kind["deployment"])["configuration"]["runtime_kind"] = "native"
     _rehash_request(invalid_kind)
     _run(args, invalid_kind, root / "ros-kind-mismatch",
-         expect_error="configuration.runtime_kind is unsupported: native")
+         expect_error={"path": "components[isaac_ur10e_light_robot].configuration.runtime_kind", "problem": "unsupported"})
     invalid_config = copy.deepcopy(request)
     _robot(invalid_config["deployment"])["configuration"][
         "runtime_configuration"
     ]["motion_target_limits"] = []
     _rehash_request(invalid_config)
     _run(args, invalid_config, root / "ros-native-configuration",
-         expect_error="motion_target_limits")
+         expect_error={"path": "components[isaac_ur10e_light_robot].configuration.motion_target_limits", "problem": "not_allowed"})
     # The authored lane is one of the lanes the profile row declares.
     unknown_lane = copy.deepcopy(request)
     _row(unknown_lane["deployment"], _robot(unknown_lane["deployment"])["owner"])["lane"] = "real"
     _rehash_request(unknown_lane)
     _run(args, unknown_lane, root / "ros-unknown-lane",
-         expect_error="component_lane_unknown")
+         expect_error={"code": "component_lane_unknown"})
     missing_lane = copy.deepcopy(request)
     # The mounted position-commanded tool (an owner row without its lane is
     # refused earlier, by the intent parser).
     del _row(missing_lane["deployment"], "robotiq_2f_140")["lane"]
     _rehash_request(missing_lane)
     _run(args, missing_lane, root / "ros-missing-lane",
-         expect_error="component_lane_required")
+         expect_error={"code": "component_lane_required"})
     missing_limit = copy.deepcopy(request)
     del _robot(missing_limit["deployment"])["target_settings"]["arm"][
         "maximum_tcp_linear_speed_mps"
     ]
     _rehash_request(missing_limit)
     _run(args, missing_limit, root / "ros-missing-motion-limit",
-         expect_error="requires exactly one TCP-speed maximum")
+         expect_error={"path": "components[isaac_ur10e_light_robot].configuration.tcp_speed_maximum", "problem": "cardinality"})
     for name, value in (("zero", 0), ("negative", -0.1), ("text", "fast")):
         invalid_limit = copy.deepcopy(request)
         _robot(invalid_limit["deployment"])["target_settings"]["arm"][
@@ -1793,14 +1829,18 @@ def _check_ros_rejections(
         ] = value
         _rehash_request(invalid_limit)
         _run(args, invalid_limit, root / f"ros-invalid-limit-{name}",
-             expect_error="maximum_tcp_linear_speed_mps")
+             expect_error={
+                 "path": "$.runtime_units[0].configuration.manyforge.value_schema."
+                         "runtime.ros2_control_execution.v1.motion_target_limits[0]."
+                         "maximum_tcp_linear_speed_mps",
+                 "problem": "wrong_type" if name == "text" else "invalid_value"})
     foreign_limit = copy.deepcopy(request)
     _robot(foreign_limit["deployment"])["target_settings"]["gripper"] = {
         "maximum_tcp_linear_speed_mps": 0.1
     }
     _rehash_request(foreign_limit)
     _run(args, foreign_limit, root / "ros-foreign-motion-limit",
-         expect_error="requires exactly one TCP-speed maximum")
+         expect_error={"path": "components[isaac_ur10e_light_robot].configuration.tcp_speed_maximum", "problem": "cardinality"})
     component_id = _robot(document["deployment_draft"])["component_id"]
     for separator in ("-", "."):
         invalid_namespace = copy.deepcopy(document)
@@ -1815,7 +1855,7 @@ def _check_ros_rejections(
             key=lambda component: component["component_id"])
         renamed = _request(scenario_path, invalid_namespace, request["program"])
         _run(args, renamed, root / f"ros-invalid-namespace-{separator}",
-             expect_error="must be one ROS name token")
+             expect_error={"path": f"components[isaac{separator}ur10e].lane", "problem": "invalid_identifier"})
 
 
 def _mixed_ros_profiles(
@@ -1868,11 +1908,11 @@ def _check_ros_frames(
         _robot(bad_format["deployment"])["frame_prefix"] = prefix
         _rehash_request(bad_format)
         _run(args, bad_format, root / f"ros-invalid-prefix-format-{index}",
-             expect_error="frame_prefix must be empty or use only ASCII letters")
+             expect_error={"path": "components[1].frame_prefix", "problem": "invalid_identifier"})
     bad_prefix = copy.deepcopy(request)
     _robot(bad_prefix["deployment"])["frame_prefix"] = 1
     _rehash_request(bad_prefix)
-    _run(args, bad_prefix, root / "ros-invalid-prefix", expect_error="frame_prefix must be a string")
+    _run(args, bad_prefix, root / "ros-invalid-prefix", expect_error={"path": "components[1].frame_prefix", "problem": "wrong_type"})
     component_id = _robot(document["deployment_draft"])["component_id"]
     two_profiles = _mixed_ros_profiles(args, document)
     # Both qualified models have disjoint owned frames. Reserve the Lite6's
@@ -1883,11 +1923,11 @@ def _check_ros_frames(
         ("prefixed-world-alias", "w",
          '<link name="orld"/><joint name="test_world_alias" type="fixed">'
          '<parent link="base_link"/><child link="orld"/></joint>',
-         "frame_prefix must be empty or use only ASCII letters"),
+         {"path": "components[5].frame_prefix", "problem": "invalid_identifier"}),
         ("nonroot-world-alias", "",
          '<link name="world"/><joint name="test_world_alias" type="fixed">'
          '<parent link="base_link"/><child link="world"/></joint>',
-         "published TF frame collision: world"),
+         {"path": "frames[world]", "problem": "duplicate"}),
     ):
         world_document = copy.deepcopy(two_profiles)
         for component in world_document["deployment_draft"]["components"]:
@@ -1940,13 +1980,13 @@ def _check_ros_multi_robot(
         # agreement (50 ms vs the UR10e light scene's 100 ms).
         (
             "examples/mock_lite6_pick_and_place.scenario",
-            "disagree on collision_monitor_period_ms",
+            {"path": "components[lite6_robot].runtime_configuration.collision_monitor_period_ms", "problem": "mismatch"},
         ),
         # Two ROS robots pass the composition rule; this pair is refused
         # only by the existing shared runtime-unit cadence agreement.
         (
             "examples/sim_lite6_pick_and_place.scenario",
-            "exclusive Isaac topic collision",
+            {"path": "controller_profiles[1].lane", "problem": "duplicate"},
         ),
     ):
         _, additional, _ = _scenario_request(args.workspace, scenario)
@@ -2000,16 +2040,18 @@ def _check_ros_multi_robot(
     colliding = copy.deepcopy(two_robots)
     del _row(colliding["deployment_draft"], "isaac_ur10e_second_robot")["frame_prefix"]
     _run(args, _request(scenario_path, colliding, request["program"]),
-         root / "ros-colliding-frames", expect_error="published TF frame collision")
+         root / "ros-colliding-frames",
+         expect_error={"path": "frames[base]", "problem": "duplicate"})
     colliding_custom = copy.deepcopy(two_robots)
     for component in colliding_custom["deployment_draft"]["components"]:
         if "model_source" in component:  # owners and I/O members carry no frames
             component["frame_prefix"] = "second/"
     _run(args, _request(scenario_path, colliding_custom, request["program"]),
-         root / "ros-colliding-custom-prefix", expect_error="published TF frame collision")
+         root / "ros-colliding-custom-prefix",
+         expect_error={"path": "frames[second/base]", "problem": "duplicate"})
     _run(args, _request(scenario_path, two_robots, request["program"]),
          root / "ros-exclusive-topic-collision",
-         expect_error="exclusive Isaac topic collision between isaac_ur10e_light_robot and isaac_ur10e_second_robot: /isaac_joint_commands")
+         expect_error={"path": "controller_profiles[1].lane", "problem": "duplicate"})
     second_owner["lane"] = "mock"  # its members run on the owner's lane
     _check_two_ros_robots(
         args, _request(scenario_path, two_robots, request["program"]),
@@ -2057,7 +2099,7 @@ def _check_ros_multi_robot(
             ] = 50
     _run(args, _request(scenario_path, mismatched, request["program"]),
          root / "ros-two-controller-profiles-cadence",
-         expect_error="disagree on execution_tick_hz")
+         expect_error={"path": "components[isaac_ur10e_light_robot].runtime_configuration.execution_tick_hz", "problem": "mismatch"})
 
 
 def _write_manager_ros_apply_fixture(
@@ -2537,21 +2579,21 @@ def main() -> int:
             })
             _rehash_request(false_feedback)
             _run(args, false_feedback, temporary / "real-pneumatic-false-feedback",
-                 expect_error="is a lane-free tool: component_streams must declare no stream")
+                 expect_error={"path": "components[lite_gripper].runtime_configuration.component_streams", "problem": "mismatch"})
             commanded = copy.deepcopy(with_gripper)
             scenario_row(commanded, tool_id)["configuration"]["runtime_configuration"][
                 "gripper_target_configurations"
             ][0]["output_mode"] = "commanded"
             _rehash_request(commanded)
             _run(args, commanded, temporary / "real-pneumatic-commanded",
-                 expect_error="tool_pneumatic_io_required")
+                 expect_error={"code": "tool_pneumatic_io_required"})
             wrong_kind = copy.deepcopy(with_gripper)
             scenario_row(wrong_kind, tool_id)["configuration"]["runtime_configuration"][
                 "gripper_target_configurations"
             ][0]["actuation_kind"] = "position_commanded"
             _rehash_request(wrong_kind)
             _run(args, wrong_kind, temporary / "real-gripper-wrong-kind",
-                 expect_error="tool_lane_required")
+                 expect_error={"code": "tool_lane_required"})
             # The robot-row tool payload is gone: a tool's payload comes from
             # its model, so an authored one is refused at compile.
             with_payload = copy.deepcopy(request)
@@ -2560,15 +2602,14 @@ def main() -> int:
             ]["tool_payload"] = {"mass_kg": 0.3, "center_of_mass_m": [0.0, 0.01, 0.05]}
             _rehash_request(with_payload)
             _run(args, with_payload, temporary / "real-tool-payload",
-                 expect_error="runtime_configuration.tool_payload moved: a tool's "
-                 "payload comes from its model")
+                 expect_error={"path": f"components[{robot_id}].configuration.runtime_configuration.tool_payload", "problem": "not_allowed"})
             # Lane real carries a site-settings address reference, on the
             # robot controller's owner; a lane without one refuses it.
             no_address = copy.deepcopy(request)
             del scenario_row(no_address, owner_id)["configuration"]["device_address_ref"]
             _rehash_request(no_address)
             _run(args, no_address, temporary / "real-address-missing",
-                 expect_error="lane real requires a device_address_ref")
+                 expect_error={"path": "components[lite6_robot].configuration.device_address_ref", "problem": "missing"})
             # One robot is driven by one component: a second Real component
             # naming the same site device reference is refused at compile.
             # The twin is a second robot controller (owner and every member)
@@ -2603,7 +2644,7 @@ def main() -> int:
                 args,
                 duplicate,
                 temporary / "real-duplicate-address",
-                expect_error="real_device_address_duplicate",
+                expect_error={"code": "real_device_address_duplicate"},
             )
             return 0
         if args.no_program:
@@ -2646,7 +2687,7 @@ def main() -> int:
                 args,
                 unsupported_version,
                 temporary / "unsupported-intent-version",
-                expect_error="unsupported api_version",
+                expect_error={"path": "root.api_version", "problem": "version_unsupported"},
             )
 
             # The plain UR5e row (the Lite 6 is a robot controller, whose owner has no
@@ -2660,9 +2701,7 @@ def main() -> int:
                 args,
                 source_mismatch,
                 temporary / "source-mismatch",
-                expect_error=(
-                    "component identities differ from the captured source closure"
-                ),
+                expect_error={"path": "root.components", "problem": "mismatch"},
             )
 
             duplicate_component = copy.deepcopy(request)
@@ -2681,7 +2720,7 @@ def main() -> int:
                 args,
                 duplicate_component,
                 temporary / "duplicate-component",
-                expect_error="components are not uniquely canonical-sorted",
+                expect_error={"path": "root.components", "problem": "duplicate"},
             )
 
             invalid_assistant = copy.deepcopy(request)
@@ -2691,7 +2730,7 @@ def main() -> int:
                 args,
                 invalid_assistant,
                 temporary / "invalid-assistant-profile",
-                expect_error="must be a portable identifier",
+                expect_error={"path": "assistant_profile_id", "problem": "invalid_identifier"},
             )
 
             # On a component that is no robot controller's member (a member's
@@ -2705,7 +2744,7 @@ def main() -> int:
                 args,
                 unknown_profile,
                 temporary / "unknown-component-profile",
-                expect_error="selects unknown model unknown_profile",
+                expect_error={"path": "components[robotiq_2f_85].component_profile_id", "problem": "unknown_reference"},
             )
 
             mismatched_runtime_kind = copy.deepcopy(request)
@@ -2717,7 +2756,7 @@ def main() -> int:
                 args,
                 mismatched_runtime_kind,
                 temporary / "mismatched-runtime-kind",
-                expect_error="configuration.runtime_kind is unsupported: native",
+                expect_error={"path": "components[ur5e_robot].configuration.runtime_kind", "problem": "unsupported"},
             )
 
             invalid_policies = copy.deepcopy(request)
@@ -2727,7 +2766,7 @@ def main() -> int:
                 args,
                 invalid_policies,
                 temporary / "invalid-policies",
-                expect_error="Deployment intent policies must be an object",
+                expect_error={"path": "policies", "problem": "wrong_type"},
             )
             return 0
 
@@ -2751,7 +2790,7 @@ def main() -> int:
                 args,
                 invalid_base64,
                 temporary / "invalid-base64",
-                expect_error="is not canonical base64",
+                expect_error={"path": "lite6_robot.entrypoints.urdf.chunks[0]", "problem": "not_canonical"},
             )
 
             wrong_digest = copy.deepcopy(request)
@@ -2763,7 +2802,7 @@ def main() -> int:
                 args,
                 wrong_digest,
                 temporary / "wrong-source-digest",
-                expect_error="does not match its content digest",
+                expect_error={"path": "lite6_robot.entrypoints.urdf.content_digest", "problem": "integrity_failed"},
             )
 
             missing_component = copy.deepcopy(request)
@@ -2773,10 +2812,7 @@ def main() -> int:
                 args,
                 missing_component,
                 temporary / "missing-component",
-                expect_error=(
-                    "Deployment intent component count differs from the captured "
-                    "source closure"
-                ),
+                expect_error={"path": "root.components", "problem": "mismatch"},
             )
             return 0
 
@@ -2807,7 +2843,7 @@ def main() -> int:
             forbidden["deployment"]["cell_id"] = "authored_override"
             _rehash_request(forbidden)
             _run(args, forbidden, temporary / "authored-cell",
-                 expect_error="unexpected field cell_id")
+                 expect_error={"path": "root.cell_id", "problem": "unknown_member"})
             missing = copy.deepcopy(request)
             del missing["runtime_cell_id"]
             _run(args, missing, temporary / "missing-runtime",
@@ -2916,10 +2952,7 @@ def main() -> int:
             args,
             mispartitioned_initial_state,
             temporary / "mispartitioned-initial-state",
-            expect_error=(
-                "lite6_robot initial_joint_positions_rad count does not match "
-                "its arm resource bindings"
-            ),
+            expect_error={"path": "components[lite6_robot].configuration.initial_joint_positions_rad", "problem": "cardinality"},
         )
 
         foreign = copy.deepcopy(request)

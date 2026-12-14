@@ -9,6 +9,7 @@
 #include <manyforge_core/robot_at_target.hpp>
 #include <manyforge_core/types/error_catalog.generated.hpp>
 #include <manyforge_core/types/prepared_execution.hpp>
+#include <manyforge_core/types/typed_error.hpp>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -21,30 +22,52 @@
 namespace manyforge::core {
 namespace {
 
-std::string format(double value) { return std::to_string(value); }
-
 /// The speed factor slews at most 4 per second.
 constexpr double kMaxRuntimeScaleSlewPerS = 4.0;
 
-/// `main`'s backend fault shape: a Core error code with the stable reason
-/// token, kept also under `reason` for the Kernel's own readers.
-ErrorDTO fault(ErrorCode code, std::string message, const std::string& reason,
-               std::map<std::string, std::string> details = {}) {
-  details["reason_code"] = reason;
-  details["reason"] = reason;
-  details["surface"] = "execution_port_participant";
-  return ErrorDTO{std::string(to_string(code)), std::move(message), std::move(details)};
+using RejectedDetails = link::ErrorDetailsKernelRefusalT;
+using AbortedDetails = link::ErrorDetailsExecutionAbortT;
+using StartStateDetails = link::ErrorDetailsTrajectoryLimitsT;
+using StopFailedDetails = link::ErrorDetailsStopFailureT;
+using InternalDetails = link::ErrorDetailsExecutionTimingT;
+using GoalResultMember = decltype(AbortedDetails::goal_result)::value_type;
+using PortRefusalMember = decltype(RejectedDetails::port_refusal)::value_type;
+using QualificationCheck = decltype(RejectedDetails::qualification_check)::value_type;
+using QualificationStage = decltype(RejectedDetails::qualification_stage)::value_type;
+using AbortedPhase = decltype(AbortedDetails::phase)::value_type;
+
+GoalResultMember goal_result_member(const ExecutionGoalResult result) {
+  switch (result) {
+    case ExecutionGoalResult::kSucceeded:
+      return GoalResultMember::succeeded;
+    case ExecutionGoalResult::kAbortedPathTolerance:
+      return GoalResultMember::aborted_path_tolerance;
+    case ExecutionGoalResult::kAbortedGoalTolerance:
+      return GoalResultMember::aborted_goal_tolerance;
+    case ExecutionGoalResult::kCanceled:
+      return GoalResultMember::canceled;
+    case ExecutionGoalResult::kRejected:
+      return GoalResultMember::rejected;
+    case ExecutionGoalResult::kPreemptedBy:
+      return GoalResultMember::preempted_by;
+    case ExecutionGoalResult::kEndedUnknown:
+      return GoalResultMember::ended_unknown;
+  }
+  return GoalResultMember::ended_unknown;
 }
 
-// A failed controller result's details: the classified result, the goal and
-// the controller's own text when it gave one.
-std::map<std::string, std::string> ControllerResultDetails(
-    const ExecutionGoalObservationDTO& goal, ExecutionGoalResult result) {
-  std::map<std::string, std::string> details{
-      {"goal_result", std::string(to_string(result))},
-      {"mechanism_goal_id", MechanismGoalIdHex(goal.mechanism_goal_id)}};
-  if (goal.controller_error_text) details["controller_error_text"] = *goal.controller_error_text;
-  return details;
+// A failed controller result: the classified result, the goal and the
+// controller's own text when it gave one.
+ErrorDTO controller_result_failed(const ExecutionGoalObservationDTO& goal,
+                                  const ExecutionGoalResult result) {
+  AbortedDetails details;
+  details.goal_result = goal_result_member(result);
+  details.mechanism_goal_id = MechanismGoalIdHex(goal.mechanism_goal_id);
+  auto error = MakeError(ErrorCode::kExecutionAborted, ErrorReason::controller_result_failed,
+                         std::move(details));
+  if (goal.controller_error_text)
+    SetExternalText(error, *goal.controller_error_text, link::kControllerTextBytes);
+  return error;
 }
 
 // Only a defect hands the locked rebind steps a stage other than the one just locked.
@@ -73,18 +96,18 @@ void trace_scale_hold(const Trace& trace) {
                    trace.rate_per_s);
 }
 
-const char* refusal_name(ExecutionPortRefusal refusal) {
+PortRefusalMember port_refusal_member(const ExecutionPortRefusal refusal) {
   switch (refusal) {
     case ExecutionPortRefusal::kStaleKey:
-      return "stale_key";
+      return PortRefusalMember::stale_key;
     case ExecutionPortRefusal::kInvalidInput:
-      return "invalid_input";
+      return PortRefusalMember::invalid_input;
     case ExecutionPortRefusal::kUnsupported:
-      return "unsupported";
+      return PortRefusalMember::unsupported;
     case ExecutionPortRefusal::kNotReady:
-      return "not_ready";
+      break;
   }
-  return "unknown";
+  return PortRefusalMember::not_ready;
 }
 
 bool ready(const ExecutionReadinessDTO& readiness) {
@@ -350,13 +373,15 @@ ExecutionPortParticipant::ExecutionPortParticipant(
       !std::isfinite(config_.late_cycle_margin_s) || config_.late_cycle_margin_s <= 0.0 ||
       !std::isfinite(config_.initial_speed_factor) || config_.initial_speed_factor < 0.0 ||
       config_.initial_speed_factor > 1.0 || config_.progress_freshness_budget_ns < 0) {
-    throw std::invalid_argument("ExecutionPortParticipant requires complete lane facts");
+    throw ProblemError("config", ProblemKind::incomplete);
   }
   // The Stop-stage helper's resources are the binding's.
   config_.stop.resources = binding_.value().resources;
   target_scale_ = config_.initial_speed_factor;
   if (auto rebound = RebindPort(std::move(port)); !rebound.ok()) {
-    throw std::invalid_argument(rebound.error().message);
+    throw ProblemError("port", HasReason(rebound.error(), ErrorReason::execution_port_missing)
+                                   ? ProblemKind::missing
+                                   : ProblemKind::mismatch);
   }
 }
 
@@ -378,8 +403,8 @@ Result<void> ExecutionPortParticipant::DetachSchedulerForHostShutdown(
     std::lock_guard lock(scale_mutex_);
     if (scheduler_detach_complete_) return Result<void>::Ok();
     if (scheduler_detach_started_)
-      return Result<void>::Err(fault(ErrorCode::kExecutionRejected,
-          "Participant scheduler detachment is pending", "scheduler_detach_pending"));
+      return Result<void>::Err(
+          MakeError(ErrorCode::kExecutionRejected, ErrorReason::scheduler_detach_pending));
     scheduler_detach_started_ = true;
     ++ramp_generation_;
     ramp_to_cancel = ramp_handle_;
@@ -392,8 +417,8 @@ Result<void> ExecutionPortParticipant::DetachSchedulerForHostShutdown(
       ? std::chrono::duration_cast<std::chrono::nanoseconds>(deadline - now)
       : std::chrono::nanoseconds::zero();
   if (!scheduler_.drain_for(SchedulerPriority::ControllerCommand, remaining))
-    return Result<void>::Err(fault(ErrorCode::kExecutionRejected,
-        "Participant scheduler did not drain before shutdown", "scheduler_detach_timeout"));
+    return Result<void>::Err(
+        MakeError(ErrorCode::kExecutionRejected, ErrorReason::scheduler_detach_timeout));
   {
     std::lock_guard lock(scale_mutex_);
     scheduler_detach_complete_ = true;
@@ -434,8 +459,9 @@ struct ExecutionPortParticipant::OwnerRebindStage final {
 Result<std::shared_ptr<ExecutionPortParticipant::OwnerRebindStage>>
 ExecutionPortParticipant::StageOwnerRebind(std::shared_ptr<IExecutionPort> port) {
   using StageResult = Result<std::shared_ptr<OwnerRebindStage>>;
-  if (!port) return StageResult::Err(
-      fault(ErrorCode::kExecutionRejected, "A rebinding requires its port instance", "execution_port_missing"));
+  if (!port)
+    return StageResult::Err(
+        MakeError(ErrorCode::kExecutionRejected, ErrorReason::execution_port_missing));
   auto stage = std::make_shared<OwnerRebindStage>();
   stage->owner = this;
   stage->port = std::move(port);
@@ -451,18 +477,18 @@ ExecutionPortParticipant::StageOwnerRebind(std::shared_ptr<IExecutionPort> port)
 Result<void> ExecutionPortParticipant::RetireOwnerRebindTimer(
     const std::shared_ptr<OwnerRebindStage>& stage) {
   if (!stage || stage->owner != this || stage->committed || stage->participant_lock.owns_lock())
-    return Result<void>::Err(fault(ErrorCode::kExecutionRejected,
-        "The staged port rebind is no longer current", "execution_port_rebind_busy"));
+    return Result<void>::Err(
+        MakeError(ErrorCode::kExecutionRejected, ErrorReason::execution_port_rebind_busy));
   // The host has already verified the exact old owner and closed its SDK gate.
   // Keep the handle until cancel returns; an exception leaves it owned here.
   std::lock_guard lock(mutex_);
   if (port_ != stage->previous_port)
-    return Result<void>::Err(fault(ErrorCode::kExecutionRejected,
-        "The staged port rebind is no longer current", "execution_port_rebind_busy"));
+    return Result<void>::Err(
+        MakeError(ErrorCode::kExecutionRejected, ErrorReason::execution_port_rebind_busy));
   std::lock_guard scale_lock(scale_mutex_);
   if (scheduler_detach_started_)
-    return Result<void>::Err(fault(ErrorCode::kExecutionRejected,
-        "Participant scheduler is detached", "scheduler_not_ready"));
+    return Result<void>::Err(
+        MakeError(ErrorCode::kExecutionRejected, ErrorReason::scheduler_not_ready));
   if (ramp_handle_ != 0U) scheduler_.cancel(ramp_handle_);
   ++ramp_generation_;
   ramp_handle_ = 0U;
@@ -473,11 +499,11 @@ Result<void> ExecutionPortParticipant::RetireOwnerRebindTimer(
 
 Result<void> ExecutionPortParticipant::LockOwnerRebind(
     const std::shared_ptr<OwnerRebindStage>& stage) {
-  const auto refuse = [](std::string reason, std::string message) {
-    return Result<void>::Err(fault(ErrorCode::kExecutionRejected, std::move(message), std::move(reason)));
+  const auto refuse = [](const ErrorReason reason) {
+    return Result<void>::Err(MakeError(ErrorCode::kExecutionRejected, reason));
   };
   if (!stage || stage->owner != this || stage->committed || stage->participant_lock.owns_lock())
-    return refuse("execution_port_rebind_busy", "The staged port rebind is no longer current");
+    return refuse(ErrorReason::execution_port_rebind_busy);
   stage->participant_lock = std::unique_lock<std::mutex>(mutex_);
   try {
     const auto& lane = stage->lane;
@@ -492,12 +518,11 @@ Result<void> ExecutionPortParticipant::LockOwnerRebind(
                      }) ||
         (lane.supports_scale && !(lane.controller_update_rate_hz > 0.0))) {
       UnlockOwnerRebind(stage);
-      return refuse("execution_port_lane_facts_mismatch",
-                    "The port's lane facts do not cover the participant binding");
+      return refuse(ErrorReason::execution_port_lane_facts_mismatch);
     }
     if (port_ != stage->previous_port) {
       UnlockOwnerRebind(stage);
-      return refuse("execution_port_rebind_busy", "The staged port rebind is no longer current");
+      return refuse(ErrorReason::execution_port_rebind_busy);
     }
     bool retained_unknown_replacement = false;
     if (execution_ && execution_->terminal &&
@@ -514,7 +539,7 @@ Result<void> ExecutionPortParticipant::LockOwnerRebind(
          replacement_->command->dispatch != ExecutionPortDispatch::kNotDispatched &&
          !replacement_->execution->terminal && !retained_unknown_replacement)) {
       UnlockOwnerRebind(stage);
-      return refuse("execution_port_rebind_busy", "A port cannot be rebound while motion or a Stop is in flight");
+      return refuse(ErrorReason::execution_port_rebind_busy);
     }
     stage->execution_id = prepared_membership_.active_execution_id();
     stage->unknown_candidate.reset();
@@ -524,7 +549,7 @@ Result<void> ExecutionPortParticipant::LockOwnerRebind(
     stage->scale_lock = std::unique_lock<std::mutex>(scale_mutex_);
     if (!stage->timer_retired || ramp_handle_ != 0U || ramp_) {
       UnlockOwnerRebind(stage);
-      return refuse("execution_port_rebind_busy", "The old owner timer is not retired");
+      return refuse(ErrorReason::execution_port_rebind_busy);
     }
     return Result<void>::Ok();
   } catch (...) {
@@ -590,11 +615,10 @@ void ExecutionPortParticipant::UnlockOwnerRebind(
 
 Result<void> ExecutionPortParticipant::RebindPortImpl(std::shared_ptr<IExecutionPort> port,
                                                        const bool owner_rebuilt) {
-  const auto refuse = [](std::string reason, std::string message) {
-    return Result<void>::Err(
-        fault(ErrorCode::kExecutionRejected, std::move(message), std::move(reason)));
+  const auto refuse = [](const ErrorReason reason) {
+    return Result<void>::Err(MakeError(ErrorCode::kExecutionRejected, reason));
   };
-  if (!port) return refuse("execution_port_missing", "A rebinding requires its port instance");
+  if (!port) return refuse(ErrorReason::execution_port_missing);
   const auto lane = port->ReadLaneFacts();
   std::vector<std::string> compiled;
   for (const auto& resource : binding_.value().resources) {
@@ -603,8 +627,7 @@ Result<void> ExecutionPortParticipant::RebindPortImpl(std::shared_ptr<IExecution
   if (lane.joint_names.size() != compiled.size() ||
       !std::is_permutation(lane.joint_names.begin(), lane.joint_names.end(), compiled.begin()) ||
       (lane.supports_scale && !(lane.controller_update_rate_hz > 0.0))) {
-    return refuse("execution_port_lane_facts_mismatch",
-                  "The port's lane facts do not cover the participant binding");
+    return refuse(ErrorReason::execution_port_lane_facts_mismatch);
   }
   std::lock_guard lock(mutex_);
   bool retained_unknown_replacement = false;
@@ -623,8 +646,7 @@ Result<void> ExecutionPortParticipant::RebindPortImpl(std::shared_ptr<IExecution
       (replacement_ && replacement_->command &&
        replacement_->command->dispatch != ExecutionPortDispatch::kNotDispatched &&
        !replacement_->execution->terminal && !retained_unknown_replacement)) {
-    return refuse("execution_port_rebind_busy",
-                  "A port cannot be rebound while motion or a Stop is in flight");
+    return refuse(ErrorReason::execution_port_rebind_busy);
   }
   const auto id = prepared_membership_.active_execution_id();
   const bool unknown_execution = owner_rebuilt && id && execution_ && execution_->terminal &&
@@ -694,18 +716,16 @@ Result<void> ExecutionPortParticipant::RebindRoute(
   std::lock_guard lock(mutex_);
   if (prepared_membership_.active_execution_id() || (execution_ && !execution_->terminal) ||
       stop_stages_in_flight_ != 0U) {
-    return Result<void>::Err(fault(ErrorCode::kExecutionRejected,
-                                   "Route publication cannot rebind an active participant",
-                                   "execution_port_route_rebind_busy"));
+    return Result<void>::Err(
+        MakeError(ErrorCode::kExecutionRejected, ErrorReason::execution_port_route_rebind_busy));
   }
   if (binding.value().resources != binding_.value().resources ||
       program_aliases.size() > 64U ||
       std::any_of(program_aliases.begin(), program_aliases.end(), [&](const auto& alias) {
         return !runtime_participant_binding_physically_contains(binding, alias);
       })) {
-    return Result<void>::Err(fault(ErrorCode::kInvalidRequest,
-                                   "Route publication crosses the participant's physical binding",
-                                   "execution_port_route_rebind_mismatch"));
+    return Result<void>::Err(
+        MakeError(ErrorCode::kInvalidRequest, ErrorReason::execution_port_route_rebind_mismatch));
   }
   binding_ = std::move(binding);
   program_aliases_ = std::move(program_aliases);
@@ -729,7 +749,7 @@ bool ExecutionPortParticipant::GoalInFlight() const {
          (helper_ && helper_->HasLiveGoal());
 }
 
-std::optional<std::string_view> ExecutionPortParticipant::BindingFieldError(
+std::optional<ErrorReason> ExecutionPortParticipant::BindingFieldError(
     const PreparedOperationParticipantDTO& participant) const {
   const auto kind = PreparedParticipantPayloadKindDTO::kMotionExecution;
   if (!prepared_participant_backend_binding_field_error(participant, binding_, kind)) {
@@ -747,29 +767,27 @@ PrepareParticipantResultDTO ExecutionPortParticipant::Prepare(
     const PreparedOperationParticipantDTO& participant, const std::uint64_t execution_id) {
   const auto make = [&](PrepareParticipantResultStateDTO state, std::optional<ErrorDTO> error) {
     auto result = MakePrepareParticipantResult(participant, state, std::move(error));
-    if (!result.ok()) throw std::invalid_argument(result.error().message);
+    if (!result.ok()) throw ProblemError("prepare_result", ProblemKind::invalid_value);
     return std::move(result.value());
   };
-  const auto reject = [&](std::string reason) {
+  const auto reject = [&](const ErrorReason reason) {
     return make(PrepareParticipantResultStateDTO::kRejected,
-                fault(ErrorCode::kExecutionRejected, "Execution port participant rejected the "
-                                                     "prepared participant",
-                      reason));
+                MakeError(ErrorCode::kExecutionRejected, reason));
   };
   std::lock_guard lock(mutex_);
-  if (const auto invalid = BindingFieldError(participant)) return reject(std::string(*invalid));
+  if (const auto invalid = BindingFieldError(participant)) return reject(*invalid);
   const auto& motion = std::get<PreparedMotionExecutionDTO>(participant.payload);
   if (motion.trajectory.resources != participant.resources) {
-    return reject("prepared_trajectory_resource_scope_mismatch");
+    return reject(ErrorReason::prepared_trajectory_resource_scope_mismatch);
   }
-  if (motion.trajectory.waypoints.empty()) return reject("empty_trajectory");
+  if (motion.trajectory.waypoints.empty()) return reject(ErrorReason::empty_trajectory);
   // The speed ramp runs at the trajectory's own prepared bounds.
   const auto& bounds = motion.trajectory.runtime_scale_bounds;
   if (!bounds || !std::isfinite(bounds->max_rate_per_s) || bounds->max_rate_per_s <= 0.0) {
-    return reject("prepared_runtime_scale_bounds_missing");
+    return reject(ErrorReason::prepared_runtime_scale_bounds_missing);
   }
   if (const auto invalid = prepared_membership_.prepare(execution_id, participant)) {
-    return reject(std::string(*invalid));
+    return reject(*invalid);
   }
   return make(PrepareParticipantResultStateDTO::kPrepared, std::nullopt);
 }
@@ -823,9 +841,8 @@ Result<PreparedMotionReplacementSourceDTO> ExecutionPortParticipant::CaptureRepl
     const ContentDigest& digest) const {
   std::lock_guard lock(mutex_);
   const auto refuse = [] {
-    return Result<PreparedMotionReplacementSourceDTO>::Err(fault(
-        ErrorCode::kExecutionRejected, "The resident motion cannot supply a replacement source",
-        "motion_replacement_source_unavailable"));
+    return Result<PreparedMotionReplacementSourceDTO>::Err(MakeError(
+        ErrorCode::kExecutionRejected, ErrorReason::motion_replacement_source_unavailable));
   };
   PreparedMotionReplacementSourceDTO source{
       execution_id, generation, goal, execution_ ? execution_->epoch : ExecutionBindingEpoch{0U},
@@ -867,27 +884,26 @@ Result<PreparedMotionReplacementSourceDTO> ExecutionPortParticipant::CaptureRepl
 Result<void> ExecutionPortParticipant::BeginReplacementPreparationScaleHold(
     const PreparedMotionReplacementSourceDTO& source, const std::uint64_t candidate_id,
     const std::int64_t deadline, const std::stop_token cancellation) {
-  const auto refuse = [](const char* reason) {
-    return Result<void>::Err(fault(ErrorCode::kExecutionRejected,
-                                   "Moving preparation scaling hold was refused", reason));
+  const auto refuse = [](const ErrorReason reason) {
+    return Result<void>::Err(MakeError(ErrorCode::kExecutionRejected, reason));
   };
   std::optional<ScaleHoldTrace> settled_trace;
   {
     std::unique_lock lock(mutex_);
     if (cancellation.stop_requested() || clock_.now() >= deadline)
-      return refuse("motion_replacement_scale_hold_budget_expired");
+      return refuse(ErrorReason::motion_replacement_scale_hold_budget_expired);
     if (!SourceMatchesLocked(source) || execution_->terminal || execution_->stopping ||
         execution_->critical_fault || stop_stages_in_flight_ != 0U || candidate_id == 0U)
-      return refuse("motion_replacement_scale_hold_source_stale");
+      return refuse(ErrorReason::motion_replacement_scale_hold_source_stale);
     if (!lane_.supports_scale) return Result<void>::Ok();
     const auto factor = source.controller_sample.applied_factor;
     if (!factor || !std::isfinite(*factor) || *factor <= 0.0 || *factor > 1.0)
-      return refuse("motion_replacement_scale_hold_factor_invalid");
+      return refuse(ErrorReason::motion_replacement_scale_hold_factor_invalid);
     std::unique_lock scale_lock(scale_mutex_);
     if (scale_frozen_ ||
         (preparation_scale_hold_ && (preparation_scale_hold_->candidate_id != candidate_id ||
                                      preparation_scale_hold_->source_goal != source.goal)))
-      return refuse("motion_replacement_scale_hold_owner_changed");
+      return refuse(ErrorReason::motion_replacement_scale_hold_owner_changed);
     if (!preparation_scale_hold_) {
       const bool tick_pending = ramp_handle_ != 0U;
       ++ramp_generation_;
@@ -916,9 +932,9 @@ Result<void> ExecutionPortParticipant::BeginReplacementPreparationScaleHold(
             preparation_scale_hold_->source_goal != source.goal || scale_frozen_ ||
             !SourceMatchesLocked(source) || !execution_ || execution_->terminal ||
             execution_->stopping || stop_stages_in_flight_ != 0U)
-          return refuse("motion_replacement_scale_hold_source_stale");
+          return refuse(ErrorReason::motion_replacement_scale_hold_source_stale);
         if (pin.dispatch == ExecutionPortDispatch::kNotDispatched)
-          return refuse("motion_replacement_scale_hold_pin_refused");
+          return refuse(ErrorReason::motion_replacement_scale_hold_pin_refused);
         last_sent_scale_ = *factor;
         if (ramp_) ramp_->value = *factor;
       }
@@ -941,7 +957,7 @@ Result<void> ExecutionPortParticipant::BeginReplacementPreparationScaleHold(
       if (!preparation_scale_hold_ || preparation_scale_hold_->candidate_id != candidate_id ||
           scale_frozen_ || !SourceMatchesLocked(source) || execution_->terminal ||
           execution_->stopping)
-        return refuse("motion_replacement_scale_hold_owner_changed");
+        return refuse(ErrorReason::motion_replacement_scale_hold_owner_changed);
       const auto sample = port_->ReadSample();
       const auto goal = port_->ReadGoal(source.goal);
       const auto now = clock_.now();
@@ -965,7 +981,7 @@ Result<void> ExecutionPortParticipant::BeginReplacementPreparationScaleHold(
     }
     waiter_.wait_after(seen, deadline, cancellation);
   }
-  return refuse("motion_replacement_scale_hold_unconfirmed");
+  return refuse(ErrorReason::motion_replacement_scale_hold_unconfirmed);
 }
 
 Result<void> ExecutionPortParticipant::EndReplacementPreparationScaleHold(
@@ -975,9 +991,8 @@ Result<void> ExecutionPortParticipant::EndReplacementPreparationScaleHold(
   if (!preparation_scale_hold_ || preparation_scale_hold_->candidate_id != candidate_id)
     return Result<void>::Ok();
   if (!preparation_scale_hold_->confirmed && !scale_frozen_)
-    return Result<void>::Err(fault(ErrorCode::kExecutionRejected,
-                                   "Moving scale pin has no observed confirmation",
-                                   "motion_replacement_scale_hold_unconfirmed"));
+    return Result<void>::Err(MakeError(ErrorCode::kExecutionRejected,
+                                       ErrorReason::motion_replacement_scale_hold_unconfirmed));
   const ScaleHoldTrace retired_trace{"retired", candidate_id, preparation_scale_hold_->source_goal,
                                      preparation_scale_hold_->factor,
                                      execution_ ? execution_->cursor_s : 0.0,
@@ -999,14 +1014,13 @@ Result<void> ExecutionPortParticipant::EndReplacementPreparationScaleHold(
 PrepareParticipantResultDTO ExecutionPortParticipant::PrepareReplacement(
     const PreparedOperationParticipantDTO& participant, const std::uint64_t candidate_id,
     const PreparedMotionReplacementSourceDTO& source) {
-  const auto reject = [&](std::string reason) {
+  const auto reject = [&](const ErrorReason reason) {
     return MakePrepareParticipantResult(participant, PrepareParticipantResultStateDTO::kRejected,
-                                        fault(ErrorCode::kExecutionRejected,
-                                              "Motion replacement preparation was refused", reason))
+                                        MakeError(ErrorCode::kExecutionRejected, reason))
         .value();
   };
   if (!std::holds_alternative<PreparedMotionExecutionDTO>(participant.payload))
-    return reject("motion_replacement_payload_invalid");
+    return reject(ErrorReason::motion_replacement_payload_invalid);
   const auto& motion = std::get<PreparedMotionExecutionDTO>(participant.payload);
   if (!motion.plan_request.moving_replacement ||
       motion.plan_request.moving_replacement->source_goal != source.goal ||
@@ -1021,7 +1035,7 @@ PrepareParticipantResultDTO ExecutionPortParticipant::PrepareReplacement(
       !motion.trajectory.runtime_scale_bounds ||
       !std::isfinite(motion.trajectory.runtime_scale_bounds->max_rate_per_s) ||
       motion.trajectory.runtime_scale_bounds->max_rate_per_s <= 0.0)
-    return reject("motion_replacement_trajectory_invalid");
+    return reject(ErrorReason::motion_replacement_trajectory_invalid);
   // Large immutable curves and metadata are copied before taking the mutex
   // shared with Stop. No candidate storage is allocated after the send.
   auto pending = std::make_unique<Replacement>(candidate_id, source);
@@ -1042,27 +1056,28 @@ PrepareParticipantResultDTO ExecutionPortParticipant::PrepareReplacement(
       MakePrepareParticipantResult(participant, PrepareParticipantResultStateDTO::kPrepared)
           .value();
   std::lock_guard lock(mutex_);
-  if (const auto invalid = BindingFieldError(participant)) return reject(std::string(*invalid));
+  if (const auto invalid = BindingFieldError(participant)) return reject(*invalid);
   if (!SourceMatchesLocked(source) || execution_->terminal || execution_->stopping ||
       execution_->critical_fault || stop_stages_in_flight_ != 0U ||
       helper_->HasPendingReplacement())
-    return reject("motion_replacement_source_changed");
+    return reject(ErrorReason::motion_replacement_source_changed);
   if (replacement_ && prepared_membership_.active_execution_id() != replacement_->candidate_id) {
     if (replacement_->candidate_id == candidate_id &&
         same_replacement_source(replacement_->source, source) &&
         prepared_membership_.replacement_matches(candidate_id, participant))
       return accepted;
-    return reject("motion_replacement_in_flight");
+    return reject(ErrorReason::motion_replacement_in_flight);
   }
   if (preparation_scale_hold_ && preparation_scale_hold_->candidate_id == candidate_id &&
       !pending->execution->scale_hold_until_cursor_s)
-    return reject("motion_replacement_connector_boundary_invalid");
+    return reject(ErrorReason::motion_replacement_connector_boundary_invalid);
   if (preparation_scale_hold_ && preparation_scale_hold_->candidate_id != candidate_id)
-    return reject("motion_replacement_scale_hold_owner_changed");
-  if (!helper_->ReserveReplacement(source.goal)) return reject("motion_replacement_goal_capacity");
+    return reject(ErrorReason::motion_replacement_scale_hold_owner_changed);
+  if (!helper_->ReserveReplacement(source.goal))
+    return reject(ErrorReason::motion_replacement_goal_capacity);
   if (const auto invalid =
           prepared_membership_.prepare_replacement(source.execution_id, candidate_id, participant))
-    return reject(std::string(*invalid));
+    return reject(*invalid);
   pending->execution->generation = next_execution_generation_++;
   pending->execution->epoch = source.binding_epoch;
   pending->execution->port = port_;
@@ -1075,11 +1090,11 @@ PreparedMotionReplacementDispatchDTO ExecutionPortParticipant::DispatchReplaceme
     const PreparedMotionReplacementSourceDTO& source, const std::uint64_t candidate_id,
     const PreparedOperationParticipantDTO& participant, const ControllerGoalId& successor,
     const std::int64_t preparation_deadline_ns, const ReplacementSendRecheck& recheck_before_send) {
-  const auto reject = [](std::string reason, std::map<std::string, std::string> details = {}) {
+  const auto reject = [](const ErrorReason reason, std::optional<RejectedDetails> details = {}) {
     return PreparedMotionReplacementDispatchDTO{
         {ExecutionPortDispatch::kNotDispatched, ExecutionPortRefusal::kStaleKey,
-         fault(ErrorCode::kExecutionRejected, "Motion replacement dispatch was refused", reason,
-               std::move(details))},
+         details ? MakeError(ErrorCode::kExecutionRejected, reason, std::move(*details))
+                 : MakeError(ErrorCode::kExecutionRejected, reason)},
         std::nullopt};
   };
   std::unique_lock lock(mutex_);
@@ -1091,13 +1106,13 @@ PreparedMotionReplacementDispatchDTO ExecutionPortParticipant::DispatchReplaceme
         !(prepared_membership_.replacement_matches(candidate_id, participant) ||
           (prepared_membership_.active_execution_id() == candidate_id &&
            prepared_membership_.matches(participant))))
-      return reject("motion_replacement_membership_changed");
+      return reject(ErrorReason::motion_replacement_membership_changed);
     if (replacement_->command) {
       const auto& replay_goal = prepared_membership_.active_execution_id() == candidate_id
                                     ? prepared_goal_
                                     : replacement_->prepared_goal;
       if (!replay_goal || replay_goal->goal_id != successor)
-        return reject("motion_replacement_goal_conflict");
+        return reject(ErrorReason::motion_replacement_goal_conflict);
       return PreparedMotionReplacementDispatchDTO{*replacement_->command, replay_goal->handle,
                                                   replacement_->submitted_at_ns};
     }
@@ -1105,7 +1120,7 @@ PreparedMotionReplacementDispatchDTO ExecutionPortParticipant::DispatchReplaceme
         execution_->critical_fault || stop_stages_in_flight_ != 0U || successor == source.goal ||
         !successor.nonzero() ||
         !config_.stop.replacement_start_allowance_s)
-      return reject("motion_replacement_source_changed");
+      return reject(ErrorReason::motion_replacement_source_changed);
     return std::nullopt;
   };
   // Another attempt's send may be in flight without the lock (only a
@@ -1149,80 +1164,75 @@ PreparedMotionReplacementDispatchDTO ExecutionPortParticipant::DispatchReplaceme
                          participant.prepared_contract_digest, handle};
   auto uncertain = ExecutionPortCommandResultDTO{
       ExecutionPortDispatch::kEffectUncertain, std::nullopt,
-      fault(ErrorCode::kExecutionAborted, "Motion replacement send outcome is unknown",
-            "motion_replacement_send_threw")};
-  std::string source_qualification_check;
+      MakeError(ErrorCode::kExecutionAborted, ErrorReason::motion_replacement_send_threw)};
+  QualificationCheck source_qualification_check{};
   const auto source_sample_current = [&](const auto& sample, TimePoint now) {
     const auto readiness = port_->ReadReadiness();
     const auto predecessor = port_->ReadGoal(source.goal);
-    const auto check = [&](bool qualified, const char* name) {
+    const auto check = [&](bool qualified, const QualificationCheck name) {
       if (!qualified) source_qualification_check = name;
       return qualified;
     };
     return check(ready(readiness) && readiness.binding_epoch == source.binding_epoch,
-                 "readiness") &&
+                 QualificationCheck::readiness) &&
            check(predecessor && predecessor->key == source.goal &&
                      predecessor->binding_epoch == source.binding_epoch &&
                      predecessor->phase != ExecutionGoalPhase::kTerminal,
-                 "predecessor") &&
+                 QualificationCheck::predecessor) &&
            check(sample && sample->binding_epoch == source.binding_epoch &&
                      std::isfinite(sample->cursor_s),
-                 "sample") &&
+                 QualificationCheck::sample) &&
            // A cursor behind the captured source cursor is a controller that
            // already restarted (end hold); a join from it would move back.
            check(original_path_cursor(execution_->delivery_clock, sample->cursor_s) >=
                      pending.source_cursor_s,
-                 "cursor_restart") &&
-           check(sample->local_receipt_stamp_ns <= now, "sample_future_stamp") &&
+                 QualificationCheck::cursor_restart) &&
+           check(sample->local_receipt_stamp_ns <= now, QualificationCheck::sample_future_stamp) &&
            check(
                config_.stop.controller_state_max_age_ns == 0 ||
                    now - sample->local_receipt_stamp_ns <= config_.stop.controller_state_max_age_ns,
-               "controller_state_age") &&
+               QualificationCheck::controller_state_age) &&
            check(config_.progress_freshness_budget_ns == 0 ||
                      now - sample->local_receipt_stamp_ns <= config_.progress_freshness_budget_ns,
-                 "progress_age") &&
-           check(execution_->association->Observe(*sample, predecessor), "association") &&
+                 QualificationCheck::progress_age) &&
+           check(execution_->association->Observe(*sample, predecessor),
+                 QualificationCheck::association) &&
            check(ReplacementScaleCompatibleLocked(*sample, candidate->trajectory),
-                 "scale_compatibility");
+                 QualificationCheck::scale_compatibility);
   };
   // A refused dispatch already creates a structured error. Retain the exact
   // failed qualification and configured scale state there without another
   // controller read, retry, or change to admission.
-  const auto source_refusal = [&](const auto& sample, TimePoint now, const char* stage) {
-    const auto number = [](double value) {
-      char buffer[64];
-      std::snprintf(buffer, sizeof(buffer), "%.17g", value);
-      return std::string(buffer);
-    };
-    std::map<std::string, std::string> details{{"qualification_check", source_qualification_check},
-                                               {"qualification_stage", stage}};
+  const auto source_refusal = [&](const auto& sample, TimePoint now,
+                                  const QualificationStage stage) {
+    RejectedDetails details;
+    details.qualification_check = source_qualification_check;
+    details.qualification_stage = stage;
     if (sample) {
-      details["sample_cursor_s"] = number(sample->cursor_s);
-      details["sample_age_ns"] = std::to_string(now - sample->local_receipt_stamp_ns);
-      if (sample->applied_factor) details["applied_factor"] = number(*sample->applied_factor);
+      details.sample_cursor_s = sample->cursor_s;
+      details.sample_age_ns = now - sample->local_receipt_stamp_ns;
+      if (sample->applied_factor) details.applied_factor = *sample->applied_factor;
     }
-    const auto bounds = [&](const char* label, const auto& trajectory) {
-      if (trajectory.runtime_scale_bounds) {
-        details[std::string(label) + "_rate_per_s"] =
-            number(trajectory.runtime_scale_bounds->max_rate_per_s);
-        details[std::string(label) + "_rate_change_per_s2"] =
-            number(trajectory.runtime_scale_bounds->max_rate_change_per_s2);
-      }
-    };
-    bounds("source", execution_->trajectory);
-    bounds("candidate", candidate->trajectory);
+    if (const auto& bounds = execution_->trajectory.runtime_scale_bounds) {
+      details.source_rate_per_s = bounds->max_rate_per_s;
+      details.source_rate_change_per_s2 = bounds->max_rate_change_per_s2;
+    }
+    if (const auto& bounds = candidate->trajectory.runtime_scale_bounds) {
+      details.candidate_rate_per_s = bounds->max_rate_per_s;
+      details.candidate_rate_change_per_s2 = bounds->max_rate_change_per_s2;
+    }
     {
       std::lock_guard scale_lock(scale_mutex_);
-      details["scale_frozen"] = scale_frozen_ ? "true" : "false";
-      details["ramp_present"] = ramp_ ? "true" : "false";
-      details["ramp_tick_pending"] = ramp_handle_ != 0U ? "true" : "false";
+      details.scale_frozen = scale_frozen_;
+      details.ramp_present = ramp_.has_value();
+      details.ramp_tick_pending = ramp_handle_ != 0U;
       if (ramp_) {
-        details["ramp_value"] = number(ramp_->value);
-        details["ramp_target"] = number(ramp_->target);
-        details["ramp_rate_per_s"] = number(ramp_->rate_per_s);
+        details.ramp_value = ramp_->value;
+        details.ramp_target = ramp_->target;
+        details.ramp_rate_per_s = ramp_->rate_per_s;
       }
     }
-    return reject("motion_replacement_scale_or_source_unqualified", std::move(details));
+    return reject(ErrorReason::motion_replacement_scale_or_source_unqualified, std::move(details));
   };
   const auto elapsed_at = [&](const ExecutionControllerSampleDTO& sample, TimePoint now,
                               double allowance) {
@@ -1237,7 +1247,7 @@ PreparedMotionReplacementDispatchDTO ExecutionPortParticipant::DispatchReplaceme
   const auto baseline = port_->ReadSample();
   const auto join_started_at = clock_.now();
   if (!source_sample_current(baseline, join_started_at))
-    return source_refusal(baseline, join_started_at, "baseline");
+    return source_refusal(baseline, join_started_at, QualificationStage::baseline);
   // Scheduled lanes pair the header with the SAME estimated source origin.
   // Moving takeover retains its existing instantaneous-factor extrapolation;
   // a compatible evolving ramp is not frozen or newly refused here.
@@ -1247,7 +1257,7 @@ PreparedMotionReplacementDispatchDTO ExecutionPortParticipant::DispatchReplaceme
        static_cast<double>(join_started_at - baseline->local_receipt_stamp_ns) / 1e9,
        *config_.stop.replacement_start_allowance_s, pending.divergence_cursor_s},
       *baseline, lane_);
-  if (!start.ok()) return reject("motion_replacement_delivery_lead_expired");
+  if (!start.ok()) return reject(ErrorReason::motion_replacement_delivery_lead_expired);
   const auto elapsed = start.value().elapsed_path_s;
   auto delivery =
       build_stop_replacement_join(execution_->trajectory, elapsed, candidate->trajectory,
@@ -1256,7 +1266,7 @@ PreparedMotionReplacementDispatchDTO ExecutionPortParticipant::DispatchReplaceme
   if (delivery.ok() && start.value().scheduled && start.value().scheduled->experiment &&
       start.value().scheduled->experiment->v0_payload)
     delivery = stop_replacement_v0_payload(delivery.value());
-  if (!delivery.ok()) return reject("motion_replacement_delivery_join_failed");
+  if (!delivery.ok()) return reject(ErrorReason::motion_replacement_delivery_join_failed);
   // EXPERIMENTAL release timer: wait WITHOUT the participant lock, before
   // anything of this attempt is committed to the pending replacement. Then the
   // existing decision runs again (a Stop, retirement or a duplicate dispatch
@@ -1274,7 +1284,7 @@ PreparedMotionReplacementDispatchDTO ExecutionPortParticipant::DispatchReplaceme
     const auto period_ns = static_cast<TimePoint>(1e9 / lane_.controller_update_rate_hz);
     if (allowance_ns > INT64_MAX - period_ns ||
         join_started_at > INT64_MAX - allowance_ns - period_ns)
-      return reject("motion_replacement_delivery_lead_expired");
+      return reject(ErrorReason::motion_replacement_delivery_lead_expired);
     allowance_ns += period_ns;
     join_allowance_s += static_cast<double>(period_ns) / 1e9;
   }
@@ -1288,7 +1298,7 @@ PreparedMotionReplacementDispatchDTO ExecutionPortParticipant::DispatchReplaceme
     lock.lock();
     if (auto decided = decide()) return std::move(*decided);
     if (replacement_.get() != staged || replacement_->execution != candidate)
-      return reject("motion_replacement_membership_changed");
+      return reject(ErrorReason::motion_replacement_membership_changed);
     // Another attempt (any successor) may have staged its keys and handle
     // meanwhile; this attempt sends, so its own staging is restored.
     stage_keys();
@@ -1313,9 +1323,9 @@ PreparedMotionReplacementDispatchDTO ExecutionPortParticipant::DispatchReplaceme
   const auto final_sample = port_->ReadSample();
   const auto final_now = clock_.now();
   if (!source_sample_current(final_sample, final_now))
-    return source_refusal(final_sample, final_now, "final");
+    return source_refusal(final_sample, final_now, QualificationStage::final);
   if (!elapsed_at(*final_sample, final_now, *config_.stop.replacement_start_allowance_s).ok())
-    return reject("motion_replacement_delivery_lead_expired");
+    return reject(ErrorReason::motion_replacement_delivery_lead_expired);
   pending.recognition_budget_ns.reset();
   const double factor = lane_.supports_scale ? final_sample->applied_factor.value_or(-1.0) : 1.0;
   if (factor > 0.0) {
@@ -1329,7 +1339,7 @@ PreparedMotionReplacementDispatchDTO ExecutionPortParticipant::DispatchReplaceme
         remaining_ns + static_cast<double>(final_now - join_started_at);
     if (!(remaining_ns > 0.0) || !std::isfinite(association_window_ns) ||
         association_window_ns >= static_cast<double>(INT64_MAX))
-      return reject("motion_replacement_recognition_window_invalid");
+      return reject(ErrorReason::motion_replacement_recognition_window_invalid);
     pending.recognition_budget_ns = static_cast<std::int64_t>(association_window_ns);
   }
   // Bound join/copy/proof work by the same allowance used for the timer hold.
@@ -1338,9 +1348,9 @@ PreparedMotionReplacementDispatchDTO ExecutionPortParticipant::DispatchReplaceme
   const auto submitted_at = clock_.now();
   if (submitted_at < join_started_at || static_cast<double>(submitted_at - join_started_at) / 1e9 >
                                             join_allowance_s)
-    return reject("motion_replacement_join_origin_expired");
+    return reject(ErrorReason::motion_replacement_join_origin_expired);
   if (submitted_at >= preparation_deadline_ns)
-    return reject("motion_replacement_preparation_deadline_expired");
+    return reject(ErrorReason::motion_replacement_preparation_deadline_expired);
   candidate->snapshot.timestamp_ns = submitted_at;
   // Make the possible effect visible to Stop before the participant lock is
   // released (as Dispatch): the successor joins the helper's sent set and its
@@ -1387,9 +1397,8 @@ PreparedMotionReplacementDispatchDTO ExecutionPortParticipant::DispatchReplaceme
     }
     if (command.dispatch == ExecutionPortDispatch::kNotDispatched &&
         candidate_token->state() == ExecutionDispatchToken::State::kFenced)
-      command.error = fault(ErrorCode::kExecutionRejected,
-                            "A Stop fenced the motion replacement before its send",
-                            "motion_replacement_stop_fenced");
+      command.error =
+          MakeError(ErrorCode::kExecutionRejected, ErrorReason::motion_replacement_stop_fenced);
   }
   const bool dispatched = command.dispatch != ExecutionPortDispatch::kNotDispatched;
   const auto submitted_at_ns = dispatched ? std::optional<std::int64_t>(submitted_at) : std::nullopt;
@@ -1459,9 +1468,7 @@ PreparedMotionReplacementObservationDTO ExecutionPortParticipant::ObserveReplace
       (observed.predecessor->phase == ExecutionGoalPhase::kTerminal && !superseded)) {
     observed.phase = PreparedMotionReplacementPhaseDTO::kEffectUncertain;
     observed.error =
-        fault(ErrorCode::kExecutionAborted,
-              "Motion replacement lacks exact continuing predecessor/successor evidence",
-              "motion_replacement_effect_uncertain");
+        MakeError(ErrorCode::kExecutionAborted, ErrorReason::motion_replacement_effect_uncertain);
   } else if (superseded && !observed.successor->mechanism_goal_id.empty() &&
              (observed.successor->accepted_stamp_ns || observed.successor->latest_feedback)) {
     // Exact acceptance authorizes the request. Delayed action feedback is
@@ -1487,8 +1494,7 @@ Result<PreparedMotionReplacementObservationDTO> ExecutionPortParticipant::Observ
   if (!replacement_ || replacement_->candidate_id != candidate_id ||
       !same_replacement_source(replacement_->source, source))
     return Result<PreparedMotionReplacementObservationDTO>::Err(
-        fault(ErrorCode::kInvalidRequest, "Motion replacement observation names stale membership",
-              "motion_replacement_stale"));
+        MakeError(ErrorCode::kInvalidRequest, ErrorReason::motion_replacement_stale));
   return Result<PreparedMotionReplacementObservationDTO>::Ok(ObserveReplacementLocked());
 }
 
@@ -1502,9 +1508,8 @@ Result<void> ExecutionPortParticipant::ProveReplacement(
       stop_stages_in_flight_ != 0U ||
       !prepared_membership_.can_adopt(source.execution_id, candidate_id) ||
       ObserveReplacementLocked().phase != PreparedMotionReplacementPhaseDTO::kReadyToCommit)
-    return Result<void>::Err(fault(ErrorCode::kExecutionRejected,
-                                   "Motion replacement lost its adoption proof",
-                                   "motion_replacement_not_ready"));
+    return Result<void>::Err(
+        MakeError(ErrorCode::kExecutionRejected, ErrorReason::motion_replacement_not_ready));
   const auto sample = port_->ReadSample();
   const auto successor = port_->ReadGoal(replacement_->execution->key);
   const auto now = clock_.now();
@@ -1513,15 +1518,13 @@ Result<void> ExecutionPortParticipant::ProveReplacement(
       (config_.progress_freshness_budget_ns > 0 &&
        now - sample->local_receipt_stamp_ns > config_.progress_freshness_budget_ns) ||
       !replacement_->execution->association->Observe(*sample, successor))
-    return Result<void>::Err(fault(ErrorCode::kExecutionRejected,
-                                   "Motion replacement has no own controller cursor",
-                                   "motion_replacement_cursor_unavailable"));
+    return Result<void>::Err(MakeError(ErrorCode::kExecutionRejected,
+                                       ErrorReason::motion_replacement_cursor_unavailable));
   // The accepted goal is already sent. A later own feedback receipt does
   // not prove late installation, so it cannot invalidate the accepted swap.
   if (!ReplacementScaleCompatibleLocked(*sample, replacement_->execution->trajectory))
-    return Result<void>::Err(fault(ErrorCode::kExecutionRejected,
-                                   "Motion replacement cannot preserve the active scale ramp",
-                                   "motion_replacement_scale_unqualified"));
+    return Result<void>::Err(MakeError(ErrorCode::kExecutionRejected,
+                                       ErrorReason::motion_replacement_scale_unqualified));
   ObserveSample(*replacement_->execution, *sample,
                 original_path_cursor(replacement_->execution->delivery_clock, sample->cursor_s),
                 now, false);
@@ -1616,14 +1619,12 @@ Result<void> ExecutionPortParticipant::RetirePreparedExecution(const std::uint64
   const auto active = prepared_membership_.active_execution_id();
   if (replacement_ && replacement_->candidate_id == execution_id && active != execution_id) {
     if (stop_stages_in_flight_ != 0U)
-      return Result<void>::Err(fault(ErrorCode::kExecutionRejected,
-                                     "Replacement Stop work is in flight",
-                                     "prepared_replacement_not_quiescent"));
+      return Result<void>::Err(MakeError(ErrorCode::kExecutionRejected,
+                                         ErrorReason::prepared_replacement_stop_in_flight));
     // A send in flight may still have effects; its sender still uses it.
     if (replacement_->execution->dispatch_pending)
-      return Result<void>::Err(fault(ErrorCode::kExecutionRejected,
-                                     "The replacement may still have effects",
-                                     "prepared_replacement_not_quiescent"));
+      return Result<void>::Err(MakeError(ErrorCode::kExecutionRejected,
+                                         ErrorReason::prepared_replacement_not_quiescent));
     if (replacement_->command &&
         replacement_->command->dispatch != ExecutionPortDispatch::kNotDispatched &&
         !replacement_->execution->terminal) {
@@ -1631,16 +1632,15 @@ Result<void> ExecutionPortParticipant::RetirePreparedExecution(const std::uint64
                                    retired_unknown_candidate_ == execution_id;
       if (!rebuilt_unknown &&
           ObserveReplacementLocked().phase != PreparedMotionReplacementPhaseDTO::kNoEffect)
-        return Result<void>::Err(fault(ErrorCode::kExecutionRejected,
-                                       "The replacement may still have effects",
-                                       "prepared_replacement_not_quiescent"));
+        return Result<void>::Err(MakeError(ErrorCode::kExecutionRejected,
+                                           ErrorReason::prepared_replacement_not_quiescent));
       if (!rebuilt_unknown) helper_->RetireSettledReplacement(replacement_->execution->key);
     }
     if (replacement_->execution->terminal)
       helper_->RetireSettledReplacement(replacement_->execution->key);
     if (!prepared_membership_.retire(execution_id))
-      return Result<void>::Err(fault(ErrorCode::kInvalidRequest, "Replacement retirement is stale",
-                                     "prepared_execution_stale"));
+      return Result<void>::Err(
+          MakeError(ErrorCode::kInvalidRequest, ErrorReason::prepared_execution_stale));
     replacement_.reset();
     retired_unknown_candidate_.reset();
     if (!prepared_membership_.active_execution_id()) {
@@ -1651,14 +1651,12 @@ Result<void> ExecutionPortParticipant::RetirePreparedExecution(const std::uint64
   }
   if (active == execution_id &&
       ((execution_ && !execution_->terminal) || stop_stages_in_flight_ != 0U)) {
-    return Result<void>::Err(fault(ErrorCode::kExecutionRejected,
-                                   "Prepared execution still has active motion or Stop work",
-                                   "prepared_execution_not_quiescent"));
+    return Result<void>::Err(
+        MakeError(ErrorCode::kExecutionRejected, ErrorReason::prepared_execution_not_quiescent));
   }
   if (!prepared_membership_.retire(execution_id)) {
-    return Result<void>::Err(fault(ErrorCode::kInvalidRequest,
-                                   "Prepared retirement names an unknown execution",
-                                   "prepared_execution_stale"));
+    return Result<void>::Err(
+        MakeError(ErrorCode::kInvalidRequest, ErrorReason::prepared_execution_stale));
   }
   if (active == execution_id) {
     owner_rebuild_observation_.reset();
@@ -1753,10 +1751,8 @@ ExecutionHandle ExecutionPortParticipant::RejectedHandle(
 
 Result<void> ExecutionPortParticipant::ApplyToolContext(
     const PreparedOperationParticipantDTO& participant) {
-  const auto refused = [](std::string reason, std::map<std::string, std::string> details = {}) {
-    return Result<void>::Err(fault(ErrorCode::kExecutionRejected,
-                                   "Execution port participant refused the tool-context action",
-                                   std::move(reason), std::move(details)));
+  const auto refused = [](const ErrorReason reason) {
+    return Result<void>::Err(MakeError(ErrorCode::kExecutionRejected, reason));
   };
   if (!config_.apply_tool_context ||
       !std::holds_alternative<PreparedMotionExecutionDTO>(participant.payload))
@@ -1772,49 +1768,48 @@ Result<void> ExecutionPortParticipant::ApplyToolContext(
   // start state there (a moved robot still refuses).
   std::unique_lock lock(mutex_);
   if (!prepared_membership_.matches(participant))
-    return refused("prepared_participant_not_admitted");
-  if (execution_ && !execution_->terminal) return refused("execution_port_execution_in_flight");
-  if (stop_stages_in_flight_ != 0U) return refused("execution_port_stop_in_flight");
+    return refused(ErrorReason::prepared_participant_not_admitted);
+  if (execution_ && !execution_->terminal)
+    return refused(ErrorReason::execution_port_execution_in_flight);
+  if (stop_stages_in_flight_ != 0U) return refused(ErrorReason::execution_port_stop_in_flight);
   const auto stops_before = stop_stages_started_;
   tool_context_stops_before_ = stops_before;
   lock.unlock();
-  const auto applied = config_.apply_tool_context(participant);
+  auto applied = config_.apply_tool_context(participant);
   if (!applied.ok()) {
-    std::map<std::string, std::string> details;
-    for (const auto& [name, value] : applied.error().details)
-      details[name == "reason" ? "cause" : name] = value;
-    details["port_error"] = applied.error().message;
-    return refused("tool_context_not_applied", std::move(details));
+    auto error = MakeError(ErrorCode::kExecutionRejected, ErrorReason::tool_context_not_applied);
+    SetCause(error, std::move(applied.error()));
+    return Result<void>::Err(std::move(error));
   }
   lock.lock();
   if (stop_stages_in_flight_ != 0U || stop_stages_started_ != stops_before)
-    return refused("execution_port_stop_in_flight");
+    return refused(ErrorReason::execution_port_stop_in_flight);
   return Result<void>::Ok();
 }
 
 ExecutionHandle ExecutionPortParticipant::Dispatch(
     const PreparedOperationParticipantDTO& participant, const ControllerGoalId& controller_goal_id) {
-  const auto rejected = [&](std::string reason, std::map<std::string, std::string> details = {}) {
-    return RejectedHandle(participant, controller_goal_id,
-                          fault(ErrorCode::kExecutionRejected,
-                                "Execution port participant rejected the prepared dispatch",
-                                reason, std::move(details)));
+  const auto rejected_with = [&](ErrorDTO error) {
+    return RejectedHandle(participant, controller_goal_id, std::move(error));
+  };
+  const auto rejected = [&](const ErrorReason reason) {
+    return rejected_with(MakeError(ErrorCode::kExecutionRejected, reason));
   };
   const bool measured = config_.stop.trip_authority == StateAuthorityClass::kMeasured;
   if (measured) AwaitFreshStartSample();
   std::unique_lock lock(mutex_);
   if (!controller_goal_id.nonzero()) {
-    return rejected("controller_goal_identity_invalid");
+    return rejected(ErrorReason::controller_goal_identity_invalid);
   }
   // A Stop stage found this goal unsent and contained it; it never goes
   // out afterwards (also when that Stop ran during the fresh-sample wait
   // above, before this lock).
   if (stopped_before_dispatch_ == controller_goal_id) {
-    return rejected("execution_port_stop_in_flight");
+    return rejected(ErrorReason::execution_port_stop_in_flight);
   }
-  if (const auto invalid = BindingFieldError(participant)) return rejected(std::string(*invalid));
+  if (const auto invalid = BindingFieldError(participant)) return rejected(*invalid);
   if (!prepared_membership_.matches(participant)) {
-    return rejected("prepared_participant_not_admitted");
+    return rejected(ErrorReason::prepared_participant_not_admitted);
   }
   if (pending_dispatch_) {
     const auto pending = pending_dispatch_;
@@ -1824,8 +1819,8 @@ ExecutionHandle ExecutionPortParticipant::Dispatch(
       return pending->completion.get();
     }
     if (pending->key.participant() == controller_goal_id.participant())
-      return rejected("controller_goal_identity_conflict");
-    return rejected("execution_port_execution_in_flight");
+      return rejected(ErrorReason::controller_goal_identity_conflict);
+    return rejected(ErrorReason::execution_port_execution_in_flight);
   }
   // Replay protection: an exact repetition returns the same handle and never
   // sends a second goal; any other use of the goal identity is refused.
@@ -1834,15 +1829,16 @@ ExecutionHandle ExecutionPortParticipant::Dispatch(
         prepared_goal_->prepared_contract_digest == participant.prepared_contract_digest) {
       return prepared_goal_->handle;
     }
-    return rejected("controller_goal_identity_conflict");
+    return rejected(ErrorReason::controller_goal_identity_conflict);
   }
-  if (execution_ && !execution_->terminal) return rejected("execution_port_execution_in_flight");
-  if (stop_stages_in_flight_ != 0U) return rejected("execution_port_stop_in_flight");
+  if (execution_ && !execution_->terminal)
+    return rejected(ErrorReason::execution_port_execution_in_flight);
+  if (stop_stages_in_flight_ != 0U) return rejected(ErrorReason::execution_port_stop_in_flight);
   // The tool-context action ran before this dispatch without the lock
   // (`ApplyToolContext`); a Stop that started since then wins: no goal.
   if (const auto stops_before = std::exchange(tool_context_stops_before_, std::nullopt);
       stops_before && stop_stages_started_ != *stops_before)
-    return rejected("execution_port_stop_in_flight");
+    return rejected(ErrorReason::execution_port_stop_in_flight);
 
   // Positions, velocities and accelerations in path time. A prepared
   // trajectory carries its runtime-scale bounds (checked at Prepare),
@@ -1850,7 +1846,7 @@ ExecutionHandle ExecutionPortParticipant::Dispatch(
   const auto& motion = std::get<PreparedMotionExecutionDTO>(participant.payload);
   auto* port = port_.get();
   auto readiness = port->ReadReadiness();
-  if (!ready(readiness)) return rejected("execution_port_not_ready");
+  if (!ready(readiness)) return rejected(ErrorReason::execution_port_not_ready);
   const ControllerGoalId key = controller_goal_id;
   auto baseline = port->ReadSample();
   if (measured) {
@@ -1906,8 +1902,8 @@ ExecutionHandle ExecutionPortParticipant::Dispatch(
       if (finished) return;
       try { pending->token->Finish(dispatch); } catch (...) {}
       try {
-        pending->result.set_exception(std::make_exception_ptr(
-            std::runtime_error("pending dispatch completion failed")));
+        pending->result.set_exception(std::make_exception_ptr(TypedError(MakeError(
+            ErrorCode::kInternalError, ErrorReason::pending_dispatch_completion_failed))));
       } catch (...) {}
     }
   } completion{pending};
@@ -1930,16 +1926,21 @@ ExecutionHandle ExecutionPortParticipant::Dispatch(
   execution->dispatch_pending = false;
   if (sent.dispatch == ExecutionPortDispatch::kNotDispatched) {
     dispatch_helper->ForgetKnownUnsent(key);
-    std::map<std::string, std::string> details;
-    if (sent.refusal) details["port_refusal"] = refusal_name(*sent.refusal);
-    if (sent.error) details["port_error"] = sent.error->message;
     // A Stop stage fenced this pending send (it sets `stopped_before_dispatch_`
     // to this goal under this lock only when it fenced this send's token;
     // the check above refused an already-fenced goal before the send): the
     // goal did not go out because of that Stop.
-    auto result = rejected(stopped_before_dispatch_ == key ? "execution_port_stop_in_flight"
-                                                           : "execution_port_submit_refused",
-                           std::move(details));
+    const auto reason = stopped_before_dispatch_ == key
+                            ? ErrorReason::execution_port_stop_in_flight
+                            : ErrorReason::execution_port_submit_refused;
+    auto error = [&] {
+      if (!sent.refusal) return MakeError(ErrorCode::kExecutionRejected, reason);
+      RejectedDetails details;
+      details.port_refusal = port_refusal_member(*sent.refusal);
+      return MakeError(ErrorCode::kExecutionRejected, reason, std::move(details));
+    }();
+    if (sent.error) SetCause(error, std::move(*sent.error));
+    auto result = rejected_with(std::move(error));
     if (execution_ == execution) execution_.reset();
     if (pending_dispatch_ == pending) pending_dispatch_.reset();
     execution->dispatch_token->Finish(sent.dispatch);
@@ -2012,20 +2013,18 @@ std::optional<ErrorDTO> ExecutionPortParticipant::StartStateError(
                      sample->local_receipt_stamp_ns <= now &&
                      now - sample->local_receipt_stamp_ns <= config_.progress_freshness_budget_ns;
   if (!fresh) {
-    return fault(ErrorCode::kExecutionRejected,
-                 "No fresh complete controller state sample before dispatch",
-                 "stale_controller_state",
-                 {{"wait_for_state_timeout_s",
-                   format(static_cast<double>(config_.completion_state_timeout_ns) / 1e9)},
-                  {"required_joint_count", std::to_string(lane_.joint_names.size())}});
+    RejectedDetails details;
+    details.wait_for_state_timeout_s =
+        static_cast<double>(config_.completion_state_timeout_ns) / 1e9;
+    details.required_joint_count = lane_.joint_names.size();
+    return MakeError(ErrorCode::kExecutionRejected, ErrorReason::stale_controller_state,
+                     std::move(details));
   }
   if (trajectory.waypoints.empty()) return std::nullopt;
   const auto observed =
       reorder(sample->measured_positions_rad, lane_.joint_names, trajectory.joint_names);
   if (!observed) {
-    return fault(ErrorCode::kStartStateMismatch,
-                 "Start state mismatch: the controller sample does not cover the trajectory joints",
-                 "start_state_mismatch");
+    return MakeError(ErrorCode::kStartStateMismatch, ErrorReason::start_state_mismatch);
   }
   const auto& start = trajectory.waypoints.front().positions_rad;
   const auto count = std::min(observed->size(), start.size());
@@ -2041,27 +2040,26 @@ std::optional<ErrorDTO> ExecutionPortParticipant::StartStateError(
   if (max_error <= *config_.start_tolerance_rad) return std::nullopt;
   // E.g. a jog or Move-to target computed before the robot was
   // moved from its own interface. Refused before effect.
-  return fault(ErrorCode::kStartStateMismatch,
-               "Start state mismatch: the robot is not where this motion starts "
-               "(max joint error " + format(max_error) + " rad exceeds tolerance " +
-                   format(*config_.start_tolerance_rad) + "); preview again",
-               "start_state_mismatch",
-               {{"max_joint_error_rad", format(max_error)},
-                {"start_tolerance_rad", format(*config_.start_tolerance_rad)},
-                {"observed_position_rad", format((*observed)[max_index])},
-                {"expected_position_rad", format(start[max_index])},
-                {"joint_name", max_index < trajectory.joint_names.size()
-                                   ? trajectory.joint_names[max_index]
-                                   : "joint[" + std::to_string(max_index) + "]"}});
+  StartStateDetails details;
+  details.max_joint_error_rad = max_error;
+  details.start_tolerance_rad = *config_.start_tolerance_rad;
+  details.observed_position_rad = (*observed)[max_index];
+  details.expected_position_rad = start[max_index];
+  if (max_index < trajectory.joint_names.size()) {
+    details.joint_name = trajectory.joint_names[max_index];
+  } else {
+    details.joint_index = max_index;
+  }
+  return MakeError(ErrorCode::kStartStateMismatch, ErrorReason::start_state_mismatch,
+                   std::move(details));
 }
 
 ExecutionHandle ExecutionPortParticipant::execute_trajectory(const TrajectoryDTO&) {
   ExecutionSnapshot snapshot;
   snapshot.timestamp_ns = clock_.now();
   snapshot.state = ExecutionState::kFailed;
-  snapshot.error = fault(ErrorCode::kExecutionRejected,
-                         "The execution port participant executes prepared dispatches only",
-                         "execution_port_prepared_dispatch_required");
+  snapshot.error = MakeError(ErrorCode::kExecutionRejected,
+                             ErrorReason::execution_port_prepared_dispatch_required);
   return ExecutionHandle{[](const ExecutionWait&) { return true; }, [snapshot] { return snapshot; }, 0U};
 }
 
@@ -2074,7 +2072,7 @@ StopResultDTO ExecutionPortParticipant::stop() {
       std::chrono::nanoseconds(config_.stop.hard_stop_completion_timeout_ns);
   std::unique_lock lock(mutex_);
   if (!execution_ || execution_->terminal) {
-    return StopResultDTO{false, ErrorDTO{kErrorInvalidRequest, "No execution in flight", {}}, true};
+    return StopResultDTO{false, MakeError(ErrorCode::kExecutionNotInFlight)};
   }
   const auto execution = execution_;
   const auto pending = pending_dispatch_ && pending_dispatch_->key == execution->key
@@ -2084,37 +2082,39 @@ StopResultDTO ExecutionPortParticipant::stop() {
   if (pending && fence == ExecutionDispatchToken::State::kFenced) {
     const auto answer = pending->token->WaitUntil(deadline);
     if (!answer || *answer == ExecutionPortDispatch::kNotDispatched)
-      return StopResultDTO{false, fault(ErrorCode::kStopFailed,
-          "The controller cancel was not dispatched", "hard_stop_cancel_not_dispatched")};
+      return StopResultDTO{
+          false, MakeError(ErrorCode::kStopFailed, ErrorReason::hard_stop_cancel_not_dispatched)};
   }
   lock.lock();
   if (execution_ != execution || execution->terminal)
-    return StopResultDTO{false, ErrorDTO{kErrorInvalidRequest, "No execution in flight", {}}, true};
+    return StopResultDTO{false, MakeError(ErrorCode::kExecutionNotInFlight)};
   const auto sent = CancelExecution(*execution, lock, deadline);
   if (execution_ != execution)
-    return StopResultDTO{false, ErrorDTO{kErrorInvalidRequest, "Execution changed during cancellation", {}}, true};
+    return StopResultDTO{false, MakeError(ErrorCode::kExecutionNotInFlight)};
   if (execution_ == execution && !execution->terminal && execution->critical_fault) {
     // The Kernel's hard stop after a critical fault ends
     // this execution InterventionRequired with the fault.
     Finish(*execution, ExecutionState::kInterventionRequired, execution->critical_fault);
   }
-  if (sent.error && sent.error->details.contains("reason") &&
-      sent.error->details.at("reason") == "stop_evidence_phase_expired")
+  if (sent.error && HasReason(*sent.error, ErrorReason::stop_evidence_phase_expired))
     return StopResultDTO{false, sent.error};
   if (sent.dispatch == ExecutionPortDispatch::kNotDispatched) {
     return StopResultDTO{
-        false, fault(ErrorCode::kStopFailed, "The controller cancel was not dispatched",
-                     "hard_stop_cancel_not_dispatched",
-                     {{"port_refusal", sent.refusal ? refusal_name(*sent.refusal) : "none"}})};
+        false, [&] {
+          if (!sent.refusal)
+            return MakeError(ErrorCode::kStopFailed, ErrorReason::hard_stop_cancel_not_dispatched);
+          StopFailedDetails details;
+          details.port_refusal = port_refusal_member(*sent.refusal);
+          return MakeError(ErrorCode::kStopFailed, ErrorReason::hard_stop_cancel_not_dispatched,
+                           std::move(details));
+        }()};
   }
   return StopResultDTO{true, std::nullopt};
 }
 
 ResetResultDTO ExecutionPortParticipant::reset() {
-  return ResetResultDTO{false,
-                        fault(ErrorCode::kExecutionRejected,
-                              "Reset is the Kernel's: its Stop stages, then motion-free retirement",
-                              "execution_port_backend_reset_unsupported")};
+  return ResetResultDTO{false, MakeError(ErrorCode::kExecutionRejected,
+                                         ErrorReason::execution_port_backend_reset_unsupported)};
 }
 
 ExecutionSnapshot ExecutionPortParticipant::get_execution_snapshot() const {
@@ -2370,12 +2370,13 @@ void ExecutionPortParticipant::Evaluate(Execution& execution, std::unique_lock<s
     // A controller cycle later than the lane margin is a critical fault
     // handled like any critical fault: the Kernel issues the lane's hard stop and the
     // operation ends InterventionRequired.
-    execution.critical_fault =
-        fault(ErrorCode::kInternalError,
-              "A controller cycle was later than the lane margin: " + format(*late) + " s",
-              "late_control_cycle",
-              {{"controller_period_s", format(*late)},
-               {"late_cycle_margin_s", format(config_.late_cycle_margin_s)}});
+    execution.critical_fault = [&] {
+      InternalDetails details;
+      details.controller_period_s = *late;
+      details.late_cycle_margin_s = config_.late_cycle_margin_s;
+      return MakeError(ErrorCode::kInternalError, ErrorReason::late_control_cycle,
+                       std::move(details));
+    }();
     throw ExecutionCriticalFault(*execution.critical_fault);
   }
   const auto readiness = port.ReadReadiness();
@@ -2386,12 +2387,13 @@ void ExecutionPortParticipant::Evaluate(Execution& execution, std::unique_lock<s
     // As `main`: the controller binding was lost under an active goal.
     // Sending cancel does not prove this dispatched command has settled.
     if (!cancel()) return;
-    Finish(execution, ExecutionState::kInterventionRequired,
-           fault(ErrorCode::kExecutionAborted,
-                 "Controller binding or lifecycle readiness was lost during execution",
-                 "controller_binding_lost",
-                 {{"binding_epoch", std::to_string(readiness.binding_epoch.value())},
-                  {"dispatch_binding_epoch", std::to_string(execution.epoch.value())}}));
+    Finish(execution, ExecutionState::kInterventionRequired, [&] {
+      AbortedDetails details;
+      details.binding_epoch = readiness.binding_epoch.value();
+      details.dispatch_binding_epoch = execution.epoch.value();
+      return MakeError(ErrorCode::kExecutionAborted, ErrorReason::controller_binding_lost,
+                       std::move(details));
+    }());
     return;
   }
 
@@ -2408,15 +2410,14 @@ void ExecutionPortParticipant::Evaluate(Execution& execution, std::unique_lock<s
         sample->local_receipt_stamp_ns <= now &&
         now - sample->local_receipt_stamp_ns <= config_.stop.controller_state_max_age_ns)) {
     if (!cancel()) return;
-    Finish(execution, ExecutionState::kInterventionRequired,
-           fault(ErrorCode::kExecutionAborted,
-                 "The controller state is older than the lane's maximum age during execution",
-                 "stale_controller_state",
-                 {{"max_age_s",
-                   format(static_cast<double>(config_.stop.controller_state_max_age_ns) / 1e9)},
-                  {"sample_age_s",
-                   sample ? format(static_cast<double>(now - sample->local_receipt_stamp_ns) / 1e9)
-                          : std::string("none")}}));
+    Finish(execution, ExecutionState::kInterventionRequired, [&] {
+      AbortedDetails details;
+      details.max_age_s = static_cast<double>(config_.stop.controller_state_max_age_ns) / 1e9;
+      if (sample)
+        details.sample_age_s = static_cast<double>(now - sample->local_receipt_stamp_ns) / 1e9;
+      return MakeError(ErrorCode::kExecutionAborted, ErrorReason::stale_controller_state,
+                       std::move(details));
+    }());
     return;
   }
   bool replacement_sample = false;
@@ -2451,16 +2452,17 @@ void ExecutionPortParticipant::Evaluate(Execution& execution, std::unique_lock<s
         if (static_cast<double>(now - *execution.tracking_breach_since) / 1e9 >=
             config_.tracking->timeout_s) {
           if (!cancel()) return;
-          Finish(execution, ExecutionState::kInterventionRequired,
-                 fault(ErrorCode::kExecutionAborted,
-                       "Controller tracking error exceeded tolerance: " + format(error) + " rad",
-                       "tracking_error_exceeded",
-                       {{"tracking_error_rad", format(error)},
-                        {"tracking_error_tolerance_rad", format(config_.tracking->tolerance_rad)},
-                        {"tracking_error_timeout_s", format(config_.tracking->timeout_s)},
-                        {"trajectory_elapsed_s", format(sample->cursor_s)},
-                        {"joint_name", lane_.joint_names[peak]},
-                        {"signed_error_rad", format(sample->error_positions_rad[peak])}}));
+          Finish(execution, ExecutionState::kInterventionRequired, [&] {
+            AbortedDetails details;
+            details.tracking_error_rad = error;
+            details.tracking_error_tolerance_rad = config_.tracking->tolerance_rad;
+            details.tracking_error_timeout_s = config_.tracking->timeout_s;
+            details.trajectory_elapsed_s = sample->cursor_s;
+            details.joint_name = lane_.joint_names[peak];
+            details.signed_error_rad = sample->error_positions_rad[peak];
+            return MakeError(ErrorCode::kExecutionAborted, ErrorReason::tracking_error_exceeded,
+                             std::move(details));
+          }());
           return;
         }
       } else {
@@ -2471,9 +2473,12 @@ void ExecutionPortParticipant::Evaluate(Execution& execution, std::unique_lock<s
 
   if (!goal) {
     if (pending_replacement && !cancel()) return;
-    Finish(execution, ExecutionState::kInterventionRequired,
-           fault(ErrorCode::kExecutionAborted, "The controller no longer reports the goal",
-                 "controller_result_failed", {{"goal_result", "unavailable"}}));
+    Finish(execution, ExecutionState::kInterventionRequired, [] {
+      AbortedDetails details;
+      details.goal_result = GoalResultMember::unavailable;
+      return MakeError(ErrorCode::kExecutionAborted, ErrorReason::controller_result_failed,
+                       std::move(details));
+    }());
     return;
   }
   if (goal->phase != ExecutionGoalPhase::kTerminal || !goal->result) return;
@@ -2487,9 +2492,7 @@ void ExecutionPortParticipant::Evaluate(Execution& execution, std::unique_lock<s
     if (result != ExecutionGoalResult::kSucceeded) {
       if (!cancel()) return;
       Finish(execution, ExecutionState::kInterventionRequired,
-             fault(ErrorCode::kExecutionAborted,
-                   std::string("FollowJointTrajectory goal failed: ") + to_string(result),
-                   "controller_result_failed", ControllerResultDetails(*goal, result)));
+             controller_result_failed(*goal, result));
       return;
     }
   }
@@ -2504,9 +2507,7 @@ void ExecutionPortParticipant::Evaluate(Execution& execution, std::unique_lock<s
     Finish(execution,
            result == ExecutionGoalResult::kEndedUnknown ? ExecutionState::kInterventionRequired
                                                         : ExecutionState::kFailed,
-           fault(ErrorCode::kExecutionAborted,
-                 std::string("FollowJointTrajectory goal failed: ") + to_string(result),
-                 "controller_result_failed", ControllerResultDetails(*goal, result)));
+           controller_result_failed(*goal, result));
     return;
   }
   // Completion: kSucceeded plus `main`'s authority check. Every lane
@@ -2542,25 +2543,27 @@ void ExecutionPortParticipant::Evaluate(Execution& execution, std::unique_lock<s
     if (at_target.arrived) {
       Finish(execution, ExecutionState::kCompleted, std::nullopt);
     } else {
-      Finish(execution, ExecutionState::kFailed,
-             fault(ErrorCode::kExecutionAborted,
-                   "Final state mismatch: max joint error " + format(max_error) +
-                       " rad exceeds tolerance " + format(*config_.final_tolerance_rad),
-                   "tracking_error_exceeded",
-                   {{"phase", "terminal_result_state_gate"},
-                    {"final_tolerance_rad", format(*config_.final_tolerance_rad)}}));
+      Finish(execution, ExecutionState::kFailed, [&] {
+        AbortedDetails details;
+        details.max_joint_error_rad = max_error;
+        details.phase = AbortedPhase::terminal_result_state_gate;
+        details.final_tolerance_rad = *config_.final_tolerance_rad;
+        return MakeError(ErrorCode::kExecutionAborted, ErrorReason::tracking_error_exceeded,
+                         std::move(details));
+      }());
     }
     return;
   }
   if (now - result_at >= config_.completion_state_timeout_ns) {
-    Finish(execution, ExecutionState::kFailed,
-           fault(ErrorCode::kExecutionAborted,
-                 "No fresh controller sample was received after the successful result",
-                 "stale_controller_state",
-                 {{"phase", "terminal_result_state_gate"},
-                  {"wait_for_state_timeout_s",
-                   format(static_cast<double>(config_.completion_state_timeout_ns) / 1e9)},
-                  {"final_tolerance_rad", format(*config_.final_tolerance_rad)}}));
+    Finish(execution, ExecutionState::kFailed, [&] {
+      AbortedDetails details;
+      details.phase = AbortedPhase::terminal_result_state_gate;
+      details.wait_for_state_timeout_s =
+          static_cast<double>(config_.completion_state_timeout_ns) / 1e9;
+      details.final_tolerance_rad = *config_.final_tolerance_rad;
+      return MakeError(ErrorCode::kExecutionAborted, ErrorReason::stale_controller_state,
+                       std::move(details));
+    }());
   }
 }
 
@@ -2635,9 +2638,8 @@ ParticipantStopStageResultDTO ExecutionPortParticipant::TranslateStopStageImpl(
     return fenced_replacement && !fenced_replacement->WaitUntil(leaf_deadline);
   };
   if (unsettled()) {
-    const auto error = fault(ErrorCode::kMotionInterruptBackendStopFailed,
-                             "Pending dispatch did not establish a no-send result before Stop deadline",
-                             "stop_evidence_phase_expired");
+    const auto error = MakeError(ErrorCode::kMotionInterruptBackendStopFailed,
+                                 ErrorReason::stop_evidence_phase_expired);
     ParticipantStopStageResultDTO result{stage, StopStageAttemptDispositionDTO::kEffectUncertain,
         ParticipantStopStageOutcomeDTO::kFailed, std::nullopt, std::nullopt, std::nullopt,
         std::nullopt, std::nullopt, std::max<Duration>(0, clock_.now() - received_at), {}, error};
@@ -2875,9 +2877,8 @@ RuntimeScaleMechanismStatusDTO ExecutionPortParticipant::runtime_velocity_scale_
   RuntimeScaleMechanismStatusDTO status;
   status.supported = lane_.supports_scale;
   if (availability == RuntimeScaleMechanismAvailability::kControllerNotListening) {
-    status.error = ErrorDTO{std::string(to_string(ErrorCode::kUnsupportedCapability)),
-                            "the controller is not listening for runtime scale input",
-                            {{"reason", kRuntimeScaleControllerNotListening}}};
+    status.error = MakeError(ErrorCode::kUnsupportedCapability,
+                             ErrorReason::runtime_scale_controller_not_listening);
   }
   status.active = execution_ && !execution_->terminal;
   {

@@ -50,8 +50,7 @@ TEST(Od499B4, ATcpEntryKeyIntoSetTcpIsTheEntrySelector) {
   auto store = OpenStore(Program({Key(kKey, "tcp_entry", KeyAccess::kReadWrite)}));
   ASSERT_TRUE(std::holds_alternative<InputWrite>(store->WriteInput(kKey, Entry(), OperatorOrigin())));
   const auto resolved = ResolveAttemptInputs(*store, CatalogParameterRules::Build(), SetTcpFromKey());
-  ASSERT_TRUE(std::holds_alternative<AttemptInputs>(resolved))
-      << std::get<NodeFailure>(resolved).code() << ": " << std::get<NodeFailure>(resolved).message();
+  ASSERT_TRUE(std::holds_alternative<AttemptInputs>(resolved)) << ErrorJson(std::get<NodeFailure>(resolved));
   Object expected = Entry().as_object();
   expected.emplace_back("kind", Text("entry"));
   EXPECT_EQ(Member(params::ToCanonicalValue(std::get<AttemptInputs>(resolved).parameters).as_object(), "tcp"),

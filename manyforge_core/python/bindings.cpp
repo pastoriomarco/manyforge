@@ -12,6 +12,7 @@
 #include <manyforge_core/types/collision_event.hpp>
 #include <manyforge_core/types/collision_world_snapshot.hpp>
 #include <manyforge_core/types/error_code.hpp>
+#include <manyforge_core/types/typed_error.hpp>
 #include <manyforge_core/types/execute_request.hpp>
 #include <manyforge_core/types/execution_result.hpp>
 #include <manyforge_core/types/execution_status.hpp>
@@ -32,6 +33,21 @@ namespace py = pybind11;
 
 PYBIND11_MODULE(manyforge_core_py, m) {
   m.doc() = "ROS-free ManyForge DTO and pure deployment-compiler bindings";
+
+  // A typed refusal reaches Python as ValueError carrying its JSON (the
+  // problem's or the error's), as the former text refusals did (their
+  // classes derived from ValueError). It catches only TypedError, so the
+  // classes registered below keep their own translation.
+  // Module-local: it translates only this module's exceptions. A ProblemError
+  // is a std::invalid_argument, which pybind11 already raises as ValueError.
+  py::register_local_exception_translator([](std::exception_ptr pointer) {
+    if (!pointer) return;
+    try {
+      std::rethrow_exception(pointer);
+    } catch (const manyforge::core::TypedError& error) {
+      PyErr_SetString(PyExc_ValueError, error.what());
+    }
+  });
 
   manyforge::core::python::register_strong_identity_bindings(m);
   manyforge::core::python::register_catalog_record_bindings(m);
@@ -249,17 +265,18 @@ PYBIND11_MODULE(manyforge_core_py, m) {
             .format(t.planning_timeout_s, t.execution_timeout_s);
       });
 
+  // The typed error, read-only: code, reason name, producer and its
+  // canonical JSON (details, cause and external text included).
   py::class_<manyforge::core::ErrorDTO>(m, "ErrorDTO")
-      .def(py::init<>())
-      .def(py::init<const std::string&, const std::string&, std::map<std::string, std::string>>(),
-           py::arg("code"), py::arg("message"),
-           py::arg("details") = std::map<std::string, std::string>{})
-      .def_readwrite("code", &manyforge::core::ErrorDTO::code)
-      .def_readwrite("message", &manyforge::core::ErrorDTO::message)
-      .def_readwrite("details", &manyforge::core::ErrorDTO::details)
-      .def("__repr__", [](const manyforge::core::ErrorDTO& e) {
-        return py::str("ErrorDTO(code='{}', message='{}')").format(e.code, e.message);
-      });
+      .def_readonly("code", &manyforge::core::ErrorDTO::code)
+      .def_property_readonly("reason",
+                             [](const manyforge::core::ErrorDTO& e) -> std::optional<std::string> {
+                               if (!e.reason) return std::nullopt;
+                               return std::string(manyforge::link::EnumNameErrorReason(*e.reason));
+                             })
+      .def_readonly("producer", &manyforge::core::ErrorDTO::producer)
+      .def("to_json", [](const manyforge::core::ErrorDTO& e) { return manyforge::core::ErrorJson(e); })
+      .def("__repr__", [](const manyforge::core::ErrorDTO& e) { return manyforge::core::ErrorJson(e); });
 
   // ========================================================================
   // Motion Spec DTOs
@@ -1086,7 +1103,7 @@ PYBIND11_MODULE(manyforge_core_py, m) {
       .def("build", [](manyforge::core::CollisionWorldSnapshotBuilder& self) {
         auto result = self.build();
         if (!result.ok()) {
-          throw py::value_error(result.error().message);
+          throw py::value_error(manyforge::core::ErrorJson(result.error()));
         }
         return result.value();
       });

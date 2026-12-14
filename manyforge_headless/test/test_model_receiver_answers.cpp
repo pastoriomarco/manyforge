@@ -162,14 +162,14 @@ TEST_F(ModelReceiverAnswers, AnAnswerTheSchemaRejectsSettlesItsRequestOnceAsTheR
     const auto &error = RefusalOf(result, 1U);
     EXPECT_EQ(error.code()->str(), "model_receiver_response_invalid");
     EXPECT_EQ(error.producer()->str(), "model_receiver");
-    EXPECT_FALSE(error.message()->str().empty());  // the reader's account
+    EXPECT_EQ(error.reason(), link::ErrorReason::value_not_canonical);
   }
 
-  // Over the L3 answer bound (l3_link.fbs answer_bytes): `message` has no
-  // text capacity, so only the frame bound refuses it.
+  // Over the L3 answer bound (l3_link.fbs answer_bytes): `output` is a
+  // `Value`, which has no text capacity, so only the frame bound refuses it.
   Request(2U);
   py::dict large;
-  large["message"] = std::string(catalog::kL3FrameAnswerBytes + 1U, 'm');
+  large["output"] = std::string(catalog::kL3FrameAnswerBytes + 1U, 'm');
   EXPECT_TRUE(receiver_.attr("send_result")(2U, kQueryModel, large).cast<bool>());
   {
     const auto result = NextResult(engine_);
@@ -182,14 +182,14 @@ TEST_F(ModelReceiverAnswers, AnAnswerTheSchemaRejectsSettlesItsRequestOnceAsTheR
   // The link still answers: a valid answer is the next frame.
   Request(3U);
   py::dict valid;
-  valid["message"] = "answered";
+  valid["output"] = "answered";
   EXPECT_TRUE(receiver_.attr("send_result")(3U, kQueryModel, valid).cast<bool>());
   const auto result = NextResult(engine_);
   ASSERT_NE(result.frame, nullptr);
   EXPECT_EQ(result.frame->request_id(), 3U);
   EXPECT_EQ(result.frame->error(), nullptr);
   ASSERT_EQ(result.frame->value_type(), link::L3Result::model_assistant_query_model);
-  EXPECT_EQ(result.frame->value_as_model_assistant_query_model()->message()->str(), "answered");
+  EXPECT_EQ(result.frame->value_as_model_assistant_query_model()->output()->text()->str(), "answered");
 }
 
 /// A stand-in History listening on `manager-history.sock` in `root`.
@@ -259,8 +259,10 @@ TEST_F(ModelReceiverAnswers, ACutRefusalWithoutAnAttemptIsKeptInTheReceiversOneH
   auto appended = history.ServeOneAppend();
   Request(4U);
   py::dict details;
-  details["reason"] = "upstream";
-  EXPECT_TRUE(receiver_.attr("send_refusal")(4U, kQueryModel, "model_request_failed", message, details)
+  py::dict external_text;
+  external_text["text"] = message;
+  EXPECT_TRUE(receiver_.attr("send_refusal")(4U, kQueryModel, "model_request_failed", py::none(), details,
+                                             external_text)
                   .cast<bool>());
   const auto request = appended.get();
   ASSERT_TRUE(request.has_value()) << "no History append";
@@ -272,13 +274,15 @@ TEST_F(ModelReceiverAnswers, ACutRefusalWithoutAnAttemptIsKeptInTheReceiversOneH
   EXPECT_EQ(event.find_object_member("event_type")->as_string(), "engine_request_refused");
   EXPECT_EQ(event.find_object_member("severity")->as_string(), "ERROR");
   const auto &payload = *event.find_object_member("payload");
-  EXPECT_EQ(payload.find_object_member("message")->as_string(), message);  // Whole.
   EXPECT_EQ(payload.find_object_member("code")->as_string(), "model_request_failed");
-  EXPECT_EQ(payload.find_object_member("producer")->as_string(), "model_receiver");
   EXPECT_EQ(payload.find_object_member("command")->as_string(), kQueryModel);
   EXPECT_EQ(payload.find_object_member("request_id")->as_number(), 4.0);
-  EXPECT_EQ(payload.find_object_member("details")->find_object_member("reason")->as_string(), "upstream");
-  EXPECT_EQ(payload.find_object_member("truncated"), nullptr);
+  // The record keeps the typed error with its outside text whole, not cut.
+  const auto &recorded = *payload.find_object_member("error");
+  EXPECT_EQ(recorded.find_object_member("producer")->as_string(), "model_receiver");
+  const auto &recorded_text = *recorded.find_object_member("external_text");
+  EXPECT_EQ(recorded_text.find_object_member("text")->as_string(), message);  // Whole.
+  EXPECT_FALSE(recorded_text.find_object_member("cut")->as_bool());
   // The id is History's own rule over the record as sent.
   EXPECT_EQ(ps::history::HistoryEventId(event.find_object_member("component")->as_string(),
                                         event.find_object_member("event_type")->as_string(),
@@ -293,26 +297,77 @@ TEST_F(ModelReceiverAnswers, ACutRefusalWithoutAnAttemptIsKeptInTheReceiversOneH
     const auto &error = RefusalOf(result, 4U);
     EXPECT_EQ(error.code()->str(), "model_request_failed");
     EXPECT_EQ(error.producer()->str(), "model_receiver");
-    EXPECT_LE(error.message()->size(), static_cast<std::size_t>(link::TextCapacity::message));
-    EXPECT_EQ(error.message()->str(), message.substr(0U, error.message()->size()));
-    ASSERT_TRUE(error.truncated().has_value());
-    EXPECT_TRUE(*error.truncated());
-    ASSERT_NE(error.history_event_id(), nullptr);
-    EXPECT_EQ(error.history_event_id()->str(), event_id);
+    ASSERT_NE(error.external_text(), nullptr);
+    EXPECT_LE(error.external_text()->text()->size(), static_cast<std::size_t>(link::TextCapacity::message));
+    EXPECT_EQ(error.external_text()->text()->str(),
+              message.substr(0U, error.external_text()->text()->size()));
+    EXPECT_TRUE(error.external_text()->cut());
+    ASSERT_NE(error.external_text()->history_event_id(), nullptr);
+    EXPECT_EQ(error.external_text()->history_event_id()->str(), event_id);
   }
   EXPECT_FALSE(history.Pending());  // One record.
 
   // The model attempt's record named: carried, and no record of its own.
   Request(5U);
-  EXPECT_TRUE(receiver_.attr("send_refusal")(5U, kQueryModel, "model_request_failed", message, details,
-                                             "attempt-record-id")
+  py::dict named;
+  named["text"] = message;
+  named["history_event_id"] = "attempt-record-id";
+  EXPECT_TRUE(receiver_.attr("send_refusal")(5U, kQueryModel, "model_request_failed", py::none(), details,
+                                             named)
                   .cast<bool>());
   const auto result = NextResult(engine_);
   ASSERT_NE(result.frame, nullptr);
   const auto &error = RefusalOf(result, 5U);
-  ASSERT_NE(error.history_event_id(), nullptr);
-  EXPECT_EQ(error.history_event_id()->str(), "attempt-record-id");
+  ASSERT_NE(error.external_text(), nullptr);
+  ASSERT_NE(error.external_text()->history_event_id(), nullptr);
+  EXPECT_EQ(error.external_text()->history_event_id()->str(), "attempt-record-id");
   EXPECT_FALSE(history.Pending());
+}
+
+// A reason the Python edge gives is read while the GIL is held (it was cast
+// with the GIL released: a crash); a reason that is no text is a refusal
+// shape the receiver cannot carry, answered as its own refusal.
+TEST_F(ModelReceiverAnswers, ARefusalReasonIsReadWithTheInterpreterHeld) {
+  Request(6U);
+  EXPECT_TRUE(receiver_.attr("send_refusal")(6U, kQueryModel, "model_request_failed", "upstream",
+                                             py::dict())
+                  .cast<bool>());
+  {
+    const auto result = NextResult(engine_);
+    ASSERT_NE(result.frame, nullptr);
+    const auto &error = RefusalOf(result, 6U);
+    EXPECT_EQ(error.code()->str(), "model_receiver_response_invalid");
+    EXPECT_EQ(error.reason(), link::ErrorReason::refusal_shape_invalid);
+  }
+  Request(7U);
+  EXPECT_TRUE(receiver_.attr("send_refusal")(7U, kQueryModel, "model_request_failed", 3, py::dict())
+                  .cast<bool>());
+  const auto result = NextResult(engine_);
+  ASSERT_NE(result.frame, nullptr);
+  const auto &error = RefusalOf(result, 7U);
+  EXPECT_EQ(error.code()->str(), "model_receiver_response_invalid");
+  EXPECT_EQ(error.reason(), link::ErrorReason::refusal_shape_invalid);
+}
+
+// C18, OD-566 (2): a peer's refusal is passed as the refusal's typed cause:
+// its code, producer and reason kept, its details dropped (one level).
+TEST_F(ModelReceiverAnswers, APeersRefusalIsTheRefusalsTypedCause) {
+  Request(8U);
+  py::dict cause;
+  cause["code"] = "historian_owner_unavailable";
+  cause["producer"] = "historian";
+  cause["details"] = py::dict();
+  EXPECT_TRUE(receiver_.attr("send_refusal")(8U, kQueryModel, "model_audit_commit_failed", py::none(),
+                                             py::dict(), py::none(), cause)
+                  .cast<bool>());
+  const auto result = NextResult(engine_);
+  ASSERT_NE(result.frame, nullptr);
+  const auto &error = RefusalOf(result, 8U);
+  EXPECT_EQ(error.code()->str(), "model_audit_commit_failed");
+  EXPECT_EQ(error.external_text(), nullptr);
+  ASSERT_NE(error.cause(), nullptr);
+  EXPECT_EQ(error.cause()->code()->str(), "historian_owner_unavailable");
+  EXPECT_EQ(error.cause()->producer()->str(), "historian");
 }
 
 }  // namespace

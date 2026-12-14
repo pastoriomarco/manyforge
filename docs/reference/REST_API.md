@@ -3,7 +3,7 @@
   Regenerate with:
     cd <repository-root>
     python3 scripts/regen-public-contracts.py structural-rest
-  Last regenerated: 2026-12-02 17:14:22 UTC
+  Last regenerated: 2026-12-13 19:50:44 UTC
   Generator source: scripts/regen-public-contracts.py:gen_rest_api
 -->
 
@@ -82,6 +82,7 @@ OpenAPI version: `3.1.0`. Title: `ManyForge Composer (replaceable client)`.
 | `GET` | `/api/execution/history` | headless-runtime-client | History |
 | `GET` | `/api/execution/history/captures` | headless-runtime-client | History Captures |
 | `GET` | `/api/execution/history/discovery` | headless-runtime-client | History Discovery |
+| `GET` | `/api/execution/history/events/{event_id}` | headless-runtime-client | Historian Event |
 | `GET` | `/api/execution/history/export` | headless-runtime-client | History Export |
 | `GET` | `/api/execution/history/health` | headless-runtime-client | Historian Health |
 | `GET` | `/api/execution/history/{sequence}` | headless-runtime-client | Historian Detail |
@@ -428,8 +429,8 @@ These requests answer as soon as the command is accepted. The answer is `{"schem
 
 Read the rows in `apply_commands` of `GET /api/deployment/workspace` (also in the `/ws/control` snapshot `shell`). `apply_commands` has `in_progress` (the command that runs now, or null) and `ended` (the last 8 ended rows, newest first). Find your row by its `request_key`.
 
-A row has `kind`, `request_key`, `step`, `accepted_at_ns`, `end`. `end` is null while the command runs. When the command has ended, `end` has `outcome`, `code`, `details`, `finished_at_ns`. `end.outcome` is one of `succeeded`, `refused`, `failed`, `unknown`, `interrupted`; `end.code` is null exactly when the outcome is `succeeded`.
+A row has `kind`, `request_key`, `step`, `accepted_at_ns`, `end`. `end` is null while the command runs. When the command has ended, `end` has `outcome`, `error`, `finished_at_ns`. `end.outcome` is one of `succeeded`, `refused`, `failed`, `unknown`, `interrupted`; `end.error` is the whole typed error (`code`, `details`, `producer`, and `reason`, `cause`, `external_text` when set) and is null exactly when the outcome is `succeeded`.
 
-An Apply command's row also has `step_source`: what the command waits for now, or null. When `step_source.status` is `manager_apply`, it names the Manager Apply (`apply_id`, `apply_generation`). Read that Apply's details at `GET /api/manager/apply/status?apply_id=...&apply_generation=...`.
+An Apply command's row also has `components`: the Apply's component rows (at most 256), also when it failed, or null. It also has `step_source`: what the command waits for now, or null. When `step_source.status` is `manager_apply`, it names the Manager Apply (`apply_id`, `apply_generation`). Read that Apply's details at `GET /api/manager/apply/status?apply_id=...&apply_generation=...`.
 
 Only one Apply command runs at a time.

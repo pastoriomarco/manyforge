@@ -4,24 +4,21 @@
 #include <manyforge_core/motion_interrupt/stop_replacement.hpp>
 #include <manyforge_core/trajectory/trajectory_sampler.hpp>
 #include <manyforge_core/types/error_code.hpp>
-#include <sstream>
+#include <manyforge_core/types/typed_error.hpp>
 #include <utility>
 
 namespace manyforge::core {
 namespace {
 
-ErrorDTO stop_error(std::string reason, std::string message,
-                    std::map<std::string, std::string> details = {}) {
-  details.insert_or_assign("reason", std::move(reason));
-  return ErrorDTO{std::string(kErrorMotionInterruptBackendStopFailed), std::move(message),
-                  std::move(details)};
+using StopFailedDetails = link::ErrorDetailsStopFailureT;
+using RecommendedDisposition = decltype(StopFailedDetails::recommended_disposition)::value_type;
+
+ErrorDTO stop_error(const ErrorReason reason) {
+  return MakeError(kErrorMotionInterruptBackendStopFailed, reason);
 }
 
-std::string format(double value) {
-  std::ostringstream out;
-  out.precision(17);
-  out << value;
-  return out.str();
+ErrorDTO stop_error(const ErrorReason reason, StopFailedDetails details) {
+  return MakeError(kErrorMotionInterruptBackendStopFailed, reason, std::move(details));
 }
 
 bool finite(double value) { return std::isfinite(value); }
@@ -89,21 +86,20 @@ Result<double> compute_stop_join_elapsed_s(const StopJoinElapsedInputDTO& input)
       !finite(input.wall_since_sample_s) || input.wall_since_sample_s < 0.0 ||
       !finite(input.start_allowance_s) || input.start_allowance_s < 0.0 ||
       (input.lead_in_end_path_s.has_value() && !finite(*input.lead_in_end_path_s))) {
-    return Result<double>::Err(stop_error("stop_join_elapsed_input_invalid",
-                                          "Stop join elapsed time has invalid inputs"));
+    return Result<double>::Err(stop_error(ErrorReason::stop_join_elapsed_input_invalid));
   }
   const double elapsed =
       input.sample_cursor_s +
       input.frozen_factor * (input.wall_since_sample_s + input.start_allowance_s);
   if (input.lead_in_end_path_s.has_value() && !(elapsed < *input.lead_in_end_path_s)) {
-    return Result<double>::Err(stop_error(
-        "stop_delta_budget_exceeded",
-        "The replacement would start at or after the end of the Stop lead-in",
-        {{"recommended_disposition", "hard_stop"},
-         {"elapsed_path_s", format(elapsed)},
-         {"lead_in_end_path_s", format(*input.lead_in_end_path_s)},
-         {"wall_since_sample_s", format(input.wall_since_sample_s)},
-         {"start_allowance_s", format(input.start_allowance_s)}}));
+    StopFailedDetails details;
+    details.recommended_disposition = RecommendedDisposition::hard_stop;
+    details.elapsed_path_s = elapsed;
+    details.lead_in_end_path_s = *input.lead_in_end_path_s;
+    details.wall_since_sample_s = input.wall_since_sample_s;
+    details.start_allowance_s = input.start_allowance_s;
+    return Result<double>::Err(
+        stop_error(ErrorReason::stop_delta_budget_exceeded, std::move(details)));
   }
   return Result<double>::Ok(elapsed);
 }
@@ -116,8 +112,8 @@ Result<StopReplacementStartDTO> compute_stop_replacement_start(
   if (!lane.supports_scheduled_replacement)
     return Result<StopReplacementStartDTO>::Ok({legacy.value(), std::nullopt});
   const auto invalid = [] {
-    return Result<StopReplacementStartDTO>::Err(stop_error(
-        "stop_replacement_start_invalid", "The associated controller start cannot be represented"));
+    return Result<StopReplacementStartDTO>::Err(
+        stop_error(ErrorReason::stop_replacement_start_invalid));
   };
   if (!sample.binding_epoch.nonzero() || sample.source_stamp_ns <= 0 ||
       !finite(lane.controller_update_rate_hz) || lane.controller_update_rate_hz <= 0.0 ||
@@ -200,8 +196,7 @@ Result<TrajectoryDTO> stop_replacement_v0_payload(const TrajectoryDTO& joined,
   const auto state = sample_trajectory(joined, first_time_s);
   if (!state.ok() || joined.waypoints.empty() ||
       !(joined.waypoints.back().time_from_start_s > first_time_s + kJoinTimeEpsilonS)) {
-    return Result<TrajectoryDTO>::Err(stop_error(
-        "stop_join_input_invalid", "The V0 payload needs a joined trajectory past its start"));
+    return Result<TrajectoryDTO>::Err(stop_error(ErrorReason::stop_join_input_invalid));
   }
   auto v0 = joined;
   v0.waypoints.clear();
@@ -259,20 +254,20 @@ Result<TrajectoryDTO> build_scheduled_spring_back_fast(const TrajectoryDTO& acti
                                                        const std::vector<double>& stop_positions,
                                                        const double stop_end_path_s) {
   const auto width = active.joint_names.size();
-  const auto invalid = [&](std::string message) {
-    return Result<TrajectoryDTO>::Err(stop_error(
-        "spring_back_fast_input_invalid", std::move(message),
-        {{"start_path_s", format(start_path_s)}, {"stop_end_path_s", format(stop_end_path_s)}}));
+  const auto invalid = [&] {
+    StopFailedDetails details;
+    details.start_path_s = start_path_s;
+    details.stop_end_path_s = stop_end_path_s;
+    return Result<TrajectoryDTO>::Err(
+        stop_error(ErrorReason::spring_back_fast_input_invalid, std::move(details)));
   };
   if (!complete_trajectory(active) || stop_positions.size() != width || !finite(start_path_s) ||
       !finite(stop_end_path_s) ||
       start_path_s > active.waypoints.back().time_from_start_s + kJoinTimeEpsilonS)
-    return invalid("The scheduled fast spring-back start lies outside the active trajectory");
-  if (!(stop_end_path_s - start_path_s > kJoinTimeEpsilonS))
-    return invalid("The scheduled fast spring-back starts at or after its stop time");
+    return invalid();
+  if (!(stop_end_path_s - start_path_s > kJoinTimeEpsilonS)) return invalid();
   const auto state = sample_trajectory(active, start_path_s);
-  if (!state.ok())
-    return invalid("The scheduled fast spring-back start cannot be sampled on the active path");
+  if (!state.ok()) return invalid();
   TrajectoryDTO stop;
   stop.resources = active.resources;
   stop.joint_names = active.joint_names;
@@ -289,10 +284,10 @@ Result<TrajectoryDTO> convert_stop_trajectory_to_path_time(const TrajectoryDTO& 
                                                            const double frozen_factor) {
   if (!finite(frozen_factor) || frozen_factor <= 0.0 || frozen_factor > 1.0 ||
       !complete_trajectory(wall_time_trajectory)) {
-    return Result<TrajectoryDTO>::Err(stop_error(
-        "stop_path_time_conversion_invalid",
-        "A Stop trajectory needs complete derivatives and a frozen factor in (0, 1]",
-        {{"frozen_factor", format(frozen_factor)}}));
+    StopFailedDetails details;
+    details.frozen_factor = frozen_factor;
+    return Result<TrajectoryDTO>::Err(
+        stop_error(ErrorReason::stop_path_time_conversion_invalid, std::move(details)));
   }
   TrajectoryDTO path_time;
   path_time.resources = wall_time_trajectory.resources;
@@ -336,9 +331,7 @@ Result<TrajectoryDTO> build_stop_replacement_join(const TrajectoryDTO& active,
   if (!finite(elapsed_s) || !finite(continuation_origin_s) || !finite(trip_path_s) ||
       trip_path_s < continuation_origin_s || !complete_trajectory(active) ||
       !complete_trajectory(continuation) || !order.has_value()) {
-    return Result<TrajectoryDTO>::Err(stop_error(
-        "stop_join_input_invalid",
-        "The Stop join needs two complete trajectories over the same joints"));
+    return Result<TrajectoryDTO>::Err(stop_error(ErrorReason::stop_join_input_invalid));
   }
   // With the trip point still ahead, the original path itself
   // (its own waypoints and polynomials) runs up to the trip point.
@@ -346,11 +339,12 @@ Result<TrajectoryDTO> build_stop_replacement_join(const TrajectoryDTO& active,
   if (trip_ahead &&
       (trip_path_s < active.waypoints.front().time_from_start_s ||
        trip_path_s > active.waypoints.back().time_from_start_s + kJoinTimeEpsilonS)) {
-    return Result<TrajectoryDTO>::Err(stop_error(
-        "stop_join_input_invalid", "The Stop trip point lies outside the active trajectory",
-        {{"trip_path_s", format(trip_path_s)},
-         {"active_start_path_s", format(active.waypoints.front().time_from_start_s)},
-         {"active_end_path_s", format(active.waypoints.back().time_from_start_s)}}));
+    StopFailedDetails details;
+    details.trip_path_s = trip_path_s;
+    details.active_start_path_s = active.waypoints.front().time_from_start_s;
+    details.active_end_path_s = active.waypoints.back().time_from_start_s;
+    return Result<TrajectoryDTO>::Err(
+        stop_error(ErrorReason::stop_join_input_invalid, std::move(details)));
   }
   TrajectoryDTO joined;
   joined.resources = active.resources;
@@ -377,9 +371,11 @@ Result<TrajectoryDTO> build_stop_replacement_join(const TrajectoryDTO& active,
       // after it is never kept, so none is duplicated).
       const auto state = sample_trajectory(active, trip_path_s);
       if (!state.ok()) {
-        return Result<TrajectoryDTO>::Err(stop_error(
-            "stop_join_input_invalid", "The Stop trip point cannot be sampled on the active path",
-            {{"trip_path_s", format(trip_path_s)}, {"sampler_error", state.error().code}}));
+        StopFailedDetails details;
+        details.trip_path_s = trip_path_s;
+        auto error = stop_error(ErrorReason::stop_join_input_invalid, std::move(details));
+        SetCause(error, state.error());
+        return Result<TrajectoryDTO>::Err(std::move(error));
       }
       joined.waypoints.push_back(TrajectoryWaypointDTO{trip_time, state.value().positions_rad,
                                                        state.value().velocities_rad_s,
@@ -399,14 +395,13 @@ Result<TrajectoryDTO> build_stop_replacement_join(const TrajectoryDTO& active,
     continued = true;
   }
   if (!continued) {
-    return Result<TrajectoryDTO>::Err(stop_error(
-        "stop_join_continuation_elapsed",
-        trip_ahead ? "The Stop continuation ends at or before the trip point"
-                   : "The Stop continuation ends before the replacement's expected start",
-        {{"recommended_disposition", "hard_stop"},
-         {"elapsed_path_s", format(elapsed_s)},
-         {"continuation_origin_path_s", format(continuation_origin_s)},
-         {"trip_path_s", format(trip_path_s)}}));
+    StopFailedDetails details;
+    details.recommended_disposition = RecommendedDisposition::hard_stop;
+    details.elapsed_path_s = elapsed_s;
+    details.continuation_origin_path_s = continuation_origin_s;
+    details.trip_path_s = trip_path_s;
+    return Result<TrajectoryDTO>::Err(
+        stop_error(ErrorReason::stop_join_continuation_elapsed, std::move(details)));
   }
   return Result<TrajectoryDTO>::Ok(std::move(joined));
 }
@@ -414,21 +409,21 @@ Result<TrajectoryDTO> build_stop_replacement_join(const TrajectoryDTO& active,
 Result<ControlledHardStopBrakeDTO> plan_controlled_hard_stop_brake(
     const ControlledHardStopBrakeInputDTO& input) {
   const auto joints = input.joint_names.size();
-  const auto invalid = [](std::string message, std::map<std::string, std::string> details = {}) {
+  const auto invalid = [](StopFailedDetails details = {}) {
     return Result<ControlledHardStopBrakeDTO>::Err(
-        stop_error("controlled_hard_stop_brake_input_invalid", std::move(message),
-                   std::move(details)));
+        stop_error(ErrorReason::controlled_hard_stop_brake_input_invalid, std::move(details)));
   };
   if (joints == 0U || input.reference_positions_rad.size() != joints ||
       input.reference_path_velocities.size() != joints) {
-    return invalid("Controlled hard stop needs one position and velocity per joint");
+    return invalid();
   }
   if (!finite(input.frozen_factor) || input.frozen_factor <= 0.0 || input.frozen_factor > 1.0) {
-    return invalid("Controlled hard stop needs an applied factor in (0, 1]",
-                   {{"frozen_factor", format(input.frozen_factor)}});
+    StopFailedDetails details;
+    details.frozen_factor = input.frozen_factor;
+    return invalid(std::move(details));
   }
   if (!finite(input.controller_period_s) || input.controller_period_s <= 0.0) {
-    return invalid("Controlled hard stop needs a positive controller period");
+    return invalid();
   }
   const double f = input.frozen_factor;
   std::vector<double> speed(joints);  // physical start velocity
@@ -439,12 +434,15 @@ Result<ControlledHardStopBrakeDTO> plan_controlled_hard_stop_brake(
     const auto limit = input.max_deceleration_rad_s2.find(name);
     if (limit == input.max_deceleration_rad_s2.end() || !finite(limit->second) ||
         limit->second <= 0.0) {
-      return invalid("Controlled hard stop needs a positive deceleration limit per joint",
-                     {{"joint", name}});
+      StopFailedDetails details;
+      details.joint = name;
+      return invalid(std::move(details));
     }
     if (!finite(input.reference_positions_rad[joint]) ||
         !finite(input.reference_path_velocities[joint])) {
-      return invalid("Controlled hard stop state must be finite", {{"joint", name}});
+      StopFailedDetails details;
+      details.joint = name;
+      return invalid(std::move(details));
     }
     speed[joint] = f * input.reference_path_velocities[joint];
     const double joint_time = std::abs(speed[joint]) / limit->second;

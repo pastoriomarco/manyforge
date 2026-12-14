@@ -14,6 +14,8 @@
 // One unit per executable: the fixture defines the counting operator new.
 #include "resource_addressed_kernel_test_fixture.hpp"
 
+#include <manyforge_core/types/typed_error.hpp>
+
 #include "host_component_runtime.hpp"
 
 #include <memory>
@@ -96,7 +98,7 @@ TEST(HostStopUnconfirmed, AnIdleRobotsUnchangedReportIsForwardedAndClearsTheLatc
 
   // A motion on the robot, then its Stop ends uncontained (F2).
   const auto operation = kernel.execute(motion_operation("request.od452.motion"));
-  ASSERT_TRUE(operation.ok()) << operation.error().message;
+  ASSERT_TRUE(operation.ok()) << manyforge::core::ErrorJson(operation.error());
   first_engine.next_stop_result = StopResultDTO{false, std::nullopt};
   second_engine.next_stop_result = StopResultDTO{false, std::nullopt};
   const auto state = kernel.get_operation_state(operation.value().operation_id).value();

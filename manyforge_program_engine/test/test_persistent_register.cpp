@@ -1,5 +1,5 @@
-// S2.2: the stored-values register (R14; format v5 unchanged; OD-118,
-// OD-151, OD-208; MR-101, MR-104). Reference: test_persistent_keys.py,
+// S2.2: the stored-values register (R14; format v6, typed edits, OD-517 E-3;
+// OD-118, OD-151, OD-208; MR-101, MR-104). Reference: test_persistent_keys.py,
 // test_persistent_key_writer.py, test_persistent_values.py,
 // test_persistent_cleanup.py, test_reset_persistent_keys.py (KEEP).
 //
@@ -55,7 +55,7 @@ class RegisterTest : public ::testing::Test {
   std::unique_ptr<PersistentRegister> Open(const std::string_view start = kStart) {
     auto opened = PersistentRegister::Open(directory_, std::string(start), log_);
     if (auto *refused = std::get_if<TypedError>(&opened)) {
-      ADD_FAILURE() << refused->code() << ": " << refused->message();
+      ADD_FAILURE() << ErrorJson(*refused);
       return nullptr;
     }
     return std::get<std::unique_ptr<PersistentRegister>>(std::move(opened));
@@ -103,7 +103,7 @@ std::shared_ptr<const ProgramValues> CountProgram() {
 }
 
 TEST_F(RegisterTest, TheRegisterFileIsNamedByItsFormatVersion) {
-  EXPECT_EQ(kRegisterFileName, "persistent-keys.v5.json");
+  EXPECT_EQ(kRegisterFileName, "persistent-keys.v6.json");
   auto registry = Open();
   EXPECT_EQ(registry->path(), File());
 }
@@ -223,8 +223,7 @@ TEST_F(RegisterTest, ResetToInitialForgetsEveryPersistentKeyInOneAuditedChange) 
   const auto edits = registry->Edits(kProject);
   ASSERT_EQ(edits.size(), 4U);
   EXPECT_EQ(*edits.back().find_object_member("action"), Text("reset"));
-  EXPECT_EQ(*edits.back().find_object_member("detail"),
-            Text("Reset to the initial value; was 4"));
+  EXPECT_EQ(*edits.back().find_object_member("previous_value"), Int(4));
   // reset_without_stored_values_keeps_persistent_keys
   EXPECT_TRUE(registry->ResetToInitial(kProject, *program, Operator()).empty());
   EXPECT_EQ(registry->sequence(), before + 1U);
@@ -290,7 +289,7 @@ TEST_F(RegisterTest, AnotherRegisterVersionIsRefusedByNameAndLeftUntouched) {
 
 TEST_F(RegisterTest, AMalformedRegisterIsRefusedNotReplaced) {
   const std::string text =
-      R"({"schema_version":"manyforge.persistent_key_register.v5","sequence":1,"rows":[{"key":"k"}],"edits":[],"activation":null})";
+      R"({"schema_version":"manyforge.persistent_key_register.v6","sequence":1,"rows":[{"key":"k"}],"edits":[],"activation":null})";
   WriteFile(text);
   auto opened = PersistentRegister::Open(directory_, std::string(kStart), log_);
   ASSERT_TRUE(std::holds_alternative<TypedError>(opened));
@@ -312,7 +311,7 @@ TEST_F(RegisterTest, AFileTheRunnerWroteIsRead) {
             fingerprint +
             "\",\n   \"key\": \"name\",\n   \"project_path\": \"/projects/cell_a\",\n"
             "   \"sequence\": 3,\n   \"value\": \"caf\\u00e9\"\n  }\n ],\n"
-            " \"schema_version\": \"manyforge.persistent_key_register.v5\",\n"
+            " \"schema_version\": \"manyforge.persistent_key_register.v6\",\n"
             " \"sequence\": 3\n}");
   auto registry = Open();
   ASSERT_NE(registry, nullptr);

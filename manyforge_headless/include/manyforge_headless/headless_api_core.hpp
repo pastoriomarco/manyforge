@@ -260,8 +260,8 @@ public:
   RefreshAlarmSources();
   /// OD-216: applies one frame of the Manager's status stream to the one
   /// mirror (the stream's follower thread only; no core lock). Returns
-  /// `{control_changed, tick_advanced, viewer_changed}`; throws `ManagerStatusStreamError` for an
-  /// `error` or invalid frame.
+  /// `{control_changed, scene_change, tick_advanced, viewer_changed}`;
+  /// throws `ManagerStatusStreamError` for an `error` or invalid frame.
   [[nodiscard]] manyforge::content_identity::CanonicalValue
   ApplyManagerStatusFrame(std::string_view frame);
   /// The status subscription ended: the Manager is not answering at once.
@@ -298,6 +298,9 @@ public:
                      std::size_t limit);
   [[nodiscard]] manyforge::content_identity::CanonicalValue
   HistoryDetail(std::uint64_t sequence);
+  /// The record of one `event_id` (OD-547 (1)), as HistoryDetail.
+  [[nodiscard]] manyforge::content_identity::CanonicalValue
+  HistoryEvent(const std::string &event_id);
   [[nodiscard]] manyforge::content_identity::CanonicalValue
   RecordClientIncident(std::string incident_id, std::string incident_kind,
                        std::string phase,

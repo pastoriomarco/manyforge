@@ -22,7 +22,7 @@ import logging
 import threading
 from typing import Any, Final
 
-from .activity_history import SCHEMA_VERSION, _bounded, _line, record_activity
+from .activity_history import SCHEMA_VERSION, _bounded, _error, record_activity, typed_members
 from .native import HeadlessApiError
 
 MOTION_TRACE_OUTCOMES: Final = frozenset({"succeeded", "failed"})
@@ -46,31 +46,12 @@ def motion_trace_record(
     """One automatic motion-trace capture of robot ``subject``: the file
     written (``facts["file"]``) or the typed error, and its cause."""
 
-    typed = None
-    if outcome == "failed" and isinstance(error, Mapping) and error.get("code"):
-        typed = {
-            name: _bounded(error[name])
-            for name in ("code", "message")
-            if error.get(name)
-        }
+    typed = _error(error) if outcome == "failed" else None
     kept = {
         name: _bounded(value) if isinstance(value, str) else value
         for name, value in facts.items()
         if value is not None
     }
-    if outcome == "succeeded":
-        parts = [f"Motion trace of {subject} saved: {kept.get('file')}"]
-    else:
-        parts = [_line(f"Motion trace of {subject}", outcome, typed)]
-    if kept.get("cause") == "stop_escalated":
-        parts.append(
-            f"Stop {kept['stop_event_id']} escalated"
-            if kept.get("stop_event_id") is not None else "Stop escalated"
-        )
-    elif kept.get("operation_id") is not None:
-        parts.append(f"operation {kept['operation_id']} {kept.get('operation_state', 'failed')}")
-    if kept.get("request_count", 1) > 1:
-        parts.append(f"{kept['request_count']} requests")
     return {
         "schema_version": SCHEMA_VERSION,
         "kind": "motion_trace_captured",
@@ -79,7 +60,6 @@ def motion_trace_record(
         "outcome": outcome,
         "error": typed,
         "components": [],
-        "message": _bounded(" · ".join(parts), 4096),
         "motion_trace": kept,
     }
 
@@ -225,7 +205,7 @@ class MotionTraceCapture:
                     "motion trace capture failed: %s: %s", error.code, error,
                 )
             return motion_trace_record(
-                subject, "failed", {"code": error.code, "message": str(error)}, facts
+                subject, "failed", typed_members(error), facts
             )
         if self._failing:
             self._failing = False

@@ -1,6 +1,7 @@
 #include <gtest/gtest.h>
 
 #include <manyforge_core/io_signal_descriptor.hpp>
+#include <manyforge_core/types/typed_error.hpp>
 #include <manyforge_deployment/artifact_codec.hpp>
 #include <manyforge_deployment/canonical_value.hpp>
 #include <manyforge_deployment/io_signal_catalog.hpp>
@@ -24,6 +25,34 @@ namespace {
 namespace c = manyforge::core;
 namespace d = manyforge::deployment;
 using V = d::CanonicalValue;
+
+namespace l = manyforge::link;
+
+/// `invalid_request` with its reason and typed problem.
+void ExpectProblem(const c::ErrorDTO &error, const c::ErrorReason reason,
+                   std::string_view path, const c::ProblemKind kind) {
+  EXPECT_EQ(error.code, "invalid_request");
+  ASSERT_TRUE(c::HasReason(error, reason));
+  const auto *details = c::DetailsOf<l::ErrorDetailsInvalidRequestT>(error);
+  ASSERT_NE(details, nullptr);
+  ASSERT_NE(details->problem, nullptr);
+  EXPECT_EQ(details->problem->path, std::string(path));
+  EXPECT_EQ(details->problem->problem, kind);
+}
+
+/// The core checker's own error as this compiler's typed cause.
+void ExpectCoreCause(const c::ErrorDTO &error, const c::ErrorReason reason) {
+  ASSERT_NE(error.cause, nullptr);
+  EXPECT_EQ(error.cause->code, "invalid_request");
+  ASSERT_TRUE(error.cause->reason.has_value());
+  EXPECT_EQ(*error.cause->reason, reason);
+}
+
+/// A catalog code with no reason and no members (its whole decided shape).
+void ExpectBareCode(const c::ErrorDTO &error, std::string_view code) {
+  EXPECT_EQ(error.code, std::string(code));
+  EXPECT_FALSE(error.reason.has_value());
+}
 
 V compare(std::string key, std::string op, V value) {
   return V(V::Object{
@@ -74,7 +103,7 @@ struct Context final {
         liveness};
     auto digest = c::ComputeIoSignalDescriptorDigest(descriptor);
     if (!digest.ok())
-      throw std::logic_error(digest.error().message);
+      throw std::logic_error(c::ErrorJson(digest.error()));
     bindings.push_back({{c::ControllableComponentId("device"), "ready"},
                         {c::ControllableComponentId("device"), c::CommandTargetId("gpio")},
                         c::RuntimeUnitId("host"), descriptor.value_type,
@@ -92,7 +121,7 @@ bool evaluate(const c::CheckedIoCondition &condition,
   std::vector<std::uint8_t> workspace(condition.workspace_size());
   auto result = c::EvaluateIoCondition(condition, values, workspace);
   if (!result.ok())
-    throw std::logic_error(result.error().message);
+    throw std::logic_error(c::ErrorJson(result.error()));
   return result.value();
 }
 
@@ -104,7 +133,7 @@ TEST(ProgramIoConditionCompilerTest,
   const auto condition = V(V::Object{
       {"all", V(V::Array{compare("count", ">=", V(10.0)), singleton})}});
   const auto compiled = context.compile(condition);
-  ASSERT_TRUE(compiled.ok()) << compiled.error().message;
+  ASSERT_TRUE(compiled.ok()) << c::ErrorJson(compiled.error());
   EXPECT_EQ(compiled.value().condition->inputs().size(), 2U);
   EXPECT_TRUE(evaluate(*compiled.value().condition, {std::int64_t{10}, true}));
   EXPECT_FALSE(evaluate(*compiled.value().condition, {std::int64_t{9}, true}));
@@ -130,11 +159,10 @@ TEST(ProgramIoConditionCompilerTest,
                         name.starts_with("motion_group_state.");
     if (!declaration.has_declared_initial && !system) {
       ASSERT_FALSE(compiled.ok());
-      EXPECT_EQ(compiled.error().details.at("reason"),
-                "interrupt_key_initial_required");
+      ExpectBareCode(compiled.error(), "interrupt_key_initial_required");
       continue;
     }
-    ASSERT_TRUE(compiled.ok()) << compiled.error().message;
+    ASSERT_TRUE(compiled.ok()) << c::ErrorJson(compiled.error());
     ASSERT_EQ(compiled.value().condition->inputs().size(), 1U);
     // OD-515 (A1): a node reads a rule's state from the Kernel rule table.
     if (name.starts_with("interrupt_state.")) {
@@ -206,6 +234,11 @@ TEST(ProgramIoConditionCompilerTest,
   EXPECT_EQ(at_bound.value().condition->inputs().size(), 1U);
   children.push_back(compare("ready", "==", V(true)));
   EXPECT_FALSE(context.compile(V(V::Object{{"all", V(children)}})).ok());
+  // The operand list is named by its authored member.
+  const auto empty = context.compile(V(V::Object{{"any", V(V::Array{})}}));
+  ASSERT_FALSE(empty.ok());
+  ExpectProblem(empty.error(), c::ErrorReason::interrupt_condition_invalid,
+                "condition.any", c::ProblemKind::empty);
 }
 
 TEST(ProgramIoConditionCompilerTest, GrammarBoundAllowsMaximumDistinctInputs) {
@@ -219,7 +252,7 @@ TEST(ProgramIoConditionCompilerTest, GrammarBoundAllowsMaximumDistinctInputs) {
     children.push_back(compare(name, "==", V(true)));
   }
   const auto compiled = context.compile(V(V::Object{{"all", V(children)}}));
-  ASSERT_TRUE(compiled.ok()) << compiled.error().message;
+  ASSERT_TRUE(compiled.ok()) << c::ErrorJson(compiled.error());
   EXPECT_EQ(compiled.value().condition->inputs().size(), maximum_inputs);
   std::vector<c::IoConditionValueDTO> actual_values(maximum_inputs, true);
   EXPECT_TRUE(evaluate(*compiled.value().condition, actual_values));
@@ -231,7 +264,8 @@ TEST(ProgramIoConditionCompilerTest, GrammarBoundAllowsMaximumDistinctInputs) {
   children.push_back(compare("extra", "==", V(true)));
   const auto overflow = context.compile(V(V::Object{{"all", V(children)}}));
   ASSERT_FALSE(overflow.ok());
-  EXPECT_EQ(overflow.error().details.at("reason"), "interrupt_condition_invalid");
+  ExpectProblem(overflow.error(), c::ErrorReason::interrupt_condition_invalid,
+                "condition.all", c::ProblemKind::too_large);
   const auto single = context.compile(compare("key0", "==", V(true)));
   ASSERT_TRUE(single.ok());
   EXPECT_EQ(single.value().condition->inputs().size(), 1U);
@@ -243,7 +277,7 @@ TEST(ProgramIoConditionCompilerTest,
   EXPECT_FALSE(context.compile(signal_compare(V(true))).ok());
   context.input();
   const auto compiled = context.compile(signal_compare(V(true)));
-  ASSERT_TRUE(compiled.ok()) << compiled.error().message;
+  ASSERT_TRUE(compiled.ok()) << c::ErrorJson(compiled.error());
   ASSERT_EQ(compiled.value().required_signal_sources.size(), 1U);
   EXPECT_EQ(compiled.value().required_signal_sources.front().value(),
             "device.input");
@@ -262,13 +296,23 @@ TEST(ProgramIoConditionCompilerTest, PrebindingSignalComparisonUsesCoreTypeRules
   EXPECT_TRUE(d::detail::check_program_signal_comparison(descriptor, V("=="), V(true)).ok());
   const auto wrong_type = d::detail::check_program_signal_comparison(descriptor, V("=="), V(1.0));
   ASSERT_FALSE(wrong_type.ok());
-  EXPECT_EQ(wrong_type.error().details.at("reason"), "io_signal_type_mismatch");
+  EXPECT_EQ(wrong_type.error().code, "invalid_request");
+  ASSERT_TRUE(c::HasReason(wrong_type.error(),
+                           c::ErrorReason::io_signal_type_mismatch));
+  ExpectCoreCause(wrong_type.error(),
+                  c::ErrorReason::io_condition_operand_types_incompatible);
   const auto wrong_order = d::detail::check_program_signal_comparison(descriptor, V("<"), V(true));
   ASSERT_FALSE(wrong_order.ok());
-  EXPECT_EQ(wrong_order.error().details.at("reason"), "io_signal_type_mismatch");
+  EXPECT_EQ(wrong_order.error().code, "invalid_request");
+  ASSERT_TRUE(c::HasReason(wrong_order.error(),
+                           c::ErrorReason::io_signal_type_mismatch));
+  ExpectCoreCause(wrong_order.error(),
+                  c::ErrorReason::io_condition_operand_types_incompatible);
   const auto unknown_operator = d::detail::check_program_signal_comparison(descriptor, V("bad"), V(true));
   ASSERT_FALSE(unknown_operator.ok());
-  EXPECT_EQ(unknown_operator.error().details.at("reason"), "interrupt_condition_invalid");
+  ExpectProblem(unknown_operator.error(),
+                c::ErrorReason::interrupt_condition_invalid,
+                "interrupt_condition.op", c::ProblemKind::invalid_value);
 }
 
 TEST(ProgramIoConditionCompilerTest, DirectSignalRequiresUniqueExactBindingAndRetainedSource) {
@@ -294,7 +338,8 @@ TEST(ProgramIoConditionCompilerTest,
   context.input(c::IoSignalLivenessMode::kChangeOnly);
   const auto node = context.compile(signal_compare(V(true)));
   ASSERT_FALSE(node.ok());
-  EXPECT_EQ(node.error().details.at("reason"), "io_signal_liveness_unproven");
+  ExpectProblem(node.error(), c::ErrorReason::io_signal_liveness_unproven,
+                "signal.liveness", c::ProblemKind::missing);
   const auto global_condition = V(V::Object{
       {"compare",
        V(V::Object{
@@ -307,7 +352,8 @@ TEST(ProgramIoConditionCompilerTest,
   const auto global = d::detail::compile_authored_deployment_io_condition(
       global_condition, context.keys, context.signals);
   ASSERT_FALSE(global.ok());
-  EXPECT_EQ(global.error().details.at("reason"), "io_signal_liveness_unproven");
+  ExpectProblem(global.error(), c::ErrorReason::io_signal_liveness_unproven,
+                "signal.liveness", c::ProblemKind::missing);
 }
 
 TEST(ProgramIoConditionCompilerTest,
@@ -321,8 +367,7 @@ TEST(ProgramIoConditionCompilerTest,
       condition, context.keys, context.signals);
   for (const auto *result : {&node, &global}) {
     ASSERT_FALSE(result->ok());
-    EXPECT_EQ(result->error().details.at("reason"),
-              "interrupt_key_initial_required");
+    ExpectBareCode(result->error(), "interrupt_key_initial_required");
   }
   // A different uninitialized declaration is irrelevant when not subscribed.
   context.keys.front().has_declared_initial = true;
@@ -341,15 +386,13 @@ TEST(ProgramIoConditionCompilerTest,
     const auto node = context.compile(condition);
     const auto global = d::detail::compile_authored_deployment_io_condition(
         condition, context.keys, context.signals);
-    ASSERT_TRUE(node.ok()) << node.error().message;
+    ASSERT_TRUE(node.ok()) << c::ErrorJson(node.error());
     EXPECT_TRUE(evaluate(*node.value().condition, {std::string(value)}));
     if (std::string_view(key).starts_with("interrupt_state.")) {
       ASSERT_FALSE(global.ok());
-      EXPECT_EQ(global.error().details.at("reason"),
-                "global_rule_state_operand_unsupported");
-      EXPECT_EQ(global.error().details.at("key"), key);
+      ExpectBareCode(global.error(), "global_rule_state_operand_unsupported");
     } else {
-      ASSERT_TRUE(global.ok()) << global.error().message;
+      ASSERT_TRUE(global.ok()) << c::ErrorJson(global.error());
       EXPECT_TRUE(evaluate(*global.value().condition, {std::string(value)}));
     }
   }
@@ -357,8 +400,7 @@ TEST(ProgramIoConditionCompilerTest,
                           "motion_group_state.absent"}) {
     const auto refused = context.compile(compare(key, "==", V("none")));
     ASSERT_FALSE(refused.ok());
-    EXPECT_EQ(refused.error().details.at("reason"),
-              "interrupt_condition_key_refused");
+    ExpectBareCode(refused.error(), "interrupt_condition_key_refused");
   }
   for (const auto *key :
        {"node_outcome", "interrupt_state", "node_outcome.", "interrupt_state.",
@@ -366,8 +408,7 @@ TEST(ProgramIoConditionCompilerTest,
     context.keys.push_back({key, "string"});
     const auto refused = context.compile(compare(key, "==", V("none")));
     ASSERT_FALSE(refused.ok());
-    EXPECT_EQ(refused.error().details.at("reason"),
-              "interrupt_key_initial_required");
+    ExpectBareCode(refused.error(), "interrupt_key_initial_required");
   }
 }
 
@@ -381,16 +422,12 @@ TEST(ProgramIoConditionCompilerTest,
       condition, context.keys, context.signals);
   for (const auto *result : {&node, &global}) {
     ASSERT_FALSE(result->ok());
-    EXPECT_EQ(result->error().details.at("reason"),
-              "interrupt_condition_key_refused");
-    EXPECT_EQ(result->error().details.at("key"), "missing");
+    ExpectBareCode(result->error(), "interrupt_condition_key_refused");
   }
   context.keys.front().has_declared_initial = false;
   const auto initial = context.compile(compare("ready", "==", V(false)));
   ASSERT_FALSE(initial.ok());
-  EXPECT_EQ(initial.error().details.at("reason"),
-            "interrupt_key_initial_required");
-  EXPECT_EQ(initial.error().details.count("key"), 0U);
+  ExpectBareCode(initial.error(), "interrupt_key_initial_required");
 }
 
 TEST(
@@ -406,7 +443,7 @@ TEST(
                              .root();
   const auto waiting = d::detail::compile_authored_deployment_io_condition(
       condition, {}, context.signals, true);
-  ASSERT_TRUE(waiting.ok()) << waiting.error().message;
+  ASSERT_TRUE(waiting.ok()) << c::ErrorJson(waiting.error());
   EXPECT_EQ(waiting.value().condition, nullptr);
   EXPECT_EQ(waiting.value().waiting_for_program_keys,
             (std::vector<std::string>{"a", "z"}));
@@ -418,8 +455,7 @@ TEST(
   const auto initial = d::detail::compile_authored_deployment_io_condition(
       compare("ready", "==", V(false)), context.keys, context.signals, true);
   ASSERT_FALSE(initial.ok());
-  EXPECT_EQ(initial.error().details.at("reason"),
-            "interrupt_key_initial_required");
+  ExpectBareCode(initial.error(), "interrupt_key_initial_required");
 }
 
 TEST(ProgramIoConditionCompilerTest,
@@ -445,30 +481,33 @@ TEST(ProgramIoConditionCompilerTest,
   const auto wrong_type = d::detail::compile_authored_deployment_io_condition(
       combined(signal(V(1.0))), {}, context.signals, true);
   ASSERT_FALSE(wrong_type.ok());
-  EXPECT_EQ(wrong_type.error().details.at("reason"), "io_signal_type_mismatch");
+  EXPECT_EQ(wrong_type.error().code, "invalid_request");
+  ASSERT_TRUE(c::HasReason(wrong_type.error(),
+                           c::ErrorReason::io_signal_type_mismatch));
+  ExpectCoreCause(wrong_type.error(),
+                  c::ErrorReason::io_condition_operand_types_incompatible);
   const auto unbound = d::detail::compile_authored_deployment_io_condition(
       combined(signal(V(false), "absent")), {}, context.signals, true);
   ASSERT_FALSE(unbound.ok());
-  EXPECT_EQ(unbound.error().details.at("reason"), "io_signal_unbound");
+  ExpectProblem(unbound.error(), c::ErrorReason::io_signal_unbound, "signal",
+                c::ProblemKind::unknown_reference);
   Context change_only;
   change_only.input(c::IoSignalLivenessMode::kChangeOnly);
   const auto liveness = d::detail::compile_authored_deployment_io_condition(
       combined(signal(V(false))), {}, change_only.signals, true);
   ASSERT_FALSE(liveness.ok());
-  EXPECT_EQ(liveness.error().details.at("reason"),
-            "io_signal_liveness_unproven");
+  ExpectProblem(liveness.error(), c::ErrorReason::io_signal_liveness_unproven,
+                "signal.liveness", c::ProblemKind::missing);
   const auto state = d::detail::compile_authored_deployment_io_condition(
       combined(compare("interrupt_state.guard", "==", V("clear"))), {},
       context.signals, true);
   ASSERT_FALSE(state.ok());
-  EXPECT_EQ(state.error().details.at("reason"),
-            "global_rule_state_operand_unsupported");
+  ExpectBareCode(state.error(), "global_rule_state_operand_unsupported");
   const auto outcome = d::detail::compile_authored_deployment_io_condition(
       combined(compare("node_outcome.absent", "==", V("none"))), {},
       context.signals, true);
   ASSERT_FALSE(outcome.ok());
-  EXPECT_EQ(outcome.error().details.at("reason"),
-            "interrupt_condition_key_refused");
+  ExpectBareCode(outcome.error(), "interrupt_condition_key_refused");
   // A condition's only limits are 64
   // authored nodes and depth 8; there is no separate input cap. One `all`
   // with 63 comparisons is 64 nodes and compiles; 64 comparisons exceed the
@@ -483,7 +522,8 @@ TEST(ProgramIoConditionCompilerTest,
   EXPECT_TRUE(all_of(63U).ok());
   const auto bound = all_of(64U);
   ASSERT_FALSE(bound.ok());
-  EXPECT_EQ(bound.error().details.at("reason"), "interrupt_condition_invalid");
+  ExpectProblem(bound.error(), c::ErrorReason::interrupt_condition_invalid,
+                "condition.all", c::ProblemKind::too_large);
   const auto malformed = d::detail::compile_authored_deployment_io_condition(
       combined(V(V::Object{{"not", V(V::Array{})}})), {}, context.signals,
       true);
@@ -511,7 +551,7 @@ TEST(ProgramIoConditionCompilerTest,
   for (const auto &id : {"motion.move_until_signal", "motion.probe_search"}) {
     const auto refs =
         d::detail::collect_program_node_io_signal_references(node(id, condition));
-    ASSERT_TRUE(refs.ok()) << refs.error().message;
+    ASSERT_TRUE(refs.ok()) << c::ErrorJson(refs.error());
     EXPECT_EQ(refs.value(),
               (std::vector<d::detail::ProgramIoSignalReference>{
                   {c::ControllableComponentId("station"), "a"},
@@ -524,8 +564,8 @@ TEST(ProgramIoConditionCompilerTest,
     const auto refused =
         d::detail::collect_program_node_io_signal_references(V(dynamic));
     ASSERT_FALSE(refused.ok());
-    EXPECT_EQ(refused.error().details.at("reason"),
-              "interrupt_condition_invalid");
+    ExpectProblem(refused.error(), c::ErrorReason::interrupt_condition_invalid,
+                  "value_sources", c::ProblemKind::not_allowed);
   }
   const auto malformed = d::detail::collect_program_node_io_signal_references(
       node("motion.move_until_signal", V(V::Object{{"not", V(V::Array{})}})));
@@ -535,8 +575,7 @@ TEST(ProgramIoConditionCompilerTest,
   const auto compiled = d::detail::compile_authored_program_io_condition(
       compare("ready", "==", V(true)), {}, {}, {});
   ASSERT_FALSE(compiled.ok());
-  EXPECT_EQ(compiled.error().details.at("reason"),
-            "interrupt_condition_key_refused");
+  ExpectBareCode(compiled.error(), "interrupt_condition_key_refused");
 }
 
 TEST(ProgramIoConditionCompilerTest, DirectReferencesDeduplicateAndKeepDistinctInputs) {
@@ -548,7 +587,7 @@ TEST(ProgramIoConditionCompilerTest, DirectReferencesDeduplicateAndKeepDistinctI
     repeated.push_back(signal_compare(V(true)));
   const V same(V::Object{{"all", V(repeated)}});
   const auto same_result = duplicate.compile(same);
-  ASSERT_TRUE(same_result.ok()) << same_result.error().message;
+  ASSERT_TRUE(same_result.ok()) << c::ErrorJson(same_result.error());
   EXPECT_EQ(same_result.value().condition->inputs().size(), 1U);
   EXPECT_EQ(same_result.value().required_signal_sources.size(), 1U);
 
@@ -563,7 +602,7 @@ TEST(ProgramIoConditionCompilerTest, DirectReferencesDeduplicateAndKeepDistinctI
     descriptor.signal_id.controllable_component_id = component;
     descriptor.source_id = c::InterruptSourceId("source_" + std::to_string(i));
     const auto digest = c::ComputeIoSignalDescriptorDigest(descriptor);
-    ASSERT_TRUE(digest.ok()) << digest.error().message;
+    ASSERT_TRUE(digest.ok()) << c::ErrorJson(digest.error());
     item.bindings.front().reference.component_id = component;
     item.bindings.front().target.component_id = component;
     item.bindings.front().signal_descriptor_digest = digest.value();
@@ -577,10 +616,10 @@ TEST(ProgramIoConditionCompilerTest, DirectReferencesDeduplicateAndKeepDistinctI
   const V node(V::Object{{"node_id", V("motion.move_until_signal")},
                          {"parameters", V(V::Object{{"interrupt_condition", condition}})}});
   const auto discovered = d::detail::collect_program_node_io_signal_references(node);
-  ASSERT_TRUE(discovered.ok()) << discovered.error().message;
+  ASSERT_TRUE(discovered.ok()) << c::ErrorJson(discovered.error());
   EXPECT_EQ(discovered.value().size(), maximum_inputs);
   const auto checked = distinct.compile(condition);
-  ASSERT_TRUE(checked.ok()) << checked.error().message;
+  ASSERT_TRUE(checked.ok()) << c::ErrorJson(checked.error());
   EXPECT_EQ(checked.value().condition->inputs().size(), maximum_inputs);
   EXPECT_EQ(checked.value().required_signal_sources.size(), maximum_inputs);
   std::vector<c::IoConditionValueDTO> values(maximum_inputs, true);
@@ -630,7 +669,7 @@ TEST(ProgramIoConditionCompilerTest,
   const auto compiled = d::detail::compile_authored_deployment_io_condition(
       changed_outside_compare("valve.changed_outside"), context.keys,
       context.signals);
-  ASSERT_TRUE(compiled.ok()) << compiled.error().message;
+  ASSERT_TRUE(compiled.ok()) << c::ErrorJson(compiled.error());
   ASSERT_EQ(compiled.value().condition->inputs().size(), 1U);
   EXPECT_EQ(compiled.value().condition->inputs().front().source,
             c::IoConditionInputSourceDTO(
@@ -643,7 +682,8 @@ TEST(ProgramIoConditionCompilerTest,
   const auto output = d::detail::compile_authored_deployment_io_condition(
       changed_outside_compare("valve"), context.keys, context.signals);
   ASSERT_FALSE(output.ok());
-  EXPECT_EQ(output.error().details.at("reason"), "io_signal_direction_mismatch");
+  ExpectProblem(output.error(), c::ErrorReason::io_signal_direction_mismatch,
+                "signal.direction", c::ProblemKind::mismatch);
 }
 
 TEST(ProgramIoConditionCompilerTest,
@@ -663,14 +703,16 @@ TEST(ProgramIoConditionCompilerTest,
     const auto refused = d::detail::compile_authored_deployment_io_condition(
         changed_outside_compare(name), context.keys, context.signals);
     ASSERT_FALSE(refused.ok());
-    EXPECT_EQ(refused.error().details.at("reason"),
-              "io_output_changed_outside_unavailable");
+    ExpectProblem(refused.error(),
+                  c::ErrorReason::io_output_changed_outside_unavailable,
+                  "signal.changed_outside", c::ProblemKind::unsupported);
   }
   const auto unknown = d::detail::compile_authored_deployment_io_condition(
       changed_outside_compare("missing.changed_outside"), context.keys,
       context.signals);
   ASSERT_FALSE(unknown.ok());
-  EXPECT_EQ(unknown.error().details.at("reason"), "io_signal_unbound");
+  ExpectProblem(unknown.error(), c::ErrorReason::io_signal_unbound,
+                "signal.changed_outside", c::ProblemKind::unknown_reference);
 }
 
 c::JsonValueDTO json(const V &value) {
@@ -753,7 +795,7 @@ TEST(ProgramIoConditionCompilerTest, RealXArmControlBoxInputCompilesIntoAGlobalR
       {},
       {}};
   const auto signals = d::ResolveRetainedIoSignalCatalog(graph);
-  ASSERT_TRUE(signals.ok()) << signals.error().message;
+  ASSERT_TRUE(signals.ok()) << c::ErrorJson(signals.error());
   const auto ci0 = std::find_if(signals.value().begin(), signals.value().end(),
                                 [](const auto &row) { return row.descriptor.signal_id.name == "CI0"; });
   ASSERT_NE(ci0, signals.value().end());
@@ -770,7 +812,7 @@ TEST(ProgramIoConditionCompilerTest, RealXArmControlBoxInputCompilesIntoAGlobalR
                 {"value", V(true)}})}});
   const auto compiled =
       d::detail::compile_authored_deployment_io_condition(condition, {}, signals.value());
-  ASSERT_TRUE(compiled.ok()) << compiled.error().message;
+  ASSERT_TRUE(compiled.ok()) << c::ErrorJson(compiled.error());
   EXPECT_EQ(compiled.value().required_signal_sources,
             std::vector<c::InterruptSourceId>{c::InterruptSourceId("lite6_io.CI0")});
 }

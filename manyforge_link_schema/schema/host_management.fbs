@@ -221,7 +221,7 @@ table HostAdmissionResetSceneValidated {}
 // Dispatch). Replies the other way.
 //
 // Failures (today ResponseKind::kFailure, NPC:1253-1255/1305-1306) are not
-// union values: they travel in the reply frame's `error:ExecutionError`
+// union values: they travel in the reply frame's `error:LinkError`
 // (codes `native_projection_request_failed` RMH:11005-11010,
 // managed_projection_registry.cpp:241/274/294; and
 // `native_projection_rpc_bound_exceeded` NPC:1288-1297, RMH:10998-11003,
@@ -298,7 +298,7 @@ table HostProjectionHealth {
   native_projection_generation:ulong = null (nullable);
   projection_content_digest:string (nullable);
   /// An error value inside the result (not a refusal).
-  error:ExecutionError (nullable);  // shared.fbs; ErrorDTO {code, message, details}, producer never written
+  error:LinkError (nullable);  // shared.fbs; ErrorDTO {code, message, details}, producer never written
 }
 
 // =========================================================================
@@ -512,7 +512,7 @@ table HostProjectionCommitResult {
   native_projection_generation:ulong = null (nullable);
   rollback_proven:bool;
   resulting_health:HostProjectionHealth (required);
-  error:ExecutionError (nullable);
+  error:LinkError (nullable);
 }
 
 /// NativeProjectionBootstrapRebuildState (core projection_bootstrap.hpp:
@@ -533,7 +533,7 @@ table HostProjectionBootstrapRebuildResult {
   native_projection_generation:ulong = null (nullable);
   projection_content_digest:string (nullable);
   resulting_health:HostProjectionHealth (required);
-  error:ExecutionError (nullable);
+  error:LinkError (nullable);
 }
 
 /// NativeProjectionBootstrapStatusState (core projection_bootstrap.hpp:
@@ -552,7 +552,7 @@ table HostProjectionBootstrapStatus {
   native_projection_generation:ulong = null (nullable);
   projection_content_digest:string (nullable);
   resulting_health:HostProjectionHealth (required);
-  error:ExecutionError (nullable);
+  error:LinkError (nullable);
 }
 
 /// projection_retain (NativeProjectionRetainResult NPH:121-123;
@@ -608,7 +608,7 @@ table HostProjectionSceneFrameReceipt {
 /// The commit preflight's effective policy: today bool + policy | error
 /// (WriteEffectivePolicyResult NPC:1040-1049, Read NPC:1051-1057).
 table HostProjectionEffectivePolicyRefusal {
-  error:ExecutionError (required);
+  error:LinkError (required);
 }
 union HostProjectionEffectivePolicyOutcome {
   policy:CollisionPolicy,                       // l2.fbs
@@ -632,7 +632,7 @@ table HostProjectionCommitPreflightResult {
 // 0.4.1 codecs: manyforge_component_manager/src/kernel_apply_fence_rpc_internal.cpp
 // (KAF below) and selected_runtime_composition_rpc_internal.cpp (SRC below).
 // Both answer exactly one reply per request; a failure (KAF ResponseKind
-// kFailure :897, SRC kFailureTag :24) is the reply frame's `error:ExecutionError`
+// kFailure :897, SRC kFailureTag :24) is the reply frame's `error:LinkError`
 // (codes: kernel_apply_fence_request_failed RMH:10600/10661/10664;
 // selected_runtime_composition_request_failed RMH:10288/10569, or the typed
 // error's own code via SelectedRuntimeCompositionRpcError RMH:10547, e.g.
@@ -860,7 +860,7 @@ table HostFenceStatus {
   result_digest:string (required);
   /// The fence's recorded failure (ErrorDTO, KAF:258-290; no producer on
   /// today's wire).
-  error:ExecutionError (nullable);
+  error:LinkError (nullable);
 }
 
 /// ApplyFenceAcquireAttemptQueryDTO (KAF:863-880).
@@ -880,7 +880,7 @@ table HostFenceAttemptResult {
   admission_fenced:bool;
   required_compensation_or_operator_direction:string (required);
   result_digest:string (required);
-  error:ExecutionError (nullable);
+  error:LinkError (nullable);
 }
 
 // The channel packet (KernelApplyFenceRpcPacket, kernel_apply_fence_rpc_internal.hpp:48-57):
@@ -967,7 +967,7 @@ table HostCompositionApplyRequest {
 /// Apply's outcome, not an RPC failure.
 table HostCompositionApplyResult {
   outcome:HostCompositionApplyOutcome;
-  error:ExecutionError (nullable);
+  error:LinkError (nullable);
 }
 
 /// ManagerComponentProcessInventoryRequestDTO (selected_runtime_composition.hpp:96),
@@ -1036,7 +1036,7 @@ table HostCompositionInventoryResult {
   /// checked selected_bundle_transition.cpp:78-79) was a codec bound; the root
   /// byte bound bounds memory and no receiver keeps the rows in a fixed table.
   process_occurrences:[HostCompositionProcessOccurrence] (required);
-  error:ExecutionError (nullable);
+  error:LinkError (nullable);
   component_lifecycles:[HostCompositionLifecycleObservation] (required);   // as process_occurrences
 }
 
@@ -1166,7 +1166,7 @@ table HostManagementReplyFrame {
 /// writes it): see the hand-back.
 table HostManagementRefusal {
   command:HostManagementCommand;
-  error:ExecutionError (required);
+  error:LinkError (required);
 }
 
 union HostManagementMessage {

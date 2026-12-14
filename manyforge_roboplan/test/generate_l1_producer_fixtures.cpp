@@ -395,7 +395,7 @@ class FixtureHost final : public ee::EngineHost {
 
   ReplyOutcome Run(const link::Command type, const void *, const ee::Lane, ee::Builder &builder,
                    std::stop_token) noexcept override {
-    if (!run) return RefuseKernel("execution_command_invalid", "no script");
+    if (!run) return RefuseKernel(core::MakeError("execution_command_invalid"));
     return run(type, builder);
   }
   std::optional<ee::MotionEndRead> MotionEnd(std::uint64_t) noexcept override { return motion_end; }
@@ -733,8 +733,10 @@ void EmitStops() {
   // RefuseKernel), encoded by the link (EncodeRefusal).
   FixtureHost refusing;
   refusing.run = [](link::Command, Fbb &) {
-    return RefuseKernel("operation_effect_in_flight", "a Stop is settling",
-                        {{"effect_disposition", "known_no_effect"}});
+    // The Kernel's own refusal (resource_addressed_kernel_operations.cpp
+    // reject: execution_rejected with the reason).
+    return RefuseKernel(core::MakeError("execution_rejected",
+                                        core::ErrorReason::operation_effect_in_flight));
   };
   Bench bench(refusing);
   static_cast<void>(bench.Open());
@@ -791,15 +793,15 @@ void EmitResets() {
   reset(nullptr, ControlEndRead{link::ControlOutcome::succeeded, false, std::nullopt});
   reset("robot_reset_retained",
         ControlEndRead{link::ControlOutcome::failed, std::nullopt,
-                       core::ErrorDTO{"operation_reset_failed", "the operation is still resident after its Reset", {}}});
+                       core::MakeError("operation_reset_failed")});
   reset("robot_reset_succeeded", ControlEndRead{link::ControlOutcome::succeeded, false, std::nullopt});
   reset("robot_reset_superseded",
         ControlEndRead{link::ControlOutcome::failed, std::nullopt,
-                       core::ErrorDTO{"operation_control_superseded", "another control replaced this Reset", {}}});
+                       core::MakeError("operation_control_superseded")});
   reset("robot_reset_unknown",
         ControlEndRead{link::ControlOutcome::unknown, std::nullopt,
-                       core::ErrorDTO{"missing_reference", "operation is not resident or retained",
-                                      {{"reason", "operation_not_resident"}}}});
+                       core::MakeError("missing_reference",
+                                       core::ErrorReason::operation_not_resident)});
 }
 
 void EmitOpenRuns() {
@@ -831,7 +833,7 @@ void EmitAnswer(const char *name, const char *producer, const Row row, const Ele
 void EmitCommands() {
   // set_io_output (execution_host_surface.cpp WriteOutputs: SetIoOutputReply
   // of WriteIoOutputWriteResult).
-  const auto output = [](const core::ActionOutcome outcome, std::optional<core::ActionError> error) {
+  const auto output = [](const core::ActionOutcome outcome, std::optional<core::ErrorDTO> error) {
     return [=](link::Command, Fbb &b) {
       return Ok(link::Reply::set_io_output,
                 link::CreateSetIoOutputReply(b, tv::WriteIoOutputWriteResult(b, outcome, error)));
@@ -841,7 +843,7 @@ void EmitCommands() {
              output(core::ActionOutcome::kSucceeded, std::nullopt));
   EmitAnswer("set_io_output_unknown", "WriteIoOutputWriteResult", Row::io_set_io_output, kIo,
              output(core::ActionOutcome::kUnknown,
-                    core::ActionError{"io_device_stalled", "the device has not settled", {}, {}}));
+                    core::MakeError("io_device_stalled")));
 
   // query_target, an I/O signal (execution_host_surface.cpp
   // IoSignalResponse: QueryTargetReply of WriteIoSignalTargetObservation).
@@ -866,7 +868,7 @@ void EmitCommands() {
     return [=](link::Command, Fbb &b) {
       core::KernelRecoveryActionResultDTO action{Stop().request_key, core::RecoveryAction::kCloseOperation, accepted,
                                                  Assessment(), {}};
-      if (!accepted) action.error = core::ErrorDTO{"recovery_rejected", "request was superseded", {}};
+      if (!accepted) action.error = core::MakeError("recovery_rejected");
       return Ok(link::Reply::apply_operation_recovery,
                 link::CreateApplyOperationRecoveryReply(b, tv::WriteRecoveryActionResult(b, action)));
     };
@@ -952,7 +954,7 @@ void EmitPlanning() {
     return tv::WritePlanningJob(
         b, PlanningJobSnapshot{"place.fixture", false, PlanningJobState::kFailed,
                                std::make_shared<const PlanningJobOutcome>(PlanningJobFailure{
-                                   core::ErrorDTO{"no_feasible_candidate", "no planning candidate", {}}, {}})});
+                                   core::MakeError("no_feasible_candidate"), {}})});
   };
   Bench bench(host);
   static_cast<void>(bench.Open());

@@ -10,8 +10,8 @@ namespace manyforge::core {
 namespace {
 
 template <typename T>
-Result<T> reject(const std::string& reason) {
-  return Result<T>::Err({"invalid_request", "I/O condition is invalid", {{"reason", reason}}});
+Result<T> reject(const ErrorReason reason) {
+  return Result<T>::Err(MakeError(ErrorCode::kInvalidRequest, reason));
 }
 
 bool text_valid(const std::string& value, std::size_t bound) {
@@ -36,13 +36,13 @@ IoConditionValueKind kind_of(const IoConditionValueDTO& value) {
   return IoConditionValueKind::kString;
 }
 
-std::optional<std::string> value_error(const IoConditionValueDTO& value,
+std::optional<ErrorReason> value_error(const IoConditionValueDTO& value,
                                        const IoConditionLimitsDTO& limits) {
   if (const auto* number = std::get_if<double>(&value); number && !std::isfinite(*number))
-    return "io_condition_value_nonfinite";
+    return ErrorReason::io_condition_value_nonfinite;
   if (const auto* text = std::get_if<std::string>(&value);
       text && text->size() > limits.maximum_string_bytes)
-    return "io_condition_string_bound_exceeded";
+    return ErrorReason::io_condition_string_bound_exceeded;
   return std::nullopt;
 }
 
@@ -69,7 +69,7 @@ Result<IoConditionValueKind> operand_kind(const IoConditionOperandDTO& operand,
                                           std::vector<bool>& used_inputs) {
   if (const auto* input = std::get_if<IoConditionInputReferenceDTO>(&operand)) {
     if (input->input_index >= definition.inputs.size())
-      return reject<IoConditionValueKind>("io_condition_input_index_invalid");
+      return reject<IoConditionValueKind>(ErrorReason::io_condition_input_index_invalid);
     used_inputs[input->input_index] = true;
     return Result<IoConditionValueKind>::Ok(definition.inputs[input->input_index].value_kind);
   }
@@ -153,27 +153,27 @@ Result<CheckedIoCondition> CheckIoCondition(IoConditionDefinitionDTO definition,
       limits.maximum_depth == 0U || limits.maximum_identity_bytes == 0U ||
       limits.maximum_string_bytes == 0U || definition.inputs.size() > limits.maximum_inputs ||
       definition.nodes.empty() || definition.nodes.size() > limits.maximum_nodes)
-    return reject<CheckedIoCondition>("io_condition_bounds_invalid");
+    return reject<CheckedIoCondition>(ErrorReason::io_condition_bounds_invalid);
   std::set<IoConditionInputSourceDTO> sources;
   for (const auto& input : definition.inputs) {
     if (!kind_valid(input.value_kind))
-      return reject<CheckedIoCondition>("io_condition_input_declaration_invalid");
+      return reject<CheckedIoCondition>(ErrorReason::io_condition_input_declaration_invalid);
     if (const auto* signal = std::get_if<IoSignalId>(&input.source)) {
       if (!text_valid(signal->controllable_component_id.value(), limits.maximum_identity_bytes) ||
           !text_valid(signal->name, limits.maximum_identity_bytes) ||
           input.value_kind != IoConditionValueKind::kBoolean)
-        return reject<CheckedIoCondition>("io_condition_signal_input_invalid");
+        return reject<CheckedIoCondition>(ErrorReason::io_condition_signal_input_invalid);
     } else if (const auto* rule = std::get_if<IoConditionRuleStateDTO>(&input.source)) {
       // A rule state is a string (`inactive | clear | tripped`).
       if (!text_valid(rule->rule_id.value(), limits.maximum_identity_bytes) ||
           input.value_kind != IoConditionValueKind::kString)
-        return reject<CheckedIoCondition>("io_condition_key_input_invalid");
+        return reject<CheckedIoCondition>(ErrorReason::io_condition_key_input_invalid);
     } else if (!text_valid(std::get<IoConditionBlackboardKeyDTO>(input.source).name,
                            limits.maximum_identity_bytes)) {
-      return reject<CheckedIoCondition>("io_condition_key_input_invalid");
+      return reject<CheckedIoCondition>(ErrorReason::io_condition_key_input_invalid);
     }
     if (!sources.insert(input.source).second)
-      return reject<CheckedIoCondition>("io_condition_input_declaration_invalid");
+      return reject<CheckedIoCondition>(ErrorReason::io_condition_input_declaration_invalid);
   }
   std::vector<std::size_t> depths(definition.nodes.size(), 1U);
   std::vector<bool> used_inputs(definition.inputs.size(), false);
@@ -182,7 +182,7 @@ Result<CheckedIoCondition> CheckIoCondition(IoConditionDefinitionDTO definition,
     const auto& node = definition.nodes[index];
     if (const auto* compare = std::get_if<IoConditionCompareDTO>(&node)) {
       if (!comparison_valid(compare->comparison))
-        return reject<CheckedIoCondition>("io_condition_comparison_invalid");
+        return reject<CheckedIoCondition>(ErrorReason::io_condition_comparison_invalid);
       const auto left = operand_kind(compare->left, definition, limits, used_inputs);
       if (!left.ok()) return Result<CheckedIoCondition>::Err(left.error());
       const auto right = operand_kind(compare->right, definition, limits, used_inputs);
@@ -191,29 +191,29 @@ Result<CheckedIoCondition> CheckIoCondition(IoConditionDefinitionDTO definition,
       const bool equality = compare->comparison == IoConditionComparison::kEqual ||
                             compare->comparison == IoConditionComparison::kNotEqual;
       if (!numbers && (!equality || left.value() != right.value()))
-        return reject<CheckedIoCondition>("io_condition_operand_types_incompatible");
+        return reject<CheckedIoCondition>(ErrorReason::io_condition_operand_types_incompatible);
       continue;
     }
     const auto children = children_of(node);
     if ((!std::holds_alternative<IoConditionNotDTO>(node) && children.size() < 2U) ||
         children.size() > limits.maximum_edges - edges)
-      return reject<CheckedIoCondition>("io_condition_children_invalid");
+      return reject<CheckedIoCondition>(ErrorReason::io_condition_children_invalid);
     edges += children.size();
     for (const auto child : children) {
-      if (child >= index) return reject<CheckedIoCondition>("io_condition_postorder_invalid");
+      if (child >= index) return reject<CheckedIoCondition>(ErrorReason::io_condition_postorder_invalid);
       if (depths[child] >= limits.maximum_depth)
-        return reject<CheckedIoCondition>("io_condition_depth_exceeded");
+        return reject<CheckedIoCondition>(ErrorReason::io_condition_depth_exceeded);
       depths[index] = std::max(depths[index], depths[child] + 1U);
     }
   }
   std::vector<bool> reachable(definition.nodes.size(), false);
   reachable.back() = true;
   for (std::size_t index = definition.nodes.size(); index-- > 0U;) {
-    if (!reachable[index]) return reject<CheckedIoCondition>("io_condition_unreachable_node");
+    if (!reachable[index]) return reject<CheckedIoCondition>(ErrorReason::io_condition_unreachable_node);
     for (const auto child : children_of(definition.nodes[index])) reachable[child] = true;
   }
   if (std::find(used_inputs.begin(), used_inputs.end(), false) != used_inputs.end())
-    return reject<CheckedIoCondition>("io_condition_unused_input");
+    return reject<CheckedIoCondition>(ErrorReason::io_condition_unused_input);
   return Result<CheckedIoCondition>::Ok(CheckedIoCondition(std::move(definition), limits));
 }
 
@@ -235,14 +235,14 @@ Result<bool> evaluate(const IoConditionDefinitionDTO& definition,
                       const IoConditionLimitsDTO& limits, Values known_values,
                       std::span<std::uint8_t> workspace) {
   if (known_values.size() != definition.inputs.size())
-    return reject<bool>("io_condition_input_count_mismatch");
+    return reject<bool>(ErrorReason::io_condition_input_count_mismatch);
   if (workspace.size() < definition.nodes.size())
-    return reject<bool>("io_condition_workspace_too_small");
+    return reject<bool>(ErrorReason::io_condition_workspace_too_small);
   for (std::size_t index = 0U; index < known_values.size(); ++index) {
     const auto* value = borrowed_value(known_values[index]);
-    if (!value) return reject<bool>("io_condition_input_unknown");
+    if (!value) return reject<bool>(ErrorReason::io_condition_input_unknown);
     if (kind_of(*value) != definition.inputs[index].value_kind)
-      return reject<bool>("io_condition_input_type_mismatch");
+      return reject<bool>(ErrorReason::io_condition_input_type_mismatch);
     if (const auto reason = value_error(*value, limits)) return reject<bool>(*reason);
   }
   for (std::size_t index = 0U; index < definition.nodes.size(); ++index) {

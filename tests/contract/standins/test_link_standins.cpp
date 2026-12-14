@@ -80,7 +80,7 @@ TEST(LinkStandIns, ARefusalEndsTheRequestWithATypedError) {
   const auto id = engine.Request(link::L2Request::manager_cell_latch, latch, none);
   ASSERT_TRUE(id.has_value());
   ASSERT_NE(manager.NextRequest(), nullptr);
-  EXPECT_TRUE(manager.Refuse(*id, "program_run_not_found", "no such run", "manager"));
+  EXPECT_TRUE(manager.Refuse(*id, "program_run_not_found", std::nullopt, "manager"));
   // One end per request.
   EXPECT_FALSE(manager.Result(*id, link::L2Result::manager_cell_latch, link::ManagerCellLatchResultIn{}));
 
@@ -196,7 +196,7 @@ TEST(LinkStandIns, P1RepliesEchoTheirRequestIdInRequestOrder) {
   const link::P1DiagnosticHealthIn diagnostic{};
   EXPECT_FALSE(engine.Reply(link::P1Answer::diagnostic_health, diagnostic, 5U));  // health's reply is health
   EXPECT_TRUE(engine.Reply(link::P1Answer::health, health, 5U));
-  EXPECT_TRUE(engine.Refuse("program_engine_busy", "busy", "program_runner", 6U));
+  EXPECT_TRUE(engine.Refuse("program_engine_busy", std::nullopt, "program_runner", 6U));
   EXPECT_FALSE(engine.Reply(link::P1Answer::health, health, 6U));  // one reply per request
 
   const auto *reply = manager.NextReply();
@@ -284,8 +284,9 @@ TEST(LinkStandIns, AStreamOpensWithOneHelloEachWay) {
                                             link::Role::program_runner);
   ASSERT_TRUE(engine.Hello(kStart));
   ASSERT_TRUE(manager.Hello(kStart));
-  const engine_link::PlainError error("program_records_subscriber_exists", "one subscriber", "program_runner");
-  ASSERT_TRUE(engine.Send(link::P4Message::error, link::ErrorFrameIn{&error.in()}));
+  ASSERT_TRUE(engine.SendError(
+      link::P4Message::error,
+      engine_link::CodeError("program_records_subscriber_exists", std::nullopt, "program_runner")));
   ASSERT_TRUE(engine.Hello(kStart));  // a second Hello: recorded by the reader
   const auto *frame = manager.Next();
   ASSERT_NE(frame, nullptr);

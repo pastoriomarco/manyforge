@@ -4,6 +4,7 @@
 #include <manyforge_core/collision/collision_validation_coordinator.hpp>
 #include <manyforge_core/collision/ordered_contact_validation.hpp>
 #include <manyforge_core/types/reason_codes.hpp>
+#include <manyforge_core/types/typed_error.hpp>
 #include <memory>
 #include <optional>
 #include <stdexcept>
@@ -1087,7 +1088,7 @@ CollisionValidationDecisionBundle CollisionValidationCoordinator::finalize_prequ
   prepare_distance_selection();
   evaluator_.reset();
   if (!evaluator_.restore_support_contact_state(entering_support_state)) {
-    throw std::invalid_argument("ordered collision-validation support state does not match policy");
+    throw ProblemError("entering_support_state", ProblemKind::mismatch);
   }
 
   const bool was_cancelled = queried.cancelled;

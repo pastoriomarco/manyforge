@@ -8,6 +8,7 @@
 
 #include <manyforge_core/resolved_stop_base_plan_codec.hpp>
 #include <manyforge_core/types/stop_control.hpp>
+#include <manyforge_core/types/typed_error.hpp>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -148,7 +149,7 @@ namespace manyforge::core::stop_base_plan_fixture {
 [[nodiscard]] inline ResolvedStopBasePlanDTO GoldenResolvedStopBasePlan() {
   auto made = MakeResolvedStopBasePlan(Candidate());
   if (!made.ok()) {
-    throw std::logic_error(made.error().message);
+    throw std::logic_error(ErrorJson(made.error()));
   }
   return std::move(made.value());
 }
@@ -185,7 +186,7 @@ namespace manyforge::core::stop_base_plan_fixture {
                     {"per_resource_limits", JsonValueDTO{std::move(limits)}}};
   auto made = MakeResolvedStopBasePlan(std::move(base));
   if (!made.ok()) {
-    throw std::logic_error(made.error().message);
+    throw std::logic_error(ErrorJson(made.error()));
   }
   return std::move(made.value());
 }

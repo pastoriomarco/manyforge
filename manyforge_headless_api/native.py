@@ -14,6 +14,7 @@ import unicodedata
 
 import rfc8785
 
+from .error_render import TypedFailure
 from .identity import ApplicationRole, parse_application_start_id
 
 
@@ -41,25 +42,22 @@ MAX_MANAGER_COMMAND_TIMEOUT_SECONDS = 60.0
 _SHA256_PATTERN = re.compile(r"^sha256:[0-9a-f]{64}$")
 
 
-class HeadlessApiError(RuntimeError):
+class HeadlessApiError(TypedFailure):
     """Stable failure returned by a headless owner or projection adapter.
 
     `producer` names the owner that produced the error (`headless_api` unless
     it forwards another owner's refusal, for example `component_manager`).
+    `reason`, `details`, `external_text` and `cause` are the typed error's
+    members in the schema's JSON form (C18, C19).
     """
 
-    def __init__(
-        self,
-        code: str,
-        message: str,
-        *,
-        details: Mapping[str, Any] | None = None,
-        producer: str = "headless_api",
-    ) -> None:
-        super().__init__(message)
-        self.code = code
-        self.details = deepcopy(dict(details or {}))
-        self.producer = producer
+    default_producer = "headless_api"
+
+
+# The members of the schema's one error form (LinkError).
+_TYPED_ERROR_MEMBERS = frozenset(
+    {"code", "reason", "details", "producer", "cause", "external_text", "reference"}
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -290,6 +288,7 @@ class HeadlessCorePort(Protocol):
     ) -> dict[str, Any]: ...
     def history_captures(self, *, before_capture_id: int | None, limit: int) -> dict[str, Any]: ...
     def history_detail(self, sequence: int) -> dict[str, Any]: ...
+    def history_event(self, event_id: str) -> dict[str, Any]: ...
     def record_client_incident(self, **kwargs: Any) -> dict[str, Any]: ...
 
     def record_activity(self, record: Mapping[str, Any]) -> dict[str, Any]: ...
@@ -414,15 +413,9 @@ def native_rule(method: str, *arguments: Any) -> Any:
         and isinstance(error, dict)
         and isinstance(error.get("code"), str)
         and error["code"]
-        and isinstance(error.get("message"), str)
-        and set(error) <= {"code", "details", "message"}
+        and set(error) <= _TYPED_ERROR_MEMBERS
     ):
-        details = error.get("details")
-        raise HeadlessApiError(
-            error["code"],
-            error["message"],
-            details=details if isinstance(details, dict) else None,
-        )
+        raise HeadlessApiError.from_typed(error)
     raise HeadlessApiError(
         "headless_projection_response_invalid",
         f"native {method} returned an invalid envelope",
@@ -579,13 +572,11 @@ class NativeHeadlessCore:
             error = envelope["error"]
             if (
                 isinstance(error, dict)
-                and set(error) == {"code", "message"}
-                and isinstance(error["code"], str)
+                and isinstance(error.get("code"), str)
                 and error["code"]
-                and isinstance(error["message"], str)
-                and error["message"]
+                and set(error) <= _TYPED_ERROR_MEMBERS
             ):
-                raise HeadlessApiError(error["code"], error["message"])
+                raise HeadlessApiError.from_typed(error)
         raise HeadlessApiError(
             "headless_projection_response_invalid",
             f"native {method} returned an invalid envelope",
@@ -607,13 +598,11 @@ class NativeHeadlessCore:
             error = envelope["error"]
             if (
                 isinstance(error, dict)
-                and set(error) == {"code", "message"}
                 and isinstance(error.get("code"), str)
                 and error["code"]
-                and isinstance(error.get("message"), str)
-                and error["message"]
+                and set(error) <= _TYPED_ERROR_MEMBERS
             ):
-                raise HeadlessApiError(error["code"], error["message"])
+                raise HeadlessApiError.from_typed(error)
         if ok is not True or set(envelope) != {"bytes", "metadata", "ok"}:
             raise HeadlessApiError(
                 "headless_projection_response_invalid",
@@ -750,9 +739,9 @@ class NativeHeadlessCore:
     def apply_manager_status_frame(self, frame: bytes) -> dict[str, Any]:
         """Apply one Manager status stream frame to the one mirror (OD-216).
 
-        Returns ``{control_changed, scene_changes, tick_advanced, viewer_changed}``
-        (``scene_changes``: a usable ``scene_changes`` value
-        ``{application_start_id, records}`` or None, OD-400); raises the frame's own code for
+        Returns ``{control_changed, scene_change, tick_advanced, viewer_changed}``
+        (``scene_change``: a ``scene_change`` frame's record
+        ``{application_start_id, record}`` or None, OD-400); raises the frame's own code for
         an ``error`` frame and ``manager_status_stream_invalid`` for an
         invalid one."""
 
@@ -909,6 +898,13 @@ class NativeHeadlessCore:
         return self._require_object(
             self._invoke("history_detail", sequence),
             method="history_detail",
+        )
+
+    def history_event(self, event_id: str) -> dict[str, Any]:
+        """One record by its `event_id` (OD-547 (1))."""
+        return self._require_object(
+            self._invoke("history_event", event_id),
+            method="history_event",
         )
 
     def history_captures(self, *, before_capture_id: int | None, limit: int) -> dict[str, Any]:

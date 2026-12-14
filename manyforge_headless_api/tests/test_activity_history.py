@@ -93,10 +93,11 @@ class _PumpCore(_RecordingCore):
 # Records ---------------------------------------------------------------------
 
 
-def test_a_failed_action_records_its_typed_error_and_a_display_line() -> None:
+def test_a_failed_action_records_its_typed_error_and_no_text() -> None:
     record = component_action_record("lite6_arm", "enable", "failed", {
-        "code": "xarm_joint_angles_unavailable", "message": "Joint angles unavailable",
-        "vendor_code": "C2",
+        "code": "xarm_joint_angles_unavailable",
+        "vendor_code": "C2", "external_text": {"text": "joint angles", "cut": False},
+        "message": "Joint angles unavailable",  # a carrier's text is never recorded
     })
     assert record == {
         "schema_version": SCHEMA_VERSION,
@@ -105,36 +106,36 @@ def test_a_failed_action_records_its_typed_error_and_a_display_line() -> None:
         "action": "enable",
         "outcome": "failed",
         "error": {"code": "xarm_joint_angles_unavailable",
-                  "message": "Joint angles unavailable", "vendor_code": "C2"},
+                  "vendor_code": "C2",
+                  "external_text": {"text": "joint angles", "cut": False}},
         "components": [],
-        "message": "Enable lite6_arm failed: xarm_joint_angles_unavailable: "
-                   "Joint angles unavailable (vendor C2)",
     }
 
 
 def test_a_success_has_no_error_and_a_stop_interruption_reads_interrupted() -> None:
     success = component_action_record("lite6", "reset_position", "succeeded")
-    assert success["error"] is None and success["message"] == "Reset position lite6 succeeded"
+    assert success["error"] is None and "message" not in success
     stopped = component_action_record("lite6_arm", "enable", "failed", {
-        "code": "component_action_interrupted_by_stop", "message": "Stopped"})
+        "code": "component_action_interrupted_by_stop"})
     assert stopped["outcome"] == "interrupted"
 
 
 def test_an_apply_record_keeps_each_component_row_and_its_error() -> None:
     record = apply_record(
         "scenario_load", "failed",
-        {"code": "component_launch_not_settled", "message": "lite6 didn't start"},
+        {"code": "component_launch_not_settled"},
         [{"component_id": "lite6", "disposition": "add", "lifecycle_after": "not_prepared",
-          "error": {"code": "component_launch_not_settled", "message": "lite6 didn't start"}},
+          "error": {"code": "component_launch_not_settled"}},
          {"component_id": "gripper", "disposition": "add", "lifecycle_after": "prepared"}],
     )
     assert record["kind"] == "apply" and record["subject"] == "scenario_load"
     assert record["action"] is None
     assert record["components"][1] == {
         "component_id": "gripper", "disposition": "add", "lifecycle_after": "prepared"}
-    assert record["message"] == (
-        "Scenario load failed: component_launch_not_settled: lite6 didn't start; "
-        "lite6: component_launch_not_settled")
+    assert record["error"] == {
+        "code": "component_launch_not_settled"}
+    assert record["components"][0]["error"] == {"code": "component_launch_not_settled"}
+    assert "message" not in record
 
 
 # One event per finished host action ---------------------------------------------
@@ -152,8 +153,7 @@ def test_the_pump_records_each_new_last_action_once_after_its_baseline() -> None
     old = _result("prepare", "succeeded", 1)
     pump._record_finished_actions(_model(_state("lite6", last_action=old)))  # noqa: SLF001
     assert core.activity == []  # Finished before this Headless: not recorded again.
-    failed = _result("enable", "failed", 5, {"code": "xarm_joint_angles_unavailable",
-                                             "message": "Joint angles unavailable"})
+    failed = _result("enable", "failed", 5, {"code": "xarm_joint_angles_unavailable"})
     for _ in range(3):  # Repeated models carry the same result.
         pump._record_finished_actions(_model(  # noqa: SLF001
             _state("lite6", last_action=old), _state("lite6_arm", last_action=failed)))
@@ -182,8 +182,7 @@ def test_a_lost_history_record_never_breaks_the_pump() -> None:
 
 def test_the_running_pump_records_an_action_the_host_finished() -> None:
     core = _PumpCore()
-    finished = _result("prepare", "failed", 3, {"code": "component_launch_not_settled",
-                                                "message": "lite6 didn't start"})
+    finished = _result("prepare", "failed", 3, {"code": "component_launch_not_settled"})
     execution = _SubscribedExecution(_host_snapshot())
     pump = ExecutionEventPump(  # type: ignore[arg-type]
         core, execution, application_start_id=_APPLICATION_START_ID, poll_seconds=0.01
@@ -239,6 +238,9 @@ def test_a_group_member_skipped_after_its_owner_failed_is_recorded_refused() -> 
             thread.join(5.0)
     assert [(r["subject"], r["outcome"], r["error"]["code"]) for r in core.activity] == [
         ("lite6_arm", "refused", "owner_not_prepared")]
+    # The identifiers of the refusal stay in the record as typed details.
+    assert core.activity[0]["error"]["details"] == {
+        "component_id": "lite6_arm", "owner_id": "lite6", "action": "prepare"}
 
 
 # Apply terminals from Composer ---------------------------------------------------
@@ -251,18 +253,26 @@ def test_an_apply_outcome_is_recorded_with_its_rows() -> None:
     with TestClient(create_app(service=service)) as client:
         response = client.post("/api/execution/history/apply-outcomes", json={
             "apply_kind": "scenario_load", "outcome": "failed",
-            "error": {"code": "execution_owner_unavailable", "message": ""},
+            "error": {"code": "execution_owner_unavailable"},
             "components": [{"component_id": "lite6", "disposition": "add",
-                            "error": {"code": "execution_owner_unavailable", "message": "x"}}],
+                            "error": {"code": "execution_owner_unavailable",
+                                      "reason": "limit_expired"}}],
+        })
+        with_text = client.post("/api/execution/history/apply-outcomes", json={
+            "apply_kind": "scenario_load", "outcome": "failed",
+            "error": {"code": "execution_owner_unavailable", "message": "no text on the wire"},
         })
         bad = client.post("/api/execution/history/apply-outcomes",
                           json={"apply_kind": "scenario_open", "outcome": "failed"})
     assert response.status_code == 200 and response.json() == {"recorded": True}
     assert bad.status_code == 422
+    # An error carries its typed members, never a text (the request is closed).
+    assert with_text.status_code == 422
     [record] = core.activity
     assert record["subject"] == "scenario_load" and record["outcome"] == "failed"
     assert record["error"] == {"code": "execution_owner_unavailable"}
-    assert record["components"][0]["error"]["code"] == "execution_owner_unavailable"
+    assert record["components"][0]["error"] == {
+        "code": "execution_owner_unavailable", "reason": "limit_expired"}
 
 
 # Program Reset terminals from the Program Runner (OD-305) -------------------------
@@ -283,15 +293,14 @@ def test_a_program_reset_record_names_its_options_and_scene_revision() -> None:
     assert record["kind"] == "program_reset" and record["subject"] == "program_reset"
     assert record["action"] is None and record["components"] == []
     assert record["error"] is None and record["reset"] == _reset_facts()
-    assert record["message"] == (
-        "Program reset succeeded · run 7 · reloaded initial scene (scene revision 10)")
+    assert "message" not in record
     refused = program_reset_record(
-        "refused", {"code": "authoring_not_ready", "message": "not ready"},
+        "refused", {"code": "authoring_not_ready", "reason": "authored_scene_needs_one_authorization"},
         _reset_facts(program_run_id=None, scene_revision_id=None, scene_content_hash=None,
                      reset_robot_position=True, reset_stored_values=True))
-    assert refused["message"] == (
-        "Program reset refused: authoring_not_ready: not ready"
-        " · reload initial scene · reset robot position · reset stored values")
+    assert refused["error"] == {
+        "code": "authoring_not_ready", "reason": "authored_scene_needs_one_authorization"}
+    assert "message" not in refused
 
 
 def test_a_program_reset_outcome_is_recorded_through_the_route() -> None:
@@ -301,7 +310,7 @@ def test_a_program_reset_outcome_is_recorded_through_the_route() -> None:
     with TestClient(create_app(service=service)) as client:
         response = client.post("/api/execution/history/program-reset-outcomes", json={
             "outcome": "failed",
-            "error": {"code": "program_cycle_recovery_required", "message": "scene owner lost"},
+            "error": {"code": "program_cycle_recovery_required"},
             "reset": _reset_facts(scene_revision_id=None, scene_content_hash=None,
                                   cause_code="program_cycle_reset_scene_preparation_failed"),
         })
@@ -321,12 +330,10 @@ def test_a_program_reset_outcome_is_recorded_through_the_route() -> None:
             no_option.status_code} == {422}
     [record] = core.activity
     assert record["kind"] == "program_reset" and record["outcome"] == "failed"
-    assert record["error"] == {"code": "program_cycle_recovery_required",
-                               "message": "scene owner lost"}
+    assert record["error"] == {"code": "program_cycle_recovery_required"}
     assert record["reset"]["cause_code"] == "program_cycle_reset_scene_preparation_failed"
     assert record["reset"]["scene_revision_id"] is None
-    assert record["message"].startswith(
-        "Program reset failed: program_cycle_recovery_required: scene owner lost · run 7")
+    assert "message" not in record
 
 
 # Program node attempts from the Program Runner (OD-375) ---------------------------
@@ -355,9 +362,9 @@ def _attempt(**changes: Any) -> dict[str, Any]:
     }
 
 
-def test_a_node_attempt_record_carries_its_attempt_facts_and_a_display_line() -> None:
+def test_a_node_attempt_record_carries_its_attempt_facts_and_its_typed_error() -> None:
     failed = program_node_attempt_record(_attempt(
-        outcome="failed", error={"code": "motion_plan_failed", "message": "No path",
+        outcome="failed", error={"code": "motion_plan_failed",
                                  "details": {"input_problem": "invalid"}}))
     assert failed == {
         "schema_version": NATIVE_SCHEMA_VERSION,
@@ -365,11 +372,8 @@ def test_a_node_attempt_record_carries_its_attempt_facts_and_a_display_line() ->
         "subject": "motion.move_to_pose",
         "action": None,
         "outcome": "failed",
-        "error": {"code": "motion_plan_failed", "message": "No path",
-                  "details": {"input_problem": "invalid"}},
+        "error": {"code": "motion_plan_failed", "details": {"input_problem": "invalid"}},
         "components": [],
-        "message": "Node pick_1 (motion.move_to_pose) failed: motion_plan_failed: No path"
-                   " · run 3 attempt 12 · 1.24 s",
         "attempt": {
             "program_run_id": 3, "node_instance_id": "pick_1", "node_attempt_id": 12,
             "started_at_wall": "2026-11-24T10:00:00.125+00:00",
@@ -385,12 +389,10 @@ def test_a_node_attempt_record_carries_its_attempt_facts_and_a_display_line() ->
         node_instance_id="add_box", node_id="scene.add_object", duration_ms=8.4,
         scene_operation="add_object", scene_resource_id="box_1"))
     assert scene["error"] is None
-    assert scene["message"] == (
-        "Node add_box (scene.add_object) succeeded · run 3 attempt 12 · 8 ms"
-        " · add object box_1")
+    assert "message" not in scene
     # Only a failed or interrupted attempt carries an error.
     stopped = program_node_attempt_record(_attempt(
-        outcome="stopped", error={"code": "operation_stopped", "message": "Stop"}))
+        outcome="stopped", error={"code": "operation_stopped"}))
     assert stopped["error"] is None
 
 
@@ -476,7 +478,6 @@ def test_a_scene_change_record_names_object_caller_and_time() -> None:
         "outcome": "succeeded",
         "error": None,
         "components": [],
-        "message": "Scene add object box_1 succeeded · composer_ui · 12 ms",
         "scene_change": {
             "scene_resource_id": "box_1", "source_label": "composer_ui",
             "principal_id": None, "duration_ms": 12.3, "scene_revision_id": 4,
@@ -484,11 +485,11 @@ def test_a_scene_change_record_names_object_caller_and_time() -> None:
     }
     refused = scene_change_record(
         "set_collision_policy", "refused",
-        {"code": "stale_revision", "message": "Scene changed"},
+        {"code": "stale_revision", "reason": "scene_candidate_projection_stale"},
         {"scene_resource_id": None, "source_label": "mcp", "principal_id": "operator.7",
          "duration_ms": 3.0, "scene_revision_id": None})
-    assert refused["message"] == (
-        "Scene set collision policy refused: stale_revision: Scene changed · mcp · 3 ms")
+    assert refused["error"] == {"code": "stale_revision", "reason": "scene_candidate_projection_stale"}
+    assert "message" not in refused
 
 
 class _SceneManager(FakeManager):
@@ -532,10 +533,10 @@ def _commit(manager: _SceneManager, request: SceneTransactionRequest) -> list[di
     {},
     {"replay_status": "replayed_exact"},
     {"ok": False, "projection_status": "not_attempted", "committed_projection_revision": None,
-     "error": {"code": "stale_revision", "message": "Scene changed"}},
+     "error": {"code": "stale_revision", "reason": "scene_candidate_projection_stale", "details": {}, "producer": "component_manager"}},
     {"ok": False, "projection_status": "failed_projection_uncertain",
      "committed_projection_revision": None,
-     "error": {"code": "stale_revision", "message": "Scene changed"}},
+     "error": {"code": "stale_revision", "reason": "scene_candidate_projection_stale", "details": {}, "producer": "component_manager"}},
 ])
 def test_a_scene_commit_the_manager_answered_reaches_history_from_its_stream_only(
     response: dict[str, Any],
@@ -559,7 +560,7 @@ def test_a_command_the_manager_could_not_read_is_recorded_refused_by_headless() 
     """No outcome of it reaches the Manager's stream, so Headless records the
     refusal it got back, as before OD-400."""
 
-    refusal = {"code": "invalid_request", "message": "scene transaction request is invalid",
+    refusal = {"code": "invalid_request", "reason": "active_configuration_expectation_invalid",
                "details": {"command": "invalid"}, "producer": "component_manager"}
 
     class Unread(_SceneManager):
@@ -573,8 +574,7 @@ def test_a_command_the_manager_could_not_read_is_recorded_refused_by_headless() 
     [record] = _commit(Unread(), _scene_request())
     assert (record["kind"], record["subject"], record["outcome"]) == (
         "scene_change", "remove_object", "refused")
-    assert record["error"] == {"code": "invalid_request",
-                               "message": "scene transaction request is invalid",
+    assert record["error"] == {"code": "invalid_request", "reason": "active_configuration_expectation_invalid",
                                "details": {"command": "invalid"}}
     facts = record["scene_change"]
     assert {**facts, "duration_ms": 0} == {
@@ -594,7 +594,7 @@ def test_a_command_the_manager_could_not_read_is_recorded_refused_by_headless() 
 
 def test_a_program_node_scene_commit_that_failed_is_left_to_its_node_attempt_event() -> None:
     manager = _SceneManager()
-    manager.raised = HeadlessApiError("manager_unavailable", "Manager is not answering")
+    manager.raised = HeadlessApiError("manager_command_unavailable", "Manager is not answering")
     request = _scene_request(program_node_evidence={
         "program_run_id": 7, "parent_program_cycle_claim_generation": 2,
         "node_instance_id": "remove_part", "node_attempt_id": 5,
@@ -606,14 +606,14 @@ def test_a_program_node_scene_commit_that_failed_is_left_to_its_node_attempt_eve
 def test_a_scene_commit_that_raised_is_recorded_failed_and_still_raises() -> None:
     core = _ActivityCore()
     manager = _SceneManager()
-    manager.raised = HeadlessApiError("manager_unavailable", "Manager is not answering")
+    manager.raised = HeadlessApiError("manager_command_unavailable", "Manager is not answering")
     service = _service(core, manager)
     with pytest.raises(HeadlessApiError) as raised:
         service.scene_commit(_scene_request(), TrustedAttribution())
-    assert raised.value.code == "manager_unavailable"
+    assert raised.value.code == "manager_command_unavailable"
     [record] = core.activity
     assert (record["outcome"], record["error"]) == (
-        "failed", {"code": "manager_unavailable", "message": "Manager is not answering"})
+        "failed", {"code": "manager_command_unavailable"})
     facts = record["scene_change"]
     assert facts["duration_ms"] >= 0
     # No Manager outcome: no Manager start, no sequence.
@@ -631,8 +631,8 @@ def test_a_lost_scene_change_line_never_fails_the_commit() -> None:
 
     core.record_activity = fail  # type: ignore[method-assign]
     manager = _SceneManager()
-    manager.raised = HeadlessApiError("manager_unavailable", "Manager is not answering")
+    manager.raised = HeadlessApiError("manager_command_unavailable", "Manager is not answering")
     service = _service(core, manager)
     with pytest.raises(HeadlessApiError) as raised:
         service.scene_commit(_scene_request(), TrustedAttribution())
-    assert raised.value.code == "manager_unavailable"
+    assert raised.value.code == "manager_command_unavailable"

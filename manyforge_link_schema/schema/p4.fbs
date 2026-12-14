@@ -294,19 +294,16 @@ table P4ResetFacts {
   scene_content_hash:string (nullable);
   cause_code:string (nullable);
 }
-/// HR:377-384: the first 2 KiB of the message.
-table P4ResetError {
-  code:string (required);
-  message:string (required);
-}
-
 /// `manyforge.program_reset_outcome.v1` (ResetOutcomeRecord HR:349-389,
 /// I-137). The Manager stamps the event with its own receipt time.
 table P4ResetOutcomeRecord {
   outcome:P4ResetOutcome;
   reset:P4ResetFacts (required);
-  /// Exactly when it did not succeed.
-  error:P4ResetError (omittable);
+  /// Exactly when it did not succeed: the Reset's typed error, whole, as
+  /// P4NodeAttempt.error (history_records.cpp:542-546); replaces
+  /// P4ResetError {code, message} and its unmarked 2 KiB cut
+  /// (history_records.cpp:807-810; OD-516 (3.2)).
+  error:LinkError (omittable);
 }
 
 /// The record, told apart by its own `schema_version` (I-131).

@@ -198,15 +198,14 @@ std::optional<core::ErrorDTO> cell_collision_rules_overlap(
         if (inserted || found->second == &rule) continue;
         const auto body_a = member_text(pair.first);
         const auto body_b = member_text(pair.second);
-        return core::ErrorDTO{
-            core::kErrorInvalidCollisionRule,
-            "Collision rules '" + found->second->rule_id + "' and '" + rule.rule_id +
-                "' hold the same pair: " + body_a + " and " + body_b,
-            {{"reason", "collision_rules_overlap"},
-             {"collision_rule_id", found->second->rule_id},
-             {"other_collision_rule_id", rule.rule_id},
-             {"body_a", body_a},
-             {"body_b", body_b}}};
+        link::ErrorDetailsCollisionT details;
+        details.collision_rule_id = found->second->rule_id;
+        details.other_collision_rule_id = rule.rule_id;
+        details.body_a = body_a;
+        details.body_b = body_b;
+        return core::MakeError(core::kErrorInvalidCollisionRule,
+                               core::ErrorReason::collision_rules_overlap,
+                               std::move(details));
       }
     }
   }

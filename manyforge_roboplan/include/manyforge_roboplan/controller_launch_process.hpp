@@ -18,8 +18,10 @@
 #include <vector>
 
 #include <manyforge_core/types/controller_launch_group_drain.hpp>
+#include <manyforge_core/types/typed_error.hpp>
 #include <manyforge_roboplan/controller_launch_artifacts.hpp>
 #include <manyforge_roboplan/controller_robot_description.hpp>
+#include <manyforge_roboplan/ros2_control_component_state.hpp>
 
 namespace manyforge::core {
 class IClock;
@@ -151,6 +153,11 @@ struct ControllerLaunchCachedFaultState final {
     const ControllerLaunchExitEvidence &evidence);
 [[nodiscard]] std::optional<std::string> ProjectControllerLaunchFault(
     const ControllerLaunchCachedFaultState &state);
+/// The launch's exit as the component's fault carries it (C19, S4): nullopt
+/// while ProjectControllerLaunchFault reports no fault; else the exit's pid,
+/// core dump and digests (empty without observed exit evidence).
+[[nodiscard]] std::optional<Ros2ControlProcessExit> ControllerLaunchProcessExit(
+    const ControllerLaunchCachedFaultState &state);
 
 using ControllerLaunchCleanupState = core::ControllerLaunchCleanupState;
 using ControllerLaunchGroupDrainReceipt = core::ControllerLaunchGroupDrainReceipt;
@@ -184,8 +191,20 @@ inline constexpr std::size_t kLaunchOutputTailBytes = 4096U;
 /// A launch fault's `output_tail` detail from the launch's retained output:
 /// its last `kLaunchOutputTailLines` lines, at most `kLaunchOutputTailBytes`
 /// bytes, starting on a UTF-8 boundary, without trailing line breaks; empty
-/// when nothing is left or the text is not NFC.
-[[nodiscard]] std::string LaunchOutputTailDetail(std::string_view retained);
+/// when nothing is left or the text is not NFC. `cut` marks that output was
+/// left out (a bound, or text that is not NFC), never silently (C19).
+[[nodiscard]] core::ExternalText LaunchOutputTailDetail(std::string_view retained);
+
+/// `tail` cut at `ceiling` through the one cut helper (link::CutToCeiling);
+/// marked cut when either cut it.
+[[nodiscard]] inline core::ExternalText CutOutputTail(
+    const core::ExternalText &tail, const std::size_t ceiling = link::kExternalTextBytes) {
+  const auto kept = link::CutToCeiling(tail.text, ceiling);
+  core::ExternalText out;
+  out.text = std::string(kept.text);
+  out.cut = kept.cut || tail.cut;
+  return out;
+}
 
 /// One started launch process. Its own process group holds the whole
 /// `ros2 launch` tree; stopping signals the group. On parent death the canonical
@@ -233,7 +252,7 @@ public:
   [[nodiscard]] ControllerLaunchOutputSnapshot output_snapshot() const;
   /// `LaunchOutputTailDetail` of the retained output, built under the
   /// output's own lock without copying the whole tail (memory only).
-  [[nodiscard]] std::string output_tail_detail() const;
+  [[nodiscard]] core::ExternalText output_tail_detail() const;
   /// Whether the retained output contains `text`, searched under the
   /// output's own lock without copying it (memory only).
   [[nodiscard]] bool output_contains(std::string_view text) const;

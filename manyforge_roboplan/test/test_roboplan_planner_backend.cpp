@@ -8,6 +8,7 @@
 #include <optional>
 #include <utility>
 #include <vector>
+#include <manyforge_core/types/typed_error.hpp>
 
 namespace manyforge::roboplan_backend {
 namespace {
@@ -226,8 +227,7 @@ TEST(RoboPlanPlannerBackendTest,
 
   const auto stale = fixture.backend->RebindProjection(candidate, predecessor);
   ASSERT_FALSE(stale.ok());
-  EXPECT_EQ(stale.error().details.at("reason"),
-            "native_planner_product_rebind_stale_predecessor");
+  EXPECT_TRUE(HasReason(stale.error(), ErrorReason::native_planner_product_rebind_stale_predecessor));
   ASSERT_TRUE(fixture.backend->RebindProjection(predecessor, candidate).ok());
   EXPECT_EQ(fixture.backend->projection_binding(), candidate);
 
@@ -236,8 +236,8 @@ TEST(RoboPlanPlannerBackendTest,
   request.projection_binding = predecessor;
   const auto stale_request_result = fixture.backend->plan(request);
   ASSERT_TRUE(stale_request_result.error.has_value());
-  EXPECT_EQ(stale_request_result.error->details.at("reason"),
-            "native_planner_projection_binding_mismatch");
+  EXPECT_TRUE(HasReason(*stale_request_result.error,
+                        ErrorReason::native_planner_projection_binding_mismatch));
   EXPECT_EQ(fixture.client->compute_calls, 0);
 
   request.projection_binding = candidate;
@@ -280,8 +280,7 @@ TEST(RoboPlanPlannerBackendTest,
       GraphRevision("another-graph-revision");
   result = fixture.backend->plan(request);
   ASSERT_TRUE(result.error.has_value());
-  EXPECT_EQ(result.error->details.at("reason"),
-            "native_planner_projection_binding_mismatch");
+  EXPECT_TRUE(HasReason(*result.error, ErrorReason::native_planner_projection_binding_mismatch));
   EXPECT_EQ(fixture.client->compute_calls, 1);
 
   request = testing::make_test_plan_request(
@@ -289,8 +288,7 @@ TEST(RoboPlanPlannerBackendTest,
   request.model_group_binding.compiled_group_name = "caller-group";
   result = fixture.backend->plan(request);
   ASSERT_TRUE(result.error.has_value());
-  EXPECT_EQ(result.error->details.at("reason"),
-            "native_planner_participant_binding_mismatch");
+  EXPECT_TRUE(HasReason(*result.error, ErrorReason::native_planner_participant_binding_mismatch));
   EXPECT_EQ(fixture.client->compute_calls, 1);
 
   request = testing::make_test_plan_request(
@@ -298,8 +296,7 @@ TEST(RoboPlanPlannerBackendTest,
   request.start_state.control_route_id = ControlRouteId("stale-route");
   result = fixture.backend->plan(request);
   ASSERT_TRUE(result.error.has_value());
-  EXPECT_EQ(result.error->details.at("reason"),
-            "native_planner_start_state_binding_mismatch");
+  EXPECT_TRUE(HasReason(*result.error, ErrorReason::native_planner_start_state_binding_mismatch));
   EXPECT_EQ(fixture.client->compute_calls, 1);
 }
 
@@ -316,8 +313,7 @@ TEST(RoboPlanPlannerBackendTest,
   EXPECT_FALSE(result.trajectory.has_value());
   EXPECT_FALSE(result.projection_revision.valid());
   EXPECT_EQ(result.error->code, kErrorInvariantViolation);
-  EXPECT_EQ(result.error->details.at("reason"),
-            "native_planner_result_invalid");
+  EXPECT_TRUE(HasReason(*result.error, ErrorReason::native_planner_result_invalid));
 }
 
 TEST(RoboPlanPlannerBackendTest,
@@ -397,8 +393,7 @@ TEST(RoboPlanPlannerBackendTest,
 
   EXPECT_FALSE(rejected.ok);
   ASSERT_TRUE(rejected.error.has_value());
-  EXPECT_EQ(rejected.error->details.at("reason"),
-            "native_ik_participant_binding_mismatch");
+  EXPECT_TRUE(HasReason(*rejected.error, ErrorReason::native_ik_participant_binding_mismatch));
   EXPECT_EQ(client->ik_calls, 1);
 }
 
@@ -447,8 +442,7 @@ TEST(RoboPlanPlannerBackendTest, AcceptsTheFramesOfAToolMountedOnTheMotionCompon
   const auto refused = backend->plan(arm_spelled);
   EXPECT_FALSE(refused.trajectory);
   ASSERT_TRUE(refused.error.has_value());
-  EXPECT_EQ(refused.error->details.at("reason"),
-            "native_planner_participant_binding_mismatch");
+  EXPECT_TRUE(HasReason(*refused.error, ErrorReason::native_planner_participant_binding_mismatch));
   EXPECT_EQ(client->compute_calls, 1);
 
   // A frame on the motion model itself still carries the motion model revision.
@@ -477,7 +471,7 @@ TEST(RoboPlanPlannerBackendTest,
           .set_revision_id(1U)
           .set_policy_overlay_content_hash(policy->revision.content_hash)
           .build_shared();
-  ASSERT_TRUE(world.ok()) << world.error().message;
+  ASSERT_TRUE(world.ok()) << ErrorJson(world.error());
   auto input = testing::make_test_plan_request(
       "move:contact", ResolvedMotionSpecDTO{joint_goal(fixture.binding)});
   input.retained_collision_world = world.value();
@@ -486,7 +480,7 @@ TEST(RoboPlanPlannerBackendTest,
   for (int repeat = 0; repeat < 3; ++repeat) {
     const auto result = fixture.backend->plan(input);
     ASSERT_TRUE(result.trajectory)
-        << (result.error ? result.error->message : "missing trajectory");
+        << (result.error ? ErrorJson(*result.error) : std::string("missing trajectory"));
     ASSERT_FALSE(fixture.client->projection_history.empty());
     const auto &actual = fixture.client->projection_history.back();
     EXPECT_TRUE(actual.end_contact_pairs_allowed);
@@ -532,7 +526,7 @@ TEST(RoboPlanPlannerBackendTest, PlanForwardsTheKernelClearanceMarginsAndIkClear
           .set_revision_id(1U)
           .set_policy_overlay_content_hash(policy->revision.content_hash)
           .build_shared();
-  ASSERT_TRUE(world.ok()) << world.error().message;
+  ASSERT_TRUE(world.ok()) << ErrorJson(world.error());
   auto margins = std::make_shared<CollisionClearanceMargins>();
   margins->rule_ids = {"everything"};
   margins->pairs = {{CollisionPairId{"component/arm/model/arm_model/body/link1/collision/0",

@@ -7,16 +7,15 @@
 #include <vector>
 #include <stdexcept>
 #include <string>
+#include <manyforge_core/types/typed_error.hpp>
 #include <utility>
 
 namespace manyforge::roboplan_backend::detail {
 namespace {
-core::ErrorDTO
-CaptureError(std::string message, std::string reason,
-             core::ErrorCode code = core::ErrorCode::kExecutionRejected) {
-  return {std::string(core::to_string(code)),
-          std::move(message),
-          {{"reason", std::move(reason)}}};
+core::ErrorDTO CaptureError(
+    const core::ErrorReason reason,
+    const core::ErrorCode code = core::ErrorCode::kExecutionRejected) {
+  return core::MakeError(std::string(core::to_string(code)), reason);
 }
 
 [[nodiscard]] std::shared_ptr<const core::ProgramExecutionTableDTO>
@@ -24,7 +23,7 @@ PneumaticExecutionTable(const std::shared_ptr<const deployment::ProgramBindingCo
                         const deployment::ProgramBinding &binding) {
   std::optional<core::ProgramExecutionTableDTO> table;
   const auto *tree = program->normalized_program_root().find_object_member("tree");
-  if (!tree) throw std::invalid_argument("Program has no verified tree");
+  if (!tree) throw core::ProblemError("program.tree", core::ProblemKind::missing);
   std::vector<const deployment::CanonicalValue *> pending{tree};
   while (!pending.empty()) {
     const auto *node = pending.back();
@@ -41,34 +40,41 @@ PneumaticExecutionTable(const std::shared_ptr<const deployment::ProgramBindingCo
     const auto *instance = node->find_object_member("instance_id");
     if (!component || !component->is_string() || !command_target ||
         !command_target->is_string() || !instance || !instance->is_string())
-      throw std::invalid_argument("gripper node has no literal captured target or instance");
+      throw core::ProblemError("program.gripper.target",
+                               core::ProblemKind::missing);
     const auto target = std::find_if(binding.value().target_bindings.begin(),
         binding.value().target_bindings.end(),
         [&](const auto &row) { return row.target.component_id.value() == component->as_string() &&
                                       row.target.command_target_id.value() == command_target->as_string(); });
     if (target == binding.value().target_bindings.end())
-      throw std::invalid_argument("gripper node has no bound target");
+      throw core::ProblemError("program.gripper.target",
+                               core::ProblemKind::missing);
     const auto *required = parameters->find_object_member("required_inputs");
     if (const auto *sources = node->find_object_member("value_sources");
         sources && sources->find_object_member("required_inputs"))
-      throw std::invalid_argument("pneumatic required inputs must be literal at capture");
+      throw core::ProblemError("program.gripper.required_inputs",
+                               core::ProblemKind::invalid_value);
     if (required && !required->is_array())
-      throw std::invalid_argument("pneumatic required inputs are not an array");
+      throw core::ProblemError("program.gripper.required_inputs",
+                               core::ProblemKind::wrong_type);
     if (required && !required->as_array().empty() && !target->pneumatic_io)
-      throw std::invalid_argument("gripper required input is not declared by its deployment");
+      throw core::ProblemError("program.gripper.required_inputs",
+                               core::ProblemKind::unknown_reference);
     if (!target->pneumatic_io) continue;
     if (!table) table = program->execution_table();
     const auto table_node = std::find_if(table->nodes.begin(), table->nodes.end(),
         [&](const auto &row) { return row.instance_id.value() == instance->as_string(); });
     if (table_node == table->nodes.end())
-      throw std::invalid_argument("gripper node is absent from its execution table");
+      throw core::ProblemError("program.execution_table.node",
+                               core::ProblemKind::unknown_reference);
     auto &effects = table_node->target_effects;
     const auto signal_target = [&](const core::ProgramSignalReferenceDTO &reference) {
       const auto &signals = binding.value().signal_bindings;
       const auto signal = std::find_if(signals.begin(), signals.end(),
           [&](const auto &row) { return row.reference == reference; });
       if (signal == signals.end())
-        throw std::invalid_argument("pneumatic signal has no bound target");
+        throw core::ProblemError("program.signal.target",
+                                 core::ProblemKind::missing);
       return signal->target;
     };
     for (const auto &output : target->pneumatic_io->outputs)
@@ -78,11 +84,13 @@ PneumaticExecutionTable(const std::shared_ptr<const deployment::ProgramBindingCo
         const auto *name = item.find_object_member("input");
         const auto *value = item.find_object_member("value");
         if (!name || !name->is_string() || !value || !value->is_bool())
-          throw std::invalid_argument("gripper required input is invalid");
+          throw core::ProblemError("program.gripper.required_inputs",
+                                   core::ProblemKind::invalid_value);
         const auto input = std::find_if(target->pneumatic_io->inputs.begin(), target->pneumatic_io->inputs.end(),
             [&](const auto &row) { return row.input == name->as_string(); });
         if (input == target->pneumatic_io->inputs.end())
-          throw std::invalid_argument("gripper required input is not declared by its deployment");
+          throw core::ProblemError("program.gripper.required_inputs",
+                                   core::ProblemKind::unknown_reference);
         effects.push_back({signal_target(input->signal), core::CapabilityId("io.gpio.wait_for_input"), false});
         effects.push_back({signal_target(input->signal), core::CapabilityId("io.gpio.get_input"), false});
       }
@@ -109,8 +117,8 @@ core::Result<void> ValidateSealedProgramCaptureRequest(
       capture.retained_bundle_id != bundle.retained_bundle_id() ||
       capture.graph_revision != bundle.value().cell_graph.graph_revision)
     return core::Result<void>::Err(CaptureError(
-        "Program capture must name the active product and carry no table",
-        "program_capture_product_mismatch", core::ErrorCode::kInvalidRequest));
+        core::ErrorReason::program_capture_product_mismatch,
+        core::ErrorCode::kInvalidRequest));
   return core::Result<void>::Ok();
 }
 
@@ -122,10 +130,9 @@ core::Result<void> ValidateSealedProgramCaptureBinding(
   if (binding == nullptr ||
       binding->program_binding_id() != capture.program_binding_id ||
       binding->value().program_revision != capture.program_revision)
-    return core::Result<void>::Err(
-        CaptureError("Program capture has no exact generated Binding",
-                     "program_capture_binding_unavailable",
-                     core::ErrorCode::kMissingReference));
+    return core::Result<void>::Err(CaptureError(
+        core::ErrorReason::program_capture_binding_unavailable,
+        core::ErrorCode::kMissingReference));
   return core::Result<void>::Ok();
 }
 
@@ -146,10 +153,9 @@ core::Result<core::ProgramRunExecutionCaptureDTO> ResolveSealedProgramCapture(
     if (program == nullptr ||
         program->value().program_revision != capture.program_revision ||
         program->value().node_environment != binding->value().node_environment)
-      return Reply::Err(
-          CaptureError("Program capture has no exact canonical Program",
-                       "program_capture_source_unavailable",
-                       core::ErrorCode::kMissingReference));
+      return Reply::Err(CaptureError(
+          core::ErrorReason::program_capture_source_unavailable,
+          core::ErrorCode::kMissingReference));
     auto conditions =
         deployment::compile_program_io_conditions(*program, *binding, bundle);
     if (!conditions.ok())
@@ -167,10 +173,9 @@ core::Result<core::ProgramRunExecutionCaptureDTO> ResolveSealedProgramCapture(
         SealedProgramRunSources{program, binding});
     return Reply::Ok(std::move(capture));
   } catch (const std::exception &exception) {
-    return Reply::Err(CaptureError(
-        std::string("Program capture product resolution failed: ") +
-            exception.what(),
-        "program_capture_resolution_failed"));
+    return Reply::Err(core::CauseOf(
+        exception, "execution_rejected", "kernel",
+        core::ErrorReason::program_capture_resolution_failed));
   }
 }
 

@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <manyforge_core/types/typed_error.hpp>
 #include <filesystem>
 #include <fstream>
 #include <functional>
@@ -313,11 +314,9 @@ TEST(ActivationCatalogPresence, RefusesALifecycleProviderWithoutItsStopContract)
   try {
     (void)MaterializeEmptyCell(copy.root());
     FAIL() << "a lifecycle provider without its Stop contract was admitted";
-  } catch (const std::logic_error &error) {
-    EXPECT_NE(std::string(error.what())
-                  .find("ROS control lifecycle provider manifest is not exact"),
-              std::string::npos)
-        << error.what();
+  } catch (const core::ProblemError &error) {
+    EXPECT_EQ(error.problem().path, "maintained.provider_manifest");
+    EXPECT_EQ(error.problem().problem, core::ProblemKind::invalid_value);
   }
 }
 

@@ -13,8 +13,7 @@ core::ComponentState SimulatorComponentState(const std::optional<SimulationState
   state.observed_at_ns = now_ns;
   if (!observed) {
     state.lifecycle = core::ComponentLifecycle::kOffline;
-    state.reason = core::ComponentStateReason{std::string(kSimulatorUnreachableReason),
-                                              "The simulator doesn't answer."};
+    state.reason = core::ComponentStateReason{std::string(kSimulatorUnreachableReason)};
     return state;
   }
   switch (*observed) {
@@ -23,13 +22,11 @@ core::ComponentState SimulatorComponentState(const std::optional<SimulationState
       break;
     case SimulationState::kPaused:
       state.lifecycle = core::ComponentLifecycle::kPrepared;
-      state.reason = core::ComponentStateReason{std::string(kSimulationPausedReason),
-                                                "The simulation is paused."};
+      state.reason = core::ComponentStateReason{std::string(kSimulationPausedReason)};
       break;
     case SimulationState::kStopped:
       state.lifecycle = core::ComponentLifecycle::kPrepared;
-      state.reason = core::ComponentStateReason{std::string(kSimulationStoppedReason),
-                                                "The simulation is stopped."};
+      state.reason = core::ComponentStateReason{std::string(kSimulationStoppedReason)};
       break;
   }
   return state;
@@ -70,9 +67,8 @@ core::ActionResult SimulatorComponentAdapter::Run(const core::ComponentAction ac
       break;
     default:
       call = SimulationCall{core::ActionOutcome::kFailed,
-                            core::ActionError{"component_action_unsupported",
-                                              "A simulator doesn't offer this action.",
-                                              std::nullopt, std::nullopt}};
+                            core::ActionError{"component_action_unsupported", std::nullopt,
+                                              std::nullopt, std::nullopt, {}}};
       break;
   }
   core::ActionResult result;

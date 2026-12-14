@@ -30,6 +30,7 @@ from manyforge_headless_api.cell_admission import CellAdmissionError
 from manyforge_headless_api.component_model import RUN_REFUSAL_CODES
 from manyforge_headless_api.control_state import HeadlessControlStateSource
 from manyforge_headless_api.execution import ExecutionCommandClient
+from manyforge_headless_api.error_render import render_error, typed_error
 from manyforge_headless_api.models import (
     ManagerApplyRequest,
     ManagerApplyAcknowledgementContext,
@@ -55,19 +56,33 @@ def test_scene_clear_unknown_preserves_typed_cause() -> None:
         "prepared_scene": {
             "schema_version": "manyforge.empty_scene_clear.v1", "state": "unknown",
             "last_observed_remaining": ["ground"], "resource_id": "ground",
-            "reason": "scene_outcome_unknown", "message": "unconfirmed",
-            "cause_code": "manager_command_unavailable",
-            "cause_details": {"reason": "timeout", "component_id": "manager"},
+            "reason": "scene_outcome_unknown", "refused": [],
+            "cause": {"code": "manager_command_unavailable", "reason": "connect", "details": {}, "producer": "manager"},
         },
     }
     result = HeadlessService._scene_clear_result(response, None)
     assert result["state"] == "unknown"
     assert result["reason"]["code"] == "scene_clear_unknown"
     assert result["reason"]["details"]["reason"] == "scene_outcome_unknown"
-    assert result["reason"]["details"]["cause_code"] == "manager_command_unavailable"
-    assert result["reason"]["details"]["cause_details"] == {
-        "reason": "timeout", "component_id": "manager"
+    assert result["reason"]["details"]["cause"] == response["prepared_scene"]["cause"]
+    # No runner text (C19): the headline is rendered from the catalog.
+    assert "cause: " in result["reason"]["message"]
+
+
+def test_scene_clear_refuses_retired_text_rows() -> None:
+    response = {
+        "schema_version": "manyforge.program_scene_preparation.v1",
+        "status": "prepared", "applied_record_digest": None, "program_revision": None,
+        "prepared_scene": {
+            "schema_version": "manyforge.empty_scene_clear.v1", "state": "partial",
+            "last_observed_remaining": ["part"],
+            "refused": [{"resource_id": "part", "code": "missing_reference", "message": "unavailable"}],
+        },
     }
+    with pytest.raises(ValueError):
+        HeadlessService._scene_clear_result(response, None)
+    response["prepared_scene"]["refused"] = [{"resource_id": "part", "error": {"code": "missing_reference", "details": {}, "producer": "scene"}}]
+    assert HeadlessService._scene_clear_result(response, None)["reason"]["details"]["refused"] == [{"resource_id": "part", "error": {"code": "missing_reference", "details": {}, "producer": "scene"}}]
 
 
 def test_cell_admission_error_keeps_owner_details_and_producer() -> None:
@@ -294,7 +309,6 @@ def test_run_refusals_are_409_and_unknown_runner_stays_503() -> None:
         ("execution_owner_not_ready", 503),
         ("execution_command_response_invalid", 502),
         ("headless_api_internal_failure", 500),
-        ("unexpected_owner_failure", 500),
     ],
 )
 @pytest.mark.parametrize(
@@ -308,13 +322,12 @@ def test_execution_projection_refusal_preserves_http_class_and_owner_details(
     raise_error: bool,
 ) -> None:
     execution = FakeExecution()
-    message = "the managed execution owner has no active physical product"
     details = {"application_start_id": "3f9a0000000000a1"}
 
     envelope = {
         "api_version": "manyforge.execution_command_response.v7",
         "ok": False,
-        "error": {"code": code, "message": message, "details": details},
+        "error": {"code": code, "details": details},
     }
 
     def refuse() -> dict[str, Any]:
@@ -334,7 +347,8 @@ def test_execution_projection_refusal_preserves_http_class_and_owner_details(
     if raise_error:
         assert response.json()["detail"] == {
             "code": code,
-            "message": message,
+            "message": render_error(typed_error({
+                "code": code, "details": details, "producer": "kernel"})),
             "details": details,
             "producer": "kernel",
             "request_id": "empty-runtime-check",
@@ -870,6 +884,10 @@ class FakeCore:
             },
         }
 
+    def history_event(self, event_id: str) -> dict[str, Any]:
+        detail = self.history_detail(3)
+        return {**detail, "event": {**detail["event"], "event_id": event_id}}
+
     def historian_health(self) -> dict[str, Any]:
         return {
             "schema_version": "manyforge.historian_health.v1",
@@ -1001,14 +1019,14 @@ class FakeManager:
                 "state": "failed",
                 "failure_acknowledgement": "acknowledged",
                 "failure": {
-                    "cause_code": "manager_apply_preflight_refused",
-                    "cause_details": {},
-                    "code": "manager_apply_preflight_refused",
                     "effect_boundary": "before_effect",
                     "effect_disposition": "known",
-                    "message": "Apply was refused before effect.",
+                    "error": {
+                        "code": "apply_admission_failed",
+                        "details": {},
+                        "producer": "component_manager",
+                    },
                     "phase": "accepted",
-                    "producer": "component_manager",
                 },
             }
         )
@@ -1362,8 +1380,7 @@ def _program_run_snapshot(*, state: str = "running") -> dict[str, Any]:
         "motion_marks": {},
         "active_operation_count": 1,
         "reason_code": None,
-        "message": "",
-        "details": None,
+        "error": None,
         "origin": None,
         "operation_failures": [],
     }
@@ -1403,8 +1420,9 @@ def _command_reply(
 def _command_end(outcome: str, code: str | None = None) -> dict[str, Any]:
     return {
         "outcome": outcome,
-        "code": code,
-        "details": None,
+        "error": None if code is None else {
+            "code": code, "details": {}, "producer": "program_runner",
+        },
         "finished_at_ns": "1763112345678909999",
     }
 
@@ -1935,7 +1953,7 @@ def test_activation_preparation_accepts_any_generation_while_idle() -> None:
     ended = _preparation_ended(service, key)
     assert ended["step"] == "preparing"
     assert ended["end"]["outcome"] == "succeeded"
-    assert ended["end"]["code"] is None
+    assert ended["end"]["error"] is None
     # Published beside `scene_clear` in the cycle status.
     status = client.get("/api/cycle/status").json()
     assert status["activation_preparation"] == {"in_progress": None, "ended": [ended]}
@@ -2017,13 +2035,37 @@ def test_activation_preparation_ends_its_row_with_the_typed_code(
     ended = _preparation_ended(service, response.json()["command"]["request_key"])
     assert ended["step"] == "preparing"
     assert ended["end"]["outcome"] == outcome
-    assert ended["end"]["code"] == code
-    # The error's own details; no message text.
-    assert ended["end"]["details"] == {"preparer_detail": "x"}
+    # The typed error whole; no message text.
+    assert ended["end"]["error"] == {
+        "code": code, "details": {"preparer_detail": "x"}, "producer": "headless_api"}
     # Nothing prepared to read.
     missing = client.get("/api/activation-preparations/" + "sha256:" + "8" * 64)
     assert missing.status_code == 404
     assert missing.json()["detail"]["code"] == "activation_preparation_result_not_found"
+
+
+def test_activation_preparation_row_keeps_the_preparers_typed_cause_whole() -> None:
+    cause = {"code": "invalid_request", "details": {"path": "/deployment/components/0"},
+             "producer": "deployment"}
+
+    class RefusingPreparer(FakeActivationPreparer):
+        def prepare(self, **kwargs: Any) -> dict[str, Any]:
+            raise HeadlessApiError(
+                "activation_preparation_failed", "preparer text",
+                details={"preparer_detail": "x"},
+                cause=cause,
+            )
+
+    service = _service(FakeCore(), FakeManager(), activation_preparer=RefusingPreparer())
+    client = TestClient(create_app(service=service))
+
+    response = client.post("/api/activation-preparations", json=_preparation_request_body())
+
+    ended = _preparation_ended(service, response.json()["command"]["request_key"])
+    error = ended["end"]["error"]
+    assert error["code"] == "activation_preparation_failed"
+    assert error["cause"] == cause
+    assert "message" not in error and "message" not in error["cause"]
 
 
 def test_activation_preparation_refusals_at_once_are_replies_not_rows() -> None:
@@ -3226,16 +3268,16 @@ def test_program_run_status_v8_carries_look_ahead_and_motion_marks() -> None:
 
 
 def test_program_run_status_carries_failure_details_and_origin_unchanged() -> None:
+    # OD-517 E-4: the run's failure is its typed error whole (no `message`,
+    # no run-level `details`); `reason_code` only when there is no error.
     failed = {
         **_program_run_snapshot(state="failed"),
-        "reason_code": "owner_refused",
-        "message": "Kernel refused move: target not ready",
-        "details": {
+        "reason_code": None,
+        "error": {
+            "code": "execution_rejected",
             "reason": "target_not_ready",
-            "reference_type": "frame",
-            "reference_id": "r" * 256,
-            "retryable": False,
-            "component_id": None,
+            "details": {"reference_type": "frame", "reference_id": "r" * 256},
+            "producer": "kernel",
         },
         "origin": {
             "kind": "owner",
@@ -3261,37 +3303,21 @@ def test_program_run_status_carries_failure_details_and_origin_unchanged() -> No
                 },
             }
         )
-    HeadlessService._validate_program_run_snapshot({**failed, "details": None})
+    # A held failure's cause names no origin.
+    HeadlessService._validate_program_run_snapshot({**failed, "origin": None})
+    # A hold's outcome code alone: `reason_code` without an error.
+    HeadlessService._validate_program_run_snapshot(
+        {**failed, "error": None, "reason_code": "owner_refused"}
+    )
 
     def origin(kind: Any, node: Any, owner_api: Any) -> dict[str, Any]:
         return {"kind": kind, "node_instance_id": node, "owner_api": owner_api}
 
-    oversized = {
-        key: "x" * 250
-        for key in (
-            "input_problem",
-            "path",
-            "reason",
-            "reference_id",
-            "reference_type",
-            "required_action",
-            "source_kind",
-            "source_reference",
-            "component_id",
-        )
-    }
     for field, value in (
         ("schema_version", "manyforge.program_run_status.v2"),
-        ("details", {"unregistered": "x"}),
-        ("details", {"reason": "x" * 257}),
-        ("details", {"reason": {"nested": True}}),
-        ("details", {"reason": ["listed"]}),
-        ("details", {"reason": float("inf")}),
-        ("details", {"reason": 2**53}),
-        ("details", oversized),
-        ("details", {}),
-        ("details", "target_not_ready"),
-        ("origin", None),
+        ("reason_code", "owner_refused"),
+        ("error", "execution_rejected"),
+        ("error", {"details": {}, "producer": "kernel"}),
         ("origin", "owner"),
         ("origin", origin("kernel", "move", None)),
         ("origin", origin("program_node", None, None)),
@@ -3309,9 +3335,7 @@ def test_program_run_status_carries_failure_details_and_origin_unchanged() -> No
     with pytest.raises(HeadlessApiError):
         HeadlessService._validate_program_run_snapshot(without_origin)
     with pytest.raises(HeadlessApiError):
-        HeadlessService._validate_program_run_snapshot(
-            {**failed, "state": "succeeded", "details": None}
-        )
+        HeadlessService._validate_program_run_snapshot({**failed, "state": "succeeded"})
 
 
 def test_program_run_start_is_checked_by_the_manager_and_forwards_the_runner_row() -> None:
@@ -3636,7 +3660,7 @@ def test_apply_acknowledgement_is_a_post_for_the_exact_durable_identity() -> Non
     body = response.json()
     assert body["state"] == "failed"
     assert body["failure_acknowledgement"] == "acknowledged"
-    assert body["failure"]["message"] == "Apply was refused before effect."
+    assert body["failure"]["error"]["code"] == "apply_admission_failed"
     assert manager.apply_acknowledgements == [(7, 7)]
     assert manager.apply_acknowledgement_contexts[0].model_dump(
         mode="json", exclude_none=True
@@ -3926,8 +3950,9 @@ def test_empty_apply_clear_publishes_one_correlated_transient_result(state):
                 "program_revision": None, "applied_record_digest": core.committed_activation["record_digest"],
                 "prepared_scene": {"schema_version": "manyforge.empty_scene_clear.v1",
                                    "state": state, "last_observed_remaining": ["part"] if state != "succeeded" else [],
-                                   **({"reason": "scene_outcome_unknown", "message": "unconfirmed"} if state == "unknown" else {}),
-                                   "refused": [{"resource_id": "part", "code": "missing_reference", "message": "unavailable"}] if state == "partial" else []}}
+                                   **({"reason": "scene_outcome_unknown", "resource_id": "part",
+                                        "cause": {"code": "manager_command_unavailable", "reason": "connect", "details": {}, "producer": "manager"}} if state == "unknown" else {}),
+                                   "refused": [{"resource_id": "part", "error": {"code": "missing_reference", "details": {}, "producer": "scene"}}] if state == "partial" else []}}
     runner.prepare_applied_scene = clear
     service._empty_scene_applies.add((2, 1))
     service.notify_committed_apply()
@@ -4035,8 +4060,8 @@ def test_new_apply_does_not_mark_an_in_flight_clear_settled():
         return {"schema_version": "manyforge.program_scene_preparation.v1", "status": "prepared",
                 "program_revision": None, "applied_record_digest": old_digest,
                 "prepared_scene": {"schema_version": "manyforge.empty_scene_clear.v1",
-                                   "state": "unknown", "reason": "scene_outcome_unknown",
-                                   "message": "transaction not confirmed", "last_observed_remaining": ["part"]}}
+                                   "state": "unknown", "reason": "scene_outcome_unknown", "resource_id": "part",
+                                   "cause": {"code": "manager_command_unavailable", "reason": "connect", "details": {}, "producer": "manager"}, "refused": [], "last_observed_remaining": ["part"]}}
     runner.prepare_applied_scene = delayed
     service._empty_scene_applies.add((2, 1))
     worker = Thread(target=service.notify_committed_apply)
@@ -4331,8 +4356,8 @@ def test_newer_queued_clear_replaces_old_status_and_preserves_unknown():
         return {"schema_version": "manyforge.program_scene_preparation.v1", "status": "prepared",
                 "program_revision": None, "applied_record_digest": body["expected_applied_record_digest"],
                 "prepared_scene": {"schema_version": "manyforge.empty_scene_clear.v1", "state": "unknown",
-                                   "reason": "scene_outcome_unknown", "message": "unconfirmed",
-                                   "last_observed_remaining": ["part"]}}
+                                   "reason": "scene_outcome_unknown", "resource_id": "part", "cause": {"code": "manager_command_unavailable", "reason": "connect", "details": {}, "producer": "manager"},
+                                   "refused": [], "last_observed_remaining": ["part"]}}
     runner.prepare_applied_scene = clear
     a = Thread(target=service._clear_empty_applied, args=(first,))
     b = Thread(target=service._clear_empty_applied, args=(second,))
@@ -4369,7 +4394,7 @@ def test_direct_clear_handles_bootstrap_and_does_not_repeat_request():
                 "program_revision": None, "applied_record_digest": None,
                 "prepared_scene": {"schema_version": "manyforge.empty_scene_clear.v1", "state": "partial",
                                    "last_observed_remaining": ["part"],
-                                   "refused": [{"resource_id": "part", "code": "missing_reference", "message": "unavailable"}]}}
+                                   "refused": [{"resource_id": "part", "error": {"code": "missing_reference", "details": {}, "producer": "scene"}}]}}
     runner.prepare_applied_scene = clear
     request = ProgramScenePreparationRequest.model_validate({
         "request_key": "c4" * 16,
@@ -4823,6 +4848,35 @@ def test_history_detail_is_an_exact_bounded_read() -> None:
     assert invalid.status_code == 422
 
 
+def test_history_event_is_read_by_its_event_id() -> None:
+    """OD-547 (1): the record an error's History id names, whole."""
+    client, _core, _manager = _client()
+    event_id = "event-" + "0123456789abcdef" * 2
+    with client:
+        response = client.get(f"/api/execution/history/events/{event_id}")
+        malformed = client.get("/api/execution/history/events/event-7")
+
+    assert response.status_code == 200, response.text
+    assert response.json()["event"]["event_id"] == event_id
+    assert malformed.status_code == 422
+
+
+def test_history_query_takes_an_error_reference() -> None:
+    """OD-547 (4): an error's reference is a History filter."""
+    from manyforge_headless_api.history_query import HistorianQueryRequest
+
+    query = HistorianQueryRequest(error_reference="f00dcafe12345678-42")
+    assert query.native_arguments(now_utc_ns=1)["correlations"] == {
+        "error_reference": "f00dcafe12345678-42"
+    }
+    for malformed in ("f00dcafe12345678-0", "F00DCAFE12345678-42", "f00d-42"):
+        try:
+            HistorianQueryRequest(error_reference=malformed)
+        except ValueError:
+            continue
+        raise AssertionError(malformed)
+
+
 def test_skills_routes_use_exact_selected_environment_and_never_execute():
     client, core, manager = _client()
     with client:
@@ -4911,7 +4965,6 @@ def test_capture_page_is_a_bounded_validated_read() -> None:
 def test_history_list_is_summary_only_and_keeps_exact_detail_on_demand() -> None:
     client, core, _manager = _client()
     large_payload = {
-        "message": "Control connection stale",
         "program_run_id": 7,
         "nested": {
             "operation_id": 9,
@@ -4926,10 +4979,10 @@ def test_history_list_is_summary_only_and_keeps_exact_detail_on_demand() -> None
                 {
                     "sequence": 7,
                     "event": {
-                        "schema_version": "manyforge.historian_event_summary.v3",
+                        "schema_version": "manyforge.historian_event_summary.v4",
                         "event_id": "event-7",
-                        "component": "manyforge.composer",
-                        "event_type": "client_incident_activated",
+                        "component": "manyforge.runtime",
+                        "event_type": "operation_failed",
                         "severity": "ERROR",
                         "occurred_at_ns": "9007199254740992",
                         "occurred_at_wall": "2026-09-04T10:00:00Z",
@@ -4937,7 +4990,8 @@ def test_history_list_is_summary_only_and_keeps_exact_detail_on_demand() -> None
                         "clock_owner": "headless:owner.1",
                         "wall_clock_regressed": False,
                         "condition_severity": "ERROR",
-                        "message": "Control connection stale",
+                        "code": "planning_failed",
+                        "reason": "no_solution",
                         "program_run_id": "7",
                         "operation_id": "9",
                         "condition_id": None,
@@ -4955,8 +5009,8 @@ def test_history_list_is_summary_only_and_keeps_exact_detail_on_demand() -> None
             "event": {
                 "schema_version": "manyforge.historian_event.v3",
                 "event_id": "event-7",
-                "component": "manyforge.composer",
-                "event_type": "client_incident_activated",
+                "component": "manyforge.runtime",
+                "event_type": "operation_failed",
                 "severity": "ERROR",
                 "occurred_at_ns": "9007199254740992",
                 "occurred_at_wall": "2026-09-04T10:00:00Z",
@@ -4980,10 +5034,10 @@ def test_history_list_is_summary_only_and_keeps_exact_detail_on_demand() -> None
     assert len(response.content) < 2_048
     assert "payload" not in page["events"][0]["event"]
     assert page["events"][0]["event"] == {
-        "schema_version": "manyforge.historian_event_summary.v3",
+        "schema_version": "manyforge.historian_event_summary.v4",
         "event_id": "event-7",
-        "component": "manyforge.composer",
-        "event_type": "client_incident_activated",
+        "component": "manyforge.runtime",
+        "event_type": "operation_failed",
         "severity": "ERROR",
         "occurred_at_ns": "9007199254740992",
         "occurred_at_wall": "2026-09-04T10:00:00Z",
@@ -4991,7 +5045,8 @@ def test_history_list_is_summary_only_and_keeps_exact_detail_on_demand() -> None
         "clock_owner": "headless:owner.1",
         "wall_clock_regressed": False,
         "condition_severity": "ERROR",
-        "message": "Control connection stale",
+        "code": "planning_failed",
+        "reason": "no_solution",
         "program_run_id": "7",
         "operation_id": "9",
         "condition_id": None,
@@ -6413,7 +6468,7 @@ def test_initial_scene_status_preserves_condition_if_identity_read_fails():
     service.notify_committed_apply()
     original = service.committed_scenario_activation
     service.committed_scenario_activation = lambda: (_ for _ in ()).throw(
-        HeadlessApiError("manager_unavailable", "identity unavailable"))
+        HeadlessApiError("manager_command_unavailable", "identity unavailable"))
     status = service.initial_scene_status()
     assert status["initial_scene_failure"]["reason"]["message"] == "broken"
     assert "identity_error" not in status
@@ -6554,7 +6609,7 @@ def test_initial_scene_unconfirmed_identity_does_not_change_existing_condition()
     service._record_initial_scene_failure(identity, HeadlessApiError("first", "first failure"), dispatched=False)
     original = service.committed_scenario_activation
     service.committed_scenario_activation = lambda: (_ for _ in ()).throw(
-        HeadlessApiError("manager_unavailable", "identity unavailable"))
+        HeadlessApiError("manager_command_unavailable", "identity unavailable"))
     service._record_initial_scene_failure(identity, HeadlessApiError("later", "later failure"), dispatched=True)
     service._clear_initial_scene_failure(identity)
     service.committed_scenario_activation = original
@@ -6579,7 +6634,7 @@ def test_unconfirmed_apply_follower_does_not_create_or_replace_a_condition():
     runner = _NotifiedRunner()
     service, _core = _scene_completion_service(runner)
     service.committed_scenario_activation = lambda: (_ for _ in ()).throw(
-        HeadlessApiError("manager_unavailable", "identity unavailable"))
+        HeadlessApiError("manager_command_unavailable", "identity unavailable"))
     service.notify_committed_apply()
     assert service.initial_scene_status() == {"initial_scene_failure": None}
     assert not [row for row in runner.calls if row[0] == "prepare_scene"]

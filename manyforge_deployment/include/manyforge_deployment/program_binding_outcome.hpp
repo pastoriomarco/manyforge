@@ -14,11 +14,6 @@
 
 namespace manyforge::deployment {
 
-class ProgramBindingOutcomeError final : public std::invalid_argument {
-public:
-  using std::invalid_argument::invalid_argument;
-};
-
 /// Why one authored target of an otherwise valid Program does not resolve in a
 /// candidate cell. Only candidate-dependent facts appear here; malformed
 /// Program input, corrupt artifacts and ambiguous retained facts abort

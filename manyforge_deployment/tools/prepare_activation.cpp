@@ -354,7 +354,8 @@ parse_scene_mesh_closure(const deployment::CanonicalValue &value) {
     auto decoded =
         deployment::detail::parse_activation_model_source_transfer_artifact(
             deployment::CanonicalValue(std::move(artifact)), uri,
-            deployment::kMaxModelSourceOpaqueArtifactBytes, "scene mesh " + uri);
+            deployment::kMaxModelSourceOpaqueArtifactBytes,
+            "scene_mesh_closure.meshes[" + uri + "]");
     if (decoded.media_type != "application/octet-stream") {
       throw std::invalid_argument("scene mesh " + uri +
                                   " must use application/octet-stream");
@@ -542,7 +543,7 @@ void require_program_scene_meshes(const std::vector<CapturedSceneMesh> &meshes,
     const auto stop_refs = deployment::required_program_io_stop_artifacts(
         *program, *binding, *materialized.bundle);
     if (!stop_refs.ok())
-      throw std::invalid_argument(stop_refs.error().details.at("reason"));
+      throw core::TypedError(stop_refs.error());
     if (!stop_refs.value().empty()) {
       if (!materialized.model_map)
         throw std::invalid_argument("io_rule_stop_model_map_mismatch");
@@ -550,7 +551,7 @@ void require_program_scene_meshes(const std::vector<CapturedSceneMesh> &meshes,
           *program, *binding, *materialized.bundle, *materialized.model_map,
           raw_artifact_rows);
       if (!valid.ok())
-        throw std::invalid_argument(valid.error().details.at("reason"));
+        throw core::TypedError(valid.error());
     }
     program_binding_payload = binding->normalized_root();
     program_outcome =
@@ -728,42 +729,16 @@ int main(int argc, char **argv) {
     std::cout << deployment::bounded_program_reference_refusal(
         error.diagnostics(), kReferenceRefusalOutputBytes) << '\n';
     return 2;
-  } catch (const deployment::ProgramContractError &error) {
-    if (error.unsupported_format()) {
-      const auto &format = *error.unsupported_format();
-      const deployment::CanonicalValue refusal(deployment::CanonicalValue::Object{
-          {"code", deployment::CanonicalValue(error.code())},
-          {"details", deployment::CanonicalValue(deployment::CanonicalValue::Object{
-              {"actual_api_version", deployment::CanonicalValue(format.actual_api_version)},
-              {"supported_api_version", deployment::CanonicalValue(format.supported_api_version)},
-          })},
-      });
-      std::cout << deployment::canonical_json(refusal) << '\n';
-    } else if (error.node_timing_unsupported()) {
-      const auto &timing = *error.node_timing_unsupported();
-      deployment::CanonicalValue::Array accepted;
-      for (const auto &value : timing.accepted)
-        accepted.emplace_back(value);
-      const deployment::CanonicalValue refusal(deployment::CanonicalValue::Object{
-          {"code", deployment::CanonicalValue(error.code())},
-          {"details", deployment::CanonicalValue(deployment::CanonicalValue::Object{
-              {"node_id", deployment::CanonicalValue(timing.node_id)},
-              {"instance_id", deployment::CanonicalValue(timing.instance_id)},
-              {"timing", deployment::CanonicalValue(timing.timing)},
-              {"accepted", deployment::CanonicalValue(std::move(accepted))},
-          })},
-      });
-      std::cout << deployment::canonical_json(refusal) << '\n';
-    }
-    std::cerr << "manyforge_prepare_activation: " << error.what() << '\n';
-    return 2;
   } catch (const core::TypedError &error) {
-    // A typed refusal: its catalog code on stdout (nothing else is written
-    // there on failure) for the preparer; the same text on stderr.
-    deployment::CanonicalValue::Object cause;
-    cause.emplace_back("cause_code", deployment::CanonicalValue(error.code()));
-    std::cout << deployment::canonical_json(deployment::CanonicalValue(std::move(cause))) << '\n';
-    std::cerr << "manyforge_prepare_activation: " << error.what() << '\n';
+    // One typed refusal on stdout (nothing else is written there on failure)
+    // for the preparer; the catalog renders its text.
+    std::cout << core::ErrorJson(error.error()) << '\n';
+    return 2;
+  } catch (const core::ProblemError &error) {
+    std::cout << core::ErrorJson(
+                     error.AsError<manyforge::link::ErrorDetailsInvalidRequestT>(
+                         "invalid_request"))
+              << '\n';
     return 2;
   } catch (const std::exception &error) {
     std::cerr << "manyforge_prepare_activation: " << error.what() << '\n';

@@ -831,15 +831,17 @@ def test_frame_transform_query_uses_cell_resolver_and_direct_frames(
             assert rejected["ok"] is False, rejected
             assert rejected["error"]["code"] == "frame_missing"
             assert rejected["error"]["details"] == {
-                "reference_type": "component_frame", "reference_id": frame["frame_id"],
-                "component_id": frame["component_id"],
+                "problem": {
+                    "path": f"component_frame[{frame['component_id']}].{frame['frame_id']}",
+                    "problem": "unknown_reference",
+                },
             }
         rejected = exchange({"source_frame": {"type": "scene_resource", "scene_resource_id": "absent"}})
         assert rejected["ok"] is False, rejected
         assert rejected["error"]["details"] == {
-            "reason": "program_scene_resource_missing", "reference_type": "scene_resource",
-            "reference_id": "absent",
+            "reference_type": "scene_resource", "reference_id": "absent",
         }
+        assert rejected["error"]["reason"] == "program_scene_resource_missing"
         with pytest.raises(HeadlessApiError) as malformed:
             exchange({"source_frame": {"type": "component_frame",
                                        "frame": {"frame_id": frames[0]["frame_id"]}}})
@@ -951,11 +953,6 @@ def test_cell_admission_crosses_real_execution_seqpacket_surface(
             "error": {
                 "code": "execution_control_command_unsupported",
                 "details": {},
-                "message": ("the independent Stop control socket accepts only Stop, "
-                            "Stop status, carried-object-lost and speed changes; "
-                            "component actions, the component model and "
-                            "operator-alarm attention go to the independent "
-                            "component socket"),
                 "producer": "kernel",
             },
             "ok": False,
@@ -966,9 +963,6 @@ def test_cell_admission_crosses_real_execution_seqpacket_surface(
             "error": {
                 "code": "execution_component_command_unsupported",
                 "details": {},
-                "message": ("the independent component socket accepts only "
-                            "component actions, the component model and "
-                            "operator-alarm attention"),
                 "producer": "kernel",
             },
             "ok": False,
@@ -979,7 +973,6 @@ def test_cell_admission_crosses_real_execution_seqpacket_surface(
             "error": {
                 "code": "execution_observation_command_unsupported",
                 "details": {},
-                "message": "the independent observation socket accepts only observation",
                 "producer": "kernel",
             },
             "ok": False,

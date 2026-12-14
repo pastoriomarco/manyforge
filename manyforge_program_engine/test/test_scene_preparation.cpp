@@ -19,8 +19,8 @@
 // command and its body's canonical JSON; each answer is the verified frame
 // the Manager would send: a result built from today's JSON by the production
 // reader (schema_json::FromCanonicalValue), a refusal encoded as the Manager
-// encodes it (manager_daemon.cpp SendRefusal: the `authoring_not_ready` arm,
-// else the fallback arm, the text details as `rest_members`).
+// encodes it (manager_daemon.cpp SendRefusal: the code's own typed arm with
+// no members here: its code, reason, details and producer, never text).
 
 #include <gtest/gtest.h>
 
@@ -32,7 +32,6 @@
 #include <manyforge_link_schema/schema_json.hpp>
 #include <manyforge_private_stream/engine_link.hpp>
 
-#include <algorithm>
 #include <atomic>
 #include <cstdint>
 #include <memory>
@@ -281,42 +280,19 @@ class ManagerSender final : public RequestSender {
   return Copy(builder.GetBufferPointer(), builder.GetSize());
 }
 
-/// The Manager's refusal of request `request_id`: `code`, its text details
-/// (manager_daemon.cpp SendRefusal).
-[[nodiscard]] std::vector<std::uint8_t> RefusalBytes(
-    const std::uint64_t request_id, const std::string &code,
-    const std::vector<std::pair<std::string, std::string>> &details) {
-  std::vector<link::ExecutionErrorDetailEntryIn> members;
-  for (const auto &[key, value] : details)
-    members.push_back({key, value});
-  std::sort(members.begin(), members.end(),
-            [](const link::ExecutionErrorDetailEntryIn &a, const link::ExecutionErrorDetailEntryIn &b) { return a.key < b.key; });
-  link::LinkErrorIn error{code, "refused", {}, "manager", std::nullopt, std::nullopt};
-  link::HistTextValueIdentityIn generation;
-  link::HistErrorDetailsAuthoringNotReadyIn not_ready;
-  link::HistErrorDetailsFallbackIn fallback;
-  if (code == "authoring_not_ready") {
-    const auto at = std::find_if(members.begin(), members.end(),
-                                 [](const link::ExecutionErrorDetailEntryIn &entry) { return entry.key == "admission_generation"; });
-    if (at != members.end()) {
-      generation.value = at->value;
-      not_ready.admission_generation = {link::HistErrorDetailsAuthoringNotReadyAdmissionGenerationValue::string_value,
-                                        &generation};
-      members.erase(at);
-    }
-    if (!members.empty())
-      not_ready.rest_members = link::Seq<link::ExecutionErrorDetailEntryIn>{members.data(), members.size()};
-    error.details = {link::HistErrorDetails::authoring_not_ready, &not_ready};
-  } else {
-    if (!members.empty())
-      fallback.rest_members = link::Seq<link::ExecutionErrorDetailEntryIn>{members.data(), members.size()};
-    error.details = {link::HistErrorDetails::fallback, &fallback};
-  }
-  const link::L2ResultFrameIn result{request_id, {}, &error};
-  link::L2FrameIn root;
-  root.message = {link::L2Message::result, &result};
+/// The Manager's refusal of request `request_id`: `code`'s own typed arm
+/// without members (manager_daemon.cpp SendRefusal).
+[[nodiscard]] std::vector<std::uint8_t> RefusalBytes(const std::uint64_t request_id, const std::string &code) {
+  const link::LinkErrorIn error = engine_link::CodeError(code, std::nullopt, "manager");
   link::Encoder encoder(16U * 1024U * 1024U, 1U << 16U, false);
   encoder.Begin();
+  // As manager_daemon.cpp SendRefusal: the error encoded first
+  // (engine_link::EncodeError builds the arm's empty table).
+  link::LinkErrorIn built;
+  built.built = engine_link::EncodeError(encoder, error);
+  const link::L2ResultFrameIn result{request_id, {}, &built};
+  link::L2FrameIn root;
+  root.message = {link::L2Message::result, &result};
   const auto bytes = encoder.Finish(link::Encode(encoder, root), link::L2FrameIdentifier());
   if (encoder.failed() || bytes.empty())
     throw std::logic_error("the refusal does not encode");
@@ -449,16 +425,17 @@ struct SceneRig {
   }
   /// The last request's result (its own arm) with today's JSON `value`.
   void Answer(Object value) { Deliver(LinkId::kManager, ResultBytes(Last().request_id, Last().arm, std::move(value))); }
-  void Refuse(const std::string &code, const std::vector<std::pair<std::string, std::string>> &details = {}) {
-    Deliver(LinkId::kManager, RefusalBytes(Last().request_id, code, details));
-  }
+  void Refuse(const std::string &code) { Deliver(LinkId::kManager, RefusalBytes(Last().request_id, code)); }
   /// The scene owner's failed commit (OD-499 (47)): the commit's result
-  /// with the owner's typed `error` (`code`, its `details` shape) and
-  /// its typed `projection_status` (manager_daemon.cpp SendSceneCommit).
-  void FailCommit(const std::string &code, Object details, const std::string &projection_status) {
+  /// with the owner's typed `error` (`code`, `reason`, its arm's `details`)
+  /// and its typed `projection_status` (manager_daemon.cpp SendSceneCommit).
+  void FailCommit(const std::string &code, Object details, const std::string &projection_status,
+                  const std::optional<ErrorReason> reason = std::nullopt) {
+    Object error{{"code", T(code)}, {"details", O(std::move(details))}, {"producer", T("manager")}};
+    if (reason.has_value())
+      error.emplace_back("reason", T(std::string(link::EnumNameErrorReason(*reason))));
     Answer({{"committed_projection_revision", CanonicalValue()},
-            {"error", O({{"code", T(code)}, {"message", T("refused")}, {"details", O(std::move(details))},
-                         {"producer", T("manager")}})},
+            {"error", O(std::move(error))},
             {"projection_status", T(projection_status)},
             {"replay_status", T("accepted_new")},
             {"request_key", T("key")},
@@ -569,29 +546,34 @@ TEST(ScenePreparation, AnotherRefusalFailsWithItsTypedCause) {
   ASSERT_TRUE(rig.outcome.outcome.has_value());
   const auto &failure = std::get<TypedError>(*rig.outcome.outcome);
   EXPECT_EQ(failure.code(), "program_scene_preparation_failed");
-  const Object details = PresentedDetails(failure);
-  EXPECT_EQ(*Find(details, "cause_code"), T("scene_projection_revision_stale"));
-  EXPECT_EQ(*Find(details, "cause_producer"), T("manager"));
-  EXPECT_EQ(*Find(details, "cause_message"), T("refused"));
-  // The commit's outcome is unknown (no projection status): its details too.
-  EXPECT_NE(Find(details, "cause_details"), nullptr);
+  EXPECT_EQ(failure.reason(), std::optional<ErrorReason>(ErrorReason::owner_refused));
+  // Its arm (program_run) shows only its nullable run members, null here.
+  for (const auto &[name, value] : PresentedDetails(failure))
+    EXPECT_TRUE(value.is_null()) << name;
+  // The refusal is the failure's typed cause (C18; no details, OD-547 (3)): a refusal is a
+  // request the Manager answered without the owner's outcome (no status).
+  const link::ErrorCause *cause = failure.cause();
+  ASSERT_NE(cause, nullptr);
+  EXPECT_EQ(cause->code()->string_view(), "scene_projection_revision_stale");
+  EXPECT_EQ(cause->producer()->string_view(), "manager");
 }
 
 // OD-499 (60) P7 (C18/C19): an uncertain commit keeps its cause's typed
-// details whatever their arm (here manager_command_unavailable's reason),
-// not only the fallback's and authoring_not_ready's.
+// reason whatever its code (here manager_command_unavailable's
+// `limit_expired`), not only authoring_not_ready's.
 TEST(ScenePreparation, AnUncertainCommitKeepsTheTypedDetailsOfEveryArm) {
   SceneRig rig({Add("a")});
   rig.AnswerSelection();
   rig.Answer(View({}));
-  rig.FailCommit("manager_command_unavailable", {{"reason", T("limit_expired")}}, "failed_projection_uncertain");
+  rig.FailCommit("manager_command_unavailable", {}, "failed_projection_uncertain", ErrorReason::limit_expired);
   ASSERT_TRUE(rig.outcome.outcome.has_value());
   const auto &failure = std::get<TypedError>(*rig.outcome.outcome);
   EXPECT_EQ(failure.code(), "program_scene_preparation_failed");
-  const Object details = PresentedDetails(failure);
-  EXPECT_EQ(*Find(details, "cause_code"), T("manager_command_unavailable"));
-  ASSERT_NE(Find(details, "cause_details"), nullptr);
-  EXPECT_EQ(*Find(details, "cause_details"), O({{"reason", T("limit_expired")}}));
+  EXPECT_EQ(failure.reason(), std::optional<ErrorReason>(ErrorReason::owner_refused));
+  const link::ErrorCause *cause = failure.cause();
+  ASSERT_NE(cause, nullptr);
+  EXPECT_EQ(cause->code()->string_view(), "manager_command_unavailable");
+  EXPECT_EQ(cause->reason(), std::optional<ErrorReason>(ErrorReason::limit_expired));
 }
 
 // OD-499 (47): a failed commit the owner proved without effect fails the
@@ -604,9 +586,15 @@ TEST(ScenePreparation, ANoEffectFailedCommitFailsWithoutUncertainDetails) {
   ASSERT_TRUE(rig.outcome.outcome.has_value());
   const auto &failure = std::get<TypedError>(*rig.outcome.outcome);
   EXPECT_EQ(failure.code(), "program_scene_preparation_failed");
-  const Object details = PresentedDetails(failure);
-  EXPECT_EQ(*Find(details, "cause_code"), T("scene_projection_revision_stale"));
-  EXPECT_EQ(Find(details, "cause_details"), nullptr);
+  EXPECT_EQ(failure.reason(), std::optional<ErrorReason>(ErrorReason::owner_refused));
+  // The preparation's arm (program_run) holds only its nullable run members,
+  // null here: the owner's error is the whole cause, and the failure names
+  // no uncertain-commit details.
+  for (const auto &[name, value] : PresentedDetails(failure))
+    EXPECT_TRUE(value.is_null()) << name;
+  const link::ErrorCause *cause = failure.cause();
+  ASSERT_NE(cause, nullptr);
+  EXPECT_EQ(cause->code()->string_view(), "scene_projection_revision_stale");
 }
 
 // OD-499 (47): a refused commit (the Manager answered without the owner's
@@ -639,7 +627,6 @@ TEST(ScenePreparation, AnAppliedProgramThatChangedIsStale) {
   return Read("applied_status", {{"deployment_revision", T("deployment")},
                                  {"executable", B(false)},
                                  {"graph_revision", T("graph")},
-                                 {"message", CanonicalValue()},
                                  {"non_executable", CanonicalValue()},
                                  {"program", CanonicalValue()},
                                  {"program_binding_id", CanonicalValue()},

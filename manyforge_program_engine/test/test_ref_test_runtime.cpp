@@ -76,7 +76,7 @@ TEST(RuntimeReference, AnIdleReloadWithoutAnAppliedScenarioIsRefusedBeforeAnyEff
   const Object frame = FrameOf(rig.owner);
   const auto &ended = Member(Member(frame, "runner_commands").as_object(), "ended").as_array();
   ASSERT_FALSE(ended.empty());
-  EXPECT_EQ(Member(Member(ended[0].as_object(), "end").as_object(), "code"),
+  EXPECT_EQ(EndMember(Member(ended[0].as_object(), "end").as_object(), "code"),
             Text("program_applied_selection_not_found"));
 }
 
@@ -197,8 +197,8 @@ TEST(RuntimeReference, TheRunStartsFromTheScopeInItsOpenRunAnswer) {
 
 // KEEP-AS-REFERENCE test_reset_scene_reload_failure_carries_the_typed_owner_cause:
 // a Reset whose scene reload fails ends with
-// `program_cycle_reset_scene_preparation_failed`, the scene owner's typed
-// cause in its details and the failure's message.
+// `program_cycle_reset_scene_preparation_failed`, the scene owner's refusal
+// as the failure's typed cause.
 TEST(RuntimeReference, AResetSceneReloadFailureCarriesTheTypedOwnerCause) {
   CycleRig rig;
   rig.Start();
@@ -209,21 +209,17 @@ TEST(RuntimeReference, AResetSceneReloadFailureCarriesTheTypedOwnerCause) {
   rig.RefuseManager("scene_owner_unavailable", {}, "logical scene owner unavailable");
   EXPECT_EQ(rig.owner.state(), CycleState::kTerminalAwaitingReset);
   const Object end = Member(Ended(rig), "end").as_object();
-  EXPECT_EQ(Member(end, "code"), Text("program_cycle_reset_scene_preparation_failed"));
+  EXPECT_EQ(EndMember(end, "code"), Text("program_cycle_reset_scene_preparation_failed"));
   EXPECT_EQ(FailureCode(rig), "program_cycle_reset_scene_preparation_failed");
   const CanonicalValue failure = Member(FrameOf(rig.owner), "failure");
   ASSERT_TRUE(failure.is_object());
-  const CanonicalValue &details = Member(failure.as_object(), "details");
-  ASSERT_TRUE(details.is_object());
-  EXPECT_EQ(Member(details.as_object(), "cause_code"), Text("scene_owner_unavailable"));
-  // The runner's details, each member once: {cause_code, cause_producer}.
-  std::size_t causes = 0U;
-  for (const auto &[name, value] : details.as_object()) {
-    static_cast<void>(value);
-    causes += name == "cause_code" ? 1U : 0U;
-  }
-  EXPECT_EQ(causes, 1U);
-  EXPECT_EQ(details.as_object().size(), 2U);
+  EXPECT_EQ(Member(failure.as_object(), "reason"), Text("scene_preparation_failed"));
+  // The Manager's refusal, typed, as the failure's cause (C18): the one
+  // `cause` member, naming its code and producer.
+  const CanonicalValue &cause = Member(failure.as_object(), "cause");
+  ASSERT_TRUE(cause.is_object());
+  EXPECT_EQ(Member(cause.as_object(), "code"), Text("scene_owner_unavailable"));
+  EXPECT_EQ(Member(cause.as_object(), "producer"), Text("manager"));
 }
 
 // KEEP-AS-REFERENCE test_plain_idle_reset_preserves_scene_failure_without_observation:
@@ -258,8 +254,7 @@ TEST(RuntimeReference, APositionOnlyIdleResetPreservesThePriorSceneFailureUntilA
     GrantResetClaim(rig);
     ASSERT_NE(rig.Last("reset_robot_position"), nullptr) << fail_position;
     if (fail_position) {
-      rig.RefuseHost("reset_robot_position", "position_refused", {{"effect_disposition", Text("known_no_effect")}},
-                 "known position refusal");
+      rig.RefuseResetPosition(true, "known position refusal");
       const CanonicalValue failure = Member(FrameOf(rig.owner), "failure");
       ASSERT_TRUE(failure.is_object());
       const CanonicalValue &prior = Member(failure.as_object(), "prior_scene_preparation_failure");
@@ -307,9 +302,8 @@ TEST(RuntimeReference, ACompletedReloadClearsThePriorSceneFaultBeforeALaterPosit
   rig.AnswerSceneReload();
   ASSERT_NE(rig.Last("reset_robot_position"), nullptr);
   EXPECT_EQ(FailureCode(rig), "");  // cleared by the completed reload
-  rig.RefuseHost("reset_robot_position", "position_refused", {{"effect_disposition", Text("known_no_effect")}},
-             "known position refusal");
-  EXPECT_EQ(FailureCode(rig), "position_refused");
+  rig.RefuseResetPosition(true, "known position refusal");
+  EXPECT_EQ(FailureCode(rig), "program_reset_position_unavailable");
   const CanonicalValue failure = Member(FrameOf(rig.owner), "failure");
   ASSERT_TRUE(failure.is_object());
   EXPECT_TRUE(Member(failure.as_object(), "prior_scene_preparation_failure").is_null());
@@ -377,7 +371,7 @@ TEST(RuntimeReference, AnAppliedActivationPreparesTheSceneWhileIdleWithoutARunCl
   const Object row = Ended(rig);
   ASSERT_FALSE(row.empty());
   EXPECT_TRUE(Member(row, "end").is_null() || !Member(row, "end").is_object() ||
-              Member(Member(row, "end").as_object(), "code").is_null());
+              EndMember(Member(row, "end").as_object(), "code").is_null());
   EXPECT_EQ(Count(rig, "cell_admission_acquire"), 0U);
   EXPECT_EQ(rig.owner.state(), CycleState::kIdleAfterReset);
   EXPECT_EQ(FailureCode(rig), "");
@@ -434,7 +428,7 @@ TEST(RuntimeReference, AnImmediateRunAfterAnIdleResetUsesTheServerGenerationAndT
   rig.Post(2U, "start_run", std::move(stale), "k-stale");
   rig.AnswerManager(CycleRig::Applied());  // the selection names another record
   ASSERT_FALSE(Ended(rig).empty());
-  EXPECT_EQ(Member(Member(Ended(rig), "end").as_object(), "code"), Text("program_run_applied_selection_stale"));
+  EXPECT_EQ(EndMember(Member(Ended(rig), "end").as_object(), "code"), Text("program_run_applied_selection_stale"));
   EXPECT_EQ(Count(rig, "cell_admission_acquire"), 0U);
   EXPECT_EQ(rig.owner.state(), CycleState::kIdleAfterReset);
   rig.PostFact("cell", {},
@@ -555,9 +549,9 @@ TEST(RuntimeReference, NativePositionErrorsPreserveTheKnownVersusUnknownEffectPo
     EXPECT_EQ(Member(Member(carried, "accepted_reset").as_object(), "reset_claim_generation"), IntegerValue(8));
     EXPECT_EQ(Member(Member(position->members, "expected_deployment_identity").as_object(), "graph_revision"),
               Text("graph"));
-    rig.RefuseHost("reset_robot_position", "position_refused",
-               known ? Object{{"effect_disposition", Text("known_no_effect")}} : Object{});
-    EXPECT_EQ(FailureCode(rig), known ? "position_refused" : "program_cycle_reconciliation_required") << known;
+    rig.RefuseResetPosition(known);
+    EXPECT_EQ(FailureCode(rig), known ? "program_reset_position_unavailable" : "program_cycle_reconciliation_required")
+        << known;
     EXPECT_EQ(Count(rig, "cell_admission_release"), 0U) << known;
   }
 }
@@ -662,25 +656,27 @@ TEST(RuntimeReference, TheEndOfARowFollowsTheCodesOfTheContract) {
   // Failed after its acceptance: the Reset's cleanup is refused.
   Reset(rig, 2U, {});
   rig.ProgramEnd();
-  rig.RefuseHost("close_run", "program_run_cleanup_failed", {{"cause_code", Text("program_cycle_reset_failed")}});
+  rig.RefuseHost("close_run", "program_run_cleanup_failed");
   Object end = Member(Ended(rig), "end").as_object();
   EXPECT_EQ(Member(end, "outcome"), Text("failed"));
-  EXPECT_EQ(Member(end, "code"), Text("program_run_cleanup_failed"));
-  EXPECT_EQ(Member(end, "details"), CanonicalValue(Object{{"cause_code", Text("program_cycle_reset_failed")}}));
+  EXPECT_EQ(EndMember(end, "code"), Text("program_run_cleanup_failed"));
+  // P2CommandEnd carries the refusal whole (code, reason, details, cause):
+  // `program_run_cleanup_failed` has no details: the LinkError's `{}`.
+  EXPECT_EQ(EndMember(end, "details"), CanonicalValue(Object{}));
   // Unknown: the position step failed with an effect not known to be none.
   Reset(rig, 3U, {{"reset_robot_position", CanonicalValue(true)}}, "40000000000000030000000000000003");
   ASSERT_EQ(rig.Sent("close_run").size(), 2U);  // the refused close is sent again
   rig.AnswerHost("close_run", {});
   ASSERT_NE(rig.Last("reset_robot_position"), nullptr);
-  rig.RefuseHost("reset_robot_position", "position_refused");
+  rig.RefuseResetPosition(false);
   end = Member(Ended(rig), "end").as_object();
   EXPECT_EQ(Member(end, "outcome"), Text("unknown"));
-  EXPECT_EQ(Member(end, "code"), Text("program_cycle_reconciliation_required"));
+  EXPECT_EQ(EndMember(end, "code"), Text("program_cycle_reconciliation_required"));
   // Refused before it took effect (the cycle is not Idle).
   rig.Post(4U, "start_run", CycleRig::StartMembers(), "k-start-again");
   end = Member(Ended(rig), "end").as_object();
   EXPECT_EQ(Member(end, "outcome"), Text("refused"));
-  EXPECT_EQ(Member(end, "code"), Text("program_cycle_reset_required"));
+  EXPECT_EQ(EndMember(end, "code"), Text("program_cycle_reset_required"));
 }
 
 // DX-4294 (2), DX-4292: a Reset of a running run whose end (F3) arrives

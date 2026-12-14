@@ -282,6 +282,7 @@ function MemberStatus({ state, states, enabled, applicationStartId }: {
         <p className="inline-message severity-error" role="alert">
           {withErrorCode(fault.title, fault.code)}{fault.since !== null && <> (<span title={fault.sinceUtc ?? undefined}>{fault.since}</span>)</>}. {fault.detail}
           {fault.vendor !== null && ` ${fault.vendor}.`}
+          {fault.externalText !== null && ` ${fault.externalText}`}
           {fault.operatorAction !== null && ` Operator action: ${fault.operatorAction}`}
         </p>
       )}

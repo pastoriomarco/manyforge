@@ -11,6 +11,8 @@
 
 #include "manyforge_headless/gateway_core.hpp"
 
+#include <manyforge_core/types/typed_error.hpp>
+
 namespace manyforge::headless::gateway {
 
 namespace ci = manyforge::content_identity;
@@ -151,9 +153,26 @@ CanonicalValue AttributionValue(std::string_view transport,
   });
 }
 
-[[noreturn]] void AttributionInvalid(std::string message) {
-  throw GatewayError("execution_request_attribution_invalid",
-                     std::move(message));
+/// A request-form refusal of `code`: the code's typed problem names the
+/// member, the reason the rule that refused it.
+[[nodiscard]] GatewayError CommandInvalid(const std::string_view code,
+                                          const std::string_view path,
+                                          const core::ProblemKind kind,
+                                          const link::ErrorReason reason) {
+  const auto problem = core::ProblemError(std::string(path), kind);
+  if (code == "execution_command_invalid")
+    return GatewayError(
+        problem.AsError<link::ErrorDetailsProgramRunT>(code, reason));
+  return GatewayError(problem.AsError(code, reason));
+}
+
+/// A refused request attribution (the caller's principal or its transport).
+[[noreturn]] void AttributionInvalid(const std::string_view path,
+                                     const core::ProblemKind kind,
+                                     const link::ErrorReason reason) {
+  throw GatewayError(core::ProblemError(std::string(path), kind)
+                         .AsError("execution_request_attribution_invalid",
+                                  reason));
 }
 
 /// The `attribution` member of one host command, or nullopt when the
@@ -163,28 +182,31 @@ std::optional<CanonicalValue> HostAttribution(
     const std::optional<std::string> &principal) {
   if (spec.attribution == A::kInternalOnly &&
       transport != AttributionTransport::kInternal)
-    AttributionInvalid(std::string(spec.name) +
-                       " is available only to the internal owner transport");
+    AttributionInvalid("attribution", core::ProblemKind::mismatch,
+                       link::ErrorReason::internal_owner_transport_only);
   if (principal.has_value() && !ValidPrincipal(*principal))
-    AttributionInvalid(
-        "trusted execution principal must be bounded non-empty NFC text");
+    AttributionInvalid("attribution.principal_id",
+                       core::ProblemKind::invalid_identifier,
+                       link::ErrorReason::principal_must_be_bounded_nfc_text);
   switch (spec.attribution) {
     case A::kNone:
       if (principal.has_value())
-        AttributionInvalid(std::string(spec.name) +
-                           " carries no request attribution");
+        AttributionInvalid("attribution", core::ProblemKind::mismatch,
+                           link::ErrorReason::command_carries_no_attribution);
       return std::nullopt;
     case A::kFixedInternal:
       if (principal.has_value())
-        AttributionInvalid(std::string(spec.name) +
-                           " carries the internal attribution only");
+        AttributionInvalid(
+            "attribution", core::ProblemKind::mismatch,
+            link::ErrorReason::command_carries_internal_attribution_only);
       return AttributionValue("internal", std::nullopt);
     case A::kInternalOnly:
     case A::kCaller:
       if (transport == AttributionTransport::kInternal) {
         if (principal.has_value())
           AttributionInvalid(
-              "internal execution requests cannot claim an external principal");
+              "attribution", core::ProblemKind::mismatch,
+              link::ErrorReason::internal_request_has_no_external_principal);
         return AttributionValue("internal", std::nullopt);
       }
       return AttributionValue("http", principal);
@@ -200,16 +222,17 @@ CanonicalValue Envelope(CanonicalValue::Object envelope,
   for (auto &member : members) {
     for (const auto &[name, _] : envelope)
       if (member.first == name)
-        throw GatewayError(invalid_code, "the request member '" + name +
-                                             "' is set by the gateway");
+        throw CommandInvalid(invalid_code, "members." + name,
+                             core::ProblemKind::duplicate,
+                             link::ErrorReason::member_set_by_gateway);
     envelope.push_back(std::move(member));
   }
   try {
     return CanonicalValue(std::move(envelope));
   } catch (const ci::CanonicalValueError &error) {
-    throw GatewayError(invalid_code,
-                       std::string("command is not canonically encodable: ") +
-                           error.what());
+    throw CommandInvalid(invalid_code, "command",
+                         core::ProblemKind::mismatch,
+                         link::ErrorReason::request_not_canonically_encodable);
   }
 }
 
@@ -280,9 +303,9 @@ CanonicalValue Gateway::Host(std::string_view command,
                              std::optional<std::string> principal_id) const {
   const auto *spec = FindHostCommand(command);
   if (spec == nullptr)
-    throw GatewayError("execution_command_invalid",
-                       "execution command '" + std::string(command) +
-                           "' is not a gateway command");
+    throw CommandInvalid("execution_command_invalid", "command",
+                         core::ProblemKind::unsupported,
+                         link::ErrorReason::command_unknown);
   CanonicalValue::Object envelope{
       {"api_version", Text(kExecutionCommandApiVersion)},
       {"command", Text(spec->name)},
@@ -292,7 +315,7 @@ CanonicalValue Gateway::Host(std::string_view command,
     envelope.emplace_back("attribution", std::move(*attribution));
   if (!execution_root_)
     throw GatewayError("execution_owner_unavailable",
-                       "the execution host run root is not configured");
+                       link::ErrorReason::root_not_configured);
   auto request = Envelope(std::move(envelope), std::move(members),
                           "execution_command_invalid");
   auto response =
@@ -304,9 +327,11 @@ CanonicalValue Gateway::Host(std::string_view command,
     const auto *named = response.find_object_member("command");
     if (named == nullptr || !named->is_string() ||
         named->as_string() != spec->name)
-      throw GatewayError("execution_command_response_invalid",
-                         "execution " + std::string(spec->name) +
-                             " response has the wrong command kind");
+      throw GatewayError(
+          core::ProblemError("execution_response.command",
+                             core::ProblemKind::mismatch)
+              .AsError("execution_command_response_invalid",
+                       link::ErrorReason::response_wrong_command));
   }
   return response;
 }
@@ -315,12 +340,12 @@ CanonicalValue Gateway::Manager(
     std::string_view command, CanonicalValue::Object members,
     const std::optional<std::chrono::milliseconds> limit) const {
   if (FindManagerCommand(command) == nullptr)
-    throw GatewayError("manager_command_invalid",
-                       "Manager command '" + std::string(command) +
-                           "' is not a gateway command");
+    throw CommandInvalid("manager_command_invalid", "command",
+                         core::ProblemKind::unsupported,
+                         link::ErrorReason::command_unknown);
   if (!manager_root_)
     throw GatewayError("manager_command_unavailable",
-                       "the Manager run root is not configured");
+                       link::ErrorReason::root_not_configured);
   auto request = Envelope(
       CanonicalValue::Object{{"api_version", Text(kManagerCommandApiVersion)},
                              {"command", Text(command)}},
@@ -353,18 +378,18 @@ CanonicalValue Gateway::SceneCommit(
       !IsNullOrAbsent(Find(transaction, "program_reset_scene_authorization"));
   if (evidence) {
     if (!admission || reset)
-      throw GatewayError("invalid_request",
-                         "runtime Scene transaction needs exact child admission");
+      throw CommandInvalid("invalid_request", "transaction",
+                           core::ProblemKind::mismatch,
+                           link::ErrorReason::runtime_scene_needs_child_admission);
   } else if (authored) {
     if (admission == reset)
-      throw GatewayError(
-          "authoring_not_ready",
-          "authored-scene mutation requires exactly one ordinary or Program "
-          "Reset authorization");
+      throw CommandInvalid("authoring_not_ready", "transaction",
+                           core::ProblemKind::mismatch,
+                           link::ErrorReason::authored_scene_needs_one_authorization);
   } else if (reset) {
-    throw GatewayError(
-        "invalid_request",
-        "runtime scene mutation cannot carry Program Reset authorization");
+    throw CommandInvalid("invalid_request", "transaction.program_reset_scene_authorization",
+                         core::ProblemKind::not_allowed,
+                         link::ErrorReason::runtime_scene_carries_program_reset);
   }
 
   // The attribution (manager.commit_scene_transaction): always the HTTP
@@ -372,13 +397,16 @@ CanonicalValue Gateway::SceneCommit(
   // route; an internal caller (the Program runner) has no principal.
   if (principal_id.has_value() && !ValidPrincipal(*principal_id))
     throw GatewayError(
-        "scene_request_attribution_invalid",
-        "trusted scene principal must be bounded non-empty NFC text");
+        core::ProblemError("transaction.attribution.principal_id",
+                           core::ProblemKind::invalid_identifier)
+            .AsError("scene_request_attribution_invalid",
+                     link::ErrorReason::principal_must_be_bounded_nfc_text));
   if (config_.attribution == AttributionTransport::kInternal &&
       principal_id.has_value())
     throw GatewayError(
-        "scene_request_attribution_invalid",
-        "internal scene requests cannot claim an external principal");
+        core::ProblemError("transaction.attribution", core::ProblemKind::mismatch)
+            .AsError("scene_request_attribution_invalid",
+                     link::ErrorReason::internal_request_has_no_external_principal));
 
   // The wire body (manager._transaction_body): absent optional members stay
   // absent, not null; the two nullable members are always present.
@@ -421,15 +449,14 @@ CanonicalValue Gateway::SceneCommit(
 
   if (!manager_root_)
     throw GatewayError("manager_command_unavailable",
-                       "the Manager run root is not configured");
+                       link::ErrorReason::root_not_configured);
   CanonicalValue body;
   try {
     body = CanonicalValue(std::move(transaction));
-  } catch (const ci::CanonicalValueError &error) {
-    throw GatewayError("manager_command_invalid",
-                       std::string("scene transaction is not canonically "
-                                   "encodable: ") +
-                           error.what());
+  } catch (const ci::CanonicalValueError &) {
+    throw CommandInvalid("manager_command_invalid", "transaction",
+                         core::ProblemKind::mismatch,
+                         link::ErrorReason::request_not_canonically_encodable);
   }
   CanonicalValue request(CanonicalValue::Object{
       {"api_version", Text(kManagerCommandApiVersion)},

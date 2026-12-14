@@ -135,7 +135,7 @@ TEST_F(MotionTraceFileTest, LargeOrdinaryAndReplacementGoalsAreReplayableAcrossO
   trace.PublishedScale("/arm/fjt", ExecutionBindingEpoch(7U), 25, 0.5);
   const auto result = trace.SnapshotFile(ApplicationStartId{0x3f9a0000000000a1ULL},
       VolatileMotionTrace::kMaximumTraceBytes, directory);
-  ASSERT_TRUE(result.ok()) << result.error().message;
+  ASSERT_TRUE(result.ok()) << core::ErrorJson(result.error());
   const auto &metadata = result.value();
   const auto bytes = Read(metadata);
   EXPECT_GT(bytes.size(), 212992U);
@@ -155,7 +155,7 @@ TEST_F(MotionTraceFileTest, LargeOrdinaryAndReplacementGoalsAreReplayableAcrossO
   EXPECT_EQ(Member(snapshot, "scale_events").as_array().size(), 1U);
   VolatileMotionTrace restarted;
   const auto later = restarted.SnapshotFile(ApplicationStartId{0x3f9a0000000000b2ULL}, 4096U, directory);
-  ASSERT_TRUE(later.ok()) << later.error().message;
+  ASSERT_TRUE(later.ok()) << core::ErrorJson(later.error());
   EXPECT_EQ(Read(metadata), bytes);
   EXPECT_EQ(Member(snapshot, "schema_version").as_string(), "manyforge.volatile_motion_trace.v2");
   EXPECT_EQ(Member(snapshot, "application_start_id").as_string(), "3f9a0000000000a1");
@@ -180,7 +180,7 @@ TEST_F(MotionTraceFileTest, CountsTemporariesAndEvictsOldestAcrossAllOwners) {
   }
   const auto result = trace.SnapshotFile(ApplicationStartId{1U},
       VolatileMotionTrace::kMaximumTraceBytes, directory);
-  ASSERT_TRUE(result.ok()) << result.error().message;
+  ASSERT_TRUE(result.ok()) << core::ErrorJson(result.error());
   EXPECT_FALSE(std::filesystem::exists(stale));
   std::uint64_t total = 0;
   for (const auto &entry : std::filesystem::directory_iterator(directory)) {
@@ -199,7 +199,12 @@ TEST_F(MotionTraceFileTest, RefusesUnsafeStoresAndConcurrentReaderWithoutLeaving
   const auto owner = ApplicationStartId{1U};
   const auto link = directory / ("trace-" + std::string(64U, 'a') + ".json");
   ASSERT_EQ(::symlink("/etc/passwd", link.c_str()), 0);
-  EXPECT_FALSE(trace.SnapshotFile(owner, 4096U, directory).ok());
+  // SX-3025 (1), C19: the store's own checks are typed reasons, no text.
+  const auto unsafe = trace.SnapshotFile(owner, 4096U, directory);
+  ASSERT_FALSE(unsafe.ok());
+  EXPECT_EQ(unsafe.error().code, "motion_trace_store_unavailable");
+  EXPECT_EQ(unsafe.error().reason, manyforge::core::ErrorReason::trace_store_file_unsafe);
+  EXPECT_EQ(unsafe.error().external_text, nullptr);
   std::filesystem::remove(link);
   const auto fd = ::open(directory.c_str(), O_RDONLY | O_DIRECTORY);
   ASSERT_GE(fd, 0);
@@ -209,7 +214,10 @@ TEST_F(MotionTraceFileTest, RefusesUnsafeStoresAndConcurrentReaderWithoutLeaving
   EXPECT_EQ(busy.error().code, "motion_trace_store_busy");
   ::close(fd);
   EXPECT_TRUE(std::filesystem::is_empty(directory));
-  EXPECT_FALSE(trace.SnapshotFile(owner, 4096U, "relative-directory").ok());
+  const auto relative = trace.SnapshotFile(owner, 4096U, "relative-directory");
+  ASSERT_FALSE(relative.ok());
+  EXPECT_EQ(relative.error().reason, manyforge::core::ErrorReason::trace_directory_not_normalized);
+  EXPECT_EQ(relative.error().external_text, nullptr);
   EXPECT_FALSE(trace.SnapshotFile(owner, 0U, directory).ok());
 }
 TEST_F(MotionTraceFileTest, AggregateCapIncludesStaleTemporaryBeforeAnyCleanup) {
@@ -236,7 +244,7 @@ TEST(VolatileMotionTraceTest, NegativeZeroGoalExportsWithoutChangingRetainedData
   trace.Attach(token, std::move(goal), 2, ExecutionPortDispatch::kDispatched,
                garbage);
   const auto result = trace.Snapshot(ApplicationStartId{1U}, 4000U);
-  ASSERT_TRUE(result.ok()) << result.error().code << ": " << result.error().message;
+  ASSERT_TRUE(result.ok()) << result.error().code << ": " << core::ErrorJson(result.error());
   const auto &exported = Member(Member(Member(result.value(), "goals").as_array().front(),
                                        "trajectory"), "points").as_array().front();
   for (const auto *field : {"p", "v", "a", "effort"}) {
@@ -279,7 +287,7 @@ TEST(VolatileMotionTraceTest, NegativeZeroSamplesExportAtTheDiagnosticBoundary) 
     sample.measured_velocities_rad_s = sample.reference_positions_rad;
     trace.Sample("/arm/fjt", sample);
     const auto result = trace.Snapshot(ApplicationStartId{1U}, 4000U);
-    ASSERT_TRUE(result.ok()) << result.error().code << ": " << result.error().message;
+    ASSERT_TRUE(result.ok()) << result.error().code << ": " << core::ErrorJson(result.error());
     const auto &row = Member(result.value(), "controller_samples").as_array().front();
     for (const auto *field : {"reference_p", "reference_v", "reference_a",
                               "commanded_p", "commanded_v", "measured_p", "measured_v"}) {
@@ -301,7 +309,7 @@ TEST(VolatileMotionTraceTest, NegativeZeroPublishedFactorExportsAsCanonicalZero)
   VolatileMotionTrace trace;
   trace.PublishedScale("/arm/fjt", ExecutionBindingEpoch(1U), 2, -0.0);
   const auto result = trace.Snapshot(ApplicationStartId{1U}, 4000U);
-  ASSERT_TRUE(result.ok()) << result.error().code << ": " << result.error().message;
+  ASSERT_TRUE(result.ok()) << result.error().code << ": " << core::ErrorJson(result.error());
   const auto &row = Member(result.value(), "scale_events").as_array().front();
   EXPECT_EQ(Member(row, "kind").as_string(), "published");
   EXPECT_EQ(Member(row, "factor").as_number(), 0.0);
@@ -330,7 +338,7 @@ TEST(VolatileMotionTraceTest,
                garbage);
   const auto result = trace.Snapshot(ApplicationStartId{1U},
                                      VolatileMotionTrace::kMaximumTraceBytes);
-  ASSERT_TRUE(result.ok()) << result.error().message;
+  ASSERT_TRUE(result.ok()) << core::ErrorJson(result.error());
   const auto &row = Member(result.value(), "goals").as_array().front();
   // The 16 bytes are written as hex only in the export.
   EXPECT_EQ(Member(row, "mechanism_goal_id").as_string(),
@@ -649,7 +657,7 @@ TEST(VolatileMotionTraceTest, CompactSamplesExportLikeTheRetainedSampleEncoding)
   }
   const auto result = trace.Snapshot(ApplicationStartId{1U},
                                      VolatileMotionTrace::kMaximumTraceBytes);
-  ASSERT_TRUE(result.ok()) << result.error().message;
+  ASSERT_TRUE(result.ok()) << core::ErrorJson(result.error());
   const auto &rows = Member(result.value(), "controller_samples").as_array();
   ASSERT_EQ(rows.size(), captured.size());
   for (std::size_t i = 0; i < rows.size(); ++i) {
@@ -673,7 +681,7 @@ TEST(VolatileMotionTraceTest, OptionalVectorsKeepAbsentApartFromEmpty) {
   sample.measured_velocities_rad_s = std::nullopt;
   trace.Sample("/arm/fjt", sample);
   const auto result = trace.Snapshot(ApplicationStartId{1U}, 4000U);
-  ASSERT_TRUE(result.ok()) << result.error().message;
+  ASSERT_TRUE(result.ok()) << core::ErrorJson(result.error());
   const auto &row = Member(result.value(), "controller_samples").as_array().front();
   EXPECT_TRUE(Member(row, "commanded_v").is_array());
   EXPECT_TRUE(Member(row, "commanded_v").as_array().empty());
@@ -698,7 +706,7 @@ TEST(VolatileMotionTraceTest, RingKeepsArrivalOrderAndEvictsOldestFirst) {
   }
   const auto result = trace.Snapshot(ApplicationStartId{1U},
                                      VolatileMotionTrace::kMaximumTraceBytes);
-  ASSERT_TRUE(result.ok()) << result.error().message;
+  ASSERT_TRUE(result.ok()) << core::ErrorJson(result.error());
   const auto &rows = Member(result.value(), "controller_samples").as_array();
   ASSERT_EQ(rows.size(), VolatileMotionTrace::kSampleCapacity);
   for (std::size_t i = 0; i < rows.size(); ++i) {
@@ -725,7 +733,7 @@ TEST(VolatileMotionTraceTest, OversizedSamplesAndUnknownActionsAreCountedNotKept
     trace.Sample("/arm" + std::to_string(i) + "/fjt", sample);
   const auto result = trace.Snapshot(ApplicationStartId{1U},
                                      VolatileMotionTrace::kMaximumTraceBytes);
-  ASSERT_TRUE(result.ok()) << result.error().message;
+  ASSERT_TRUE(result.ok()) << core::ErrorJson(result.error());
   EXPECT_EQ(Member(result.value(), "controller_samples").as_array().size(), 16U);
   EXPECT_EQ(Member(Member(result.value(), "coverage"), "capture_failures").as_number(), 4.0);
   // Once the ring no longer names an action its slot is reused.
@@ -733,7 +741,7 @@ TEST(VolatileMotionTraceTest, OversizedSamplesAndUnknownActionsAreCountedNotKept
     trace.Sample("/arm0/fjt", sample);
   trace.Sample("/arm16/fjt", sample);
   const auto later = trace.Snapshot(ApplicationStartId{1U}, 4000U);
-  ASSERT_TRUE(later.ok()) << later.error().message;
+  ASSERT_TRUE(later.ok()) << core::ErrorJson(later.error());
   EXPECT_EQ(Member(Member(later.value(), "controller_samples").as_array().front(),
                    "action").as_string(), "/arm16/fjt");
   EXPECT_EQ(Member(Member(later.value(), "coverage"), "capture_failures").as_number(), 4.0);
@@ -766,7 +774,7 @@ TEST(VolatileMotionTraceTest, SampleCaptureNeitherAllocatesNorFrees) {
   EXPECT_EQ(calls, 0U);
   const auto result = trace.Snapshot(ApplicationStartId{1U},
                                      VolatileMotionTrace::kMaximumTraceBytes);
-  ASSERT_TRUE(result.ok()) << result.error().message;
+  ASSERT_TRUE(result.ok()) << core::ErrorJson(result.error());
   const auto &coverage = Member(result.value(), "coverage");
   EXPECT_EQ(Member(coverage, "dropped_samples").as_number(), 300.0);
   EXPECT_GT(Member(coverage, "evicted_scale_events").as_number(), 0.0);

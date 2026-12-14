@@ -116,8 +116,8 @@ void HoldRecoverableFailure(OwnerRig &rig, const std::string &node, CanonicalVal
             {"resident", Flag(true)}});
   rig.engine.Settle();
   Answer(rig, submit, {{"outcome", Text("failed")},
-                       {"terminal_error", Obj({{"code", Text("planning_failed")}, {"message", Text("no path")},
-                                               {"details", Obj({})}})}});
+                       {"terminal_error", Obj({{"code", Text("planning_failed")},
+                                               {"details", Obj({})}, {"producer", Text("kernel")}})}});
   for (const auto *stop : rig.Sent("stop_program_selection"))
     if (rig.answered.insert(stop->request_id).second)
       rig.engine.Answer(stop->request_id);
@@ -315,11 +315,11 @@ TEST(RuntimeB2OwnerReference, CarriedObjectLostFailedWriteIsLoggedSeenAndOtherKe
     std::optional<TypedError> Commit(const KeyDeclaration &decl, const CanonicalValue &,
                                      const WriteOrigin &) override {
       if (fail_key == decl.key)
-        return TypedError::Plain("persistent_key_storage_unavailable", "disk full");
+        return TypedError::Make("persistent_key_storage_unavailable");
       return std::nullopt;
     }
     std::optional<TypedError> Forget(const KeyDeclaration &, const WriteOrigin &) override { return std::nullopt; }
-    void Drop(const KeyDeclaration &, std::string_view, std::string) override {}
+    void Drop(const KeyDeclaration &, std::string_view, const TypedError &) override {}
     std::string fail_key{"part_lost"};
   };
   FailingPersistent persistent;
@@ -469,7 +469,8 @@ TEST(RuntimeB2OwnerReference, DefaultResumeRoutesOnlySelectedNodesAndPreservesPa
   EXPECT_TRUE(Member(post_controls, "audit").as_array().empty());
 
   // When another intervention offer still remains (`tool_move` failure-held),
-  // the refused release attaches that current `recovery_offer` (runtime.py:5985-5991).
+  // the refused release does not attach that offer's reference (OD-521, D-E6:
+  // a refusal carries only its producer's members; runtime.py:5985-5991 did).
   OwnerRig rig2(RecoveryPolicy::kPauseForOperator);
   HoldRecoverableFailure(
       rig2, "tool_move", CanonicalValue::Array{Text("retry_motion_from_current_state"), Text("reset_cycle")});
@@ -495,7 +496,8 @@ TEST(RuntimeB2OwnerReference, DefaultResumeRoutesOnlySelectedNodesAndPreservesPa
   EXPECT_EQ(err2.code(), "program_motion_resume_incomplete");
   const Object details2 = PresentedDetails(err2);
   EXPECT_EQ(Member(details2, "cleanup_accepted"), Flag(true));
-  EXPECT_TRUE(Member(details2, "recovery_offer").is_object());
+  EXPECT_TRUE(std::none_of(details2.begin(), details2.end(),
+                           [](const auto &kv) { return kv.first == "recovery_offer"; }));
 }
 
 }  // namespace

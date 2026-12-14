@@ -457,7 +457,13 @@ TEST(MotionRequest, GoalFramesTheOwnerCannotTakeFailBeforeSubmission) {
     auto context = bench.rig.Context();
     const LeafStep step = action->Enter(context);
     ASSERT_TRUE(step.failed());
-    EXPECT_NE(step.failure()->message().find("waypoints must all use one frame"), std::string::npos);
+    EXPECT_EQ(step.failure()->code(), "owner_request_failed");
+    EXPECT_EQ(step.failure()->reason(), std::optional<ErrorReason>(ErrorReason::binding_invalid));
+    const auto *details = step.failure()->error().details_as_owner_state();
+    ASSERT_NE(details, nullptr);
+    ASSERT_NE(details->problem(), nullptr);
+    EXPECT_EQ(details->problem()->path()->string_view(), "path");
+    EXPECT_EQ(details->problem()->problem(), link::ProblemKind::mismatch);
     EXPECT_TRUE(context.sent.empty());
   }
   {
@@ -472,7 +478,13 @@ TEST(MotionRequest, GoalFramesTheOwnerCannotTakeFailBeforeSubmission) {
     auto context = bench.rig.Context();
     const LeafStep step = action->Enter(context);
     ASSERT_TRUE(step.failed());
-    EXPECT_NE(step.failure()->message().find("relative goal"), std::string::npos);
+    EXPECT_EQ(step.failure()->code(), "owner_request_failed");
+    EXPECT_EQ(step.failure()->reason(), std::optional<ErrorReason>(ErrorReason::binding_invalid));
+    const auto *details = step.failure()->error().details_as_owner_state();
+    ASSERT_NE(details, nullptr);
+    ASSERT_NE(details->problem(), nullptr);
+    EXPECT_EQ(details->problem()->path()->string_view(), "goal.frame_ref");
+    EXPECT_EQ(details->problem()->problem(), link::ProblemKind::mismatch);
     EXPECT_TRUE(context.sent.empty());
   }
   {
@@ -484,7 +496,13 @@ TEST(MotionRequest, GoalFramesTheOwnerCannotTakeFailBeforeSubmission) {
     auto context = bench.rig.Context();
     const LeafStep step = action->Enter(context);
     ASSERT_TRUE(step.failed());
-    EXPECT_NE(step.failure()->message().find("absent from the Program Binding"), std::string::npos);
+    EXPECT_EQ(step.failure()->code(), "owner_request_failed");
+    EXPECT_EQ(step.failure()->reason(), std::optional<ErrorReason>(ErrorReason::binding_invalid));
+    const auto *details = step.failure()->error().details_as_owner_state();
+    ASSERT_NE(details, nullptr);
+    ASSERT_NE(details->problem(), nullptr);
+    EXPECT_EQ(details->problem()->path()->string_view(), "goal.frame_ref");
+    EXPECT_EQ(details->problem()->problem(), link::ProblemKind::missing);
     EXPECT_TRUE(context.sent.empty());
   }
 }
@@ -720,7 +738,13 @@ TEST(MotionRequest, MotionRefusesASpringSliderTheBindingDoesNotHold) {
   auto context = bench.rig.Context();
   const LeafStep step = action->Enter(context);
   ASSERT_TRUE(step.failed());
-  EXPECT_NE(step.failure()->message().find("no spring slider"), std::string::npos);
+  EXPECT_EQ(step.failure()->code(), "owner_request_failed");
+  EXPECT_EQ(step.failure()->reason(), std::optional<ErrorReason>(ErrorReason::binding_invalid));
+  const auto *details = step.failure()->error().details_as_owner_state();
+  ASSERT_NE(details, nullptr);
+  ASSERT_NE(details->problem(), nullptr);
+  EXPECT_EQ(details->problem()->path()->string_view(), "collision_rules[0].spring_slider");
+  EXPECT_EQ(details->problem()->problem(), link::ProblemKind::unknown_reference);
   EXPECT_TRUE(context.sent.empty());
 }
 
@@ -1301,13 +1325,10 @@ TEST(PlanningRequest, ACancelledOrFailedPlanningJobEndsAsTheHostSays) {
   auto context = bench.rig.Context();
   ASSERT_TRUE(action->Enter(context).running());
   const std::string sequence_id = Member(M(context.Last(), "intent").as_object(), "sequence_id").as_string();
-  // The failed job in its full form (shared.fbs PlanningJob, ExecutionError
-  // with its `details`).
+  // The failed job in its full form (shared.fbs PlanningJob, its LinkError).
   const CanonicalValue::Object failed =
       FullPlanningJob("pick", sequence_id, "failed", "", {},
-                      Obj({{"code", Text("pick_planning_cancelled")},
-                           {"message", Text("pick planning was cancelled")},
-                           {"details", Obj({})}}));
+                      Obj({{"code", Text("pick_planning_cancelled")}, {"details", Obj({})}, {"producer", Text("kernel")}}));
   const LeafStep step = JudgeAct(*action, context, ResultOf(context, context.LastRef(), failed));
   ASSERT_TRUE(step.failed());
   EXPECT_EQ(step.failure()->code(), "pick_planning_cancelled");

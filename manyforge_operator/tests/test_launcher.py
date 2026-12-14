@@ -1389,13 +1389,40 @@ def test_the_site_settings_option_sets_only_the_disk_limits(tmp_path: Path, jour
     assert "operator_configuration_invalid: site settings disk_max_percent must be an integer from 1 to 100" in error
 
 
-def test_the_site_settings_option_is_refused_with_the_isaac_profile(tmp_path: Path, capsys):
+def test_the_site_settings_option_stands_in_for_static_peers_with_the_isaac_profile(tmp_path: Path, capsys):
     from manyforge_operator import cli
 
     site = tmp_path / "manyforge.site.json"
-    site.write_text('{"schema":"manyforge.site.v2"}', encoding="utf-8")
+    site.write_text('{"schema":"manyforge.site.v3"}', encoding="utf-8")
     assert cli.main([
         "--state-root", str(tmp_path / "state"), "start", "--profile", "isaac",
         "--source-root", str(tmp_path), "--site-settings", str(site),
     ]) == 64
-    assert "--site-settings applies to the standard profile only" in capsys.readouterr().err
+    error = capsys.readouterr().err
+    assert "applies to the standard profile only" not in error
+    assert "static-peer or site-settings" not in error
+
+
+def test_isaac_config_takes_site_settings_without_static_peers(tmp_path: Path, monkeypatch):
+    from manyforge_operator import cli
+
+    site = "/etc/manyforge/site.json"
+    arguments = [
+        "--state-root", str(tmp_path / "state"), "start", "--profile", "isaac",
+        "--source-root", str(tmp_path), "--site-settings", site,
+        "--remote-target", "isaac-host", "--advertised-host", "10.0.0.2", "--simulator-host", "10.0.0.3",
+        "--remote-source-root", "/r/src", "--remote-container-image-id", "sha256:" + "a" * 64,
+        "--remote-container-name", "isaac", "--remote-cache-root", "/r/cache",
+        "--remote-runtime-root", "/r/runtime", "--remote-evidence-root", "/r/evidence",
+        "--remote-manager-executable", "/r/manager", "--remote-install-root", "/r/install",
+        "--remote-node-catalog-path", "/r/nodes", "--remote-alarm-catalog-path", "/r/alarms",
+        "--remote-state-root", "/r/state", "--remote-bridge-state-root", "/r/bridge",
+        "--remote-ros-setup-script", "/r/setup.bash", "--remote-ros-environment-script", "/r/env.bash",
+        "--package-aggregate-sha256", "b" * 64, "--compiler-build-manifest-sha256", "c" * 64,
+        "--node-environment-sha256", "d" * 64,
+    ]
+    captured = {}
+    monkeypatch.setattr(cli, "IsaacLauncherConfig", lambda **fields: captured.update(fields) or fields)
+    cli._isaac_config(cli._parser().parse_args(arguments))
+    assert captured["site_settings"] == site
+    assert captured["static_peers"] == ()

@@ -2,8 +2,31 @@
 """Refuse any error code the program uses that the error catalog lacks.
 
 The catalog is `manyforge_core/resources/error_catalog.tsv`: one line per error,
-three tab-separated columns `code`, `compact text`, `full text`. The area is the
-code prefix; there is no severity column.
+five tab-separated columns `code`, `compact text`, `full text`, `retired`
+(empty while live, else the release that retired the code) and `kind`
+(`code`, `reason` or `event`). The area is the code prefix; there is no
+severity column.
+
+Besides the used codes, the check refuses:
+
+- an `event` row (OD-561: an informational code, never an error) used by
+  literal at an error-construction site or listed under `codes:` of the
+  details model; an error code or reason named by literal at an event site
+  (`event_problems`). In C++ the generated `event_codes::k<Name>` constants are of the
+  distinct type `EventCode`, which no error parameter accepts (the compiler
+  checks that);
+- a used code that is retired (OD-501 (a): a retired code is never reused);
+- an `ErrorReason` token (manyforge_link_schema/data/error_details.yaml
+  `reasons`) or a code that file types (`codes`) without a catalog row: reason
+  values are catalog rows with their own text (OD-516 (3.3));
+- a change against the release baseline `ERROR_BASELINE` (OD-501 (a), (b);
+  OD-510 (8)): a baseline code deleted or brought back from retired; the
+  `ErrorReason` order changed (append-only: a new token goes at the end); a
+  reason taken from a code's allowed set; a code's details member removed or
+  changed, or a new member that is not omittable. The baseline is the
+  released catalog with the details model, written at release by
+  `--write-baseline <release>`; while none is committed the check compares
+  the tree against itself.
 
 A code is "used" when a snake_case string literal (two or more segments) appears
 at one of these error-construction sites in non-test sources:
@@ -41,8 +64,9 @@ set their variable part ranges over; they count as used while the producer
 still contains the template. A few operator-facing codes are produced where no
 pattern can see them (a reason assignment, a projection reason, a reason-code
 constant); `_INDIRECT_CODES` names each with its producer file, and the code
-counts as used while that file still contains it. `--list` prints every used code; `--seed` prints
-the missing ones as catalog rows with a humanized compact text and an empty
+counts as used while that file still contains it quoted or as
+`ErrorReason::<code>`. `--list` prints every used code; `--seed` prints the
+missing ones as catalog rows with a humanized compact text and an empty
 full text, for a human to complete.
 """
 
@@ -50,14 +74,21 @@ from __future__ import annotations
 
 import argparse
 import ast
+import json
 from pathlib import Path
 import re
 import sys
 
 ROOT = Path(__file__).resolve().parents[2]
 CATALOG = ROOT / "manyforge_core/resources/error_catalog.tsv"
+ERROR_DETAILS = ROOT / "manyforge_link_schema/data/error_details.yaml"
+ERROR_BASELINE = ROOT / "manyforge_core/resources/error_catalog.baseline.json"
+_KINDS = ("code", "reason", "event")
+_RELEASE = r"\d+\.\d+\.\d+"
 
 _CODE = r"[a-z][a-z0-9]*(?:_[a-z0-9]+)+"
+# A reason row may be one word (the perception result reason `preempted`, OD-518 D4).
+_REASON_TOKEN = r"[a-z][a-z0-9]*(?:_[a-z0-9]+)*"
 _ERROR_NAME = r"[A-Za-z_]\w*(?:Error|Failure|Refusal|Rejection|Exception)"
 # Helpers whose literal argument is an error code (C++ and Python).
 _CALLS = (
@@ -173,10 +204,16 @@ def _call(names: str) -> re.Pattern[str]:
     )
 
 
+# A typed block row built in place: `blocks.push_back({"code", ...})` (OD-517 H-1).
+_PUSH_BACK_CODE = re.compile(r"\bblocks\.push_back\(\s*\{\s*\"(" + _CODE + r")\"")
+# A documented fault log line: `manyforge_fault code=<code>` (OD-517 H-2; OBSERVABILITY.md).
+_FAULT_LINE_CODE = re.compile(r"manyforge_fault code=(" + _CODE + r")\b")
 _CALL = _call(_ERROR_NAME + r"|_?(?:" + "|".join(_CALLS + ("unavailable",)) + r")")
 _PATTERNS = {
     ".cpp": (
         _CALL,
+        _PUSH_BACK_CODE,
+        _FAULT_LINE_CODE,
         _call(r"_?(?:" + "|".join(_CPP_CALLS) + r")"),
         re.compile(r"ErrorDTO(?:\s+\w+)?\s*\{\s*(?:std::string\s*\(\s*)?\"(" + _CODE + r")\""),
         re.compile(r"\bk\w*(?:Error|ReasonCode|Code)\w*\s*=\s*\"(" + _CODE + r")\""),
@@ -328,9 +365,6 @@ _INDIRECT_CODES = {
         "operation_journal_busy",
         "operation_journal_start_invalid",
     ),
-    "manyforge_core/src/prepared_operation_participant_codec.cpp": (
-        "program_run_id_invalid",
-    ),
     "manyforge_headless_api/identity.py": ("start_identity_required",),
     "manyforge_deployment/src/io_signal_catalog.cpp": (
         "ai_model_configuration_invalid",
@@ -379,16 +413,6 @@ _INDIRECT_CODES = {
         "source_stale",
     ),
     "manyforge_core/src/execution_kernel.cpp": (
-        "collision_resource_candidate_snapshot_unavailable",
-        "relative_start_state_unavailable",
-        "goal_frame_start_state_unavailable",
-        "retained_runtime_collision_bundle_invalid",
-        "retained_runtime_collision_inventory_invalid",
-        "runtime_collision_lookahead_resource_conflict",
-        "execution_progress_generation_unavailable",
-        "runtime_lookahead_trajectory_unavailable",
-        "runtime_lookahead_projection_revision_unavailable",
-        "snapshot_unavailable",
     ),
     "manyforge_core/src/participant_stop_stage_helper.cpp": (
         "controlled_hard_stop_brake_invalid",
@@ -401,9 +425,6 @@ _INDIRECT_CODES = {
         "critical_progress_stale",
         "process_presence_stale",
         "source_report_stale",
-    ),
-    "manyforge_core/src/prepared_execution.cpp": (
-        "execution_backend_status_error_invalid",
     ),
     "manyforge_composer/backend/execution_observation_stream.py": (
         "execution_observation_projection_invalid",
@@ -445,11 +466,6 @@ _INDIRECT_CODES = {
     "manyforge_core/include/manyforge_core/types/operator_alarm_attention.hpp": (
         "operator_alarm_state_unavailable",
     ),
-    "manyforge_core/include/manyforge_core/prepared_execution_membership.hpp": (
-        "prepared_contract_conflict",
-        "prepared_replacement_conflict",
-        "prepared_replacement_stale",
-    ),
     "manyforge_roboplan/src/roboplan_cartesian_trajectory_dynamics.cpp": (
         "cartesian_trajectory_interpolant_joint_mapping_invalid",
     ),
@@ -457,21 +473,8 @@ _INDIRECT_CODES = {
         "runtime_contact_release_policy_invalid",
         "runtime_query_snapshot_invalid",
     ),
-    "manyforge_core/src/soft_on_path_stop_planner.cpp": (
-        "runtime_scale_bounds_invalid",
-        "soft_on_path_interpolation_invalid",
-    ),
-    "manyforge_core/include/manyforge_core/ports/iexecution_state_sink.hpp": (
-        "scene_state_unavailable",
-    ),
     "manyforge_core/include/manyforge_core/types/program_execution_control.hpp": (
         "selection_release_unavailable",
-    ),
-    "manyforge_ros2_control_execution/src/ros2_control_capability.cpp": (
-        "soft_on_path_capability_config_invalid",
-    ),
-    "manyforge_core/src/trajectory_splice.cpp": (
-        "trajectory_splice_milestones_invalid",
     ),
     "manyforge_headless/src/program_link.cpp": (
         "program_runner_socket_unavailable",
@@ -485,6 +488,8 @@ _INDIRECT_CODES = {
 # quotes the code itself outside the vocabularies.
 # Closed sets that runtime-built codes vary over, each copied from its source
 # (tests/test_error_catalog.py checks the enum-backed ones still match).
+# runtime_snapshot.cpp kRoles (the status sections a snapshot carries).
+_SNAPSHOT_ROLES = ("manager", "logical_scene", "scene_runtime", "viewer_pose_sessions")
 _PROGRAM_CYCLE_STATES = (  # control state v6 (control_protocol.py ProgramCycleState)
     "idle_after_reset", "starting", "running", "resetting",
     "terminal_awaiting_reset")
@@ -503,6 +508,12 @@ _SHELL_SECTIONS = ("runtime", "alarms", "authoring_admission", "program_cycle")
 # every code it builds}. The codes count as used while the producer still
 # contains the template.
 _RUNTIME_FAMILIES = {
+    # A status section's known gaps (OD-518 M3: status tokens, not errors):
+    # `<role>_source_invalid` / `<role>_source_absent` over the snapshot roles.
+    "manyforge_headless/src/runtime_snapshot.cpp": {
+        'name + "_source_invalid"': tuple(f"{role}_source_invalid" for role in _SNAPSHOT_ROLES),
+        'name + "_source_absent"': tuple(f"{role}_source_absent" for role in _SNAPSHOT_ROLES),
+    },
     "manyforge_program_engine/src/cycle_owner.cpp": {
         '"program_cycle_state_" + std::string(CycleStateName(': tuple(
             f"program_cycle_state_{state}" for state in _PROGRAM_CYCLE_STATES),
@@ -523,19 +534,10 @@ _RUNTIME_FAMILIES = {
             "observe_render_unavailable", "plan_preview_unavailable",
             "execute_control_unavailable"),
     },
-    "manyforge_core/src/participant_stop_stage_helper.cpp": {
-        f'mode + "_{suffix}"': tuple(f"{mode}_{suffix}" for mode in _STOP_STAGE_MODES)
-        for suffix in (
-            "join_failed", "stop_delta_budget_exceeded", "path_ramp_dispatch_failed",
-            "path_ramp_dispatch_uncertain")
-    },
     "manyforge_composer/backend/routes_pointcloud.py": {
         'f"pointcloud_{disposition}"': tuple(f"pointcloud_{disposition}" for disposition in (
             "source_owner_mismatch", "scene_owner_unavailable", "cell_identity_mismatch",
             "stream_generation_regressed", "sequence_regressed", "sequence_conflict")),
-    },
-    "manyforge_composer/backend/routes_deployment_draft.py": {
-        'f"manager_apply_{terminal}"': ("manager_apply_failed", "manager_apply_unknown_effect"),
     },
 }
 _CODE_VOCABULARIES = {
@@ -590,7 +592,9 @@ def source_files(root: Path = ROOT):
             relative = path.relative_to(root)
             if _SKIP_PARTS.intersection(relative.parts) or _is_test(path):
                 continue
-            if relative.parts[0] in {"scripts", "docs", "tools"}:
+            # scripts/components/ is product code (the component descriptor
+            # checks, OD-518: `component_role_unknown_link`); other scripts are tooling.
+            if relative.parts[0] in {"scripts", "docs", "tools"} and relative.parts[:2] != ("scripts", "components"):
                 continue
             yield path
 
@@ -708,10 +712,12 @@ def _cpp_code_helpers(text: str) -> dict[str, int]:
 
 
 # A C++ function named `..._error` that returns a code (`std::optional<
-# std::string_view>`, `std::string`, ...): every literal it returns is one.
+# std::string_view>`, `std::string`, ...): every literal it returns is one;
+# except `motion_interrupt_stop_profile_field_error`, which returns the name
+# of the invalid field.
 _CPP_CODE_RETURNING = re.compile(
     r"(?:std::)?(?:optional<\s*(?:std::)?string(?:_view)?\s*>|string_view|string)"
-    r"\s+\w*_error\s*\([^;{}]*\)\s*(?:const\s*)?(?:noexcept\s*)?\{"
+    r"\s+(?!motion_interrupt_stop_profile_field_error\b)\w*_error\s*\([^;{}]*\)\s*(?:const\s*)?(?:noexcept\s*)?\{"
 )
 _CPP_RETURNED_LITERAL = re.compile(
     r"\breturn\s+(?:std::(?:optional<[^>]*>|string(?:_view)?)\s*\(\s*)?\"(" + _CODE + r")\"")
@@ -801,7 +807,8 @@ def _py_code_helpers(tree: ast.AST) -> dict[str, int]:
 def _py_ast_codes(relative: str, text: str):
     """Python code sites by syntax: the forms of `_PATTERNS[".py"]` also with
     a conditional or an `or` default, a `code` class attribute, and a call of
-    a same-file helper or class with a `code` parameter."""
+    a same-file helper or class with a `code` parameter. A same-file helper
+    whose first parameter is no code (`def fail(self, path, ...)`) is skipped."""
     try:
         tree = ast.parse(text)
     except SyntaxError:
@@ -814,12 +821,15 @@ def _py_ast_codes(relative: str, text: str):
     if "member" in forms:
         members.add("reason")
     helpers = _py_code_helpers(tree)
+    path_first = {name for name, parameter in (
+        (m.group(1), m.group(2)) for m in _PY_HELPER_DEFINITION.finditer(text))
+        if parameter not in _CODE_PARAMETERS}
     for node in ast.walk(tree):
         if isinstance(node, ast.Call):
             name = _py_name(node.func)
             if name in helpers and helpers[name] < len(node.args):
                 yield from _py_literals(node.args[helpers[name]])
-            if name and _PY_ERROR_CALL.fullmatch(name):
+            if name and name not in path_first and _PY_ERROR_CALL.fullmatch(name):
                 for argument in node.args[:4]:
                     if not isinstance(argument, (ast.Name, ast.Attribute)):
                         yield from _py_literals(argument)
@@ -843,11 +853,18 @@ def _file_codes(relative: str, suffix: str, text: str,
                 header_helpers: dict[str, int] | None = None):
     """Codes at the error-construction sites of one non-test source file;
     `header_helpers` are the code helpers its same-name headers declare."""
+    if suffix in {".cpp", ".hpp"}:
+        text = _without_path_calls(text)
+    pattern_text = text if suffix in {".cpp", ".hpp"} else (
+        _without_py_path_calls(text) if suffix == ".py" else text)
     for pattern in _PATTERNS[suffix]:
-        for match in pattern.finditer(text):
+        for match in pattern.finditer(pattern_text):
             yield match.group(1)
     if suffix in {".cpp", ".hpp"}:
         for match in _CPP_REASON_MEMBER.finditer(text):
+            # A `for (... : {"reason", "x"})` key list is no pair.
+            if text[:match.start()].rstrip().endswith(":"):
+                continue
             if not (match.group(1) and match.group(3)):
                 yield match.group(2)
         yield from _message_first_codes(text, _MESSAGE_FIRST.get(relative, {}))
@@ -865,6 +882,44 @@ def _file_codes(relative: str, suffix: str, text: str,
         yield from _py_ast_codes(relative, text)
 
 
+# A typed problem's first argument is its path, not a code (OD-516 (3.1),
+# OD-518 D1): `ProblemError("path", ProblemKind::...)`.
+_PROBLEM_CALL = re.compile(r"\bProblemError\s*\(")
+_PATH_THEN_KIND = re.compile(r"\"[^\"]*\"(?=\s*,\s*(?:\w+::)*ProblemKind::)")
+# A `_CALLS` helper this file defines with a first parameter that is no code
+# (`fail(std::string_view path, ...)`): its literal is a path or a projection
+# name, not a code (OD-518 D3).
+_HELPER_DEFINITION = re.compile(
+    r"\b(?:void|auto|NodeFailure)\s+(" + "|".join(_CALLS + _CPP_CALLS) + r")\s*\(\s*(?:const\s+)?[\w:<>]+\s*&?\s*(\w+)\s*[,)=]")
+_CODE_PARAMETERS = {"code", "reason", "reason_code", "error_code", "token"}
+
+
+def _without_path_calls(text: str) -> str:
+    """`text` with the calls whose first literal is no code renamed, so the
+    code patterns skip them: typed problems and same-file helpers whose first
+    parameter is not a code."""
+    text = _PROBLEM_CALL.sub("Problem_(", text)
+    # Any `"literal", [ns::]ProblemKind::...`: the literal is the problem's path (OD-516 (3.1)).
+    text = _PATH_THEN_KIND.sub('""', text)
+    for name, parameter in {m.group(1): m.group(2) for m in _HELPER_DEFINITION.finditer(text)}.items():
+        if parameter not in _CODE_PARAMETERS:
+            text = re.sub(r"\b" + name + r"\s*\(", name + "_path_(", text)
+    return text
+
+
+_PY_HELPER_DEFINITION = re.compile(
+    r"\bdef\s+(" + "|".join(_CALLS) + r")\s*\(\s*(?:self\s*,\s*)?(\w+)")
+
+
+def _without_py_path_calls(text: str) -> str:
+    """As _without_path_calls, for a Python file's own helpers (`def fail(self,
+    path, message, code=...)`: its first literal is a path)."""
+    for name, parameter in {m.group(1): m.group(2) for m in _PY_HELPER_DEFINITION.finditer(text)}.items():
+        if parameter not in _CODE_PARAMETERS:
+            text = re.sub(r"\b" + name + r"\s*\(", name + "_path_(", text)
+    return text
+
+
 def _camel(code: str) -> str:
     """The C++ constant name generate_error_catalog.py gives `code`."""
     return "k" + "".join(part[:1].upper() + part[1:] for part in code.split("_"))
@@ -875,7 +930,7 @@ def used_codes(root: Path = ROOT, catalog: Path | None = None) -> dict[str, str]
     the repository's, when `root` holds it) names the codes behind the
     generated `k<CamelCode>` constants."""
     catalog = catalog or root / CATALOG.relative_to(ROOT)
-    constants = ({_camel(code): code for code in catalog_codes(catalog)}
+    constants = ({_camel(code): code for code, row in catalog_codes(catalog).items() if row[3] == "code"}
                  if catalog.is_file() else {})
     found: dict[str, str] = {}
     quoted: set[str] = set()
@@ -904,7 +959,7 @@ def used_codes(root: Path = ROOT, catalog: Path | None = None) -> dict[str, str]
             continue
         text = path.read_text(encoding="utf-8", errors="replace")
         for code in codes:
-            if f'"{code}"' in text:
+            if f'"{code}"' in text or f"ErrorReason::{code}" in text:
                 found.setdefault(code, relative)
     for relative, families in _RUNTIME_FAMILIES.items():
         path = root / relative
@@ -926,18 +981,151 @@ def used_codes(root: Path = ROOT, catalog: Path | None = None) -> dict[str, str]
     return found
 
 
-def catalog_codes(path: Path = CATALOG) -> dict[str, tuple[str, str]]:
-    rows: dict[str, tuple[str, str]] = {}
+# Where a History event names its token (OD-561), by literal: the event type of
+# a `MakeHistorianEvent(component, "type", ...)` call, the kind of a
+# `Record("kind", ...)` activity record (C++), and the `"kind": "..."` of an
+# activity record (Python). The payload `code` of an event is written through a
+# generated `event_codes::k<Name>` constant, whose type is no error code.
+_EVENT_SITES = {
+    ".cpp": (re.compile(r"\bMakeHistorianEvent\(\s*[^,()]+,\s*\"(" + _REASON_TOKEN + r")\""),
+             re.compile(r"\bRecord\(\s*\"(" + _REASON_TOKEN + r")\"")),
+    ".py": (re.compile(r"[\"']kind[\"']\s*:\s*[\"'](" + _REASON_TOKEN + r")[\"']"),),
+}
+_EVENT_SITES[".hpp"] = _EVENT_SITES[".cpp"]
+
+
+def event_problems(used: dict[str, str], root: Path = ROOT, catalog: Path | None = None) -> list[str]:
+    """The kinds kept apart (OD-561). In C++ the compiler keeps an event
+    constant (`EventCode`) out of every error parameter; here: an `event` row
+    named by literal at an error-construction site (any language), an
+    error code or reason named by literal at an event site."""
+    catalog = catalog or root / CATALOG.relative_to(ROOT)
+    rows = catalog_codes(catalog) if catalog.is_file() else {}
+    problems = [f"event {code!r} (used in {used[code]}) is used as an error code"
+                for code in sorted(set(used) & set(rows)) if rows[code][3] == "event"]
+    for path in sorted(source_files(root)):
+        relative = path.relative_to(root).as_posix()
+        if relative in _GENERATED:
+            continue
+        text = path.read_text(encoding="utf-8", errors="replace")
+        for pattern in _EVENT_SITES.get(path.suffix, ()):
+            for token in pattern.findall(text):
+                if token in rows and rows[token][3] != "event":
+                    problems.append(f"{rows[token][3]} {token!r} (used in {relative}) is used as an event")
+    return problems
+
+
+def catalog_codes(path: Path = CATALOG) -> dict[str, tuple[str, str, str, str]]:
+    """token -> (compact, full, retired release or "", kind `code` | `reason` | `event`)."""
+    rows: dict[str, tuple[str, str, str, str]] = {}
     for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
         if not line or line.startswith("#"):
             continue
         columns = line.split("\t")
-        if len(columns) != 3 or not re.fullmatch(_CODE, columns[0]) or not columns[1]:
-            raise SystemExit(f"{path}:{number}: expected code<TAB>compact<TAB>full")
+        token = _CODE if columns[4:5] != ["reason"] else _REASON_TOKEN
+        if len(columns) != 5 or not re.fullmatch(token, columns[0]) or not columns[1] or (
+                columns[3] and not re.fullmatch(_RELEASE, columns[3])) or columns[4] not in _KINDS:
+            raise SystemExit(
+                f"{path}:{number}: expected code<TAB>compact<TAB>full<TAB>retired release or empty"
+                "<TAB>code|reason|event")
         if columns[0] in rows:
             raise SystemExit(f"{path}:{number}: duplicate code {columns[0]}")
-        rows[columns[0]] = (columns[1], columns[2])
+        rows[columns[0]] = (columns[1], columns[2], columns[3], columns[4])
     return rows
+
+
+def _member_signature(spec: dict) -> dict:
+    """A details member as the baseline compares it: everything but its notes."""
+    spec = spec or {}
+    out = {}
+    for key, value in sorted(spec.items()):
+        if key in {"note", "producers"}:
+            continue
+        out[key] = _member_signature(value) if isinstance(value, dict) and key in {"items", "values"} \
+            else ({name: _member_signature(member) for name, member in sorted(value.items())}
+                  if key == "members" and isinstance(value, dict) else value)
+    return out
+
+
+def details_model(path: Path = ERROR_DETAILS) -> dict:
+    """The parts of the details model the baseline freezes: the ordered
+    `ErrorReason` tokens, each code's allowed reasons and each code's details
+    members (its arm's members)."""
+    import yaml  # the CI image pins PyYAML (generated-checks.yml)
+
+    data = yaml.safe_load(path.read_text(encoding="utf-8")) if path.is_file() else {}
+    data = data or {}
+    arms = data.get("arms") or {}
+    codes = data.get("codes") or {}
+    model = {"reasons": list(data.get("reasons") or []), "allowed_reasons": {}, "members": {}}
+    for code, spec in sorted(codes.items()):
+        spec = spec or {}
+        model["allowed_reasons"][code] = sorted(spec.get("reasons") or [])
+        arm = spec.get("arm")
+        members = ((arms.get(arm) or {}).get("members") or {}) if arm else {}
+        model["members"][code] = {name: _member_signature(member)
+                                  for name, member in sorted(members.items())}
+    return model
+
+
+def baseline_of(catalog: dict[str, tuple[str, str, str]], model: dict, release: str) -> dict:
+    return {
+        "release": release,
+        "codes": {code: row[2] for code, row in sorted(catalog.items())},
+        **model,
+    }
+
+
+def model_problems(catalog: dict[str, tuple[str, str, str]], model: dict) -> list[str]:
+    """Reason tokens and typed codes without a catalog row."""
+    problems = []
+    reasons = model["reasons"]
+    for token in sorted({t for t in reasons if reasons.count(t) > 1}):
+        problems.append(f"reason {token!r} is listed twice in ErrorReason")
+    for token in reasons:
+        if token not in catalog:
+            problems.append(f"reason {token!r} has no catalog row")
+    for code, allowed in model["allowed_reasons"].items():
+        if code not in catalog:
+            problems.append(f"code {code!r} of the details model has no catalog row")
+        elif catalog[code][3] == "event":
+            problems.append(f"event {code!r} is listed under `codes:` of the details model")
+        for token in allowed:
+            if token not in reasons:
+                problems.append(f"code {code!r} allows reason {token!r}, which ErrorReason lacks")
+    return problems
+
+
+def baseline_problems(baseline: dict, current: dict) -> list[str]:
+    """What `current` changed against `baseline` that the append-only and
+    additive rules forbid (OD-501 (a), (b))."""
+    problems = []
+    release = baseline.get("release", "baseline")
+    for code, retired in baseline["codes"].items():
+        if code not in current["codes"]:
+            problems.append(f"code {code!r} of {release} was deleted; mark it retired instead")
+        elif retired and not current["codes"][code]:
+            problems.append(f"code {code!r} was retired in {retired} and is never reused")
+    old_reasons = baseline["reasons"]
+    if current["reasons"][:len(old_reasons)] != old_reasons:
+        problems.append(f"ErrorReason changed the order of {release}'s tokens; "
+                        "new tokens go at the end only")
+    for code, allowed in baseline["allowed_reasons"].items():
+        lost = set(allowed) - set(current["allowed_reasons"].get(code, []))
+        if lost:
+            problems.append(f"code {code!r} no longer allows reasons {sorted(lost)}")
+    for code, members in baseline["members"].items():
+        now = current["members"].get(code, {})
+        for name, signature in members.items():
+            if name not in now:
+                problems.append(f"code {code!r}: details member {name!r} was removed")
+            elif now[name] != signature:
+                problems.append(f"code {code!r}: details member {name!r} changed; "
+                                "a changed meaning is a new code")
+        for name in now.keys() - members.keys():
+            if now[name].get("presence") != "omittable":
+                problems.append(f"code {code!r}: new details member {name!r} must be omittable")
+    return problems
 
 
 def humanized(code: str) -> str:
@@ -950,24 +1138,45 @@ def main() -> int:
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--list", action="store_true", help="print every used code")
     mode.add_argument("--seed", action="store_true", help="print missing codes as rows")
+    mode.add_argument("--write-baseline", metavar="RELEASE",
+                      help="at release: write the catalog and details model as the baseline")
     args = parser.parse_args()
+    catalog = catalog_codes()
+    model = details_model()
+    if args.write_baseline:
+        if not re.fullmatch(_RELEASE, args.write_baseline):
+            raise SystemExit(f"--write-baseline {args.write_baseline!r}: expected a release X.Y.Z")
+        ERROR_BASELINE.write_text(json.dumps(
+            baseline_of(catalog, model, args.write_baseline), indent=1, sort_keys=True) + "\n",
+            encoding="utf-8")
+        return 0
     used = used_codes()
     if args.list:
         for code in sorted(used):
             print(f"{code}\t{used[code]}")
         return 0
-    catalog = catalog_codes()
     missing = sorted(set(used) - set(catalog))
     if args.seed:
         for code in missing:
-            print(f"{code}\t{humanized(code)}\t")
+            print(f"{code}\t{humanized(code)}\t\t")
         return 0
-    if missing:
-        for code in missing:
-            print(f"error code {code!r} (used in {used[code]}) is missing from "
-                  f"{CATALOG.relative_to(ROOT)}", file=sys.stderr)
+    problems = [f"error code {code!r} (used in {used[code]}) is missing from "
+                f"{CATALOG.relative_to(ROOT)}" for code in missing]
+    problems += [f"error code {code!r} (used in {used[code]}) is retired in {catalog[code][2]}"
+                 for code in sorted(set(used) & set(catalog)) if catalog[code][2]]
+    problems += event_problems(used)
+    problems += model_problems(catalog, model)
+    current = baseline_of(catalog, model, "tree")
+    baseline = (json.loads(ERROR_BASELINE.read_text(encoding="utf-8"))
+                if ERROR_BASELINE.is_file() else current)
+    problems += baseline_problems(baseline, current)
+    if problems:
+        for problem in problems:
+            print(problem, file=sys.stderr)
         return 1
-    print(f"error catalog covers all {len(used)} used codes")
+    against = (f"the {baseline['release']} baseline" if baseline is not current
+               else "itself (no release baseline yet)")
+    print(f"error catalog covers all {len(used)} used codes; checked against {against}")
     return 0
 
 

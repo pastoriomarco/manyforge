@@ -291,27 +291,15 @@ struct Build {
   }
 };
 
-/// CO ErrorObject: {code, message, details, producer|null} (P2's cycle
-/// failure, P1's scene preparation row's `end.error`). The details are
-/// copied from the error's verified union into `encoder` (S0c `Copy`): the
-/// encoder's message is begun (Encoder::Begin) before this call and encoded
-/// after it. A receiver's message is shown described (PresentedMessage, kept
-/// in the arena); the engine's own is read in place.
-[[nodiscard]] inline link::P2CycleErrorIn *CycleError(Build &b, link::Encoder &encoder, const TypedError &error) {
-  auto *out = b.arena.Make<link::P2CycleErrorIn>(1U);
-  out->code = error.code();
-  if (error.producer().empty()) {
-    out->message = error.message();
-  } else {
-    const std::string described = PresentedMessage(error);
-    char *text = b.arena.Make<char>(described.size());
-    std::memcpy(text, described.data(), described.size());
-    out->message = std::string_view(text, described.size());
-    out->producer = error.producer();
-  }
-  const link::LinkError &verified = error.error();
-  out->details = {verified.details_type(), nullptr};
-  out->details.built = link::CopyHistErrorDetails(encoder, verified.details_type(), verified.details());
+/// A typed error whole (C18: code, reason, details, producer, cause,
+/// external text) as a message carries it: copied from the error's verified
+/// bytes into `encoder` (S0c `Copy`). The encoder's message is begun
+/// (Encoder::Begin) before this call and encoded after it (P1's scene
+/// preparation row's `end.error`; P2's copies: status_stream.cpp
+/// ErrorCopies).
+[[nodiscard]] inline link::LinkErrorIn *ErrorCopy(Build &b, link::Encoder &encoder, const TypedError &error) {
+  auto *out = b.arena.Make<link::LinkErrorIn>(1U);
+  out->built = link::Copy(encoder, error.error());
   return out;
 }
 

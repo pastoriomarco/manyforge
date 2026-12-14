@@ -8,6 +8,7 @@
 #include <string>
 #include <string_view>
 
+#include <manyforge_component_manager/manager_problem.hpp>
 #include <manyforge_core/ports/iactive_bundle_publication_store.hpp>
 
 namespace manyforge::persistence {
@@ -33,9 +34,9 @@ inline constexpr std::int64_t
 inline constexpr std::size_t
     kMaximumActiveBundlePublicationIdentifierBytes = 256U;
 
-class ActiveBundlePublicationStoreError : public std::runtime_error {
+class ActiveBundlePublicationStoreError : public ManagerProblemError {
  public:
-  using std::runtime_error::runtime_error;
+  using ManagerProblemError::ManagerProblemError;
 };
 
 class ActiveBundlePublicationConflictError final

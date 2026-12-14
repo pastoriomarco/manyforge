@@ -257,12 +257,6 @@ class CellValueSourceLivenessRef6 : public ::testing::Test {
         if (row.answered || row.request.command == "publish_program_bbkeys")
           continue;
         const std::string command = row.request.command;
-        if (command == "applied_selection" && selection_refusal_.has_value()) {
-          requests_.Answer(i, RefusalFrame(row.ref.link, row.ref.request_id, *selection_refusal_, {}, "refused",
-                                           "manager"));
-          answered = true;
-          break;
-        }
         Object value;
         if (command == "applied_selection")
           value = Object{{"read", Text(command)}, {"value", Selection()}};
@@ -380,7 +374,6 @@ class CellValueSourceLivenessRef6 : public ::testing::Test {
   std::string host_bundle_{"bundle-1"};
   std::int64_t generation_{5};
   bool condition_{true};
-  std::optional<std::string> selection_refusal_;
   CanonicalValue::Array binding_targets_;
 };
 

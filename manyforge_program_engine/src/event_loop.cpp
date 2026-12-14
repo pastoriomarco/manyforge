@@ -1,6 +1,8 @@
 #include "manyforge_program_engine/event_loop.hpp"
+#include "manyforge_program_engine/engine_liveness.hpp"
 
 #include <manyforge_core/types/error_catalog.generated.hpp>
+#include <manyforge_core/types/typed_error.hpp>
 
 #include <poll.h>
 #include <sys/epoll.h>
@@ -89,11 +91,11 @@ constexpr std::uint64_t kSaturatedTurns = (std::uint64_t{1} << 53U) - 1U;
   return subjects;
 }
 
-[[nodiscard]] std::string Counter(const std::uint64_t value) { return std::to_string(value); }
 
-[[nodiscard]] std::string FactName(const LinkFrame &frame) {
-  return frame.l2_fact() != nullptr ? std::string(link::EnumNameL2Fact(link::L2Fact::scene_revision))
-                                    : std::string(link::EnumNameL1Fact(frame.l1_fact_type()));
+/// The fact's name (a static text).
+[[nodiscard]] std::string_view FactName(const LinkFrame &frame) {
+  return frame.l2_fact() != nullptr ? link::EnumNameL2Fact(link::L2Fact::scene_revision)
+                                    : link::EnumNameL1Fact(frame.l1_fact_type());
 }
 
 }  // namespace
@@ -215,13 +217,9 @@ void EventLoop::ReserveRoutes() {
 std::variant<Run *, TypedError> EventLoop::OpenRun(RunSetup setup) {
   const RunId id = setup.program_run_id;
   if (Find(id) != nullptr) {
-    link::HistErrorDetailsProgramCaptureResolutionFailedIn details;
-    details.problem = "program_run_id_open";
-    link::LinkErrorIn refused;
-    refused.code = codes::kProgramCaptureResolutionFailed;
-    refused.message = "a run with this program_run_id is already open";
-    refused.details = {link::HistErrorDetails::program_capture_resolution_failed, &details};
-    return TypedError::Encode(refused);
+    link::ErrorDetailsProgramNodeIn details;
+    details.program_run_id = static_cast<std::int64_t>(id);
+    return TypedError::Encode(codes::kProgramCaptureResolutionFailed, ErrorReason::program_run_id_open, details);
   }
   auto opened = Run::Open(std::move(setup), clock_, *this);
   if (auto *refused = std::get_if<TypedError>(&opened))
@@ -432,7 +430,7 @@ void EventLoop::Serve(LoopSource *source, const std::uint32_t events) {
 }
 
 void EventLoop::RunUntil(const std::atomic<bool> &stop, LoopProgress &progress,
-                         const std::function<void(std::string)> &on_internal_error) {
+                         const std::function<void(core::ErrorDTO)> &on_internal_error) {
   progress.epoll_fd.store(epoll_, std::memory_order_release);
   std::array<epoll_event, kReadyEvents> ready{};
   const auto count_turn = [&progress] {
@@ -451,7 +449,7 @@ void EventLoop::RunUntil(const std::atomic<bool> &stop, LoopProgress &progress,
       continue;
     }
     progress.in_turn.store(true, std::memory_order_release);
-    std::optional<std::string> failure;
+    std::optional<core::ErrorDTO> failure;
     try {
       Turn();
       int count = ::epoll_wait(epoll_, ready.data(), kReadyEvents, 0);
@@ -475,9 +473,11 @@ void EventLoop::RunUntil(const std::atomic<bool> &stop, LoopProgress &progress,
         Serve(static_cast<LoopSource *>(ready[static_cast<std::size_t>(i)].data.ptr),
               ready[static_cast<std::size_t>(i)].events);
     } catch (const std::exception &error) {
-      failure = error.what();
+      // A ManyForge typed error keeps its code, reason, details and cause
+      // (C18); any other exception is outside text on the internal error.
+      failure = core::CauseOf(error, kEngineInternalErrorCode, kEngineProducer);
     } catch (...) {
-      failure = "the Program engine's event loop failed with an unknown error";
+      failure = core::MakeError(kEngineInternalErrorCode);
     }
     progress.in_turn.store(false, std::memory_order_release);
     count_turn();
@@ -497,15 +497,16 @@ void EventLoop::Log(std::optional<std::string> line) {
 // Arrivals.
 // ---------------------------------------------------------------------------
 
-std::optional<std::string> EventLoop::Admit(const LinkFrame &frame) {
+std::optional<LinkBreach> EventLoop::Admit(const LinkFrame &frame) {
+  using link::ProblemKind;
   const LinkId link = frame.link();
   if (frame.is_accepted()) {
     const std::uint64_t id = *frame.request_id();
     RequestRoute *route = routes_.Find(RequestRef{link, id});
     if (route == nullptr || route->resulted)
-      return "accepted for unknown request " + Counter(id);
+      return LinkBreach{"accepted", ProblemKind::unknown_reference};
     if (route->accepted)
-      return "a second accepted for request " + Counter(id);
+      return LinkBreach{"accepted", ProblemKind::duplicate};
     route->accepted = true;
     return std::nullopt;
   }
@@ -513,7 +514,7 @@ std::optional<std::string> EventLoop::Admit(const LinkFrame &frame) {
     const std::uint64_t id = *frame.request_id();
     const RequestRoute *route = routes_.Find(RequestRef{link, id});
     if (route == nullptr || route->resulted)
-      return "result for unknown request " + Counter(id);
+      return LinkBreach{"result", ProblemKind::unknown_reference};
     return AdmitToRun(route, frame);
   }
   // A fact (L2's F17 names no request).
@@ -528,19 +529,19 @@ std::optional<std::string> EventLoop::Admit(const LinkFrame &frame) {
   const RequestRoute *route = routes_.Find(RequestRef{link, id});
   if (rule == engine_link::FactRequestRule::kWhileOpen) {
     if (route == nullptr || route->resulted)
-      return "fact " + FactName(frame) + " for a request not outstanding " + Counter(id);
+      return LinkBreach{FactName(frame), ProblemKind::stale};  // its request not outstanding
     if (!route->accepted)
-      return "fact " + FactName(frame) + " before the accepted of request " + Counter(id);
+      return LinkBreach{FactName(frame), ProblemKind::not_allowed};  // before its request's accepted
   } else if (id > last_sent_[Slot(link)]) {
-    return "fact " + FactName(frame) + " for unknown request " + Counter(id);
+    return LinkBreach{FactName(frame), ProblemKind::unknown_reference};
   } else if (route != nullptr && !route->resulted && !route->accepted &&
              kind == link::L1Fact::operation_assessment) {
-    return "fact " + FactName(frame) + " before the accepted of request " + Counter(id);
+    return LinkBreach{FactName(frame), ProblemKind::not_allowed};  // before its request's accepted
   }
   return AdmitToRun(route, frame);
 }
 
-std::optional<std::string> EventLoop::AdmitToRun(const RequestRoute *route, const LinkFrame &frame) {
+std::optional<LinkBreach> EventLoop::AdmitToRun(const RequestRoute *route, const LinkFrame &frame) {
   // OD-510 (2): what the run keeps of a frame its request routes to it must
   // be within the run's declared capacities; an owner's answer and a frame
   // routed nowhere (Route) are not kept.
@@ -724,7 +725,7 @@ void EventLoop::LinkClosed(const LinkId link, engine_link::LinkClosed closed) {
       Wake(*record, now);
     }
   if (client_ != nullptr)
-    client_->OnLinkClosed(link);
+    client_->OnLinkClosed(lost);
   Settled();
 }
 
@@ -772,13 +773,12 @@ std::variant<RequestRef, NodeFailure> EventLoop::Send(const RunId run, const Nod
   const LinkId link = request.link();
   RequestSender *const sender = senders_[Slot(link)];
   if (sender == nullptr) {
-    return TypedError::Plain(LinkConnectionLostCode(link),
-                             "the engine holds no link to the " + std::string(LinkName(link)));
+    return TypedError::Make(LinkConnectionLostCode(link), ErrorReason::no_link_held);
   }
   if (routes_.full()) {
     // C3: the routes are sized from the open runs' images (N5); a run never
     // holds more by construction. Full: a typed refusal, nothing sent.
-    return TypedError::Plain(codes::kEngineLinkCapacityExceeded, "the engine's request routes are full");
+    return TypedError::Make(codes::kEngineLinkCapacityExceeded, ErrorReason::engine_routes_full);
   }
   const link::NodeAddressIn node{attempt.node_attempt_id, attempt.node_instance_id};
   auto sent = sender->Send(request, run, &node);
@@ -798,8 +798,7 @@ std::variant<RequestRef, TypedError> EventLoop::SendOwnerRequest(std::optional<R
   const LinkId link = request.link();
   RequestSender *const sender = senders_[Slot(link)];
   if (sender == nullptr) {
-    return TypedError::Plain(LinkConnectionLostCode(link),
-                             "the engine holds no link to the " + std::string(LinkName(link)));
+    return TypedError::Make(LinkConnectionLostCode(link), ErrorReason::no_link_held);
   }
   // OD-429: a cycle-scoped host request names no run (the answer still
   // reaches the owner that asked, on an owner route); the catalog column
@@ -815,12 +814,12 @@ std::variant<RequestRef, TypedError> EventLoop::SendOwnerRequest(std::optional<R
   RunRecord *const own_run = request.run_work && run.has_value() ? Find(*run) : nullptr;
   if (own_run != nullptr && own_run->run_routes == own_run->run_room) {
     // C3: unreachable while every source keeps its count (RunRoom).
-    return TypedError::Plain(codes::kEngineLinkCapacityExceeded, "the run's own routes are full");
+    return TypedError::Make(codes::kEngineLinkCapacityExceeded, ErrorReason::run_routes_full);
   }
   if (own_run == nullptr && owner_routes_ == kOwnerRoutes) {
     // OD-470 (bo): every receiver sized its frame slots from the hello's
     // `owner_routes`; the engine never holds more (C3).
-    return TypedError::Plain(codes::kEngineLinkCapacityExceeded, "the engine's owner request routes are full");
+    return TypedError::Make(codes::kEngineLinkCapacityExceeded, ErrorReason::owner_routes_full);
   }
   auto sent = sender->Send(request, run, nullptr);
   if (auto *error = std::get_if<TypedError>(&sent))

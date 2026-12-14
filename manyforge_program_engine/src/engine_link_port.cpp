@@ -80,10 +80,10 @@ void EngineLinkPort::Close() noexcept {
   static_cast<void>(::shutdown(fd_, SHUT_RDWR));
 }
 
-TypedError EngineLinkPort::Refusal(const std::string_view code, const std::string_view message) const {
-  // The link's own codes have no details shape of their own
-  // (error_details.fbs); the producer is the link's sending side, as today.
-  return TypedError::Plain(code, message, profile_.producer);
+TypedError EngineLinkPort::Refusal(const std::string_view code, const std::optional<ErrorReason> reason) const {
+  // The link's own codes, typed by their reason; the producer is the link's
+  // sending side, as today.
+  return TypedError::Make(code, reason, {.producer = profile_.producer});
 }
 
 bool EngineLinkPort::SendMessage(const std::string_view bytes) noexcept {
@@ -160,11 +160,11 @@ std::variant<std::string_view, TypedError> EngineLinkPort::Encode(const Outgoing
       break;
   }
   if (!matches)
-    return Refusal(profile_.request_invalid_code, "the request is not a frame of this link");
+    return Refusal(profile_.request_invalid_code, ErrorReason::not_link_frame);
   if (encoder_.error() == link::EncodeError::kOversized)
-    return Refusal(profile_.request_oversized_code, "the request exceeds the link's frame bound");
+    return Refusal(profile_.request_oversized_code, ErrorReason::member_over_capacity);
   if (encoder_.failed() || bytes.empty())
-    return Refusal(profile_.request_invalid_code, "the request does not encode");
+    return Refusal(profile_.request_invalid_code, ErrorReason::request_not_encodable);
   return View(bytes);
 }
 
@@ -172,8 +172,7 @@ std::variant<std::uint64_t, TypedError> EngineLinkPort::Send(const OutgoingReque
                                                              const std::optional<RunId> run,
                                                              const link::NodeAddressIn *node) {
   if (!open_)
-    return Refusal(profile_.connection_lost_code,
-                   "the link to the " + std::string(el::RoleName(profile_.peer_role)) + " is closed");
+    return Refusal(profile_.connection_lost_code, ErrorReason::link_closed);
   auto encoded = Encode(request, next_request_id_, run, node);
   if (auto *refused = std::get_if<TypedError>(&encoded))
     return std::move(*refused);
@@ -181,8 +180,7 @@ std::variant<std::uint64_t, TypedError> EngineLinkPort::Send(const OutgoingReque
     const bool stopped_reading = errno == EAGAIN || errno == EWOULDBLOCK;
     SendFailed();
     return Refusal(profile_.connection_lost_code,
-                   "the " + std::string(el::RoleName(profile_.peer_role)) +
-                       (stopped_reading ? " stopped reading the link" : " closed the link"));
+                   stopped_reading ? ErrorReason::peer_stopped_reading : ErrorReason::peer_closed_link);
   }
   return next_request_id_++;
 }
@@ -237,7 +235,7 @@ void EngineLinkPort::OnReadable(EventLoop &loop) {
       // A packet without a valid marker: the peer broke the framing.
       static_cast<void>(::recv(fd_, &first, sizeof(first), MSG_TRUNC | MSG_DONTWAIT));
       message_.clear();
-      Violation(loop, profile_.frame_invalid_code, "a packet without a valid framing marker");
+      Violation(loop, profile_.frame_invalid_code, ErrorReason::framing_marker_invalid);
       return;
     }
     const bool continued = first == private_stream::kMorePacket;
@@ -272,12 +270,12 @@ void EngineLinkPort::OnReadable(EventLoop &loop) {
 void EngineLinkPort::Handle(EventLoop &loop) {
   if (over_) {
     over_ = false;
-    Violation(loop, profile_.frame_oversized_code, "a receiver frame exceeds its byte bound");
+    Violation(loop, profile_.frame_oversized_code, ErrorReason::member_over_capacity);
     return;
   }
   // OD-470 (s): a frame that does not verify as the link's root is a defect.
   if (!el::Verify(wire_, message_)) {
-    Violation(loop, profile_.frame_invalid_code, "a receiver frame does not verify");
+    Violation(loop, profile_.frame_invalid_code, ErrorReason::frame_not_verified);
     return;
   }
   if (el::ErrorOf(wire_, message_) != nullptr) {
@@ -292,42 +290,59 @@ void EngineLinkPort::Handle(EventLoop &loop) {
       case el::HelloCheck::kAccepted:
         greeted_ = true;
         return;
-      case el::HelloCheck::kSchemaVersionMismatch:
-        Violation(loop, el::kSchemaVersionMismatchCode,
-                  "the " + std::string(el::RoleName(profile_.peer_role)) + " speaks another schema version of the link");
+      case el::HelloCheck::kSchemaVersionMismatch: {
+        link::ErrorDetailsLinkVersionIn versions;
+        versions.expected_version = el::SchemaVersion(wire_);
+        versions.received_version = hello->schema_version();
+        link::LinkErrorIn error = TypedError::In(el::kSchemaVersionMismatchCode, std::nullopt, versions);
+        error.producer = profile_.producer;
+        Violation(loop, error);
         return;
+      }
       case el::HelloCheck::kOtherApplicationStart:
-        Violation(loop, el::kStaleApplicationStartCode, "the receiver serves another application start");
+        Violation(loop, el::kStaleApplicationStartCode, std::nullopt);
         return;
       case el::HelloCheck::kWrongRole:
         break;
     }
-    Violation(loop, profile_.frame_invalid_code,
-              "the first frame is not the hello of the " + std::string(el::RoleName(profile_.peer_role)));
+    Violation(loop, profile_.frame_invalid_code, ErrorReason::hello_invalid);
     return;
   }
   if (hello != nullptr) {
-    Violation(loop, profile_.frame_invalid_code, "a second hello");
+    Violation(loop, profile_.frame_invalid_code, ErrorReason::second_hello);
     return;
   }
   const auto frame = LinkFrame::Of(link_, message_);
   if (!frame.has_value()) {
     // A request or a notice: a frame a receiver never sends.
-    Violation(loop, profile_.frame_invalid_code, "a frame the receiver never sends");
+    Violation(loop, profile_.frame_invalid_code, ErrorReason::frame_never_sent);
     return;
   }
   if (auto broken = loop.Admit(*frame)) {
-    Violation(loop, profile_.frame_invalid_code, *broken);
+    Violation(loop, profile_.frame_invalid_code, ErrorReason::link_rule_broken, &*broken);
     return;
   }
   loop.Arrive(*frame);
 }
 
-void EngineLinkPort::Violation(EventLoop &loop, const std::string_view code, const std::string &message) {
-  const el::PlainError error(code, message, profile_.producer);
+void EngineLinkPort::Violation(EventLoop &loop, const std::string_view code, const std::optional<ErrorReason> reason,
+                               const LinkBreach *breach) {
+  link::LinkErrorIn error = el::CodeError(code, reason, profile_.producer);
+  link::ValidationProblemIn problem;
+  link::ErrorDetailsValidationProblemIn details;
+  if (breach != nullptr) {
+    problem.path = breach->path;
+    problem.problem = breach->problem;
+    details.problem = &problem;
+    error.details = {link::ErrorDetails::validation_problem, &details};
+  }
+  Violation(loop, error);
+}
+
+void EngineLinkPort::Violation(EventLoop &loop, const link::LinkErrorIn &error) {
   // The error frame is a courtesy to the peer and the report's record; the
   // link ends either way (an error too large for the bound sends none).
-  std::string frame = el::EncodeErrorFrame(wire_, error.in()).value_or(std::string());
+  std::string frame = el::EncodeErrorFrame(wire_, error).value_or(std::string());
   if (!reported_ && !frame.empty())
     static_cast<void>(SendMessage(frame));
   End(loop, el::CloseCause::kViolation, std::move(frame));

@@ -333,7 +333,6 @@ private:
             rejected.request_id = handle->get_goal()->request_id;
             rejected.attempt = handle->get_goal()->attempt;
             rejected.provider_session = provider_session_;
-            rejected.reason = update.rejection;
             handle->abort(std::make_shared<EstimateInstances::Result>(ToResult(rejected)));
             return;
           }
@@ -438,8 +437,8 @@ private:
       inputs_[index].rgb->publish(std::move(rgb));
     } catch (const std::exception & error) {
       RCLCPP_ERROR(get_logger(), "Native publication failed: %s", error.what());
-      Apply(model_->FailNative(admission.processing_stamp_ns, "native_publication_failed",
-          publication_started, Now()));
+      Apply(model_->FailNative(admission.processing_stamp_ns,
+          FailureReason::kNativePublicationFailed, publication_started, Now()));
     }
   }
 
@@ -463,7 +462,7 @@ private:
       detections = FromDetections(*message, *native_->capture);
     } catch (const std::exception & error) {
       RCLCPP_ERROR(get_logger(), "Native detection rejected: %s", error.what());
-      Apply(model_->FailNative(stamp, "invalid_native_detection", true, Now()));
+      Apply(model_->FailNative(stamp, FailureReason::kInvalidNativeDetection, true, Now()));
       return;
     }
     Apply(model_->ReceiveDetections(stamp, std::move(detections), Now()));

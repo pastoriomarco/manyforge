@@ -250,6 +250,7 @@ export function ComponentStatePanel({ state, enabled, states = [], embedded = fa
           {fault.since !== null && <small className="muted" title={fault.sinceUtc ?? undefined}> {fault.since}</small>}
           <p>{fault.detail}</p>
           {fault.vendor !== null && <p className="muted">{fault.vendor}</p>}
+          {fault.externalText !== null && <p className="muted">{fault.externalText}</p>}
           {fault.operatorAction !== null && <p>Operator action: {fault.operatorAction}</p>}
           {fault.outputTail !== null && <ProcessOutputTail text={fault.outputTail} />}
         </div>

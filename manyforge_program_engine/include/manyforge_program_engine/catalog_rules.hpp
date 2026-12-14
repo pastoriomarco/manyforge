@@ -111,7 +111,8 @@ class CatalogParameterRules final {
   struct Problem {
     /// The parameter value path the problem is at.
     std::string path;
-    std::string message;
+    /// The finding on the parameter value (OD-516 (3.1)).
+    link::ProblemKind problem{link::ProblemKind::invalid_value};
     /// A captured-frame refusal (its own details in the node's failure).
     std::optional<FrameRefusal> frame;
   };

@@ -109,10 +109,12 @@ TEST(CellModelStateTest, AStateIsStaleExactlyWhileItsComponentIsStreamStale) {
   EXPECT_EQ(unavailable.verdict, PeerStateVerdict::kAbsent);
   EXPECT_EQ(unavailable.source->component_id.value(), "robot_b");
   // The refusing path keeps its own code; the condition is the reason.
-  auto error = peer_state_unavailable_error(unavailable, "planning_failed");
+  auto error =
+      peer_state_unavailable_error<link::ErrorDetailsPlanningFailureT>(unavailable, "planning_failed");
   EXPECT_EQ(error.code, "planning_failed");
-  EXPECT_EQ(error.details.at("reason"), kComponentStreamAbsentCode);
-  EXPECT_EQ(error.details.at("peer_component_id"), "robot_b");
+  EXPECT_TRUE(HasReason(error, ErrorReason::component_stream_absent));
+  ASSERT_NE(DetailsOf<link::ErrorDetailsPlanningFailureT>(error), nullptr);
+  EXPECT_EQ(DetailsOf<link::ErrorDetailsPlanningFailureT>(error)->peer_component_id, "robot_b");
 
   publish(*measured, kLaneBudgetNs, {0.7}, 1000);
   // Far older than the lane budget, and the component's stream is live: used.
@@ -126,10 +128,13 @@ TEST(CellModelStateTest, AStateIsStaleExactlyWhileItsComponentIsStreamStale) {
   ASSERT_TRUE(static_cast<bool>(unavailable));
   EXPECT_EQ(unavailable.verdict, PeerStateVerdict::kStale);
   EXPECT_EQ(unavailable.source->component_id.value(), "robot_b");
-  error = peer_state_unavailable_error(unavailable, "validation_collision");
+  error = peer_state_unavailable_error<link::ErrorDetailsCollisionT>(
+      unavailable, "validation_collision");
   EXPECT_EQ(error.code, "validation_collision");
-  EXPECT_EQ(error.details.at("reason"), kComponentStreamStaleCode);
-  EXPECT_EQ(error.details.at("peer_component_id"), "robot_b");
+  EXPECT_TRUE(HasReason(error, ErrorReason::component_stream_stale));
+  ASSERT_NE(DetailsOf<link::ErrorDetailsCollisionT>(error), nullptr);
+  EXPECT_EQ(DetailsOf<link::ErrorDetailsCollisionT>(error)->peer_component_id,
+            "robot_b");
 
   // Live again: used again.
   robot_b_stream->value.store(false);

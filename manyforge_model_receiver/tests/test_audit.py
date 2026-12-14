@@ -13,7 +13,7 @@ from manyforge_model_receiver.audit import (
 )
 
 
-_RECORD = {"model_attempt_id": "k" * 32, "schema_version": "manyforge.program_model_attempt.v2"}
+_RECORD = {"model_attempt_id": "k" * 32, "schema_version": "manyforge.program_model_attempt.v3"}
 
 
 def _sink(reply: dict) -> tuple[ManagerModelAttemptAuditSink, list]:
@@ -44,7 +44,7 @@ def test_a_stored_or_duplicate_receipt_lets_the_node_advance(status: str) -> Non
 
 
 def test_a_refusal_keeps_the_managers_code_and_raises() -> None:
-    sink, _calls = _sink({"ok": False, "error": {"code": "historian_storage_full", "message": "full"}})
+    sink, _calls = _sink({"ok": False, "error": {"code": "historian_storage_full", "details": {}, "producer": "event_historian"}})
     with pytest.raises(ModelAttemptAuditCommitError, match="historian_storage_full"):
         sink.commit(_RECORD)
 
@@ -88,6 +88,6 @@ def test_the_record_is_written_as_rfc8785_canonical_json() -> None:
     sink.commit({**_RECORD, "latency_ms": 0.0, "usage": {"cost": 1.5, "tokens": 30000.0}})
     assert texts == [
         '{"latency_ms":0,"model_attempt_id":"' + _RECORD["model_attempt_id"] + '",'
-        '"schema_version":"manyforge.program_model_attempt.v2",'
+        '"schema_version":"manyforge.program_model_attempt.v3",'
         '"usage":{"cost":1.5,"tokens":30000}}'
     ]

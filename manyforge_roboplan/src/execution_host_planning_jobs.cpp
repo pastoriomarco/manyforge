@@ -24,9 +24,9 @@ struct NotifyStreamAfterUnlock final {
 };
 
 [[nodiscard]] core::ErrorDTO UnknownJob(const std::string_view job_id) {
-  return core::ErrorDTO{"planning_job_unknown",
-                        "no planning job of this name is held",
-                        {{"job_id", std::string(job_id)}}};
+  link::ErrorDetailsPlanningJobT details;
+  details.job_id = std::string(job_id);
+  return core::MakeError("planning_job_unknown", std::move(details));
 }
 
 } // namespace
@@ -80,16 +80,12 @@ PlanningJobTable::Accept(std::string job_id, const bool pick,
   const NotifyStreamAfterUnlock notify;
   std::lock_guard lock(mutex_);
   if (FindLocked(job_id) != nullptr) {
-    return core::Result<Accepted>::Err(core::ErrorDTO{
-        "planning_job_exists",
-        "a planning job of this name is held until it is released",
-        {{"job_id", job_id}}});
+    link::ErrorDetailsPlanningJobT details;
+    details.job_id = job_id;
+    return core::Result<Accepted>::Err(core::MakeError("planning_job_exists", std::move(details)));
   }
   if (jobs_.size() >= kMaximumPlanningJobs) {
-    return core::Result<Accepted>::Err(core::ErrorDTO{
-        "execution_planning_jobs_busy",
-        "the execution owner already holds its bounded number of planning jobs",
-        {}});
+    return core::Result<Accepted>::Err(core::MakeError("execution_planning_jobs_busy"));
   }
   Job job;
   job.ticket = next_ticket_++;
@@ -186,11 +182,10 @@ core::Result<void> PlanningJobTable::Release(const std::string_view job_id) {
   auto *job = FindLocked(job_id);
   if (job == nullptr) return core::Result<void>::Err(UnknownJob(job_id));
   if (!Finished(job->snapshot.state)) {
-    return core::Result<void>::Err(core::ErrorDTO{
-        "planning_job_unfinished",
-        "a planning job is released only once it is done, failed or cancelled",
-        {{"job_id", std::string(job_id)},
-         {"state", std::string(PlanningJobStateName(job->snapshot.state))}}});
+    link::ErrorDetailsPlanningJobT details;
+    details.job_id = std::string(job_id);
+    details.state = std::string(PlanningJobStateName(job->snapshot.state));
+    return core::Result<void>::Err(core::MakeError("planning_job_unfinished", std::move(details)));
   }
   // A job cancelled while it waited may still have its lane entry; Begin
   // finds no row for its ticket and the lane skips it.

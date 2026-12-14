@@ -19,11 +19,17 @@
 #include <mutex>
 #include <set>
 #include <utility>
+#include <manyforge_core/types/typed_error.hpp>
 
 namespace manyforge::roboplan_backend {
 namespace {
 core::ErrorDTO invalid() {
-  return {"invalid_request", "Mock boolean input configuration is invalid", {}};
+  return core::MakeError("invalid_request",
+                         core::ErrorReason::io_signal_configuration_invalid);
+}
+
+core::ErrorDTO unavailable(const core::ErrorReason reason) {
+  return core::MakeError("io_source_unavailable", reason);
 }
 } // namespace
 
@@ -79,16 +85,12 @@ struct MockBooleanInputProvider::State final {
     if (ingress_sequence == std::numeric_limits<std::uint64_t>::max()) {
       Lose(core::IoIngressLossReason::kSequenceExhausted, received_at_ns);
       accepting = false;
-      return Reply::Err({"io_source_unavailable",
-                         "Mock input source sequence exhausted",
-                         {}});
+      return Reply::Err(unavailable(core::ErrorReason::io_sequence_exhausted));
     }
     acquisition.source_sequence = ++ingress_sequence;
     acquisition.trusted_received_at_ns = received_at_ns;
     if (!ingress->TryEnqueue(acquisition))
-      return Reply::Err({"io_source_unavailable",
-                         "Mock acquisition was refused by shared ingress",
-                         {}});
+      return Reply::Err(unavailable(core::ErrorReason::ingress_enqueue_refused));
     enqueued_sequence = ingress_sequence;
     return Reply::Ok(enqueued_sequence);
   }
@@ -119,10 +121,9 @@ MockBooleanInputProvider::Create(
             core::IoTransitionCapability::kSampledOnly ||
         descriptor.freshness.mode != core::IoFreshnessMode::kProviderValidity ||
         descriptor.liveness != core::IoSignalLivenessMode::kInProcess)
-      return Reply::Err(
-          {"unsupported_capability",
-           "Mock source requires event-driven boolean input validity",
-           {}});
+      return Reply::Err(core::MakeError(
+          "unsupported_capability",
+          core::ErrorReason::io_signal_contract_unsupported));
     if (descriptor.freshness.maximum_age_ns)
       return Reply::Err(invalid());
   }
@@ -140,15 +141,12 @@ core::Result<std::uint64_t> MockBooleanInputProvider::PublishInitial() {
   using Reply = core::Result<std::uint64_t>;
   std::lock_guard lock(state_->mutex);
   if (!state_->accepting)
-    return Reply::Err({"io_source_unavailable",
-                       "Mock boolean input provider is stopped",
-                       {}});
+    return Reply::Err(unavailable(core::ErrorReason::source_not_accepting));
   if (state_->initial_attempted) {
     if (state_->initial_enqueued_sequence)
       return Reply::Ok(*state_->initial_enqueued_sequence);
-    return Reply::Err({"io_source_unavailable",
-                       "Mock initial acquisition was not accepted",
-                       {}});
+    return Reply::Err(
+        unavailable(core::ErrorReason::initial_acquisition_not_enqueued));
   }
   state_->initial_attempted = true;
   const auto received_at_ns = state_->clock.now();
@@ -163,8 +161,7 @@ MockBooleanInputProvider::SetValue(const core::IoSignalId &signal, bool value) {
   using Reply = core::Result<MockBooleanInputSetReceipt>;
   std::lock_guard lock(state_->mutex);
   if (state_->retired)
-    return Reply::Err(
-        {"io_source_unavailable", "Mock input source is retired", {}});
+    return Reply::Err(unavailable(core::ErrorReason::source_retired));
   const auto found = std::find_if(
       state_->acquisition.updates.begin(), state_->acquisition.updates.end(),
       [&](const auto &input) { return input.signal_id == signal; });
@@ -205,17 +202,14 @@ MockBooleanInputProvider::Resume(std::uint64_t generation) {
   if (state_->retired || generation == 0U ||
       generation < state_->driver_generation ||
       (generation == state_->driver_generation && !state_->accepting))
-    return Reply::Err({"io_source_unavailable",
-                       "Mock driver Enable is stale or retired",
-                       {}});
+    return Reply::Err(unavailable(core::ErrorReason::resume_stale_or_disabled));
   if (generation == state_->driver_generation) {
     if (state_->resumed_sequence)
       return Reply::Ok(*state_->resumed_sequence);
     if (state_->resumed_error)
       return Reply::Err(*state_->resumed_error);
-    return Reply::Err({"io_source_unavailable",
-                       "Mock driver Enable has no acquisition receipt",
-                       {}});
+    return Reply::Err(
+        unavailable(core::ErrorReason::acquisition_receipt_missing));
   }
   state_->driver_generation = generation;
   state_->accepting = true;
@@ -251,15 +245,13 @@ MockBooleanInputProvider::RebindIngress(
   if (incarnation == state_->acquisition.incarnation) {
     if (!state_->rebound || state_->ingress != ingress ||
         generation != state_->driver_generation)
-      return Reply::Err(
-          {"io_source_unavailable", "Mock source rebind is stale", {}});
+      return Reply::Err(unavailable(core::ErrorReason::rebind_stale_or_changed));
     if (state_->rebind_error)
       return Reply::Err(*state_->rebind_error);
     return Reply::Ok(state_->rebind_sequence);
   }
   if (generation <= state_->driver_generation)
-    return Reply::Err(
-        {"io_source_unavailable", "Mock source rebind is stale", {}});
+    return Reply::Err(unavailable(core::ErrorReason::rebind_stale_or_changed));
   if (state_->accepting)
     state_->Lose(core::IoIngressLossReason::kDisconnected, state_->clock.now());
   state_->ingress = std::move(ingress);

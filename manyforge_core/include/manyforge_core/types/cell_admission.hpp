@@ -340,11 +340,11 @@ inline constexpr std::string_view kProgramRunnerContactLostCode =
 struct ProgramRunnerContactLossDTO final {
   ProgramCycleStatusDTO established_cycle;
   std::string failure_predicate;
-  std::string message;
-  /// The loss's typed code, always present: the Runner fault's own error code
-  /// for program_runner_fault, kProgramRunnerContactLostCode for every other
-  /// predicate (OD-296 (a)).
-  std::optional<std::string> fault_code{};
+  /// The loss's typed error: its code is the Runner fault's own error code
+  /// for program_runner_fault (with that fault's reason, details and
+  /// external text), kProgramRunnerContactLostCode for every other predicate
+  /// (OD-296 (a)). Replaces the copied message and `fault_code`.
+  ErrorDTO error{};
 
   friend bool operator==(const ProgramRunnerContactLossDTO&,
                          const ProgramRunnerContactLossDTO&) = default;

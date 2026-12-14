@@ -354,15 +354,16 @@ describe('viewer failure isolation', () => {
     expect(driver).toContain('}, -1_000);');
     expect(driver).toContain('continuationTimer.current = window.setTimeout');
     expect(driver).toContain('}, 1_000 / 60);');
-    expect(driver).toContain('}, 0);');
-    expect(driver).toContain('appliedAfterRenderTimer.current = window.setTimeout');
+    expect(driver).not.toContain('}, 0);');
+    expect(driver).toContain('addAfterEffect(() => {');
+    expect(driver).toContain('renderedPresentation.current = pendingAppliedPresentation.current;');
     expect(driver).toContain('rendered.reader.markMeasuredRobotPresentationApplied(rendered.presentation)');
     expect(driver).toContain('pendingAppliedPresentation.current = { presentation: current, reader: livePresentation! };');
     expect(driver).toMatch(
-      /pendingAppliedPresentation\.current = \{ presentation: current, reader: livePresentation! \};[\s\S]*?if \(wakeAfterApply\) wake\(\);/,
+      /pendingAppliedPresentation\.current = \{ presentation: current, reader: livePresentation! \};[\s\S]*?if \(wakeAfterApply\) invalidate\(\);/,
     );
-    expect(driver).not.toMatch(/const acceptPresentation[\s\S]*?wake\(\);[\s\S]*?return true;/);
-    expect(driver).not.toContain('if (changed) wake();');
+    expect(driver).not.toMatch(/const acceptPresentation[\s\S]*?invalidate\(\);[\s\S]*?return true;/);
+    expect(driver).not.toContain('if (changed) invalidate();');
     expect(driver).not.toContain(
       'markMeasuredRobotPresentationApplied(current)',
     );

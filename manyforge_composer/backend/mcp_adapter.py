@@ -126,6 +126,7 @@ TOOL_ROUTES: dict[str, dict[str, tuple[str, str]]] = {
         "trace": ("GET", "/api/debug/export/ros2-medkit"),
         "history": ("GET", "/api/execution/history"),
         "event": ("GET", "/api/execution/history/{sequence}"),
+        "event_by_id": ("GET", "/api/execution/history/events/{event_id}"),
         "health": ("GET", "/api/execution/history/health"),
         "program_recorder": ("GET", "/api/program/diagnostics/health"),
     },

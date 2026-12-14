@@ -24,6 +24,7 @@
 #include "deployment_catalog_codec_internal.hpp"
 #include "manyforge_core/runtime_contract_manifest_codec.hpp"
 #include "manyforge_core/types/command_schema.hpp"
+#include "manyforge_core/types/typed_error.hpp"
 #include "manyforge_deployment/artifact_codec.hpp"
 #include "manyforge_deployment/assistant_settings_codec.hpp"
 #include "manyforge_deployment/cell_graph_codec.hpp"
@@ -41,6 +42,16 @@
 
 namespace manyforge::deployment {
 namespace {
+
+/// A defect in this build's own product-contract state (never input).
+[[noreturn]] void invariant(
+    std::string path,
+    const core::ProblemKind kind = core::ProblemKind::invalid_value) {
+  throw core::TypedError(
+      core::ProblemError(std::move(path), kind)
+          .AsError("invariant_violation",
+                   core::ErrorReason::deployment_internal_invariant));
+}
 
 constexpr std::string_view kZeroDigest =
     "sha256:0000000000000000000000000000000000000000000000000000000000000000";
@@ -271,8 +282,9 @@ qualified_product_contract_state(
                 .api_version = std::string(core::kProductContractApiVersion),
                 .own_field = "product_contract_revision",
             })) {
-      throw std::logic_error(
-          "built-in product contract has an invalid content identity");
+      invariant("product_contracts[" + std::string(contract_id) +
+                    "].product_contract_revision",
+                core::ProblemKind::mismatch);
     }
     return QualifiedProductContractState{
         core::ProductContractRevision(revision), std::move(descriptor)};
@@ -321,7 +333,8 @@ qualified_product_contract_state(
     static const QualifiedProductContractState state = build_state();
     return state;
   }
-  throw std::logic_error("unknown built-in product contract state");
+  invariant("product_contracts[" + std::string(contract_id) + "]",
+            core::ProblemKind::unknown_reference);
 }
 
 [[nodiscard]] CanonicalValue
@@ -991,7 +1004,7 @@ void require_retained_rule_signals(const CanonicalValue &rules,
                                    const core::CellGraphDTO &graph) {
   const auto signals = ResolveRetainedIoSignalCatalog(graph);
   if (!signals.ok())
-    detail::fail_retained_bundle(signals.error().message);
+    throw core::TypedError(signals.error());
   const auto verify_condition = [&](auto &&self,
                                     const CanonicalValue &condition) -> void {
     if (const auto *compare = condition.find_object_member("compare")) {
@@ -1298,7 +1311,7 @@ verify_structural_applicability_projection(
             }
           } else if constexpr (std::is_same_v<Target, core::ComponentTargetCapabilityProviderTargetDTO>) {
             const auto bound = ValidateNonCoordinateProviderTarget(graph, provider);
-            if (!bound.ok()) detail::fail_retained_bundle(bound.error().details.at("reason"));
+            if (!bound.ok()) throw core::TypedError(bound.error());
           } else {
             const auto component = std::find_if(
                 graph.controllable_components.begin(),
@@ -1510,8 +1523,7 @@ verify_current_retained_bundle_projection(const CanonicalValue &root) {
       verified_graph.graph(),
       applicability.value().capability_provider_bindings, runtime_profiles);
   if (!provider_projection.ok())
-    detail::fail_retained_bundle(
-        provider_projection.error().details.at("reason"));
+    throw core::TypedError(provider_projection.error());
   require_structural_catalog_closure(
       verified_graph.graph(),
       applicability.value().capability_provider_bindings,
@@ -2344,11 +2356,9 @@ detail::RetainedBundleReloadAuthority::reload(
     fail_retained_bundle(
         std::string("retained-bundle repository bytes are invalid: ") +
         error.what());
-  } catch (const CellGraphCodecError &error) {
-    fail_retained_bundle(
-        std::string("retained-bundle repository bytes are invalid: ") +
-        error.what());
   }
+  // The cell-graph codec's refusals (core::ProblemError, core::TypedError)
+  // pass through whole.
 }
 
 } // namespace manyforge::deployment

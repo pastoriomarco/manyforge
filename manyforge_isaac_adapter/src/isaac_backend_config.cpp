@@ -95,8 +95,7 @@ void configure_isaac_gripper_action(
                row.command_target_id == value.command_target_id;
       });
   if (authored != configuration.gripper_target_configurations.end() && authored->pneumatic_io)
-    throw core::TypedError("pneumatic_io_unsupported_on_isaac",
-                           "pneumatic_io_unsupported_on_isaac: Isaac drives the gripper itself");
+    throw core::TypedError(core::MakeError("pneumatic_io_unsupported_on_isaac"));
 
   ros2_control_execution::Ros2GripperActionConfig gripper_config;
   gripper_config.action_name =

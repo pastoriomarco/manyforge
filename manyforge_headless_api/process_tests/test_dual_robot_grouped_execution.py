@@ -621,7 +621,8 @@ def _start_run(
                     raise
                 continue
             row, cycle = _runner_command_end(composer, reply, timeout_seconds=20.0)
-            if row["end"]["code"] in retried and attempt < 7:
+            # CommandEndDTO: the refusal is the end's typed `error`.
+            if (row["end"].get("error") or {}).get("code") in retried and attempt < 7:
                 continue
             return _started_run(row, cycle)
         raise AssertionError("unreachable")

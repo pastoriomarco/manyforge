@@ -192,8 +192,10 @@ def _discriminated(value: Any, sibling: Any, json: str, name: str, module: str, 
         if len(fits) != 1:
             return value  # no fit, or objects tried in turn: the union decides
         index = fits[0]
-    elif sibling in arm_json:
-        index = arm_json.index(sibling)
+    elif any(sibling == j or sibling in j.split() for j in arm_json):
+        # An arm's json may list several names (common.fbs: an error details
+        # arm lists its codes).
+        index = next(i for i, j in enumerate(arm_json) if sibling == j or sibling in j.split())
     elif "" in arm_json:  # the fallback arm (json ""; common.fbs)
         index = arm_json.index("")
     else:

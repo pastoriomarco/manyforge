@@ -2,7 +2,7 @@
 // (orchestration_values.py `validate_blackboard_value`, program.py
 // `validate_key_value`, `validate_pose_frame`, `_validate_captured_frame`)
 // with 0.3.1's outcomes, and the Program setting `value_capacity`. Each rule
-// is pinned with its refusal text; the outcomes per path: a node write
+// is pinned with its refusal path and problem; the outcomes per path: a node write
 // `blackboard_write_failed`, an operator write the same, a persistent
 // operator edit `persistent_key_value_invalid` with the frame details, a
 // restored value breaking a rule dropped with the `value_invalid` notice, a
@@ -56,31 +56,35 @@ using Array = CanonicalValue::Array;
   input.capacity = capacity;
   auto compiled = ProgramValues::Compile(std::move(input));
   if (auto *refused = std::get_if<TypedError>(&compiled)) {
-    ADD_FAILURE() << refused->message();
+    ADD_FAILURE() << ErrorJson(*refused);
     std::abort();
   }
   return std::get<std::shared_ptr<const ProgramValues>>(std::move(compiled));
 }
 
-[[nodiscard]] std::optional<std::string> CheckOf(const ProgramValues &program, const std::string &key,
+[[nodiscard]] std::optional<ValueProblem> CheckOf(const ProgramValues &program, const std::string &key,
                                                  const CanonicalValue &value,
                                                  std::optional<FrameRefusal> *details = nullptr) {
   return program.Check(*program.Find(key), value, "blackboard key '" + key + "'", details);
 }
 
+/// `refused` names `path` with `problem`.
+void ExpectRefused(const std::optional<ValueProblem> &refused, std::string path, const ProblemKind problem) {
+  ASSERT_TRUE(refused.has_value());
+  EXPECT_EQ(refused->path, path);
+  EXPECT_EQ(refused->problem, problem);
+}
+
 // ===========================================================================
-// The rules, each with its 0.3.1 refusal.
+// The rules, each with its refusal path and problem.
 // ===========================================================================
 
 TEST(ValueRules, ASceneResourceValueNamesADeclaredSceneResource) {
   const auto program = Rules({Key("part", "scene_resource")});
   EXPECT_FALSE(CheckOf(*program, "part", Text("bin")).has_value());
-  EXPECT_EQ(CheckOf(*program, "part", Text("box")),
-            std::optional<std::string>("blackboard key 'part': does not name a declared scene resource"));
-  EXPECT_EQ(CheckOf(*program, "part", Text("Bin")),
-            std::optional<std::string>("blackboard key 'part': must be a portable lower-case identifier"));
-  EXPECT_EQ(CheckOf(*program, "part", Text("")),
-            std::optional<std::string>("blackboard key 'part': must be a non-empty string"));
+  ExpectRefused(CheckOf(*program, "part", Text("box")), "blackboard key 'part'", ProblemKind::unknown_reference);
+  ExpectRefused(CheckOf(*program, "part", Text("Bin")), "blackboard key 'part'", ProblemKind::invalid_identifier);
+  ExpectRefused(CheckOf(*program, "part", Text("")), "blackboard key 'part'", ProblemKind::empty);
 }
 
 TEST(ValueRules, APoseFrameIsADeclaredFrame) {
@@ -88,23 +92,20 @@ TEST(ValueRules, APoseFrameIsADeclaredFrame) {
   EXPECT_FALSE(CheckOf(*program, "place", PoseIn(CellFrame())).has_value());
   EXPECT_FALSE(CheckOf(*program, "place", PoseIn(SceneFrame("table"))).has_value());
   EXPECT_FALSE(CheckOf(*program, "place", PoseIn(TargetFrame("arm", "base"))).has_value());
-  EXPECT_EQ(CheckOf(*program, "place", PoseIn(SceneFrame("shelf"))),
-            std::optional<std::string>(
-                "blackboard key 'place'.frame_ref.scene_resource_id: does not name a declared scene resource"));
-  EXPECT_EQ(CheckOf(*program, "place", PoseIn(O({{"kind", Text("component_frame")}}))),
-            std::optional<std::string>(
-                "blackboard key 'place'.frame_ref.kind: must be cell_frame, target_frame, or scene_resource"));
-  EXPECT_EQ(CheckOf(*program, "place", PoseIn(O({{"kind", Text("target_frame")}}))),
-            std::optional<std::string>("blackboard key 'place'.frame_ref: is missing required fields ['frame']"));
-  EXPECT_EQ(CheckOf(*program, "place", PoseIn(O({{"kind", Text("cell_frame")}, {"cell_id", Text("c")}}))),
-            std::optional<std::string>("blackboard key 'place'.frame_ref: contains unknown fields ['cell_id']"));
-  EXPECT_EQ(CheckOf(*program, "place", PoseIn(TargetFrame("Arm", "base"))),
-            std::optional<std::string>(
-                "blackboard key 'place'.frame_ref.frame.component_id: must be a Deployment component ID"));
-  EXPECT_EQ(CheckOf(*program, "place",
-                    O({{"position_m", A({N(0.0), N(0.0), N(0.0)})},
-                       {"orientation", O({{"xyzw", A({N(0.0), N(0.0), N(0.0), N(1.0)})}})}})),
-            std::optional<std::string>("blackboard key 'place': is missing required fields ['frame_ref']"));
+  ExpectRefused(CheckOf(*program, "place", PoseIn(SceneFrame("shelf"))),
+                "blackboard key 'place'.frame_ref.scene_resource_id", ProblemKind::unknown_reference);
+  ExpectRefused(CheckOf(*program, "place", PoseIn(O({{"kind", Text("component_frame")}}))),
+                "blackboard key 'place'.frame_ref.kind", ProblemKind::invalid_value);
+  ExpectRefused(CheckOf(*program, "place", PoseIn(O({{"kind", Text("target_frame")}}))),
+                "blackboard key 'place'.frame_ref", ProblemKind::missing);
+  ExpectRefused(CheckOf(*program, "place", PoseIn(O({{"kind", Text("cell_frame")}, {"cell_id", Text("c")}}))),
+                "blackboard key 'place'.frame_ref", ProblemKind::unknown_member);
+  ExpectRefused(CheckOf(*program, "place", PoseIn(TargetFrame("Arm", "base"))),
+                "blackboard key 'place'.frame_ref.frame.component_id", ProblemKind::invalid_identifier);
+  ExpectRefused(CheckOf(*program, "place",
+                        O({{"position_m", A({N(0.0), N(0.0), N(0.0)})},
+                           {"orientation", O({{"xyzw", A({N(0.0), N(0.0), N(0.0), N(1.0)})}})}})),
+                "blackboard key 'place'", ProblemKind::missing);
 }
 
 TEST(ValueRules, APoseKeysAllowedFramesBoundItsFrame) {
@@ -112,31 +113,28 @@ TEST(ValueRules, APoseKeysAllowedFramesBoundItsFrame) {
   place.allowed_frames = std::vector<CanonicalValue>{CellFrame(), SceneFrame("table")};
   const auto program = Rules({place});
   EXPECT_FALSE(CheckOf(*program, "place", PoseIn(SceneFrame("table"))).has_value());
-  EXPECT_EQ(CheckOf(*program, "place", PoseIn(SceneFrame("bin"))),
-            std::optional<std::string>("blackboard key 'place'.frame_ref: is not one of the key's allowed_frames"));
+  ExpectRefused(CheckOf(*program, "place", PoseIn(SceneFrame("bin"))), "blackboard key 'place'.frame_ref",
+                ProblemKind::not_allowed);
 }
 
 // OD-470 (ae): the other checks of 0.3.1's `validate_key_value`, each with
-// its 0.3.1 refusal text.
+// its path and problem.
 TEST(ValueRules, TheTextAndListChecksOf031_OD470ae) {
   const auto program = Rules({Key("label", "string"), Key("names", "string_list")});
   EXPECT_FALSE(CheckOf(*program, "label", Text("a")).has_value());
-  EXPECT_EQ(CheckOf(*program, "label", Text("")),
-            std::optional<std::string>("blackboard key 'label': must be a non-empty string"));
-  EXPECT_EQ(CheckOf(*program, "label", Text(std::string("a\0b", 3U))),
-            std::optional<std::string>("blackboard key 'label': exceeds its text bound or contains NUL"));
+  ExpectRefused(CheckOf(*program, "label", Text("")), "blackboard key 'label'", ProblemKind::empty);
+  ExpectRefused(CheckOf(*program, "label", Text(std::string("a\0b", 3U))), "blackboard key 'label'",
+                ProblemKind::too_large);
   // The bound counts characters, as Python's len: 1,000,000 two-byte
   // characters pass, one more does not.
   std::string wide;
   for (std::size_t i = 0U; i < 1000000U; ++i)
     wide += "\xc3\xa9";
   EXPECT_FALSE(CheckOf(*program, "label", Text(wide)).has_value());
-  EXPECT_EQ(CheckOf(*program, "label", Text(wide + "x")),
-            std::optional<std::string>("blackboard key 'label': exceeds its text bound or contains NUL"));
+  ExpectRefused(CheckOf(*program, "label", Text(wide + "x")), "blackboard key 'label'", ProblemKind::too_large);
   EXPECT_FALSE(CheckOf(*program, "names", A({Text("a"), Text("b")})).has_value());
   EXPECT_FALSE(CheckOf(*program, "names", A({})).has_value());
-  EXPECT_EQ(CheckOf(*program, "names", A({Text("a"), Text("")})),
-            std::optional<std::string>("blackboard key 'names'[1]: must be a non-empty string"));
+  ExpectRefused(CheckOf(*program, "names", A({Text("a"), Text("")})), "blackboard key 'names'[1]", ProblemKind::empty);
 }
 
 // 0.3.1 `_program_number` / `_require_safe_integer_literal` (program.py
@@ -145,16 +143,14 @@ TEST(ValueRules, TheTextAndListChecksOf031_OD470ae) {
 // whatever its literal (0.3.1 accepted a float written as 1e16).
 TEST(ValueRules, AnIntegerBeyondTheExactRangeIsRefused_OD470ae) {
   const auto program = Rules({Key("speed", "float64"), Key("place", "stored_pose")});
-  const std::string range = " integer literal is outside the exact range ±(2^53−1) (±9007199254740991)";
   EXPECT_FALSE(CheckOf(*program, "speed", N(9007199254740991.0)).has_value());
   EXPECT_FALSE(CheckOf(*program, "speed", N(1e300 / 1e290 + 0.5)).has_value());  // not integral
-  EXPECT_EQ(CheckOf(*program, "speed", N(9007199254740992.0)),
-            std::optional<std::string>("blackboard key 'speed'" + range));
-  EXPECT_EQ(CheckOf(*program, "place",
-                    O({{"frame_ref", CellFrame()},
-                       {"position_m", A({N(0.0), N(-1e16), N(0.0)})},
-                       {"orientation", O({{"xyzw", A({N(0.0), N(0.0), N(0.0), N(1.0)})}})}})),
-            std::optional<std::string>("blackboard key 'place'.position_m[1]" + range));
+  ExpectRefused(CheckOf(*program, "speed", N(9007199254740992.0)), "blackboard key 'speed'", ProblemKind::out_of_range);
+  ExpectRefused(CheckOf(*program, "place",
+                        O({{"frame_ref", CellFrame()},
+                           {"position_m", A({N(0.0), N(-1e16), N(0.0)})},
+                           {"orientation", O({{"xyzw", A({N(0.0), N(0.0), N(0.0), N(1.0)})}})}})),
+                "blackboard key 'place'.position_m[1]", ProblemKind::out_of_range);
 }
 
 TEST(ValueRules, ATcpEntryIsItsDirectForm_OD470ae) {
@@ -165,15 +161,15 @@ TEST(ValueRules, ATcpEntryIsItsDirectForm_OD470ae) {
   const CanonicalValue target = O({{"component_id", Text("tool")}, {"command_target_id", Text("gripper")}});
   const CanonicalValue frame = O({{"component_id", Text("tool")}, {"frame_id", Text("tcp")}});
   EXPECT_FALSE(CheckOf(*program, "tcp", entry(target, frame)).has_value());
-  EXPECT_EQ(CheckOf(*program, "tcp", O({{"tcp_id", Text("gripper")}})),
-            std::optional<std::string>("blackboard key 'tcp': is missing required fields ['frame', 'target']"));
-  EXPECT_EQ(CheckOf(*program, "tcp", O({{"target", target}, {"frame", frame}, {"x", Text("y")}})),
-            std::optional<std::string>("blackboard key 'tcp': contains unknown fields ['x']"));
-  EXPECT_EQ(CheckOf(*program, "tcp", entry(O({{"component_id", Text("tool")}, {"frame_id", Text("tcp")}}), frame)),
-            std::optional<std::string>(
-                "blackboard key 'tcp'.target: is missing required fields ['command_target_id']"));
-  EXPECT_EQ(CheckOf(*program, "tcp", entry(target, O({{"component_id", Text("Tool")}, {"frame_id", Text("tcp")}}))),
-            std::optional<std::string>("blackboard key 'tcp'.frame.component_id: must be a Deployment component ID"));
+  ExpectRefused(CheckOf(*program, "tcp", O({{"tcp_id", Text("gripper")}})), "blackboard key 'tcp'",
+                ProblemKind::missing);
+  ExpectRefused(CheckOf(*program, "tcp", O({{"target", target}, {"frame", frame}, {"x", Text("y")}})),
+                "blackboard key 'tcp'", ProblemKind::unknown_member);
+  ExpectRefused(CheckOf(*program, "tcp", entry(O({{"component_id", Text("tool")}, {"frame_id", Text("tcp")}}), frame)),
+                "blackboard key 'tcp'.target", ProblemKind::missing);
+  ExpectRefused(
+      CheckOf(*program, "tcp", entry(target, O({{"component_id", Text("Tool")}, {"frame_id", Text("tcp")}}))),
+      "blackboard key 'tcp'.frame.component_id", ProblemKind::invalid_identifier);
 }
 
 TEST(ValueRules, AStoredPoseHasItsClosedFieldsAndAUnitQuaternion_OD470ae) {
@@ -185,22 +181,22 @@ TEST(ValueRules, AStoredPoseHasItsClosedFieldsAndAUnitQuaternion_OD470ae) {
   const CanonicalValue origin = A({N(0.0), N(0.0), N(0.0)});
   EXPECT_FALSE(CheckOf(*program, "place", pose(origin, unit)).has_value());
   EXPECT_FALSE(CheckOf(*program, "place", pose(origin, O({{"rpy_deg", A({N(0.0), N(90.0), N(0.0)})}}))).has_value());
-  EXPECT_EQ(CheckOf(*program, "place",
-                    O({{"frame_ref", CellFrame()}, {"position_m", origin}, {"orientation", unit}, {"x", N(1.0)}})),
-            std::optional<std::string>("blackboard key 'place': contains unknown fields ['x']"));
-  EXPECT_EQ(CheckOf(*program, "place", pose(A({N(0.0), N(0.0)}), unit)),
-            std::optional<std::string>("blackboard key 'place'.position_m: must contain three numbers"));
-  EXPECT_EQ(CheckOf(*program, "place", pose(A({N(0.0), Text("a"), N(0.0)}), unit)),
-            std::optional<std::string>("blackboard key 'place'.position_m[1]: must be a finite number"));
-  EXPECT_EQ(CheckOf(*program, "place", pose(Text("a"), unit)),
-            std::optional<std::string>("blackboard key 'place'.position_m: must be a list"));
-  EXPECT_EQ(CheckOf(*program, "place",
-                    pose(origin, O({{"xyzw", A({N(0.0), N(0.0), N(0.0), N(1.0)})}, {"rpy_deg", origin}}))),
-            std::optional<std::string>("blackboard key 'place'.orientation: must contain exactly one of xyzw or rpy_deg"));
-  EXPECT_EQ(CheckOf(*program, "place", pose(origin, O({{"xyzw", A({N(0.0), N(0.0), N(1.0)})}}))),
-            std::optional<std::string>("blackboard key 'place'.orientation.xyzw: must contain 4 numbers"));
-  EXPECT_EQ(CheckOf(*program, "place", pose(origin, O({{"xyzw", A({N(0.0), N(0.0), N(0.0), N(2.0)})}}))),
-            std::optional<std::string>("blackboard key 'place'.orientation.xyzw: must already be a unit quaternion"));
+  ExpectRefused(CheckOf(*program, "place",
+                        O({{"frame_ref", CellFrame()}, {"position_m", origin}, {"orientation", unit}, {"x", N(1.0)}})),
+                "blackboard key 'place'", ProblemKind::unknown_member);
+  ExpectRefused(CheckOf(*program, "place", pose(A({N(0.0), N(0.0)}), unit)), "blackboard key 'place'.position_m",
+                ProblemKind::cardinality);
+  ExpectRefused(CheckOf(*program, "place", pose(A({N(0.0), Text("a"), N(0.0)}), unit)),
+                "blackboard key 'place'.position_m[1]", ProblemKind::not_finite);
+  ExpectRefused(CheckOf(*program, "place", pose(Text("a"), unit)), "blackboard key 'place'.position_m",
+                ProblemKind::wrong_type);
+  ExpectRefused(CheckOf(*program, "place",
+                        pose(origin, O({{"xyzw", A({N(0.0), N(0.0), N(0.0), N(1.0)})}, {"rpy_deg", origin}}))),
+                "blackboard key 'place'.orientation", ProblemKind::cardinality);
+  ExpectRefused(CheckOf(*program, "place", pose(origin, O({{"xyzw", A({N(0.0), N(0.0), N(1.0)})}}))),
+                "blackboard key 'place'.orientation.xyzw", ProblemKind::cardinality);
+  ExpectRefused(CheckOf(*program, "place", pose(origin, O({{"xyzw", A({N(0.0), N(0.0), N(0.0), N(2.0)})}}))),
+                "blackboard key 'place'.orientation.xyzw", ProblemKind::invalid_value);
 }
 
 TEST(ValueRules, ATargetFrameMatchesExactlyOneCapturedFrame) {
@@ -210,15 +206,15 @@ TEST(ValueRules, ATargetFrameMatchesExactlyOneCapturedFrame) {
   std::optional<FrameRefusal> details;
   EXPECT_FALSE(CheckOf(*program, "place", PoseIn(TargetFrame("arm", "base")), &details).has_value());
   EXPECT_FALSE(details.has_value());
-  EXPECT_EQ(CheckOf(*program, "place", PoseIn(TargetFrame("arm", "gone")), &details),
-            std::optional<std::string>("blackboard key 'place'.frame_ref: frame_missing: arm/gone"));
+  ExpectRefused(CheckOf(*program, "place", PoseIn(TargetFrame("arm", "gone")), &details),
+                "blackboard key 'place'.frame_ref", ProblemKind::missing);
   ASSERT_TRUE(details.has_value());
   EXPECT_EQ(details->component_id, "arm");
   EXPECT_EQ(details->frame_id, "gone");
   EXPECT_FALSE(details->ambiguous);  // frame_missing
   details.reset();
-  EXPECT_EQ(CheckOf(*program, "place", PoseIn(TargetFrame("arm", "twice")), &details),
-            std::optional<std::string>("blackboard key 'place'.frame_ref: reference_ambiguous: arm/twice"));
+  ExpectRefused(CheckOf(*program, "place", PoseIn(TargetFrame("arm", "twice")), &details),
+                "blackboard key 'place'.frame_ref", ProblemKind::ambiguous_reference);
   ASSERT_TRUE(details.has_value());
   EXPECT_TRUE(details->ambiguous);  // reference_ambiguous
   // Without captured facts only the shape.
@@ -232,12 +228,11 @@ TEST(ValueRules, PosesInsideCartesianPathsAndRecordFieldsNameDeclaredFrames) {
   const auto program = Rules({Key("path", "cartesian_path"), grasp}, Facts());
   const CanonicalValue unframed = O({{"position_m", A({N(0.0), N(0.0), N(0.0)})}});
   EXPECT_FALSE(CheckOf(*program, "path", A({PoseIn(CellFrame()), unframed})).has_value());
-  EXPECT_EQ(CheckOf(*program, "path", A({PoseIn(CellFrame()), PoseIn(SceneFrame("shelf"))})),
-            std::optional<std::string>(
-                "blackboard key 'path'[1].frame_ref.scene_resource_id: does not name a declared scene resource"));
+  ExpectRefused(CheckOf(*program, "path", A({PoseIn(CellFrame()), PoseIn(SceneFrame("shelf"))})),
+                "blackboard key 'path'[1].frame_ref.scene_resource_id", ProblemKind::unknown_reference);
   std::optional<FrameRefusal> details;
-  EXPECT_EQ(CheckOf(*program, "path", A({PoseIn(TargetFrame("arm", "gone")), PoseIn(CellFrame())}), &details),
-            std::optional<std::string>("blackboard key 'path'[0].frame_ref: frame_missing: arm/gone"));
+  ExpectRefused(CheckOf(*program, "path", A({PoseIn(TargetFrame("arm", "gone")), PoseIn(CellFrame())}), &details),
+                "blackboard key 'path'[0].frame_ref", ProblemKind::missing);
   ASSERT_TRUE(details.has_value());
   EXPECT_EQ(details->frame_id, "gone");
 
@@ -245,10 +240,9 @@ TEST(ValueRules, PosesInsideCartesianPathsAndRecordFieldsNameDeclaredFrames) {
     return O({{"approach", A({PoseIn(CellFrame()), PoseIn(CellFrame())})}, {"pose", pose}});
   };
   EXPECT_FALSE(CheckOf(*program, "grasp", record(PoseIn(TargetFrame("arm", "base")))).has_value());
-  EXPECT_EQ(CheckOf(*program, "grasp", record(unframed)),
-            std::optional<std::string>("blackboard key 'grasp'.pose must contain frame_ref"));
-  EXPECT_EQ(CheckOf(*program, "grasp", record(PoseIn(TargetFrame("arm", "twice")))),
-            std::optional<std::string>("blackboard key 'grasp'.pose.frame_ref: reference_ambiguous: arm/twice"));
+  ExpectRefused(CheckOf(*program, "grasp", record(unframed)), "blackboard key 'grasp'.pose", ProblemKind::missing);
+  ExpectRefused(CheckOf(*program, "grasp", record(PoseIn(TargetFrame("arm", "twice")))),
+                "blackboard key 'grasp'.pose.frame_ref", ProblemKind::ambiguous_reference);
 }
 
 // ===========================================================================
@@ -259,12 +253,28 @@ TEST(ValueRuleOutcomes, NodeAndOperatorWritesAreRefusedAndNothingChanges) {
   auto store = OpenStore(Rules({Key("part", "scene_resource"), Key("place", "stored_pose")}, Facts()));
   auto node = store->PrepareResultWrite({KeyWrite{"place", PoseIn(TargetFrame("arm", "gone"))}}, NodeOrigin("n1"));
   ASSERT_TRUE(std::holds_alternative<NodeFailure>(node));
-  EXPECT_EQ(std::get<NodeFailure>(node).code(), codes::kBlackboardWriteFailed);
-  EXPECT_EQ(std::get<NodeFailure>(node).message(), "blackboard key 'place'.frame_ref: frame_missing: arm/gone");
+  const NodeFailure &node_failure = std::get<NodeFailure>(node);
+  EXPECT_EQ(node_failure.code(), codes::kBlackboardWriteFailed);
+  EXPECT_TRUE(node_failure.has_reason(ErrorReason::value_refused));
+  const auto *node_details = node_failure.error().details_as_blackboard();
+  ASSERT_NE(node_details, nullptr);
+  ASSERT_NE(node_details->key(), nullptr);
+  EXPECT_EQ(node_details->key()->string_view(), "place");
+  ASSERT_NE(node_details->problem(), nullptr);
+  EXPECT_EQ(node_details->problem()->path()->string_view(), "place.frame_ref");
+  EXPECT_EQ(node_details->problem()->problem(), link::ProblemKind::missing);
   auto edit = store->WriteInput("part", Text("shelf"), OperatorOrigin());
   ASSERT_TRUE(std::holds_alternative<TypedError>(edit));
-  EXPECT_EQ(std::get<TypedError>(edit).code(), codes::kBlackboardWriteFailed);
-  EXPECT_EQ(std::get<TypedError>(edit).message(), "blackboard key 'part': does not name a declared scene resource");
+  const TypedError &edit_refused = std::get<TypedError>(edit);
+  EXPECT_EQ(edit_refused.code(), codes::kBlackboardWriteFailed);
+  EXPECT_TRUE(edit_refused.has_reason(ErrorReason::value_refused));
+  const auto *edit_details = edit_refused.error().details_as_blackboard();
+  ASSERT_NE(edit_details, nullptr);
+  ASSERT_NE(edit_details->key(), nullptr);
+  EXPECT_EQ(edit_details->key()->string_view(), "part");
+  ASSERT_NE(edit_details->problem(), nullptr);
+  EXPECT_EQ(edit_details->problem()->path()->string_view(), "part");
+  EXPECT_EQ(edit_details->problem()->problem(), link::ProblemKind::unknown_reference);
   EXPECT_TRUE(std::holds_alternative<ReadFailure>(store->Read("part")));
   EXPECT_TRUE(std::holds_alternative<ReadFailure>(store->Read("place")));
 }
@@ -295,9 +305,6 @@ TEST(ValueCapacity, AWriteBeyondTheCapacityIsRefusedTypedAndNothingIsWritten) {
   ASSERT_TRUE(std::holds_alternative<TypedError>(long_text));
   const TypedError &refused = std::get<TypedError>(long_text);
   EXPECT_EQ(refused.code(), codes::kProgramValueCapacityExceeded);
-  EXPECT_EQ(refused.message(),
-            "blackboard key 'label' holds at most 64 bytes of text (Program setting value_capacity.text_bytes); the "
-            "value has 65");
   EXPECT_EQ(PresentedDetails(refused), (Object{{"capacity", Int(64)}, {"key", Text("label")}, {"limit", Text("text_bytes")},
                                      {"size", Int(65)}}));
   EXPECT_EQ(std::get<CanonicalValue>(store->Read("label")), Text(std::string(64U, 'x')));
@@ -369,13 +376,11 @@ TEST(ValueCapacity, StoredValuesBeyondTheCapacityRefuseTheStartNamingEachKey) {
   ASSERT_TRUE(backstop.has_value());
   const TypedError &refused = *backstop;
   EXPECT_EQ(refused.code(), codes::kProgramValueCapacityExceeded);
-  EXPECT_EQ(refused.message(),
-            "stored values exceed the Program setting value_capacity: 'label', 'names'; reset them to their "
-            "initial values, or cancel");
   EXPECT_EQ(Member(PresentedDetails(refused), "problem"), Text("stored_value_exceeds_capacity"));
+  // The first value plus the total on the carriers (lean_cut, OD-547 (2)).
   EXPECT_EQ(Member(PresentedDetails(refused), "values"),
-            A({O({{"capacity", Int(64)}, {"key", Text("label")}, {"limit", Text("text_bytes")}, {"size", Int(70)}}),
-               O({{"capacity", Int(2)}, {"key", Text("names")}, {"limit", Text("list_items")}, {"size", Int(3)}})}));
+            A({O({{"capacity", Int(64)}, {"key", Text("label")}, {"limit", Text("text_bytes")}, {"size", Int(70)}})}));
+  EXPECT_EQ(Member(PresentedDetails(refused), "values_total"), Int(2));
   EXPECT_TRUE(register_values.dropped.empty());
 }
 
@@ -488,7 +493,7 @@ struct Document {
 TEST(ValueRulesEndToEnd, AStoredValueEditUsesTheAppliedFrameFacts) {
   AppliedProgramValues source;
   auto loaded = source.FromApplied(Applied(ProgramDocument(), ComputedFacts()));
-  ASSERT_TRUE(std::holds_alternative<AppliedValues>(loaded)) << std::get<TypedError>(loaded).message();
+  ASSERT_TRUE(std::holds_alternative<AppliedValues>(loaded)) << ErrorJson(std::get<TypedError>(loaded));
   const AppliedValues &values = std::get<AppliedValues>(loaded);
   const KeyDeclaration &place = *values.activation.program->Find("place");
   const KeyDeclaration &part = *values.activation.program->Find("part");
@@ -497,19 +502,36 @@ TEST(ValueRulesEndToEnd, AStoredValueEditUsesTheAppliedFrameFacts) {
   const auto missing = values.check(place, PoseIn(TargetFrame("arm", "gone")));
   ASSERT_TRUE(missing.has_value());
   EXPECT_EQ(missing->code(), codes::kPersistentKeyValueInvalid);
-  EXPECT_EQ(missing->message(), "blackboard key 'place'.frame_ref: frame_missing: arm/gone");
-  EXPECT_EQ(PresentedDetails(*missing), (Object{{"component_id", Text("arm")},
-                                      {"reason", Text("frame_missing")},
-                                      {"reference_id", Text("gone")},
-                                      {"reference_type", Text("component_frame")}}));
+  EXPECT_TRUE(missing->has_reason(ErrorReason::frame_missing));
+  const auto *missing_details = missing->error().details_as_persistent_key();
+  ASSERT_NE(missing_details, nullptr);
+  ASSERT_NE(missing_details->component_id(), nullptr);
+  EXPECT_EQ(missing_details->component_id()->string_view(), "arm");
+  ASSERT_NE(missing_details->reference_id(), nullptr);
+  EXPECT_EQ(missing_details->reference_id()->string_view(), "gone");
+  EXPECT_EQ(missing_details->reference_type(),
+            link::ErrorDetailsPersistentKeyReferenceType::component_frame);
+  ASSERT_NE(missing_details->problem(), nullptr);
+  EXPECT_EQ(missing_details->problem()->path()->string_view(), "blackboard key 'place'.frame_ref");
+  EXPECT_EQ(missing_details->problem()->problem(), link::ProblemKind::missing);
   const auto outside = values.check(place, PoseIn(CellFrame()));
   ASSERT_TRUE(outside.has_value());
   EXPECT_EQ(outside->code(), codes::kPersistentKeyValueInvalid);
-  EXPECT_EQ(outside->message(), "blackboard key 'place'.frame_ref: is not one of the key's allowed_frames");
-  EXPECT_TRUE(PresentedDetails(*outside).empty());
+  EXPECT_FALSE(outside->reason().has_value());
+  const auto *outside_details = outside->error().details_as_persistent_key();
+  ASSERT_NE(outside_details, nullptr);
+  ASSERT_NE(outside_details->problem(), nullptr);
+  EXPECT_EQ(outside_details->problem()->path()->string_view(), "blackboard key 'place'.frame_ref");
+  EXPECT_EQ(outside_details->problem()->problem(), link::ProblemKind::not_allowed);
   const auto undeclared = values.check(part, Text("shelf"));
   ASSERT_TRUE(undeclared.has_value());
-  EXPECT_EQ(undeclared->message(), "blackboard key 'part': does not name a declared scene resource");
+  EXPECT_EQ(undeclared->code(), codes::kPersistentKeyValueInvalid);
+  EXPECT_FALSE(undeclared->reason().has_value());
+  const auto *undeclared_details = undeclared->error().details_as_persistent_key();
+  ASSERT_NE(undeclared_details, nullptr);
+  ASSERT_NE(undeclared_details->problem(), nullptr);
+  EXPECT_EQ(undeclared_details->problem()->path()->string_view(), "blackboard key 'part'");
+  EXPECT_EQ(undeclared_details->problem()->problem(), link::ProblemKind::unknown_reference);
 
   // Facts without their rows, or of another Apply, are not used. Behaviour
   // row (S9): facts without their required members cannot be carried by the
@@ -546,25 +568,31 @@ TEST(ValueRulesEndToEnd, MalformedFrameFactsAreRefusedAsIn031_OD470x) {
   const auto uncarried = [](const CanonicalValue &facts) {
     EXPECT_THROW(static_cast<void>(Applied(ProgramDocument(), facts)), link::json_view::ViewError);
   };
-  const auto refused = [&source](const CanonicalValue &facts, const std::string &message) {
+  const auto refused = [&source](const CanonicalValue &facts, const link::ProblemKind problem) {
     auto loaded = source.FromApplied(Applied(ProgramDocument(), facts));
-    ASSERT_TRUE(std::holds_alternative<TypedError>(loaded)) << message;
-    EXPECT_EQ(std::get<TypedError>(loaded).code(), codes::kPersistentKeyActivationUnavailable) << message;
-    EXPECT_EQ(std::get<TypedError>(loaded).message(), message);
+    ASSERT_TRUE(std::holds_alternative<TypedError>(loaded)) << link::EnumNameProblemKind(problem);
+    const TypedError &refusal = std::get<TypedError>(loaded);
+    EXPECT_EQ(refusal.code(), codes::kPersistentKeyActivationUnavailable) << link::EnumNameProblemKind(problem);
+    EXPECT_TRUE(refusal.has_reason(ErrorReason::activation_refused)) << link::EnumNameProblemKind(problem);
+    const auto *details = refusal.error().details_as_persistent_key();
+    ASSERT_NE(details, nullptr);
+    ASSERT_NE(details->problem(), nullptr);
+    EXPECT_EQ(details->problem()->path()->string_view(), "program_frame_facts");
+    EXPECT_EQ(details->problem()->problem(), problem);
   };
-  const std::string malformed = "committed program frame facts are malformed";
-  const std::string other = "committed program frame facts do not match the committed activation";
   uncarried(FactsWith("extra", Text("x")));                       // not closed
   uncarried(FactsWith("graph_revision", CanonicalValue(), true));  // a member missing
-  refused(FactsWith("program_binding_id", Text("sha256:" + std::string(64U, '9'))), other);
-  refused(FactsWith("components", A({Text("b"), Text("a")})), malformed);  // not sorted
-  refused(FactsWith("components", A({Text("arm"), Text("arm")})), malformed);
-  refused(FactsWith("components", A({Text("")})), malformed);
-  refused(FactsWith("frames", A({Row("tool", "base", Int(1))})), malformed);  // component not listed
-  refused(FactsWith("frames", A({Row("arm", "base", Int(3))})), malformed);   // count not 1 or 2
-  refused(FactsWith("frames", A({Row("arm", "base", Int(0))})), malformed);
-  refused(FactsWith("frames", A({Row("arm", "tool", Int(1)), Row("arm", "base", Int(1))})), malformed);  // not sorted
-  refused(FactsWith("frames", A({Row("arm", "base", Int(1)), Row("arm", "base", Int(2))})), malformed);  // twice
+  refused(FactsWith("program_binding_id", Text("sha256:" + std::string(64U, '9'))), link::ProblemKind::mismatch);
+  refused(FactsWith("components", A({Text("b"), Text("a")})), link::ProblemKind::invalid_value);  // not sorted
+  refused(FactsWith("components", A({Text("arm"), Text("arm")})), link::ProblemKind::invalid_value);
+  refused(FactsWith("components", A({Text("")})), link::ProblemKind::invalid_value);
+  refused(FactsWith("frames", A({Row("tool", "base", Int(1))})), link::ProblemKind::invalid_value);  // component not listed
+  refused(FactsWith("frames", A({Row("arm", "base", Int(3))})), link::ProblemKind::invalid_value);   // count not 1 or 2
+  refused(FactsWith("frames", A({Row("arm", "base", Int(0))})), link::ProblemKind::invalid_value);
+  refused(FactsWith("frames", A({Row("arm", "tool", Int(1)), Row("arm", "base", Int(1))})),
+          link::ProblemKind::invalid_value);  // not sorted
+  refused(FactsWith("frames", A({Row("arm", "base", Int(1)), Row("arm", "base", Int(2))})),
+          link::ProblemKind::invalid_value);  // twice
   uncarried(FactsWith("frames", A({O({{"match_count", Int(1)},
                                       {"reference", O({{"component_id", Text("arm")}, {"frame_id", Text("base")}})},
                                       {"x", Int(1)}})})));
@@ -582,7 +610,7 @@ TEST(ValueRulesEndToEnd, MalformedFrameFactsAreRefusedAsIn031_OD470x) {
 TEST(ValueRulesEndToEnd, TheRunsStoreChecksLoadsAndWritesAgainstTheAppliedFacts) {
   const Document document(ProgramDocument());
   auto input = ReadProgramValues(document, nullptr);
-  ASSERT_TRUE(std::holds_alternative<ProgramValuesInput>(input)) << std::get<TypedError>(input).message();
+  ASSERT_TRUE(std::holds_alternative<ProgramValuesInput>(input)) << ErrorJson(std::get<TypedError>(input));
   auto &values = std::get<ProgramValuesInput>(input);
   EXPECT_EQ(values.scene_resource_ids, (std::set<std::string, std::less<>>{"bin"}));
   values.frame_facts = FrameFacts{{{"arm", "base"}, 1}};
@@ -623,7 +651,9 @@ TEST(ValueRulesEndToEnd, TheValueCapacitySettingIsReadAndRangeChecked) {
     auto refused = read(setting);
     ASSERT_TRUE(std::holds_alternative<TypedError>(refused)) << path;
     EXPECT_EQ(std::get<TypedError>(refused).code(), codes::kProgramCaptureResolutionFailed);
-    EXPECT_EQ(Member(PresentedDetails(std::get<TypedError>(refused)), "path"), Text(path));
+    // The setting's typed problem (the code's program_node arm).
+    const auto details = PresentedDetails(std::get<TypedError>(refused));
+    EXPECT_EQ(Member(Member(details, "problem").as_object(), "path"), Text(path));
   }
 }
 
@@ -645,11 +675,8 @@ TEST(ValueRulesEndToEnd, TheApplyTimeReadNamesStoredValuesBeyondTheCandidatesCap
   const auto backstop = StoredValuesBeyondCapacity(capacity, {{"part", Text(std::string(65U, 'x'))}});
   ASSERT_TRUE(backstop.has_value());
   EXPECT_EQ(warning->code(), codes::kProgramValueCapacityExceeded);
-  EXPECT_EQ(warning->message(), backstop->message());
+  EXPECT_EQ(warning->reason(), backstop->reason());
   EXPECT_EQ(PresentedDetails(*warning), PresentedDetails(*backstop));
-  EXPECT_EQ(warning->message(),
-            "stored values exceed the Program setting value_capacity: 'part'; reset them to their initial values, "
-            "or cancel");
   // A candidate ReadProgramValues refuses is refused the same way.
   auto unreadable = CandidateCapacityExcess(
       Document(ProgramDocument({{"value_capacity", O({{"text_bytes", Int(63)}})}})), stored);

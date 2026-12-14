@@ -191,11 +191,12 @@ TEST_F(PersistentKeysReference, DropForgetsARefusedRestoredValueWithANotice) {
   RegisterEditIdentity run_start;
   run_start.source_label = "run_start";
   run_start.program_run_id = RunId{1};  // kept as the integer it is
-  registry->Drop(kCellA, "pose", kReasonValueInvalid, std::string("frame not allowed"), run_start);
+  const TypedError refusal = TypedError::Make("persistent_key_value_invalid");
+  registry->Drop(kCellA, "pose", kReasonValueInvalid, refusal, run_start);
 
   EXPECT_TRUE(registry->Values(kCellA).empty());
   const std::vector<PersistentNotice> expected{PersistentNotice{
-      kCellA, std::string("pose"), std::string(kReasonValueInvalid), std::string("frame not allowed")}};
+      kCellA, std::string("pose"), std::string(kReasonValueInvalid), refusal}};
   EXPECT_EQ(registry->TakeNotices(), expected);
   std::vector<CanonicalValue> dropped;
   for (const auto &edit : registry->Edits(kCellA))
@@ -203,7 +204,7 @@ TEST_F(PersistentKeysReference, DropForgetsARefusedRestoredValueWithANotice) {
       dropped.push_back(edit);
   ASSERT_EQ(dropped.size(), 1U);
   EXPECT_EQ(EditField(dropped[0], "reason"), Text("value_invalid"));
-  EXPECT_EQ(EditField(dropped[0], "detail"), Text("frame not allowed"));
+  EXPECT_EQ(Member(EditField(dropped[0], "error").as_object(), "code"), Text("persistent_key_value_invalid"));
   EXPECT_EQ(EditField(dropped[0], "program_run_id"), Int(1));
   EXPECT_EQ(EditField(dropped[0], "source_label"), Text("run_start"));
 
@@ -213,7 +214,7 @@ TEST_F(PersistentKeysReference, DropForgetsARefusedRestoredValueWithANotice) {
   FailWrites();
   Commit(*again, kCellA, *pose.program, "pose", 2);
   ASSERT_TRUE(log_.WaitForErrors(1U));
-  again->Drop(kCellA, "pose", kReasonValueInvalid, std::nullopt, run_start);
+  again->Drop(kCellA, "pose", kReasonValueInvalid, TypedError::Make("persistent_key_value_invalid"), run_start);
   EXPECT_TRUE(again->Values(kCellA).empty());
   const auto notices = again->TakeNotices();
   ASSERT_EQ(notices.size(), 1U);
@@ -308,7 +309,10 @@ TEST_F(PersistentKeysReference, AProjectPathIsBoundedTo4096Bytes) {
   const auto refused = registry->Commit(longest + "p", *index.program->Find("index"), Int(1), Operator());
   ASSERT_TRUE(refused.has_value());
   EXPECT_EQ(refused->code(), codes::kPersistentKeyStorageUnavailable);
-  EXPECT_NE(refused->message().find("project_path"), std::string::npos);
+  EXPECT_EQ(refused->reason(), std::optional<ErrorReason>(ErrorReason::project_path_invalid));
+  const auto *limit = refused->error().details_as_size_limit();
+  ASSERT_NE(limit, nullptr);
+  EXPECT_EQ(limit->limit(), std::optional<std::int64_t>(4096));
 }
 
 // KEEP-AS-REFERENCE test_persistent_keys.py::test_a_v4_register_is_refused_by_name_and_left_untouched

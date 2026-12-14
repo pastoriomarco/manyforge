@@ -1,6 +1,8 @@
 #include <algorithm>
 #include <limits>
+#include <manyforge_core/types/error_catalog.generated.hpp>
 #include <manyforge_core/execution_collision_support.hpp>
+#include <manyforge_core/types/typed_error.hpp>
 #include <manyforge_roboplan/retained_collision_world_publisher.hpp>
 #include <string>
 #include <utility>
@@ -9,12 +11,19 @@
 namespace manyforge::roboplan_backend {
 namespace {
 
-template <typename T> core::Result<T> publication_error(std::string message) {
-  return core::Result<T>::Err(core::ErrorDTO{
-      std::string(core::to_string(core::ErrorCode::kInvariantViolation)),
-      std::move(message),
-      {},
-  });
+template <typename T>
+core::Result<T> publication_error(const core::ErrorReason reason) {
+  return core::Result<T>::Err(
+      core::MakeError(core::error_codes::kInvariantViolation, reason));
+}
+
+/// The refusal with the projector's typed error as its cause (C18).
+template <typename T>
+core::Result<T> publication_cause_error(const core::ErrorReason reason,
+                                        core::ErrorDTO cause) {
+  auto error = core::MakeError(core::error_codes::kInvariantViolation, reason);
+  core::SetCause(error, std::move(cause));
+  return core::Result<T>::Err(std::move(error));
 }
 
 } // namespace
@@ -32,7 +41,7 @@ RetainedCollisionWorldPublisher::create(
     const std::int64_t observed_timestamp_ns, Clock clock) {
   if (publisher_id.empty() || !clock) {
     return publication_error<std::shared_ptr<RetainedCollisionWorldPublisher>>(
-        "collision-world publisher id and clock must be available");
+        core::ErrorReason::collision_world_publisher_input_missing);
   }
 
   auto publisher = std::shared_ptr<RetainedCollisionWorldPublisher>(
@@ -40,8 +49,10 @@ RetainedCollisionWorldPublisher::create(
           std::move(projector), std::move(publisher_id), std::move(clock)));
   auto initialized = publisher->publish(initial_scene, observed_timestamp_ns);
   if (!initialized.ok()) {
-    return publication_error<std::shared_ptr<RetainedCollisionWorldPublisher>>(
-        initialized.error().message);
+    return publication_cause_error<
+        std::shared_ptr<RetainedCollisionWorldPublisher>>(
+        core::ErrorReason::collision_world_projection_failed,
+        initialized.error());
   }
   return core::Result<std::shared_ptr<RetainedCollisionWorldPublisher>>::Ok(
       std::move(publisher));
@@ -53,7 +64,7 @@ RetainedCollisionWorldPublisher::reserve_private_collision_world_revision() {
   if (collision_world_revision_sequence_ ==
       std::numeric_limits<std::uint64_t>::max()) {
     return publication_error<std::uint64_t>(
-        "collision-world revision sequence is exhausted");
+        core::ErrorReason::collision_world_revision_sequence_exhausted);
   }
   return core::Result<std::uint64_t>::Ok(
       ++collision_world_revision_sequence_);
@@ -66,22 +77,22 @@ RetainedCollisionWorldPublisher::publish(
   std::lock_guard<std::mutex> lock(writer_mutex_);
   if (observed_timestamp_ns < 0) {
     return publication_error<core::CollisionWorldRevision>(
-        "collision-world publication timestamp is negative");
+        core::ErrorReason::collision_world_publication_timestamp_negative);
   }
   if (collision_world_revision_sequence_ ==
           std::numeric_limits<std::uint64_t>::max() ||
       policy_revision_id_ == std::numeric_limits<std::uint64_t>::max()) {
     return publication_error<core::CollisionWorldRevision>(
-        "collision-world publication counter is exhausted");
+        core::ErrorReason::collision_world_publication_counter_exhausted);
   }
 
   const std::uint64_t proposed_policy_revision = policy_revision_id_ + 1U;
   auto policy = projector_.project_effective_policy(logical_scene,
                                                     proposed_policy_revision);
   if (!policy.ok()) {
-    return publication_error<core::CollisionWorldRevision>(
-        "effective collision-policy projection failed: " +
-        policy.error().message);
+    return publication_cause_error<core::CollisionWorldRevision>(
+        core::ErrorReason::collision_world_policy_projection_failed,
+        policy.error());
   }
   const bool policy_changed =
       policy_revision_id_ == 0U ||
@@ -95,8 +106,8 @@ RetainedCollisionWorldPublisher::publish(
   auto world = projector_.project(logical_scene, proposed_world_revision,
                                   observed_timestamp_ns, publisher_id_);
   if (!world.ok()) {
-    return publication_error<core::CollisionWorldRevision>(
-        "collision-world projection failed: " + world.error().message);
+    return publication_cause_error<core::CollisionWorldRevision>(
+        core::ErrorReason::collision_world_projection_failed, world.error());
   }
 
   auto world_ptr = std::make_shared<const core::CollisionWorldSnapshot>(
@@ -112,7 +123,7 @@ RetainedCollisionWorldPublisher::publish(
       !runtime->policy_index || !runtime->lookup_order_valid ||
       !runtime->distance_selection_order_valid) {
     return publication_error<core::CollisionWorldRevision>(
-        "collision runtime bundle preparation failed closed");
+        core::ErrorReason::collision_world_runtime_bundle_preparation_failed);
   }
 
   core::CollisionWorldLeaseInventory next_inventory;

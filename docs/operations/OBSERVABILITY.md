@@ -612,8 +612,9 @@ docker cp manyforge-development-workbench:/tmp/history.ndjson .
 
 Without `--application-start-id`, `--program-run-id` means a run of the
 current start. `--history-file <state root>/history/history.v<N>.sqlite3`
-reads a History file instead, without the application (from a checkout on
-the host: `python3 -I manyforge_headless_api/history_export.py export
---history-file … --application-start-id <A> --out history.ndjson`); it never
+reads a History file instead, without the application (use `./manyforge collect`
+for a full bug-report bundle, or run the exporter inside the ManyForge image
+with `docker run --rm --network none -v <state root>:<state root>:ro <image>
+python3 -m manyforge_headless_api history export --history-file …`); it never
 writes beside the file. `--max-rows` (default 1,000,000) bounds the export;
 when it is reached, the newest rows are kept and the command says so.

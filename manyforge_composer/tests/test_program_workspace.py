@@ -1886,7 +1886,7 @@ def test_program_apply_sends_the_browser_start_id_and_a_fresh_manager_key(
     row = response.json()["command"]
     assert (row["kind"], row["request_key"]) == ("program_apply", body["requestKey"])
     ended = state.apply_commands.ended_row(body["requestKey"])
-    assert (ended["end"]["outcome"], ended["end"]["code"]) == ("succeeded", None)
+    assert (ended["end"]["outcome"], ended["end"]["error"]) == ("succeeded", None)
     assert ended["step"] == "applying"
     assert ended["step_source"] == {
         "status": "manager_apply", "apply_id": 1, "apply_generation": 4,
@@ -2123,7 +2123,7 @@ def test_program_revert_refuses_a_saved_deployment_other_than_applied_before_any
     assert response.status_code == 200, response.text
     ended = state.apply_commands.ended_row(body["requestKey"])
     assert ended["kind"] == "program_revert"
-    assert (ended["end"]["outcome"], ended["end"]["code"]) == (
+    assert (ended["end"]["outcome"], ended["end"]["error"]["code"]) == (
         "refused", "scenario_revert_requires_deployment")
     assert ended["step"] == "previewing"
     # Refused before the Manager preview: no Manager call at all.
@@ -2204,7 +2204,7 @@ def test_program_revert_partial_contained_install_keeps_the_claim(
     # OD-214: a failure after acceptance ends the row `failed` (not refused).
     assert response.status_code == 200, response.text
     ended = state.apply_commands.ended_row(body["requestKey"])
-    assert (ended["end"]["outcome"], ended["end"]["code"]) == (
+    assert (ended["end"]["outcome"], ended["end"]["error"]["code"]) == (
         "failed", "composer_workspace_install_failed")
     assert ended["step"] == "applying"
     assert state.authoring_workspace.failed_closed is not None

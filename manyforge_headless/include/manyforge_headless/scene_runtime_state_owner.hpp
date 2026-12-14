@@ -3,6 +3,7 @@
 #include <manyforge_core/types/logical_scene_snapshot.hpp>
 #include <manyforge_core/types/request_key.hpp>
 #include <manyforge_core/types/scene_transaction.hpp>
+#include <manyforge_core/types/typed_error.hpp>
 
 #include <cstddef>
 #include <cstdint>
@@ -14,6 +15,7 @@
 #include <string>
 #include <string_view>
 #include <tuple>
+#include <utility>
 #include <variant>
 #include <vector>
 
@@ -28,9 +30,21 @@ inline constexpr std::size_t kDefaultMaximumPoseObservationKeys = 4096U;
 inline constexpr std::size_t kMaximumPoseObserverSessions =
     kDefaultMaximumPoseObservationKeys;
 
+/// One scene-runtime-owner refusal: its typed problem. The classes and their
+/// std::runtime_error family are the callers' contract; the Manager boundary
+/// re-throws the problem under the code it reports.
 class SceneRuntimeStateError : public std::runtime_error {
 public:
-  using std::runtime_error::runtime_error;
+  explicit SceneRuntimeStateError(manyforge::core::ValidationProblem problem)
+      : std::runtime_error(manyforge::core::ProblemError(problem).what()),
+        problem_(std::move(problem)) {}
+
+  [[nodiscard]] const manyforge::core::ValidationProblem &problem() const noexcept {
+    return problem_;
+  }
+
+private:
+  manyforge::core::ValidationProblem problem_;
 };
 
 class SceneRuntimeStateConflictError final : public SceneRuntimeStateError {
@@ -149,7 +163,7 @@ enum class CarriedObjectLossSignal { kSent, kPublished, kNotApplicable, kFailed 
 struct CarriedObjectLossEvent final {
   std::string event_id;
   std::string scene_resource_id;
-  std::string full_text;
+  manyforge::core::ErrorDTO error;
   std::string carried_object_attachment_id;
   std::string controllable_component_id;
   std::string command_target_id;

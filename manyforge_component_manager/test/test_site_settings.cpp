@@ -55,12 +55,38 @@ TEST(SiteSettings, CarriesAbsoluteProjectFoldersInFileOrder) {
   EXPECT_TRUE(both.project_folders().empty());
 }
 
+TEST(SiteSettings, DiscoveryIsVersionThreeOnly) {
+  EXPECT_NO_THROW(static_cast<void>(ParseSiteSettings(
+      R"({"schema":"manyforge.site.v3","ros_discovery":{"allowed_peers":["::1","other.example"],"interface":"eth0"}})")));
+  EXPECT_NO_THROW(static_cast<void>(ParseSiteSettings(
+      R"({"schema":"manyforge.site.v3","ros_discovery":{"allowed_peers":[]}})")));
+  EXPECT_THROW(static_cast<void>(ParseSiteSettings(
+      R"({"schema":"manyforge.site.v2","ros_discovery":{"allowed_peers":[]}})")),
+               SiteRosDiscoverySettingsError);
+  EXPECT_THROW(static_cast<void>(ParseSiteSettings(
+      R"({"schema":"manyforge.site.v3","ros_discovery":{"allowed_peers":["192.168.10.1"]}})")),
+               SiteRosDiscoverySettingsError);
+}
+
+TEST(SiteSettings, UnknownSchemaIsReportedBeforeDiscovery) {
+  try {
+    static_cast<void>(ParseSiteSettings(
+        R"({"schema":"manyforge.site.v4","ros_discovery":{"allowed_peers":[]}})"));
+    FAIL() << "expected SiteSettingsError";
+  } catch (const SiteRosDiscoverySettingsError &) {
+    FAIL() << "discovery was validated before the schema";
+  } catch (const SiteSettingsError &error) {
+    EXPECT_EQ(error.problem().path, "schema");
+    EXPECT_EQ(error.problem().problem, core::ProblemKind::version_unsupported);
+  }
+}
+
 TEST(SiteSettings, RejectsMalformedAndNonClosedShapes) {
   const std::string sample(kSample);
   const std::vector<std::string> invalid{
       "not: [valid",
       "[]",
-      Replace(sample, "manyforge.site.v2", "manyforge.site.v3"),
+      Replace(sample, "manyforge.site.v2", "manyforge.site.v4"),
       Replace(sample, "}}", R"(},"disk_max_percent":0})"),
       Replace(sample, "}}", R"(},"disk_max_percent":101})"),
       Replace(sample, "}}", R"(},"disk_max_percent":10.5})"),
@@ -158,10 +184,8 @@ TEST(SiteSettings, ReadsVersionOneWithoutDiskLimits) {
         Replace(version_one, "}}", R"(},"disk_always_free_bytes":0})")));
     FAIL() << "a manyforge.site.v1 file with a disk limit was accepted";
   } catch (const SiteSettingsError &error) {
-    EXPECT_STREQ(error.what(),
-                 "site settings disk_always_free_bytes needs schema "
-                 "manyforge.site.v2: change the first line's schema to "
-                 "manyforge.site.v2; no other change is needed");
+    EXPECT_EQ(error.problem().path, "disk_always_free_bytes");
+    EXPECT_EQ(error.problem().problem, core::ProblemKind::not_allowed);
   }
   EXPECT_THROW(static_cast<void>(ParseSiteSettings(Replace(
                    version_one, "}}",
@@ -178,12 +202,18 @@ TEST(SiteSettings, ResolvesOnlyConfiguredReferences) {
   const auto unknown = ResolveSiteDeviceAddress(settings, "lite6_spare");
   ASSERT_FALSE(unknown.ok());
   EXPECT_EQ(unknown.error().code, "site_device_address_ref_unknown");
-  EXPECT_EQ(unknown.error().details.at("device_address_ref"), "lite6_spare");
+  const auto *unknown_problem =
+      core::DetailsOf<link::ErrorDetailsValidationProblemT>(unknown.error());
+  ASSERT_NE(unknown_problem, nullptr);
+  EXPECT_EQ(unknown_problem->problem->path, "device_address_ref");
 
   const auto unavailable = ResolveSiteDeviceAddress(std::nullopt, "lite6_main");
   ASSERT_FALSE(unavailable.ok());
   EXPECT_EQ(unavailable.error().code, "site_settings_unavailable");
-  EXPECT_EQ(unavailable.error().details.at("device_address_ref"), "lite6_main");
+  const auto *unavailable_problem =
+      core::DetailsOf<link::ErrorDetailsValidationProblemT>(unavailable.error());
+  ASSERT_NE(unavailable_problem, nullptr);
+  EXPECT_EQ(unavailable_problem->problem->path, "device_address_ref");
 }
 
 } // namespace

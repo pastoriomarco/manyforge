@@ -7,10 +7,6 @@
 
 namespace manyforge::core {
 
-/// Hard bound on the Stop lane indexes (`N_max`, stop state model §2.2): one
-/// work slot per index. Production uses 64.
-inline constexpr std::size_t kMaximumStopControlWorkSlots = 65U;
-
 /// One fixed-capacity StopControl worker. Construction performs every dynamic
 /// allocation, starts the worker, and waits for its readiness publication.
 /// Runtime ingress touches only atomics plus a condition-variable notification.

@@ -211,8 +211,7 @@ public:
       -> std::invoke_result_t<Factory> {
     failed.check_rebuild_allowed();
     if (!failed.quiesce_until(deadline))
-      throw core::TypedError("ros_transport_quiesce_timeout",
-                             "ROS transport did not quiesce before the deadline");
+      throw core::TypedError(core::MakeError("ros_transport_quiesce_timeout"));
     std::invoke(std::forward<Release>(release));
     auto replacement = std::invoke(std::forward<Factory>(factory));
     if (!replacement || replacement.get() == &failed)

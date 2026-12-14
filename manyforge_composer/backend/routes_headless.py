@@ -18,7 +18,11 @@ from manyforge_headless_api.execution import (
     _canonical_json,
     _motion_path_preview_valid,
 )
-from manyforge_headless_api.identity import format_request_key, http_request_key
+from manyforge_headless_api.identity import (
+    HISTORY_EVENT_ID_PATTERN,
+    format_request_key,
+    http_request_key,
+)
 from manyforge_headless_api.native import HeadlessApiError, strict_json_object
 from manyforge_headless_api.execution_control import (
     ExecutionControlBusyError,
@@ -1325,6 +1329,12 @@ def create_headless_router(
         sequence: Annotated[int, Path(ge=1, le=9_007_199_254_740_991)],
     ) -> dict[str, Any]:
         return _call(lambda: client.history_detail(sequence))
+
+    @router.get("/api/execution/history/events/{event_id}")
+    def historian_event(
+        event_id: Annotated[str, Path(pattern=HISTORY_EVENT_ID_PATTERN)],
+    ) -> dict[str, Any]:
+        return _call(lambda: client.history_event(event_id))
 
     return router
 

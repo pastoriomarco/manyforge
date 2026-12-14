@@ -97,7 +97,7 @@ struct World final {
       made.action = active ? ComponentAction::kEnable : ComponentAction::kDisable;
       made.outcome = hardware_outcome;
       if (hardware_outcome != ActionOutcome::kSucceeded) {
-        made.error = core::ActionError{hardware_error, "refused", {}, {}};
+        made.error = core::ActionError{hardware_error, std::nullopt, {}, {}};
         return made;
       }
       hardware_on = active;
@@ -161,7 +161,7 @@ TEST(XArmArmAdapter, PrepareAndRecoverKeepTheMotorsOffAndPowerIsTheRobotControll
   auto state = world.adapter->State(world.clock.now());
   EXPECT_EQ(state.lifecycle, ComponentLifecycle::kPrepared);
   EXPECT_EQ(state.activity, core::ComponentActivity::kIdle);
-  EXPECT_FALSE(state.fault.has_value());
+  EXPECT_FALSE(state.fault != nullptr);
 
   world.lane->actions.clear();
   world.hardware.clear();
@@ -217,9 +217,9 @@ TEST(XArmArmAdapter, EstopFlagOnlyReplacesStaleForKnownInactiveControllers) {
   world.adapter->ObserveOwnerEstop();
   world.status->Set(report(world.clock.now()));
   world.lane->state.lifecycle = ComponentLifecycle::kFault;
-  world.lane->state.fault = core::Fault{core::FaultCode::kStreamStale,
-      "measured stream stopped", true, core::FaultOperatorAction::kRecover,
-      {}, {}, {}, world.clock.now()};
+  world.lane->state.fault = std::make_shared<const core::Fault>(core::Fault{core::FaultCode::kStreamStale,
+      std::nullopt, true, core::FaultOperatorAction::kRecover,
+      {}, {}, {}, world.clock.now()});
 
   // During the reported e-stop, only the stale stream fault is replaced.
   world.status->Set(report(world.clock.now(), 2));
@@ -265,9 +265,9 @@ TEST(XArmArmAdapter, ItsOwnArmingsStreamPauseIsNotAFault) {
     world.lane->state.streams = {{"measured_joints", core::StreamFreshness::kStale,
                                   1'000'000'000LL}};
     world.lane->state.lifecycle = ComponentLifecycle::kFault;
-    world.lane->state.fault = core::Fault{core::FaultCode::kStreamStale,
-        "The measured_joints stream stopped arriving", true,
-        core::FaultOperatorAction::kRecover, {}, {}, {}, world.clock.now()};
+    world.lane->state.fault = std::make_shared<const core::Fault>(core::Fault{core::FaultCode::kStreamStale,
+        std::nullopt, true,
+        core::FaultOperatorAction::kRecover, {}, {}, {}, world.clock.now()});
   };
   std::optional<core::ComponentState> during;
   bool arming = false;
@@ -283,7 +283,7 @@ TEST(XArmArmAdapter, ItsOwnArmingsStreamPauseIsNotAFault) {
 
   ASSERT_TRUE(during.has_value());
   EXPECT_TRUE(arming);
-  EXPECT_FALSE(during->fault.has_value());
+  EXPECT_FALSE(during->fault != nullptr);
   EXPECT_EQ(during->lifecycle, ComponentLifecycle::kPrepared);
   ASSERT_TRUE(during->reason.has_value());
   EXPECT_EQ(during->reason->code, "xarm_arming");
@@ -293,7 +293,7 @@ TEST(XArmArmAdapter, ItsOwnArmingsStreamPauseIsNotAFault) {
   // The arming ended without the stream: the lane's fault again.
   EXPECT_FALSE(world.adapter->Arming());
   const auto after = world.adapter->State(world.clock.now());
-  ASSERT_TRUE(after.fault.has_value());
+  ASSERT_TRUE(after.fault != nullptr);
   EXPECT_EQ(after.fault->code, core::FaultCode::kStreamStale);
   EXPECT_EQ(after.lifecycle, ComponentLifecycle::kFault);
 }
@@ -307,9 +307,9 @@ TEST(XArmArmAdapter, ArmActionsClearPriorEstopPresentation) {
     ASSERT_EQ(world.Run(action).outcome, ActionOutcome::kSucceeded);
     world.controllers_inactive = true;
     world.lane->state.lifecycle = ComponentLifecycle::kFault;
-    world.lane->state.fault = core::Fault{core::FaultCode::kStreamStale,
-        "measured stream stopped", true, core::FaultOperatorAction::kRecover,
-        {}, {}, {}, world.clock.now()};
+    world.lane->state.fault = std::make_shared<const core::Fault>(core::Fault{core::FaultCode::kStreamStale,
+        std::nullopt, true, core::FaultOperatorAction::kRecover,
+        {}, {}, {}, world.clock.now()});
     EXPECT_EQ(world.adapter->State(world.clock.now()).fault->code,
               core::FaultCode::kStreamStale);
   }
@@ -321,9 +321,9 @@ TEST(XArmArmAdapter, OwnerReplacementDuringActivityReadKeepsStaleFault) {
   world.adapter->ObserveOwnerEstop();
   world.controllers_inactive = true;
   world.lane->state.lifecycle = ComponentLifecycle::kFault;
-  world.lane->state.fault = core::Fault{core::FaultCode::kStreamStale,
-      "measured stream stopped", true, core::FaultOperatorAction::kRecover,
-      {}, {}, {}, world.clock.now()};
+  world.lane->state.fault = std::make_shared<const core::Fault>(core::Fault{core::FaultCode::kStreamStale,
+      std::nullopt, true, core::FaultOperatorAction::kRecover,
+      {}, {}, {}, world.clock.now()});
   std::promise<void> entered;
   std::promise<void> resume;
   auto resume_signal = resume.get_future();
@@ -344,9 +344,9 @@ TEST(XArmArmAdapter, EstopWhileNotArmedDoesNotMaskStale) {
   world.adapter->ObserveOwnerEstop();
   world.controllers_inactive = true;
   world.lane->state.lifecycle = ComponentLifecycle::kFault;
-  world.lane->state.fault = core::Fault{core::FaultCode::kStreamStale,
-      "measured stream stopped", true, core::FaultOperatorAction::kRecover,
-      {}, {}, {}, world.clock.now()};
+  world.lane->state.fault = std::make_shared<const core::Fault>(core::Fault{core::FaultCode::kStreamStale,
+      std::nullopt, true, core::FaultOperatorAction::kRecover,
+      {}, {}, {}, world.clock.now()});
   EXPECT_EQ(world.adapter->State(world.clock.now()).fault->code,
             core::FaultCode::kStreamStale);
 }
@@ -356,19 +356,19 @@ TEST(XArmArmAdapter, StateIsTheLanesControllerErrorsAreTheOwnersAndAllMotorsOffI
   auto state = world.adapter->State(world.clock.now());
   EXPECT_EQ(state.lifecycle, ComponentLifecycle::kPrepared);
   EXPECT_EQ(state.activity, core::ComponentActivity::kBusy);
-  EXPECT_FALSE(state.fault.has_value());
+  EXPECT_FALSE(state.fault != nullptr);
 
   // An e-stop: C2, motors off: the owner's fault; nothing can be executing.
   world.status->Set(report(world.clock.now(), 2, 0, 4, 0));
   state = world.adapter->State(world.clock.now());
   EXPECT_EQ(state.lifecycle, ComponentLifecycle::kPrepared);
-  EXPECT_FALSE(state.fault.has_value());
+  EXPECT_FALSE(state.fault != nullptr);
   EXPECT_EQ(state.activity, core::ComponentActivity::kIdle);
 
   // A stale report is the owner's lost link, not the arm's.
   world.clock.advance(kXArmStatusFreshnessNs + 1);
   state = world.adapter->State(world.clock.now());
-  EXPECT_FALSE(state.fault.has_value());
+  EXPECT_FALSE(state.fault != nullptr);
   EXPECT_EQ(state.activity, core::ComponentActivity::kBusy);
 }
 
@@ -615,9 +615,9 @@ TEST(XArmArmAdapter, ItsPrepareDoesNotSurviveTheProcess) {
   ASSERT_EQ(world.Run(ComponentAction::kDisable).outcome, ActionOutcome::kSucceeded);
   ASSERT_EQ(world.adapter->State(world.clock.now()).lifecycle, ComponentLifecycle::kPrepared);
   world.lane->state.lifecycle = ComponentLifecycle::kFault;
-  world.lane->state.fault = core::Fault{core::FaultCode::kProcessExited, "exited", true,
+  world.lane->state.fault = std::make_shared<const core::Fault>(core::Fault{core::FaultCode::kProcessExited, std::nullopt, true,
                                         core::FaultOperatorAction::kRecover, std::nullopt,
-                                        std::nullopt, {}, 0};
+                                        std::nullopt, {}, 0});
   EXPECT_EQ(world.adapter->State(world.clock.now()).lifecycle, ComponentLifecycle::kFault);
   world.lane->state.fault.reset();
   world.lane->state.lifecycle = ComponentLifecycle::kNotPrepared;
@@ -697,7 +697,7 @@ TEST(XArmArmAdapter, ToolOffsetRearmsAndItsOwnStateFiveIsNotExternalControl) {
   const auto applied = world.adapter->ApplyToolContext(
       core::Pose3DTO{{0, 0, 0}, {0, 0, 0, 1}}, core::ToolContextPointMassDTO{0.5, {0, 0, 0}},
       false);
-  ASSERT_TRUE(applied.ok()) << applied.error().message;
+  ASSERT_TRUE(applied.ok()) << applied.error().code;
   EXPECT_TRUE(applied.value());
   EXPECT_EQ(world.driver->Calls(),
             (std::vector<std::string>{"set_tcp_offset", "set_state(0)", "set_tcp_load"}));
@@ -799,7 +799,6 @@ TEST(XArmArmAdapter, AStopEndsEachWaitTyped) {
         XArmToolContextBound{std::nullopt, stop.get_token()});
     ASSERT_FALSE(stopped.ok());
     EXPECT_EQ(stopped.error().code, "component_action_interrupted_by_stop");
-    EXPECT_EQ(stopped.error().details.at("reason"), "xarm_reengage_not_ready");
   }
 }
 
@@ -882,7 +881,7 @@ TEST(XArmArmAdapter, ItsOwnArmingAndTcpOffsetNeverSwitchTheControllersOff) {
   world.on_hardware = nullptr;
   const auto applied = world.adapter->ApplyToolContext(
       core::Pose3DTO{{0, 0, 0}, {0, 0, 0, 1}}, std::nullopt, false);
-  ASSERT_TRUE(applied.ok()) << applied.error().message;
+  ASSERT_TRUE(applied.ok()) << applied.error().code;
   EXPECT_TRUE(applied.value());
   EXPECT_TRUE(world.unanswered.empty());
 
@@ -916,7 +915,7 @@ TEST(XArmArmAdapter, AnOffsetSentAtEnableReturnsOnItsReadyReport) {
   const auto applied = world.adapter->ApplyToolContext(
       core::Pose3DTO{{0.01, 0, 0}, {0, 0, 0, 1}}, core::ToolContextPointMassDTO{0.5, {0, 0, 0}},
       true);
-  ASSERT_TRUE(applied.ok()) << applied.error().message;
+  ASSERT_TRUE(applied.ok()) << applied.error().code;
   EXPECT_TRUE(applied.value());
   EXPECT_LE(world.clock.now() - started, kXArmReportPeriodNs);
   EXPECT_EQ(world.driver->Calls(),

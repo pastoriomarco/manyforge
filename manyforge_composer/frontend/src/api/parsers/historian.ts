@@ -12,11 +12,13 @@ import type {
   ProgramNodeCounts,
 } from '../../types/headless';
 import {
+  allowedKeysAt,
   arrayAt,
   booleanAt,
   exactKeysAt,
   fail,
   integerAt,
+  nonEmptyStringAt,
   nonnegativeInt64TextAt,
   nullableStringAt,
   objectAt,
@@ -55,12 +57,11 @@ function parseHistorianEventSummary(
   path: string,
 ): HistorianEventSummary {
   const record = objectAt(value, path);
-  exactKeysAt(record, [
+  allowedKeysAt(record, [
     'component',
     'condition_id',
     'event_id',
     'event_type',
-    'message',
     'occurred_at_ns',
     'occurred_at_wall',
     'operation_id',
@@ -71,10 +72,10 @@ function parseHistorianEventSummary(
     'occurred_at_utc_ns',
     'clock_owner',
     'wall_clock_regressed',
-  ], path);
+  ], ['code', 'reason'], path);
   const schemaVersion = stringAt(record.schema_version, `${path}.schema_version`);
-  if (schemaVersion !== 'manyforge.historian_event_summary.v3') {
-    return fail(`${path}.schema_version`, 'manyforge.historian_event_summary.v3');
+  if (schemaVersion !== 'manyforge.historian_event_summary.v4') {
+    return fail(`${path}.schema_version`, 'manyforge.historian_event_summary.v4');
   }
   return {
     schemaVersion,
@@ -87,7 +88,6 @@ function parseHistorianEventSummary(
       `${path}.occurred_at_ns`,
     ),
     occurredAtWall: stringAt(record.occurred_at_wall, `${path}.occurred_at_wall`),
-    message: stringAt(record.message, `${path}.message`),
     programRunId: record.program_run_id === null
       ? null : positiveIntegerAt(record.program_run_id, `${path}.program_run_id`),
     operationId: record.operation_id === null
@@ -97,6 +97,8 @@ function parseHistorianEventSummary(
     occurredAtUtcNs: record.occurred_at_utc_ns === null ? null : nonnegativeInt64TextAt(record.occurred_at_utc_ns, `${path}.occurred_at_utc_ns`),
     clockOwner: nullableStringAt(record.clock_owner, `${path}.clock_owner`),
     wallClockRegressed: booleanAt(record.wall_clock_regressed, `${path}.wall_clock_regressed`),
+    ...(record.code === undefined ? {} : { code: nonEmptyStringAt(record.code, `${path}.code`) }),
+    ...(record.reason === undefined ? {} : { reason: nonEmptyStringAt(record.reason, `${path}.reason`) }),
   };
 }
 

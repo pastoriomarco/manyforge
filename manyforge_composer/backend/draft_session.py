@@ -372,7 +372,7 @@ def _lookup(
             status_code=404,
             detail={
                 "message": message,
-                "validNodeNames": _tree_ids(tree),
+                "valid_node_names": _tree_ids(tree),
                 "rootAlias": _ROOT_ALIAS,
             },
         )
@@ -414,7 +414,7 @@ def _lookup_exact_instance(
             status_code=404,
             detail={
                 "message": f"instance_id does not name a Draft node: {instance_id}",
-                "validNodeNames": _tree_ids(tree),
+                "valid_node_names": _tree_ids(tree),
             },
         )
     if len(matches) != 1:
@@ -1952,7 +1952,7 @@ class ComposerDraftSession:
             if error.code == "composer_authoring_node_duplicate":
                 # A new node reuses an id the Draft already has: say where.
                 message = _existing_node_message(
-                    base_authoring.get("forest") or [], error.detail["instanceId"]
+                    base_authoring.get("forest") or [], error.detail["instance_id"]
                 ) or message
             _error(error.code, message, detail=error.detail)
         return PreparedProgramMutation(
@@ -3376,8 +3376,8 @@ class ComposerDraftSession:
                     "existing parameters are incompatible with the replacement kind",
                     detail={
                         "message": "existing parameters are incompatible with the replacement kind",
-                        "droppedParams": dropped,
-                        "acceptedParamNames": sorted(accepted),
+                        "dropped_params": dropped,
+                        "accepted_param_names": sorted(accepted),
                     },
                 )
             parameters = {

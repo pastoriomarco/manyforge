@@ -712,17 +712,20 @@ class ExecutionKernel : public IResolvedParticipantExecutionEngine,
       RuntimeCollisionLookaheadResult& result,
       const RuntimeCollisionLookaheadSession* source_session);
   void emit_runtime_collision_lookahead_evidence(RuntimeCollisionLookaheadResult result);
+  // Emits kContactRuleViolation with `error` when its collision facts hold a
+  // contact-rule violation (`contact_rule`); `response_override` replaces
+  // the violation's response.
   void emit_contact_rule_violation_event(
-      std::uint64_t execution_id, const std::map<std::string, std::string>& source_details,
-      std::optional<std::string_view> response_override = std::nullopt);
+      std::uint64_t execution_id, const ErrorDTO& error,
+      std::optional<ContactRuleResponse> response_override = std::nullopt);
   // The runtime monitor's fault fact (a collision, lost position feedback,
-  // or OD-217 checks that did not run): the addressed Kernel opens its
-  // containment Stop. Callers first revoke the look-ahead clear permits.
-  void emit_runtime_monitor_fault(const CollisionCheckResultDTO& check,
-                                  std::map<std::string, std::string> details);
+  // or OD-217 checks that did not run), an `execution_aborted` error: the
+  // addressed Kernel opens its containment Stop. Callers first revoke the
+  // look-ahead clear permits.
+  void emit_runtime_monitor_fault(ErrorDTO error);
   RuntimeCollisionProtectionSnapshot runtime_collision_protection_snapshot() const;
   bool refresh_published_runtime_collision_snapshot(
-      std::map<std::string, std::string>* details = nullptr,
+      std::optional<ErrorDTO>* failure = nullptr,
       RuntimeCollisionQueryBundlePtr* bundle = nullptr);
   void set_runtime_collision_state_projection(RuntimeCollisionStateProjection projection);
   void clear_runtime_collision_state_projection();

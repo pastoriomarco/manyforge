@@ -1177,11 +1177,7 @@ class ManagerApplyProgress(StrictRequest):
 
 
 MAX_APPLY_FAILURE_CODE_BYTES = 128
-MAX_APPLY_FAILURE_MESSAGE_BYTES = 1024
 MAX_APPLY_FAILURE_PRODUCER_BYTES = 64
-MAX_APPLY_FAILURE_CAUSE_DETAILS = 16
-MAX_APPLY_FAILURE_CAUSE_DETAIL_KEY_BYTES = 64
-MAX_APPLY_FAILURE_CAUSE_DETAIL_VALUE_BYTES = 256
 
 ManagerApplyTerminalState = Literal[
     "pending",
@@ -1191,34 +1187,20 @@ ManagerApplyTerminalState = Literal[
 ]
 
 
-class ManagerApplyFailure(StrictRequest):
-    """The first meaningful failure retained by one terminal Apply operation.
-
-    It is reported once and is never repaired, retried, rolled back or assumed
-    to have had no effect. The effect disposition states whether every effect of
-    the operation is exactly established; an unknown disposition is never
-    presented as if the failed work left nothing behind.
-    """
+class ManagerApplyError(StrictRequest):
+    """The failure's typed error (LinkError: code, reason, typed details,
+    producer, typed cause, outside text; OD-516 (3.2)). No text: it renders
+    from the catalog at presentation."""
 
     code: str
-    message: str
-    phase: ManagerApplyPhase
-    effect_disposition: Literal["known", "unknown"]
-    # The typed inner cause: its own code (the phase code when the cause had
-    # none), its bounded details and the owner that produced it.
-    cause_code: str
-    cause_details: dict[str, str]
+    # Omittable: absent when the code names no reason.
+    reason: str | None = None
+    details: dict[str, Any]
     producer: str
-    # Stated by the failure's source, never inferred from the code.
-    # "before_effect": the Apply made no configuration, runtime, component or
-    # Scene change. An admission claim, a Kernel fence and fail-closed
-    # readiness may still exist; whoever releases them checks those directly.
-    effect_boundary: Literal["before_effect", "unknown"]
+    cause: dict[str, Any] | None = None
+    external_text: dict[str, Any] | None = None
 
-    @field_validator(
-        "code",
-        "cause_code",
-    )
+    @field_validator("code")
     @classmethod
     def validate_code(cls, value: str) -> str:
         return _bounded_nfc(
@@ -1236,32 +1218,32 @@ class ManagerApplyFailure(StrictRequest):
             maximum_bytes=MAX_APPLY_FAILURE_PRODUCER_BYTES,
         )
 
-    @field_validator("cause_details")
-    @classmethod
-    def validate_cause_details(cls, value: dict[str, str]) -> dict[str, str]:
-        if len(value) > MAX_APPLY_FAILURE_CAUSE_DETAILS or any(
-            not key
-            or len(key.encode("utf-8")) > MAX_APPLY_FAILURE_CAUSE_DETAIL_KEY_BYTES
-            or len(item.encode("utf-8")) > MAX_APPLY_FAILURE_CAUSE_DETAIL_VALUE_BYTES
-            for key, item in value.items()
-        ):
-            raise ValueError("cause_details must be a bounded string map")
-        return value
+
+class ManagerApplyFailure(StrictRequest):
+    """The first meaningful failure retained by one terminal Apply operation
+    (manager_command_reply.fbs ApplyFailure; manager_daemon.cpp
+    ApplyStatusResponse).
+
+    It is reported once and is never repaired, retried, rolled back or assumed
+    to have had no effect. The effect disposition states whether every effect of
+    the operation is exactly established; an unknown disposition is never
+    presented as if the failed work left nothing behind.
+    """
+
+    error: ManagerApplyError
+    phase: ManagerApplyPhase
+    effect_disposition: Literal["known", "unknown"]
+    # Stated by the failure's source, never inferred from the code.
+    # "before_effect": the Apply made no configuration, runtime, component or
+    # Scene change. An admission claim, a Kernel fence and fail-closed
+    # readiness may still exist; whoever releases them checks those directly.
+    effect_boundary: Literal["before_effect", "unknown"]
 
     @model_validator(mode="after")
     def require_known_effects_before_effect(self) -> "ManagerApplyFailure":
         if self.effect_boundary == "before_effect" and self.effect_disposition != "known":
             raise ValueError("a failure before any effect has known effects")
         return self
-
-    @field_validator("message")
-    @classmethod
-    def validate_message(cls, value: str) -> str:
-        return _bounded_nfc(
-            value,
-            label="message",
-            maximum_bytes=MAX_APPLY_FAILURE_MESSAGE_BYTES,
-        )
 
 
 class ManagerApplyStatusPreparedActivation(StrictRequest):
@@ -2256,12 +2238,18 @@ class IoSourceCursor(StrictRequest):
 
 
 class MockIoPublicationError(BaseModel):
-    """The model accepted the value but ingress failed to publish it."""
+    """The model accepted the value but ingress failed to publish it: the
+    host's typed error (LinkError, execution_host_surface.cpp
+    set_mock_io_input); REST adds its catalog-rendered ``message``."""
 
     model_config = ConfigDict(extra="allow", strict=True, frozen=True)
 
     code: Annotated[str, Field(min_length=1)]
-    message: str
+    reason: str | None
+    details: dict[str, Any]
+    producer: str
+    cause: dict[str, Any] | None = None
+    external_text: dict[str, Any] | None = None
 
 
 class IoSignalReadRequest(StrictRequest):
@@ -3646,11 +3634,20 @@ class RecoveryPreflightConfirmation(StartIdentityRequest):
         return self
 
 
+class ExternalTextModel(StrictRequest):
+    """Outside text (controller text, a process output tail; C19)."""
+
+    text: str
+    cut: bool
+    history_event_id: str | None = None
+
+
+# RecoveryCause / RecoveryStop: execution_reply.fbs RecoveryCause and
+# shared.fbs ComponentStop; no text of ManyForge's own (OD-518 D-C4).
 class RecoveryCause(StrictRequest):
     code: str
-    message: str
     vendor_code: str | None = None
-    vendor_text: str | None = None
+    external_text: ExternalTextModel | None = None
     clearable: bool
     operator_action: Literal["enable", "recover", "none"]
     concerns: list[str]
@@ -3658,7 +3655,6 @@ class RecoveryCause(StrictRequest):
 
 class RecoveryStop(StrictRequest):
     code: Literal["estop"]
-    message: str
     # Steady-clock ns: an integer, or its decimal text above 2^53 - 1.
     since_ns: (
         Annotated[int, Field(ge=0)]
@@ -3671,7 +3667,7 @@ class RecoveryStop(StrictRequest):
         | None
     ) = None
     vendor_code: str | None = None
-    vendor_text: str | None = None
+    external_text: ExternalTextModel | None = None
 
 
 class RecoveryComponent(StrictRequest):
@@ -3737,12 +3733,16 @@ _ActivityText = Annotated[str, Field(max_length=16384)]
 
 
 class ActivityErrorRequest(StrictRequest):
-    """A typed error of an Apply or one of its component rows."""
+    """A typed error of an Apply or one of its component rows: its code,
+    reason, typed details, typed cause and outside text (the one error form,
+    OD-516 (3.2)); History checks the members against the code."""
 
     code: Annotated[str, Field(min_length=1, max_length=256)]
-    message: _ActivityText | None = None
+    reason: Annotated[str, Field(min_length=1, max_length=256)] | None = None
+    details: dict[str, Any] | None = None
+    cause: dict[str, Any] | None = None
+    external_text: dict[str, Any] | None = None
     vendor_code: _ActivityText | None = None
-    vendor_text: _ActivityText | None = None
 
 
 class ApplyOutcomeComponentRequest(StrictRequest):
@@ -3810,9 +3810,12 @@ class ProgramNodeAttemptErrorRequest(StrictRequest):
     """The typed error of a failed or interrupted node attempt."""
 
     code: str
-    message: _ActivityText | None = None
+    reason: Annotated[str, Field(min_length=1, max_length=256)] | None = None
     # The node's bounded failure details (`failure_details`), as in run records.
     details: dict[str, Any] | None = None
+    # The typed error behind it (C18) and the outside text it carries (C19).
+    cause: dict[str, Any] | None = None
+    external_text: dict[str, Any] | None = None
 
     @field_validator("code")
     @classmethod

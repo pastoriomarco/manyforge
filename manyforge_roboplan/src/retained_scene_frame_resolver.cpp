@@ -1,7 +1,9 @@
 #include <cmath>
 #include <functional>
+#include <manyforge_core/types/error_catalog.generated.hpp>
 #include <manyforge_core/geometry/pose_math.hpp>
 #include <manyforge_core/kinematic_state_view_provider.hpp>
+#include <manyforge_core/types/typed_error.hpp>
 #include <manyforge_roboplan/retained_scene_frame_resolver.hpp>
 #include <map>
 #include <set>
@@ -19,20 +21,17 @@ using SourceKey =
     std::pair<core::ControlBindingId, core::ControlBindingRevision>;
 
 template <typename T>
-[[nodiscard]] core::Result<T> resolution_error(std::string reason,
-                                               std::string message) {
-  return core::Result<T>::Err(core::ErrorDTO{
-      std::string(core::to_string(core::ErrorCode::kMissingReference)),
-      std::move(message),
-      {{"reason", std::move(reason)}}});
+[[nodiscard]] core::Result<T> resolution_error(const core::ErrorReason reason) {
+  return core::Result<T>::Err(core::MakeError(
+      core::error_codes::kMissingReference, reason,
+      link::ErrorDetailsSceneObjectT{}));
 }
 
 template <typename T>
-[[nodiscard]] core::Result<T> ambiguous_resolution_error(std::string reason,
-                                                         std::string message) {
-  return core::Result<T>::Err(core::ErrorDTO{core::kErrorAmbiguousReference,
-                                             std::move(message),
-                                             {{"reason", std::move(reason)}}});
+[[nodiscard]] core::Result<T> ambiguous_resolution_error(const core::ErrorReason reason) {
+  return core::Result<T>::Err(core::MakeError(
+      core::error_codes::kAmbiguousReference, reason,
+      link::ErrorDetailsStateMismatchT{}));
 }
 
 /// Stable wire name of one ReferenceDTO kind.
@@ -108,40 +107,43 @@ runtime_object_identity(const core::RuntimeObjectId &runtime_object_id) {
           {}};
 }
 
-/// Attaches `about` to a failure. Attribution is opt-in: only
-/// a site that knows which one reference failed passes its identity, so every
-/// other failure, including any new one, names no reference. The identity is
+/// Attaches `about` to a failure. Attribution is opt-in: only a site that
+/// knows which one reference failed passes its identity, so every other
+/// failure, including any new one, names no reference. The identity is
 /// written whole and never mixed with another reference's fields.
-[[nodiscard]] core::ErrorDTO about_reference(core::ErrorDTO error,
-                                             const ReferenceIdentity &about) {
-  error.details["reference_type"] = about.reference_type;
-  error.details["reference_id"] = about.reference_id;
-  if (about.component_id.empty()) {
-    error.details.erase("component_id");
-  } else {
-    error.details["component_id"] = about.component_id;
-  }
-  return error;
-}
-
 template <typename T>
-[[nodiscard]] core::Result<T> resolution_error(std::string reason,
-                                               std::string message,
+[[nodiscard]] core::Result<T> resolution_error(const core::ErrorReason reason,
                                                const ReferenceIdentity &about) {
-  return core::Result<T>::Err(about_reference(
-      resolution_error<T>(std::move(reason), std::move(message)).error(),
-      about));
+  link::ErrorDetailsSceneObjectT arm;
+  arm.reference_type = about.reference_type;
+  arm.reference_id = about.reference_id;
+  arm.component_id = about.component_id;
+  return core::Result<T>::Err(core::MakeError(
+      core::error_codes::kMissingReference, reason, std::move(arm)));
 }
 
 template <typename T>
-[[nodiscard]] core::Result<T>
-ambiguous_resolution_error(std::string reason, std::string message,
-                           const ReferenceIdentity &about) {
-  return core::Result<T>::Err(
-      about_reference(ambiguous_resolution_error<T>(std::move(reason),
-                                                    std::move(message))
-                          .error(),
-                      about));
+[[nodiscard]] core::Result<T> ambiguous_resolution_error(
+    const core::ErrorReason reason, const ReferenceIdentity &about) {
+  link::ErrorDetailsStateMismatchT arm;
+  arm.reference_type = about.reference_type;
+  arm.reference_id = about.reference_id;
+  arm.component_id = about.component_id;
+  return core::Result<T>::Err(core::MakeError(
+      core::error_codes::kAmbiguousReference, reason, std::move(arm)));
+}
+
+/// The invalid_request refusal of a reference kind a frame transform cannot
+/// resolve.
+[[nodiscard]] core::ErrorDTO unsupported_reference_error(
+    const ReferenceIdentity &about) {
+  link::ErrorDetailsInvalidRequestT arm;
+  arm.reference_type = about.reference_type;
+  arm.reference_id = about.reference_id;
+  arm.component_id = about.component_id;
+  return core::MakeError(core::error_codes::kInvalidRequest,
+                         core::ErrorReason::frame_transform_reference_unsupported,
+                         std::move(arm));
 }
 
 [[nodiscard]] double
@@ -364,10 +366,7 @@ public:
     }
     return core::Result<void>::Err(
         resolution_error<core::ResolvedFrameDTO>(
-            "program_reference_robot_not_local",
-            "carried scene resource is held by a robot that is not hosted by "
-            "this cell resolver",
-            about)
+            core::ErrorReason::program_reference_robot_not_local, about)
             .error());
   }
 
@@ -379,7 +378,7 @@ public:
              const ReferenceIdentity &about) const {
     if (reference.component_id.empty() || reference.frame_id.empty())
       return resolution_error<core::ResolvedFrameDTO>(
-          "program_reference_shape_invalid", "component frame reference is incomplete");
+          core::ErrorReason::program_reference_shape_invalid);
     const core::ResolvedComponentModelFrameDTO *selected = nullptr;
     for (const auto &path : input_.frame_paths) {
       const auto *candidate = std::get_if<core::ResolvedComponentModelFrameDTO>(&path.terminal_frame);
@@ -387,12 +386,16 @@ public:
           candidate->frame_role_id != reference.frame_id) continue;
       if (selected != nullptr && *selected != *candidate)
         return ambiguous_resolution_error<core::ResolvedFrameDTO>(
-            "frame_missing", "component frame maps to multiple retained frames", about);
+            core::ErrorReason::frame_missing, about);
       selected = candidate;
     }
     if (!selected)
-      return core::Result<core::ResolvedFrameDTO>::Err(about_reference(
-          core::ErrorDTO{"frame_missing", "component frame is absent from the retained model", {}}, about));
+      return core::Result<core::ResolvedFrameDTO>::Err(
+          // The component and its frame role, as the old details named them.
+          core::ProblemError("component_frame[" + about.component_id + "]." +
+                                 about.reference_id,
+                             core::ProblemKind::unknown_reference)
+              .AsError("frame_missing"));
     return core::Result<core::ResolvedFrameDTO>::Ok(*selected);
   }
 
@@ -406,8 +409,7 @@ public:
     if (source == nullptr) {
       return core::Result<void>::Err(
           resolution_error<core::ResolvedSceneFramePoseDTO>(
-              "candidate_state_binding_unavailable",
-              "predicted candidate state has no exact retained path source")
+              core::ErrorReason::candidate_state_binding_unavailable)
               .error());
     }
     const auto current =
@@ -434,9 +436,7 @@ public:
         state.positions.size() != expected.coordinate_kinds.size()) {
       return core::Result<void>::Err(
           resolution_error<core::ResolvedSceneFramePoseDTO>(
-              "candidate_state_binding_mismatch",
-              "predicted candidate state differs from its exact retained "
-              "control binding")
+              core::ErrorReason::candidate_state_binding_mismatch)
               .error());
     }
     for (std::size_t index = 0U; index < state.positions.size(); ++index) {
@@ -444,9 +444,7 @@ public:
           expected.coordinate_kinds[index]) {
         return core::Result<void>::Err(
             resolution_error<core::ResolvedSceneFramePoseDTO>(
-                "candidate_state_coordinate_mismatch",
-                "predicted candidate state changes a retained coordinate "
-                "kind")
+                core::ErrorReason::candidate_state_coordinate_mismatch)
                 .error());
       }
     }
@@ -500,14 +498,11 @@ public:
                        candidates.end());
       if (candidates.empty()) {
         return resolution_error<core::KinematicStatePathQueryDTO>(
-            "kinematic_state_source_unavailable",
-            "no exact observed-state source covers the retained frame path");
+            core::ErrorReason::kinematic_state_source_unavailable);
       }
       if (candidates.size() != 1U) {
         return resolution_error<core::KinematicStatePathQueryDTO>(
-            "kinematic_state_source_ambiguous",
-            "multiple active observed-state sources cover one frame "
-            "coordinate");
+            core::ErrorReason::kinematic_state_source_ambiguous);
       }
       const auto *source = candidates.front().first;
       const auto &dependency = *candidates.front().second;
@@ -515,8 +510,7 @@ public:
           selected_sources.emplace(dependency.resource_id, source);
       if (!inserted && resource->second != source) {
         return resolution_error<core::KinematicStatePathQueryDTO>(
-            "kinematic_state_source_ambiguous",
-            "one frame resource resolves to multiple observed-state sources");
+            core::ErrorReason::kinematic_state_source_ambiguous);
       }
       const auto current = publications.publication_at(
           source->context.control_binding_id,
@@ -534,8 +528,7 @@ public:
           configurations.emplace(expected.control_domain_id, expected);
       if (!unique && configuration->second != expected) {
         return resolution_error<core::KinematicStatePathQueryDTO>(
-            "kinematic_active_configuration_ambiguous",
-            "frame path crosses conflicting active-control configurations");
+            core::ErrorReason::kinematic_active_configuration_ambiguous);
       }
     }
 
@@ -609,8 +602,7 @@ public:
                 std::int64_t) const override {
     return core::Result<core::ObservedStateSnapshotDTO>::Err(
         resolution_error<core::ObservedStateSnapshotDTO>(
-            "coherent_state_capture_read_unsupported",
-            "a coherent frame capture serves only time-bound publications")
+            core::ErrorReason::coherent_state_capture_read_unsupported)
             .error());
   }
 
@@ -619,8 +611,7 @@ public:
               const core::ControlBindingRevision &) const override {
     return core::Result<core::ObservedStatePublicationDTO>::Err(
         resolution_error<core::ObservedStatePublicationDTO>(
-            "coherent_state_capture_read_unsupported",
-            "a coherent frame capture serves only time-bound publications")
+            core::ErrorReason::coherent_state_capture_read_unsupported)
             .error());
   }
 
@@ -632,8 +623,7 @@ public:
     if (now_ns != at_ns_) {
       return PublicationResult::Err(
           resolution_error<core::ObservedStatePublicationDTO>(
-              "coherent_state_capture_time_mismatch",
-              "a coherent frame capture is read at its own evaluation time")
+              core::ErrorReason::coherent_state_capture_time_mismatch)
               .error());
     }
     const SourceKey key{control_binding_id, control_binding_revision};
@@ -645,8 +635,7 @@ public:
     if (source == nullptr) {
       return PublicationResult::Err(
           resolution_error<core::ObservedStatePublicationDTO>(
-              "kinematic_state_source_unavailable",
-              "Required observed-state source is unavailable")
+              core::ErrorReason::kinematic_state_source_unavailable)
               .error());
     }
     return publications_
@@ -669,8 +658,8 @@ std::shared_ptr<RetainedSceneFrameResolver> RetainedSceneFrameResolver::create(
   if (!shared_model || input.retained_bundle_id.empty() ||
       input.graph_revision.empty() || input.cell_id.empty() ||
       input.compiled_cell_frame_name.empty() || input.frame_paths.empty()) {
-    throw std::invalid_argument(
-        "retained scene-frame resolver input is incomplete");
+    throw core::ProblemError("scene_frame_resolver.input",
+                             core::ProblemKind::incomplete);
   }
   std::sort(input.target_frames.begin(), input.target_frames.end(),
             [](const auto &left, const auto &right) {
@@ -696,7 +685,8 @@ std::shared_ptr<RetainedSceneFrameResolver> RetainedSceneFrameResolver::create(
         target.frame.model_revision.empty() ||
         !collision::ManyForgeCollisionEngine::retained_frame_exists(
             shared_model, target.frame.compiled_frame_name)) {
-      throw std::invalid_argument("retained scene-frame target map is invalid");
+      throw core::ProblemError("scene_frame_resolver.target_frames",
+                               core::ProblemKind::mismatch);
     }
     if (index != 0U) {
       const auto &previous = input.target_frames[index - 1U];
@@ -704,8 +694,8 @@ std::shared_ptr<RetainedSceneFrameResolver> RetainedSceneFrameResolver::create(
               target.controllable_component_id &&
           previous.command_target_id == target.command_target_id &&
           previous.target_frame_role_id == target.target_frame_role_id) {
-        throw std::invalid_argument(
-            "retained scene-frame target role is ambiguous");
+        throw core::ProblemError("scene_frame_resolver.target_frames",
+                                 core::ProblemKind::duplicate);
       }
     }
   }
@@ -722,16 +712,16 @@ std::shared_ptr<RetainedSceneFrameResolver> RetainedSceneFrameResolver::create(
         (index != 0U &&
          input.component_attachments[index - 1U].component_attachment_id ==
              attachment.component_attachment_id)) {
-      throw std::invalid_argument(
-          "retained scene-frame component attachment map is invalid");
+      throw core::ProblemError("scene_frame_resolver.component_attachments",
+                               core::ProblemKind::mismatch);
     }
   }
 
   std::vector<Impl::Source> sources;
   for (auto &input_source : input.state_sources) {
     if (!input_source.provider) {
-      throw std::invalid_argument(
-          "retained scene-frame state provider is missing");
+      throw core::ProblemError("scene_frame_resolver.state_source",
+                               core::ProblemKind::missing);
     }
     sources.push_back({input_source.context, input_source.publication_source,
                        std::move(input_source.provider)});
@@ -748,8 +738,8 @@ std::shared_ptr<RetainedSceneFrameResolver> RetainedSceneFrameResolver::create(
             sources[index].context.control_binding_id &&
         sources[index - 1U].context.control_binding_revision ==
             sources[index].context.control_binding_revision) {
-      throw std::invalid_argument(
-          "retained scene-frame state source is duplicated");
+      throw core::ProblemError("scene_frame_resolver.state_source",
+                               core::ProblemKind::duplicate);
     }
   }
   return std::shared_ptr<RetainedSceneFrameResolver>(
@@ -774,9 +764,8 @@ bool RetainedSceneFrameResolver::matches_structural_revision(
 core::Result<core::ProgramFrameResolutionContextDTO>
 RetainedSceneFrameResolver::capture_program_frame_resolution_context(
     core::ProgramFrameResolutionCaptureDTO capture) const {
-  const auto fail = [](std::string reason, std::string message) {
-    return resolution_error<core::ProgramFrameResolutionContextDTO>(
-        std::move(reason), std::move(message));
+  const auto fail = [](const core::ErrorReason reason) {
+    return resolution_error<core::ProgramFrameResolutionContextDTO>(reason);
   };
   if (capture.captured_at_ns < 0 || !capture.logical_scene ||
       !capture.logical_scene->locally_valid() ||
@@ -790,9 +779,7 @@ RetainedSceneFrameResolver::capture_program_frame_resolution_context(
       capture.logical_scene->revision !=
           capture.projection_binding.projection_revision.scene_revision ||
       capture.logical_scene->cell_id != impl_->input_.cell_id) {
-    return fail(
-        "program_reference_capture_identity_mismatch",
-        "Program reference capture differs from the retained projection");
+    return fail(core::ErrorReason::program_reference_capture_identity_mismatch);
   }
   if (auto valid = core::validate_controlled_state(capture.start_state);
       !valid.ok()) {
@@ -824,9 +811,7 @@ RetainedSceneFrameResolver::capture_program_frame_resolution_context(
           capture.binding.provider_manifest_revision ||
       capture.observed_start_publication.runtime_epoch !=
           capture.binding.provider_runtime_epoch) {
-    return fail("program_reference_start_state_mismatch",
-                "Program reference capture does not contain the selected start "
-                "publication");
+    return fail(core::ErrorReason::program_reference_start_state_mismatch);
   }
 
   std::sort(capture.runtime_object_bindings.begin(),
@@ -844,15 +829,13 @@ RetainedSceneFrameResolver::capture_program_frame_resolution_context(
         (index != 0U &&
          capture.runtime_object_bindings[index - 1U].runtime_object_id ==
              binding.runtime_object_id)) {
-      constexpr const char *kMessage =
-          "Runtime-object reference binding is missing, duplicated, or stale";
       // The failing binding is known by its runtime-object key; a binding
       // without one names nothing.
       if (binding.runtime_object_id.empty()) {
-        return fail("runtime_object_binding_invalid", kMessage);
+        return fail(core::ErrorReason::runtime_object_binding_invalid);
       }
       return resolution_error<core::ProgramFrameResolutionContextDTO>(
-          "runtime_object_binding_invalid", kMessage,
+          core::ErrorReason::runtime_object_binding_invalid,
           runtime_object_identity(binding.runtime_object_id));
     }
   }
@@ -875,8 +858,7 @@ RetainedSceneFrameResolver::capture_program_frame_resolution_context(
           cell->compiled_frame_name != impl_->input_.compiled_cell_frame_name) {
         return core::Result<void>::Err(
             resolution_error<core::Pose3DTO>(
-                "program_reference_cell_frame_mismatch",
-                "Program reference names a foreign cell frame", owner)
+                core::ErrorReason::program_reference_cell_frame_mismatch, owner)
                 .error());
       }
       return core::Result<void>::Ok();
@@ -889,9 +871,7 @@ RetainedSceneFrameResolver::capture_program_frame_resolution_context(
       if (selected != nullptr) {
         return core::Result<void>::Err(
             ambiguous_resolution_error<core::Pose3DTO>(
-                "program_reference_frame_path_ambiguous",
-                "Program reference maps to multiple retained frame paths",
-                owner)
+                core::ErrorReason::program_reference_frame_path_ambiguous, owner)
                 .error());
       }
       selected = &path;
@@ -899,8 +879,7 @@ RetainedSceneFrameResolver::capture_program_frame_resolution_context(
     if (selected == nullptr) {
       return core::Result<void>::Err(
           resolution_error<core::Pose3DTO>(
-              "program_reference_frame_path_missing",
-              "Program reference has no retained compiler frame path", owner)
+              core::ErrorReason::program_reference_frame_path_missing, owner)
               .error());
     }
     if (std::any_of(
@@ -919,9 +898,7 @@ RetainedSceneFrameResolver::capture_program_frame_resolution_context(
     if (!state_view_agrees_with_primary_publication(
             view.value(), capture.observed_start_publication)) {
       return core::Result<void>::Err(
-          fail("program_reference_state_capture_conflict",
-               "Frame-path state differs from the selected operation start "
-               "publication")
+          fail(core::ErrorReason::program_reference_state_capture_conflict)
               .error());
     }
     captured_paths.push_back({*selected, std::move(view.value())});
@@ -938,15 +915,13 @@ RetainedSceneFrameResolver::capture_program_frame_resolution_context(
       }
       if (selected != nullptr) {
         return ambiguous_resolution_error<core::ResolvedFrameDTO>(
-            "program_frame_role_ambiguous",
-            "Program frame role maps to multiple retained frames", about);
+            core::ErrorReason::program_frame_role_ambiguous, about);
       }
       selected = &candidate;
     }
     if (selected == nullptr) {
       return resolution_error<core::ResolvedFrameDTO>(
-          "program_frame_role_missing",
-          "Program frame role is absent from the exact binding", about);
+          core::ErrorReason::program_frame_role_missing, about);
     }
     return core::Result<core::ResolvedFrameDTO>::Ok(program_binding_frame(*selected));
   };
@@ -958,10 +933,7 @@ RetainedSceneFrameResolver::capture_program_frame_resolution_context(
     if (object == nullptr) {
       return core::Result<void>::Err(
           resolution_error<core::Pose3DTO>(
-              "program_scene_resource_missing",
-              "Program reference names a scene resource absent from the "
-              "retained snapshot",
-              about)
+              core::ErrorReason::program_scene_resource_missing, about)
               .error());
     }
     const auto *carried =
@@ -977,8 +949,7 @@ RetainedSceneFrameResolver::capture_program_frame_resolution_context(
         attachment->scene_resource_id != resource_id) {
       return core::Result<void>::Err(
           resolution_error<core::Pose3DTO>(
-              "program_scene_attachment_mismatch",
-              "Carried scene resource has no exact retained attachment", about)
+              core::ErrorReason::program_scene_attachment_mismatch, about)
               .error());
     }
     if (auto local =
@@ -995,8 +966,7 @@ RetainedSceneFrameResolver::capture_program_frame_resolution_context(
       if (selected != nullptr) {
         return core::Result<void>::Err(
             ambiguous_resolution_error<core::Pose3DTO>(
-                "program_scene_carrier_ambiguous",
-                "Carried scene resource maps to multiple carrier paths", about)
+                core::ErrorReason::program_scene_carrier_ambiguous, about)
                 .error());
       }
       selected = &path;
@@ -1004,8 +974,7 @@ RetainedSceneFrameResolver::capture_program_frame_resolution_context(
     if (selected == nullptr) {
       return core::Result<void>::Err(
           resolution_error<core::Pose3DTO>(
-              "program_scene_carrier_missing",
-              "Carried scene resource has no retained carrier path", about)
+              core::ErrorReason::program_scene_carrier_missing, about)
               .error());
     }
     return capture_resolved_frame(selected->terminal_frame, about);
@@ -1050,8 +1019,7 @@ RetainedSceneFrameResolver::capture_program_frame_resolution_context(
           selected->runtime_object_id != runtime_id) {
         return core::Result<void>::Err(
             resolution_error<core::Pose3DTO>(
-                "program_runtime_object_missing",
-                "Program runtime-object key has no admission binding", about)
+                core::ErrorReason::program_runtime_object_missing, about)
                 .error());
       }
       return capture_carrier_for_resource(selected->scene_resource_id, about);
@@ -1063,9 +1031,7 @@ RetainedSceneFrameResolver::capture_program_frame_resolution_context(
     if (!core::reference_identity_matches_type(reference) ||
         (reference.type == core::ReferenceDTO::Type::kPose) !=
             reference.pose.has_value()) {
-      return fail(
-          "program_reference_shape_invalid",
-          "Program reference has an invalid typed identity or pose payload");
+      return fail(core::ErrorReason::program_reference_shape_invalid);
     }
     if (auto captured = capture_reference(reference); !captured.ok()) {
       return core::Result<core::ProgramFrameResolutionContextDTO>::Err(
@@ -1082,8 +1048,7 @@ RetainedSceneFrameResolver::capture_program_frame_resolution_context(
     if (core::compiled_frame_name(
             captured_paths[index - 1U].path.terminal_frame) ==
         core::compiled_frame_name(captured_paths[index].path.terminal_frame)) {
-      return fail("program_reference_compiled_frame_ambiguous",
-                  "Different retained frames share one compiled frame name");
+      return fail(core::ErrorReason::program_reference_compiled_frame_ambiguous);
     }
   }
   std::vector<core::KinematicFramePathDTO> paths;
@@ -1105,9 +1070,7 @@ RetainedSceneFrameResolver::capture_program_frame_resolution_context(
       std::move(views),
       capture.captured_at_ns};
   if (!context.valid()) {
-    return fail(
-        "program_reference_context_invalid",
-        "Captured Program reference context is internally inconsistent");
+    return fail(core::ErrorReason::program_reference_context_invalid);
   }
   return core::Result<core::ProgramFrameResolutionContextDTO>::Ok(
       std::move(context));
@@ -1124,8 +1087,7 @@ core::Result<core::Pose3DTO> RetainedSceneFrameResolver::resolve_reference_pose(
       (reference.type == core::ReferenceDTO::Type::kPose) !=
           reference.pose.has_value()) {
     return resolution_error<core::Pose3DTO>(
-        "program_reference_context_mismatch",
-        "Program reference differs from its immutable retained context");
+        core::ErrorReason::program_reference_context_mismatch);
   }
   if (reference.type == core::ReferenceDTO::Type::kPose) {
     return core::Result<core::Pose3DTO>::Ok(*reference.pose);
@@ -1147,8 +1109,7 @@ core::Result<core::Pose3DTO> RetainedSceneFrameResolver::resolve_reference_pose(
         return core::Result<core::Pose3DTO>::Ok(core::Pose3DTO{});
       }
       return resolution_error<core::Pose3DTO>(
-          "program_reference_cell_frame_mismatch",
-          "Program reference names a foreign cell frame", owner);
+          core::ErrorReason::program_reference_cell_frame_mismatch, owner);
     }
     const auto found = std::lower_bound(
         context.kinematic_paths.begin(), context.kinematic_paths.end(),
@@ -1160,8 +1121,7 @@ core::Result<core::Pose3DTO> RetainedSceneFrameResolver::resolve_reference_pose(
     if (found == context.kinematic_paths.end() ||
         found->terminal_frame != frame) {
       return resolution_error<core::Pose3DTO>(
-          "program_reference_frame_view_missing",
-          "Program reference has no captured immutable frame view", owner);
+          core::ErrorReason::program_reference_frame_view_missing, owner);
     }
     const auto index = static_cast<std::size_t>(
         std::distance(context.kinematic_paths.begin(), found));
@@ -1169,8 +1129,7 @@ core::Result<core::Pose3DTO> RetainedSceneFrameResolver::resolve_reference_pose(
     if (!scene_reference.has_value() ||
         index >= context.kinematic_state_path_views.size()) {
       return resolution_error<core::Pose3DTO>(
-          "program_reference_frame_view_invalid",
-          "Program reference frame view is internally inconsistent");
+          core::ErrorReason::program_reference_frame_view_invalid);
     }
     auto resolved = ResolveFrameWithCandidateState(
         *scene_reference,
@@ -1200,15 +1159,13 @@ core::Result<core::Pose3DTO> RetainedSceneFrameResolver::resolve_reference_pose(
       }
       if (selected != nullptr) {
         return ambiguous_resolution_error<core::ResolvedFrameDTO>(
-            "program_frame_role_ambiguous",
-            "Program frame role maps to multiple retained frames", about);
+            core::ErrorReason::program_frame_role_ambiguous, about);
       }
       selected = &candidate;
     }
     if (selected == nullptr) {
       return resolution_error<core::ResolvedFrameDTO>(
-          "program_frame_role_missing",
-          "Program frame role is absent from the exact binding", about);
+          core::ErrorReason::program_frame_role_missing, about);
     }
     return core::Result<core::ResolvedFrameDTO>::Ok(program_binding_frame(*selected));
   };
@@ -1220,8 +1177,7 @@ core::Result<core::Pose3DTO> RetainedSceneFrameResolver::resolve_reference_pose(
         context.start_state.positions.size()) {
       return resolution_error<
           std::vector<collision::RetainedKinematicCoordinateValue>>(
-          "program_reference_start_state_shape_mismatch",
-          "Program start state has mismatched coordinate names and values");
+          core::ErrorReason::program_reference_start_state_shape_mismatch);
     }
     std::vector<collision::RetainedKinematicCoordinateValue> coordinates;
     coordinates.reserve(context.start_state.joint_names.size());
@@ -1241,17 +1197,13 @@ core::Result<core::Pose3DTO> RetainedSceneFrameResolver::resolve_reference_pose(
     const auto *object = find_scene_object(*context.logical_scene, resource_id);
     if (object == nullptr) {
       return resolution_error<core::Pose3DTO>(
-          "program_scene_resource_missing",
-          "Program reference names a scene resource absent from the retained "
-          "snapshot",
-          about);
+          core::ErrorReason::program_scene_resource_missing, about);
     }
     if (const auto *fixed = std::get_if<core::CellFixedSceneObjectPlacementDTO>(
             &object->placement)) {
       if (fixed->cell_id != impl_->input_.cell_id) {
         return resolution_error<core::Pose3DTO>(
-            "program_scene_resource_cell_mismatch",
-            "Scene resource is fixed in a foreign cell", about);
+            core::ErrorReason::program_scene_resource_cell_mismatch, about);
       }
       return core::Result<core::Pose3DTO>::Ok(fixed->pose_in_cell);
     }
@@ -1264,8 +1216,7 @@ core::Result<core::Pose3DTO> RetainedSceneFrameResolver::resolve_reference_pose(
             carried.carried_object_attachment_revision ||
         attachment->scene_resource_id != resource_id) {
       return resolution_error<core::Pose3DTO>(
-          "program_scene_attachment_mismatch",
-          "Carried scene resource has no exact retained attachment", about);
+          core::ErrorReason::program_scene_attachment_mismatch, about);
     }
     const core::ResolvedFrameDTO *carrier = nullptr;
     for (const auto &path : context.kinematic_paths) {
@@ -1275,16 +1226,13 @@ core::Result<core::Pose3DTO> RetainedSceneFrameResolver::resolve_reference_pose(
       }
       if (carrier != nullptr) {
         return ambiguous_resolution_error<core::Pose3DTO>(
-            "program_scene_carrier_ambiguous",
-            "Carried scene resource maps to multiple captured carrier frames",
-            about);
+            core::ErrorReason::program_scene_carrier_ambiguous, about);
       }
       carrier = &path.terminal_frame;
     }
     if (carrier == nullptr) {
       return resolution_error<core::Pose3DTO>(
-          "program_scene_carrier_missing",
-          "Carried scene resource has no captured carrier frame", about);
+          core::ErrorReason::program_scene_carrier_missing, about);
     }
     auto carrier_pose = pose_in_cell_for_frame(*carrier, about);
     if (!carrier_pose.ok()) {
@@ -1295,8 +1243,8 @@ core::Result<core::Pose3DTO> RetainedSceneFrameResolver::resolve_reference_pose(
   };
 
   core::Result<core::Pose3DTO> target_in_cell =
-      resolution_error<core::Pose3DTO>("program_reference_type_invalid",
-                                       "Program reference type is invalid");
+      resolution_error<core::Pose3DTO>(
+          core::ErrorReason::program_reference_type_invalid);
   switch (reference.type) {
   case core::ReferenceDTO::Type::kComponentFrame: {
     const auto &role = std::get<core::ProgramFrameReferenceDTO>(reference.id);
@@ -1319,24 +1267,18 @@ core::Result<core::Pose3DTO> RetainedSceneFrameResolver::resolve_reference_pose(
       }
       if (selected != nullptr) {
         return ambiguous_resolution_error<core::Pose3DTO>(
-            "program_component_body_role_ambiguous",
-            "Program component-body role maps to multiple retained bodies",
-            about);
+            core::ErrorReason::program_component_body_role_ambiguous, about);
       }
       selected = &candidate;
     }
     if (selected == nullptr ||
         selected->compiled_collision_body_names.empty()) {
       return resolution_error<core::Pose3DTO>(
-          "program_component_body_role_missing",
-          "Program component-body role is absent from the exact binding",
-          about);
+          core::ErrorReason::program_component_body_role_missing, about);
     }
     if (selected->compiled_collision_body_names.size() != 1U) {
       return ambiguous_resolution_error<core::Pose3DTO>(
-          "program_component_body_role_spatially_ambiguous",
-          "Program component-body role does not identify one spatial body",
-          about);
+          core::ErrorReason::program_component_body_role_spatially_ambiguous, about);
     }
     auto coordinates = start_coordinates();
     if (!coordinates.ok()) {
@@ -1364,8 +1306,7 @@ core::Result<core::Pose3DTO> RetainedSceneFrameResolver::resolve_reference_pose(
     if (selected == context.runtime_object_bindings.end() ||
         selected->runtime_object_id != runtime_id) {
       return resolution_error<core::Pose3DTO>(
-          "program_runtime_object_missing",
-          "Program runtime-object key has no admission binding", about);
+          core::ErrorReason::program_runtime_object_missing, about);
     }
     target_in_cell = scene_resource_pose(selected->scene_resource_id);
     break;
@@ -1398,8 +1339,7 @@ RetainedSceneFrameResolver::ResolveFrameWithCandidateState(
       !reference_matches_frame(reference,
                                context.kinematic_path.terminal_frame)) {
     return resolution_error<core::ResolvedSceneFramePoseDTO>(
-        "scene_frame_context_mismatch",
-        "scene-frame reference differs from its immutable retained context");
+        core::ErrorReason::scene_frame_context_mismatch);
   }
 
   if (predicted_state != nullptr) {
@@ -1416,8 +1356,7 @@ RetainedSceneFrameResolver::ResolveFrameWithCandidateState(
     if (model_state.coordinate_projection.size() !=
         model_state.positions.size()) {
       return resolution_error<core::ResolvedSceneFramePoseDTO>(
-          "kinematic_state_view_shape_mismatch",
-          "scene-frame state view has mismatched model coordinates");
+          core::ErrorReason::kinematic_state_view_shape_mismatch);
     }
     for (std::size_t index = 0U;
          index < model_state.coordinate_projection.size(); ++index) {
@@ -1440,15 +1379,13 @@ RetainedSceneFrameResolver::ResolveFrameWithCandidateState(
         }
         if (selected != nullptr) {
           return resolution_error<core::ResolvedSceneFramePoseDTO>(
-              "kinematic_coordinate_ambiguous",
-              "state-view coordinate maps to multiple retained path joints");
+              core::ErrorReason::kinematic_coordinate_ambiguous);
         }
         selected = joint;
       }
       if (selected == nullptr) {
         return resolution_error<core::ResolvedSceneFramePoseDTO>(
-            "kinematic_coordinate_missing",
-            "state-view coordinate has no retained path joint");
+            core::ErrorReason::kinematic_coordinate_missing);
       }
       auto projected_position = model_state.positions[index];
       if (predicted_state != nullptr) {
@@ -1483,9 +1420,7 @@ RetainedSceneFrameResolver::ResolveFrameWithCandidateState(
                   predicted_state->positions[candidate_index]) !=
                   projection.coordinate_kind) {
             return resolution_error<core::ResolvedSceneFramePoseDTO>(
-                "candidate_state_path_mismatch",
-                "predicted candidate state does not exactly map to the "
-                "retained carrier-frame path");
+                core::ErrorReason::candidate_state_path_mismatch);
           }
           const double projected =
               position_value(predicted_state->positions[candidate_index]) *
@@ -1493,9 +1428,7 @@ RetainedSceneFrameResolver::ResolveFrameWithCandidateState(
               projection.offset;
           if (!std::isfinite(projected)) {
             return resolution_error<core::ResolvedSceneFramePoseDTO>(
-                "candidate_state_projection_nonfinite",
-                "predicted candidate state produced a non-finite model "
-                "coordinate");
+                core::ErrorReason::candidate_state_projection_nonfinite);
           }
           projected_position = [&]() -> core::CoordinatePositionDTO {
             if (projection.coordinate_kind == core::CoordinateKind::kAngular) {
@@ -1512,9 +1445,7 @@ RetainedSceneFrameResolver::ResolveFrameWithCandidateState(
   }
   if (predicted_state != nullptr && predicted_resources_used.empty()) {
     return resolution_error<core::ResolvedSceneFramePoseDTO>(
-        "candidate_state_path_disjoint",
-        "predicted candidate state does not influence the selected carrier "
-        "frame");
+        core::ErrorReason::candidate_state_path_disjoint);
   }
   auto pose = collision::ManyForgeCollisionEngine::resolve_retained_frame_pose(
       impl_->model_, impl_->input_.compiled_cell_frame_name,
@@ -1539,13 +1470,15 @@ RetainedSceneFrameResolver::ResolveFrameWithCandidateState(
     result.resolution_evidence_digest =
         core::ComputeSceneFrameResolutionEvidenceDigest(result);
   } catch (const std::exception &error) {
-    return resolution_error<core::ResolvedSceneFramePoseDTO>(
-        "scene_frame_evidence_failed", error.what());
+    auto failed = resolution_error<core::ResolvedSceneFramePoseDTO>(
+        core::ErrorReason::scene_frame_evidence_failed);
+    core::SetCause(failed.error(), core::CauseOf(
+        error, core::error_codes::kInvariantViolation, "kernel"));
+    return failed;
   }
   if (!result.valid()) {
     return resolution_error<core::ResolvedSceneFramePoseDTO>(
-        "scene_frame_result_invalid",
-        "scene-frame resolver produced an invalid immutable result");
+        core::ErrorReason::scene_frame_result_invalid);
   }
   return core::Result<core::ResolvedSceneFramePoseDTO>::Ok(std::move(result));
 }
@@ -1557,12 +1490,11 @@ RetainedSceneFrameResolver::Resolve(
     const std::int64_t now_ns) const {
   if (!query.valid()) {
     return resolution_error<core::ResolvedSceneFramePoseDTO>(
-        "scene_frame_query_mismatch", "scene-frame query is invalid");
+        core::ErrorReason::scene_frame_query_mismatch);
   }
   if (now_ns < 0) {
     return resolution_error<core::ResolvedSceneFramePoseDTO>(
-        "scene_frame_query_mismatch",
-        "scene-frame query differs from the active retained projection");
+        core::ErrorReason::scene_frame_query_mismatch);
   }
   return ResolveWithCandidateState(query.selector, query.projection_binding,
                                    std::move(logical_scene),
@@ -1577,13 +1509,11 @@ RetainedSceneFrameResolver::ResolveCandidate(
     const std::int64_t now_ns) const {
   if (!query.valid()) {
     return resolution_error<core::ResolvedSceneFramePoseDTO>(
-        "candidate_scene_frame_query_mismatch",
-        "candidate scene-frame query is invalid");
+        core::ErrorReason::candidate_scene_frame_query_mismatch);
   }
   if (now_ns < 0) {
     return resolution_error<core::ResolvedSceneFramePoseDTO>(
-        "scene_frame_query_mismatch",
-        "scene-frame query differs from the active retained projection");
+        core::ErrorReason::scene_frame_query_mismatch);
   }
   return ResolveWithCandidateState(query.selector, query.projection_binding,
                                    std::move(logical_scene),
@@ -1607,8 +1537,7 @@ RetainedSceneFrameResolver::ResolveFrameTransform(
           impl_->input_.graph_revision ||
       logical_scene->cell_id != impl_->input_.cell_id || now_ns < 0) {
     return resolution_error<RetainedSceneFrameTransform>(
-        "frame_transform_query_mismatch",
-        "frame transform differs from the active retained projection");
+        core::ErrorReason::frame_transform_query_mismatch);
   }
   const auto &pose = query.pose_in_source_frame;
   if (!std::isfinite(pose.position_m.x_m) ||
@@ -1616,10 +1545,10 @@ RetainedSceneFrameResolver::ResolveFrameTransform(
       !std::isfinite(pose.position_m.z_m) ||
       !std::isfinite(pose.orientation.x) || !std::isfinite(pose.orientation.y) ||
       !std::isfinite(pose.orientation.z) || !std::isfinite(pose.orientation.w)) {
-    return TransformResult::Err(
-        core::ErrorDTO{core::kErrorInvalidRequest,
-                       "frame transform pose must be finite",
-                       {{"reason", "frame_transform_pose_invalid"}}});
+    return TransformResult::Err(core::MakeError(
+        core::error_codes::kInvalidRequest,
+        core::ErrorReason::frame_transform_pose_invalid,
+        link::ErrorDetailsInvalidRequestT{}));
   }
   std::vector<core::ContentDigest> evidence;
   // Source and target are resolved from one coherent capture: a robot crossed
@@ -1645,13 +1574,8 @@ RetainedSceneFrameResolver::ResolveFrameTransform(
       [&](const core::ReferenceDTO &reference) -> core::Result<core::Pose3DTO> {
     const auto about = reference_identity(reference, impl_->input_.cell_id);
     const auto unsupported = [&] {
-      return core::Result<core::Pose3DTO>::Err(about_reference(
-          core::ErrorDTO{
-              core::kErrorInvalidRequest,
-              "frame transform supports the cell frame, robot-qualified frame "
-              "roles and scene resources",
-              {{"reason", "frame_transform_reference_unsupported"}}},
-          about));
+      return core::Result<core::Pose3DTO>::Err(
+          unsupported_reference_error(about));
     };
     if (!core::reference_identity_matches_type(reference) ||
         reference.pose.has_value()) {
@@ -1677,18 +1601,14 @@ RetainedSceneFrameResolver::ResolveFrameTransform(
       const auto *object = find_scene_object(*logical_scene, resource_id);
       if (object == nullptr) {
         return resolution_error<core::Pose3DTO>(
-            "program_scene_resource_missing",
-            "frame transform names a scene resource absent from the retained "
-            "snapshot",
-            about);
+            core::ErrorReason::program_scene_resource_missing, about);
       }
       if (const auto *fixed =
               std::get_if<core::CellFixedSceneObjectPlacementDTO>(
                   &object->placement)) {
         if (fixed->cell_id != impl_->input_.cell_id) {
           return resolution_error<core::Pose3DTO>(
-              "program_scene_resource_cell_mismatch",
-              "Scene resource is fixed in a foreign cell", about);
+              core::ErrorReason::program_scene_resource_cell_mismatch, about);
         }
         return core::Result<core::Pose3DTO>::Ok(fixed->pose_in_cell);
       }
@@ -1701,8 +1621,7 @@ RetainedSceneFrameResolver::ResolveFrameTransform(
               carried.carried_object_attachment_revision ||
           attachment->scene_resource_id != resource_id) {
         return resolution_error<core::Pose3DTO>(
-            "program_scene_attachment_mismatch",
-            "Carried scene resource has no exact retained attachment", about);
+            core::ErrorReason::program_scene_attachment_mismatch, about);
       }
       if (auto local =
               impl_->RequireLocalCarrier(attachment->carrier_frame_ref, about);
@@ -1771,8 +1690,7 @@ RetainedSceneFrameResolver::ResolveWithCandidateState(
           impl_->input_.graph_revision ||
       logical_scene->cell_id != impl_->input_.cell_id || now_ns < 0) {
     return resolution_error<core::ResolvedSceneFramePoseDTO>(
-        "scene_frame_query_mismatch",
-        "scene-frame query differs from the active retained projection");
+        core::ErrorReason::scene_frame_query_mismatch);
   }
 
   auto selected_reference = std::visit(
@@ -1800,17 +1718,13 @@ RetainedSceneFrameResolver::ResolveWithCandidateState(
             }
             if (selected != nullptr) {
               return resolution_error<core::SceneFrameRefDTO>(
-                  "scene_frame_reference_ambiguous",
-                  "target carrier frame is ambiguous in retained model map",
-                  about());
+                  core::ErrorReason::scene_frame_reference_ambiguous, about());
             }
             selected = &candidate;
           }
           if (selected == nullptr) {
             return resolution_error<core::SceneFrameRefDTO>(
-                "scene_frame_reference_missing",
-                "target carrier frame is absent from retained model map",
-                about());
+                core::ErrorReason::scene_frame_reference_missing, about());
           }
           return core::Result<core::SceneFrameRefDTO>::Ok(
               core::ComponentSceneFrameRefDTO{
@@ -1833,15 +1747,13 @@ RetainedSceneFrameResolver::ResolveWithCandidateState(
     }
     if (path != nullptr) {
       return resolution_error<core::ResolvedSceneFramePoseDTO>(
-          "scene_frame_reference_ambiguous",
-          "scene-frame reference maps to multiple retained paths", about());
+          core::ErrorReason::scene_frame_reference_ambiguous, about());
     }
     path = &candidate;
   }
   if (path == nullptr) {
     return resolution_error<core::ResolvedSceneFramePoseDTO>(
-        "scene_frame_reference_missing",
-        "scene-frame reference has no retained compiler path", about());
+        core::ErrorReason::scene_frame_reference_missing, about());
   }
   if (const auto *carrier =
           std::get_if<core::TargetCarrierSceneFrameRefDTO>(&selector);
@@ -1849,11 +1761,7 @@ RetainedSceneFrameResolver::ResolveWithCandidateState(
       *carrier->frame_component_id != carrier->controllable_component_id &&
       !core::mounted_frame_placed_by(*path, carrier->controllable_component_id)) {
     return resolution_error<core::ResolvedSceneFramePoseDTO>(
-        "frame_not_mounted",
-        "carrier frame is not placed by the target robot's kinematics: its "
-        "component is not mounted on the robot, or the frame is on a moving "
-        "part of it",
-        about());
+        core::ErrorReason::frame_not_mounted, about());
   }
   std::vector<core::ComponentAttachmentRevision> attachment_revisions;
   for (const auto &segment : path->segments) {
@@ -1873,8 +1781,7 @@ RetainedSceneFrameResolver::ResolveWithCandidateState(
         mapped->component_attachment_id !=
             attachment->component_attachment_id) {
       return resolution_error<core::ResolvedSceneFramePoseDTO>(
-          "scene_frame_structural_revision_missing",
-          "scene-frame path crosses an unmapped component attachment");
+          core::ErrorReason::scene_frame_structural_revision_missing);
     }
     attachment_revisions.push_back(mapped->component_attachment_revision);
   }
@@ -1907,13 +1814,15 @@ RetainedSceneFrameResolver::ResolveWithCandidateState(
     result.value().resolution_evidence_digest =
         core::ComputeSceneFrameResolutionEvidenceDigest(result.value());
   } catch (const std::exception &error) {
-    return resolution_error<core::ResolvedSceneFramePoseDTO>(
-        "scene_frame_evidence_failed", error.what());
+    auto failed = resolution_error<core::ResolvedSceneFramePoseDTO>(
+        core::ErrorReason::scene_frame_evidence_failed);
+    core::SetCause(failed.error(), core::CauseOf(
+        error, core::error_codes::kInvariantViolation, "kernel"));
+    return failed;
   }
   if (!result.value().valid()) {
     return resolution_error<core::ResolvedSceneFramePoseDTO>(
-        "scene_frame_result_invalid",
-        "scene-frame structural evidence is invalid");
+        core::ErrorReason::scene_frame_result_invalid);
   }
   return result;
 }

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <manyforge_component_manager/manager_apply_journal.hpp>
+#include <manyforge_component_manager/manager_problem.hpp>
 #include <manyforge_core/ports/iactive_bundle_publication_store.hpp>
 #include <manyforge_core/ports/imanager_scene_projection.hpp>
 #include <manyforge_deployment/verified_retained_bundle.hpp>
@@ -11,9 +12,9 @@
 
 namespace manyforge::component_manager {
 
-class ManagerSelectedBundleTransitionCoordinatorError : public std::runtime_error {
+class ManagerSelectedBundleTransitionCoordinatorError : public ManagerProblemError {
  public:
-  using std::runtime_error::runtime_error;
+  using ManagerProblemError::ManagerProblemError;
 };
 
 /// Exact observation context when publication or Scene completion cannot be
@@ -23,12 +24,14 @@ class ManagerSelectedBundleTransitionEffectUncertainError final
     : public ManagerSelectedBundleTransitionCoordinatorError {
  public:
   ManagerSelectedBundleTransitionEffectUncertainError(
-      std::string detail, manyforge::core::ActiveBundlePublicationRequestDTO publication_request,
+      std::string path, core::ProblemKind kind,
+      manyforge::core::ActiveBundlePublicationRequestDTO publication_request,
       manyforge::core::ProjectionMaintenanceInitializationQueryDTO scene_status_query,
       std::optional<manyforge::core::ActiveBundlePublicationReceiptDTO> observed_publication =
           std::nullopt,
       std::optional<manyforge::core::ProjectionMaintenanceInitializationStatusDTO>
-          observed_scene_status = std::nullopt);
+          observed_scene_status = std::nullopt,
+      std::optional<manyforge::core::ErrorDTO> cause = std::nullopt);
 
   [[nodiscard]] const manyforge::core::ActiveBundlePublicationRequestDTO& publication_request()
       const noexcept;

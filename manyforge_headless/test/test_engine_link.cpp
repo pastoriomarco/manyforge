@@ -280,8 +280,8 @@ TEST_F(EngineLinkTest, AReceiverHandsEachRequestTypedAndSendsItsFramesInSendOrde
   // The writer sends the frames in the order they were handed in (CHANGED-BY
   // OD-487: the order is the transport's; no sequence number is written).
   ASSERT_TRUE(host.receiver().Send(L1CancelResult(1U)));
-  const el::PlainError held("rule_holds", "held", "kernel");
-  ASSERT_TRUE(host.receiver().SendRefusal(2U, held.in()));
+  const auto held = el::CodeError("rule_holds", link::ErrorReason::io_global_rule_condition_holds, "kernel");
+  ASSERT_TRUE(host.receiver().SendRefusal(2U, held));
   const auto result = ReadRaw(engine);
   const auto refusal = ReadRaw(engine);
   ASSERT_TRUE(result && refusal);
@@ -295,9 +295,8 @@ TEST_F(EngineLinkTest, AReceiverHandsEachRequestTypedAndSendsItsFramesInSendOrde
   EXPECT_EQ(refused->request_id(), 2U);
   ASSERT_NE(refused->error(), nullptr);
   EXPECT_EQ(refused->error()->code()->string_view(), "rule_holds");
-  EXPECT_EQ(refused->error()->message()->string_view(), "held");
   EXPECT_EQ(refused->error()->producer()->string_view(), "kernel");
-  EXPECT_EQ(refused->error()->details_type(), link::HistErrorDetails::fallback);
+  EXPECT_EQ(refused->error()->details_type(), link::ErrorDetails::rule_hold);
   ::close(engine);
 }
 
@@ -383,8 +382,10 @@ TEST_F(EngineLinkTest, ARefusalAboveTheManagersBoundBecomesItsTooLargeCode) {
   SendRaw(engine, L2Request(1U));
   ASSERT_TRUE(manager.requests.Pop());
   const std::string text(el::kMaximumManagerFrameBytes, 'x');
-  const el::PlainError large("scene_refused", text, "component_manager");
-  ASSERT_TRUE(manager.receiver().SendRefusal(1U, large.in()));
+  link::ExternalTextIn large_text{text, false, std::nullopt};
+  auto large = el::CodeError("scene_refused", std::nullopt, "component_manager");
+  large.external_text = &large_text;
+  ASSERT_TRUE(manager.receiver().SendRefusal(1U, large));
   const auto message = ReadRaw(engine);
   ASSERT_TRUE(message && el::Verify(el::Link::kL2, *message));
   const auto *result = flatbuffers::GetRoot<link::L2Frame>(message->data())->message_as_result();
@@ -478,19 +479,19 @@ TEST_F(EngineLinkTest, AReceiverServedByPollDropsItsFramesOnceTheLinkClosed) {
     }
     return done();
   };
-  const el::PlainError refused("c", "m", "component_manager");
-  EXPECT_FALSE(receiver.SendRefusal(1U, refused.in()));
+  const auto refused = el::CodeError("c", std::nullopt, "component_manager");
+  EXPECT_FALSE(receiver.SendRefusal(1U, refused));
   EXPECT_EQ(receiver.connection(), -1);
   int engine = Connect(el::kManagerEngineSocketName);
   SendRaw(engine, L2Hello());
   SendRaw(engine, L2Request(1U));
   ASSERT_TRUE(serve_until([&] { return requests.size() == 1U; }));
   ASSERT_TRUE(ReadRaw(engine));  // the Manager's hello
-  ASSERT_TRUE(receiver.SendRefusal(1U, refused.in()));
+  ASSERT_TRUE(receiver.SendRefusal(1U, refused));
   ASSERT_TRUE(ReadRaw(engine));
   ::close(engine);
   ASSERT_TRUE(serve_until([&] { return receiver.connection() == -1; }));
-  EXPECT_FALSE(receiver.SendRefusal(1U, refused.in()));
+  EXPECT_FALSE(receiver.SendRefusal(1U, refused));
 }
 
 }  // namespace

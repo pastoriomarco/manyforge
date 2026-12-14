@@ -1607,6 +1607,30 @@ void expect_checked_in_lite6_and_ur_mixed_composition_matrix() {
       kUrGripper);
 }
 
+/// Run `call` and assert it refuses with one typed error of `code`.
+template <typename Call>
+void ExpectTypedError(Call call, std::string_view code) {
+  try {
+    call();
+    ADD_FAILURE() << "accepted; expected a refusal with " << code;
+  } catch (const manyforge::core::TypedError &error) {
+    EXPECT_EQ(error.code(), std::string(code));
+  }
+}
+
+/// Run `call` and assert it refuses with one typed problem at `path`.
+template <typename Call>
+void ExpectProblem(Call call, std::string_view path,
+                   const manyforge::core::ProblemKind kind) {
+  try {
+    call();
+    ADD_FAILURE() << "accepted; expected a refusal at " << path;
+  } catch (const manyforge::core::ProblemError &error) {
+    EXPECT_EQ(error.problem().path, std::string(path));
+    EXPECT_EQ(error.problem().problem, kind) << path;
+  }
+}
+
 TEST(CellStructure, QualifiesTheEmptyGraphWithExactEmptyClosures) {
   const auto graph = graph_for({}, {});
   const auto qualified = compose_cell_occurrences(
@@ -1958,23 +1982,35 @@ TEST(CellComposition, AttachmentCollisionExclusionsDisableAuthoredPairs) {
   EXPECT_EQ(never, 2);
   EXPECT_EQ(compose({}).flattened_srdf().disabled_collisions.size(), 4U);
 
-  const auto refusal = [&](std::string child, std::string parent) {
+  const auto refusal = [&](std::string child, std::string parent)
+      -> std::optional<core::ErrorDTO> {
     try {
       (void)compose({{std::move(child), std::move(parent)}});
     } catch (const core::TypedError& error) {
-      return error.code() + ": " + error.what();
+      return error.error();
     }
-    return std::string{};
+    return std::nullopt;
   };
   const auto unknown_child = refusal("palm", "link6");
-  EXPECT_TRUE(unknown_child.starts_with("component_attachments: "));
-  EXPECT_NE(unknown_child.find("child link 'palm'"), std::string::npos);
-  EXPECT_NE(unknown_child.find("not on tool's model"), std::string::npos);
+  ASSERT_TRUE(unknown_child.has_value());
+  EXPECT_EQ(unknown_child->code, "component_attachments");
+  const auto *child_details =
+      core::DetailsOf<link::ErrorDetailsComponentReferenceT>(*unknown_child);
+  ASSERT_NE(child_details, nullptr);
+  EXPECT_EQ(child_details->link_name, "palm");
   const auto unknown_parent = refusal("finger", "link5");
-  EXPECT_NE(unknown_parent.find("parent link 'link5'"), std::string::npos);
-  EXPECT_NE(unknown_parent.find("not on arm's model"), std::string::npos);
+  ASSERT_TRUE(unknown_parent.has_value());
+  const auto *parent_details =
+      core::DetailsOf<link::ErrorDetailsComponentReferenceT>(*unknown_parent);
+  ASSERT_NE(parent_details, nullptr);
+  EXPECT_EQ(parent_details->link_name, "link5");
   // A tool link named as the parent link is not on the arm's model.
-  EXPECT_NE(refusal("finger", "finger").find("parent link 'finger'"), std::string::npos);
+  const auto tool_link_as_parent = refusal("finger", "finger");
+  ASSERT_TRUE(tool_link_as_parent.has_value());
+  const auto *tool_link_details =
+      core::DetailsOf<link::ErrorDetailsComponentReferenceT>(*tool_link_as_parent);
+  ASSERT_NE(tool_link_details, nullptr);
+  EXPECT_EQ(tool_link_details->link_name, "finger");
 }
 
 // A descriptor offset frame and a Deployment custom TCP each compose
@@ -2089,19 +2125,20 @@ TEST(CellComposition, OffsetFramesAndCustomTcpsComposeAsMasslessFixedLinks) {
   EXPECT_EQ(compiled(plain, OccurrenceSymbolKind::kLink, "pen"), pen);
 
   // No chaining onto a custom TCP; no custom TCP over an existing frame.
-  EXPECT_THROW((void)compose_cell_occurrences(
+  // The occurrence boundary passes the typed codes whole.
+  ExpectTypedError([&] { (void)compose_cell_occurrences(
                    graph_with({{core::FrameRoleId("a"), "pen", probe_pose},
                                {core::FrameRoleId("b"), "a", probe_pose}}),
-                   sources, types),
-               CellCompositionError);
-  EXPECT_THROW((void)compose_cell_occurrences(
+                   sources, types); },
+               "custom_tcp_parent_unknown");
+  ExpectTypedError([&] { (void)compose_cell_occurrences(
                    graph_with({{core::FrameRoleId("tip_link"), "pen", probe_pose}}),
-                   sources, types),
-               CellCompositionError);
-  EXPECT_THROW((void)compose_cell_occurrences(
+                   sources, types); },
+               "custom_tcp_name_collision");
+  ExpectTypedError([&] { (void)compose_cell_occurrences(
                    graph_with({{core::FrameRoleId("missing"), "nowhere", probe_pose}}),
-                   sources, types),
-               CellCompositionError);
+                   sources, types); },
+               "custom_tcp_parent_unknown");
 }
 
 // A TCP may have any name. A mounted tool whose default TCP is
@@ -2188,8 +2225,8 @@ struct Cell final {
     (void)compose_cell_occurrences(
         graph, source_values({&cell.arm_source, &cell.tool_source}),
         type_values({&cell.arm_type, &cell.tool_type}));
-  } catch (const CellCompositionError& error) {
-    return error.what();
+  } catch (const core::TypedError& error) {
+    return error.code();
   }
   return {};
 }
@@ -2271,11 +2308,11 @@ TEST(CellComposition, RobotTcpIsItsOwnFrameOnly) {
 TEST(CellComposition, TcpIsAnOrdinaryNameNextToAnyDefault) {
   const core::PlacementPoseDTO pose{{0.0, 0.0, 0.01}, {0.0, 0.0, 0.0, 1.0}};
   const auto cell = any_tcp::make_cell("cup_center");
-  const auto message = any_tcp::composition_error(
+  const auto code = any_tcp::composition_error(
       any_tcp::mounted_graph(
           cell, {{core::FrameRoleId("cup_center"), "tip_link", pose}}),
       cell);
-  EXPECT_NE(message.find("custom_tcp_name_collision"), std::string::npos) << message;
+  EXPECT_EQ(code, "custom_tcp_name_collision");
   for (const auto* name : {"tcp", "probe"}) {
     const auto composed = compose_cell_occurrences(
         any_tcp::mounted_graph(cell, {{core::FrameRoleId(name), "tip_link", pose}}),
@@ -2390,27 +2427,27 @@ TEST(CellStructure, SeveralToolsOnOneInterfaceNeedExactlyOnePrimary) {
 // offset frame, and its generated link names no existing link.
 TEST(CellStructure, OffsetFrameRolesAreValidatedAgainstTheSource) {
   const core::PlacementPoseDTO pose{{0.0, 0.0, 0.1}, {0.0, 0.0, 0.0, 1.0}};
-  EXPECT_THROW((void)qualify_source(AssetSpec{
+  ExpectTypedError([&] { (void)qualify_source(AssetSpec{
                    .id = "unknown_parent",
                    .frames = {{"base", "base_link"}, {"pen", "no_link"}},
-                   .frame_offsets = {{"pen", pose}}}),
-               std::invalid_argument);
-  EXPECT_THROW((void)qualify_source(AssetSpec{
+                   .frame_offsets = {{"pen", pose}}}); },
+                "tcp_parent_unknown");
+  ExpectTypedError([&] { (void)qualify_source(AssetSpec{
                    .id = "chained",
                    .frames = {{"base", "base_link"}, {"pen", "tip_link"},
                               {"pen2", "pen"}},
-                   .frame_offsets = {{"pen", pose}, {"pen2", pose}}}),
-               std::invalid_argument);
-  EXPECT_THROW((void)qualify_source(AssetSpec{
+                   .frame_offsets = {{"pen", pose}, {"pen2", pose}}}); },
+                "tcp_parent_unknown");
+  ExpectTypedError([&] { (void)qualify_source(AssetSpec{
                    .id = "named_like_a_link",
                    .frames = {{"base", "base_link"}, {"tip_link", "base_link"}},
-                   .frame_offsets = {{"tip_link", pose}}}),
-               std::invalid_argument);
-  EXPECT_THROW((void)qualify_source(AssetSpec{
+                   .frame_offsets = {{"tip_link", pose}}}); },
+                "tcp_name_duplicate");
+  ExpectTypedError([&] { (void)qualify_source(AssetSpec{
                    .id = "not_unit",
                    .frames = {{"base", "base_link"}, {"pen", "tip_link"}},
-                   .frame_offsets = {{"pen", {{0.0, 0.0, 0.0}, {0.0, 0.0, 0.0, 2.0}}}}}),
-               std::invalid_argument);
+                   .frame_offsets = {{"pen", {{0.0, 0.0, 0.0}, {0.0, 0.0, 0.0, 2.0}}}}}); },
+                "tcp_definition_invalid");
   const auto valid = qualify_source(AssetSpec{
       .id = "valid_offset",
       .frames = {{"base", "base_link"}, {"pen", "tip_link"}},
@@ -2435,51 +2472,53 @@ TEST(CellStructure, RequiresExactModelAndComponentTypeDependencyClosures) {
   const auto sources = source_values({&source});
   const auto types = type_values({&type});
 
-  EXPECT_THROW(
-      (void)compose_cell_occurrences(
-          graph, std::span<const SourceVerifiedModelAsset>{}, types),
-      CellCompositionError);
+  ExpectProblem(
+      [&] { (void)compose_cell_occurrences(
+          graph, std::span<const SourceVerifiedModelAsset>{}, types); },
+      "$.model_instances[model].model_asset_id",
+      core::ProblemKind::unknown_reference);
   const std::vector<SourceVerifiedModelAsset> duplicate_sources{
       source.value, source.value};
-  EXPECT_THROW(
-      (void)compose_cell_occurrences(graph, duplicate_sources, types),
-      CellCompositionError);
+  ExpectProblem(
+      [&] { (void)compose_cell_occurrences(graph, duplicate_sources, types); },
+      "model_assets[1]", core::ProblemKind::duplicate);
   auto stale_source = qualify_source(
       AssetSpec{.id = "asset",
                 .cardinality = "one_per_cell",
                 .with_srdf = true});
   const auto stale_sources = source_values({&stale_source});
-  EXPECT_THROW(
-      (void)compose_cell_occurrences(graph, stale_sources, types),
-      CellCompositionError);
+  ExpectProblem(
+      [&] { (void)compose_cell_occurrences(graph, stale_sources, types); },
+      "model_assets[0]", core::ProblemKind::stale);
   auto extra_source =
       qualify_source(AssetSpec{.id = "extra", .with_srdf = true});
   const auto extra_sources = source_values({&source, &extra_source});
-  EXPECT_THROW(
-      (void)compose_cell_occurrences(graph, extra_sources, types),
-      CellCompositionError);
+  ExpectProblem(
+      [&] { (void)compose_cell_occurrences(graph, extra_sources, types); },
+      "model_assets[1]", core::ProblemKind::invalid_value);
 
-  EXPECT_THROW(
-      (void)compose_cell_occurrences(
-          graph, sources, std::span<const QualifiedComponentType>{}),
-      CellCompositionError);
+  ExpectProblem(
+      [&] { (void)compose_cell_occurrences(
+          graph, sources, std::span<const QualifiedComponentType>{}); },
+      "$.controllable_components[component].component_type_id",
+      core::ProblemKind::unknown_reference);
   const std::vector<QualifiedComponentType> duplicate_types{
       type.value, type.value};
-  EXPECT_THROW(
-      (void)compose_cell_occurrences(graph, sources, duplicate_types),
-      CellCompositionError);
+  ExpectProblem(
+      [&] { (void)compose_cell_occurrences(graph, sources, duplicate_types); },
+      "component_types[1]", core::ProblemKind::duplicate);
   auto stale_type = qualify_type(
       TypeSpec{.id = "type", .tags = {"changed"}, .with_target = true});
   const auto stale_types = type_values({&stale_type});
-  EXPECT_THROW(
-      (void)compose_cell_occurrences(graph, sources, stale_types),
-      CellCompositionError);
+  ExpectProblem(
+      [&] { (void)compose_cell_occurrences(graph, sources, stale_types); },
+      "component_types[0]", core::ProblemKind::stale);
   auto extra_type =
       qualify_type(TypeSpec{.id = "extra_type", .tags = {}});
   const auto extra_types = type_values({&type, &extra_type});
-  EXPECT_THROW(
-      (void)compose_cell_occurrences(graph, sources, extra_types),
-      CellCompositionError);
+  ExpectProblem(
+      [&] { (void)compose_cell_occurrences(graph, sources, extra_types); },
+      "component_types[1]", core::ProblemKind::invalid_value);
 }
 
 TEST(CellStructure, EnforcesAssetInstanceCardinalityAndRoleBijection) {
@@ -2491,11 +2530,12 @@ TEST(CellStructure, EnforcesAssetInstanceCardinalityAndRoleBijection) {
   const auto two_passive = graph_for(
       {{"model_a", &singleton, true}, {"model_b", &singleton, true}}, {});
   const auto singleton_sources = source_values({&singleton});
-  EXPECT_THROW(
-      (void)compose_cell_occurrences(
+  ExpectProblem(
+      [&] { (void)compose_cell_occurrences(
           two_passive, singleton_sources,
-          std::span<const QualifiedComponentType>{}),
-      CellCompositionError);
+          std::span<const QualifiedComponentType>{}); },
+      "$.model_instances[model_b].model_asset_id",
+      core::ProblemKind::cardinality);
 
   auto source = qualify_source(AssetSpec{.id = "asset"});
   auto type = qualify_type(TypeSpec{.id = "type", .tags = {}});
@@ -2504,9 +2544,11 @@ TEST(CellStructure, EnforcesAssetInstanceCardinalityAndRoleBijection) {
       {{"component", &type, {{"wrong", "model"}}, true}});
   const auto sources = source_values({&source});
   const auto types = type_values({&type});
-  EXPECT_THROW(
-      (void)compose_cell_occurrences(wrong_role, sources, types),
-      CellCompositionError);
+  ExpectProblem(
+      [&] { (void)compose_cell_occurrences(wrong_role, sources, types); },
+      "$.controllable_components[component].model_role_bindings[wrong]"
+      ".model_role_id",
+      core::ProblemKind::unknown_reference);
 }
 
 TEST(CellStructure, ProvesRootMountAndCommandTargetSourceRoles) {
@@ -2520,10 +2562,11 @@ TEST(CellStructure, ProvesRootMountAndCommandTargetSourceRoles) {
       {{"component", &wrong_root_type, {{"body", "model"}}, true}});
   const auto sources = source_values({&source});
   auto wrong_root_types = type_values({&wrong_root_type});
-  EXPECT_THROW(
-      (void)compose_cell_occurrences(
-          wrong_root_graph, sources, wrong_root_types),
-      CellCompositionError);
+  ExpectProblem(
+      [&] { (void)compose_cell_occurrences(
+          wrong_root_graph, sources, wrong_root_types); },
+      "$.controllable_components[component].component_root.frame_role_id",
+      core::ProblemKind::mismatch);
 
   auto missing_target_type = qualify_type(
       TypeSpec{.id = "missing_target",
@@ -2537,7 +2580,7 @@ TEST(CellStructure, ProvesRootMountAndCommandTargetSourceRoles) {
   EXPECT_THROW(
       (void)compose_cell_occurrences(
           missing_target_graph, sources, missing_target_types),
-      CellCompositionError);
+      core::ProblemError);
 
   auto child_source = qualify_source(AssetSpec{.id = "child_asset"});
   const core::PlacementPoseDTO identity_pose_dto{
@@ -2595,7 +2638,7 @@ TEST(CellStructure, ProvesRootMountAndCommandTargetSourceRoles) {
   EXPECT_THROW(
       (void)compose_cell_occurrences(
           bad_mount_graph, mount_sources, mount_types),
-      CellCompositionError);
+      core::ProblemError);
 }
 
 // OD-350: a target body selecting `default_collision` contributes nothing
@@ -2641,7 +2684,7 @@ TEST(CellStructure, UnboundDefaultCollisionBodyContributesNothing) {
           graph_for({{"model", &covered, false}},
                     {{"component", &missing, {{"body", "model"}}, true}}),
           source_values({&covered}), missing_types),
-      CellCompositionError);
+      core::ProblemError);
 }
 
 // OD-352 A1: a target body the type marks optional (a passive tool's
@@ -2680,7 +2723,7 @@ TEST(CellStructure, UnboundOptionalCollisionBodyContributesNothing) {
                                              .tags = {},
                                              .with_target = true,
                                              .target_body_source = "tip"});
-  EXPECT_THROW((void)compose(without_tip, required_type), CellCompositionError);
+  EXPECT_THROW((void)compose(without_tip, required_type), core::ProblemError);
 }
 
 TEST(CellStructure,
@@ -2710,7 +2753,7 @@ TEST(CellStructure,
       {{"edge", "arm", "missing", "tool", "mount"}});
   EXPECT_THROW(
       (void)compose_cell_occurrences(missing, sources, types),
-      CellCompositionError);
+      core::ProblemError);
 
   auto incompatible_tool_type = qualify_type(
       TypeSpec{.id = "incompatible_tool",
@@ -2733,7 +2776,7 @@ TEST(CellStructure,
   EXPECT_THROW(
       (void)compose_cell_occurrences(
           incompatible, sources, incompatible_types),
-      CellCompositionError);
+      core::ProblemError);
 
   auto nonroot_tool_type = qualify_type(
       TypeSpec{.id = "nonroot_tool",
@@ -2753,7 +2796,7 @@ TEST(CellStructure,
   EXPECT_THROW(
       (void)compose_cell_occurrences(
           nonroot_child, sources, nonroot_types),
-      CellCompositionError);
+      core::ProblemError);
 
   const auto capacity = graph_for(
       {{"arm_model", &arm_source, false},
@@ -2766,7 +2809,7 @@ TEST(CellStructure,
        {"edge_b", "arm", "flange", "tool_b", "mount"}});
   EXPECT_THROW(
       (void)compose_cell_occurrences(capacity, sources, types),
-      CellCompositionError);
+      core::ProblemError);
 }
 
 [[nodiscard]] bool is_mf1_name(std::string_view value) {
@@ -3561,22 +3604,22 @@ TEST(CellComposition,
   };
 
   EXPECT_THROW((void)compose_binding({{"first", "a"}}),
-               CellCompositionError);
+               core::ProblemError);
   EXPECT_THROW(
       (void)compose_binding(
           {{"first", "a"}, {"second", "b"}, {"third", "c"}}),
-      CellCompositionError);
+      core::ProblemError);
   EXPECT_THROW(
       (void)compose_binding({{"second", "a"}, {"first", "b"}}),
-      CellCompositionError);
+      core::ProblemError);
   EXPECT_THROW(
       (void)compose_binding(
           {{"first", "a"}, {"second", "b"}, {"first", "c"}}),
-      CellCompositionError);
+      core::ProblemError);
   EXPECT_THROW(
       (void)compose_binding(
           {{"first", "a"}, {"first", "b"}, {"second", "c"}}),
-      CellCompositionError);
+      core::ProblemError);
   EXPECT_NO_THROW(
       (void)compose_binding({{"first", "a"}, {"second", "b"}}));
 
@@ -3602,7 +3645,7 @@ TEST(CellComposition,
       (void)compose_cell_occurrences(
           duplicate_graph, source_values({&duplicate_source}),
           type_values({&duplicate_type})),
-      CellCompositionError);
+      core::ProblemError);
 
   const std::string mimic_urdf =
       "<robot name=\"mimic\">"
@@ -3638,7 +3681,7 @@ TEST(CellComposition,
       (void)compose_cell_occurrences(
           mimic_graph, source_values({&mimic_source}),
           type_values({&mimic_type})),
-      CellCompositionError);
+      core::ProblemError);
 }
 
 TEST(CellComposition, ResourceIdReuseRequiresOneGlobalCoordinateIdentity) {
@@ -3681,7 +3724,7 @@ TEST(CellComposition, ResourceIdReuseRequiresOneGlobalCoordinateIdentity) {
   EXPECT_THROW(
       (void)compose_cell_occurrences(
           conflicting, source_values({&source}), type_values({&type})),
-      CellCompositionError);
+      core::ProblemError);
 
   auto mixed_type = qualify_type_with_component_local_resources(
       TypeSpec{.id = "mixed_resource_identity_type",
@@ -3704,7 +3747,7 @@ TEST(CellComposition, ResourceIdReuseRequiresOneGlobalCoordinateIdentity) {
       (void)compose_cell_occurrences(
           model_backed_vs_component_local, source_values({&source}),
           type_values({&mixed_type})),
-      CellCompositionError);
+      core::ProblemError);
 }
 
 TEST(CellComposition,
@@ -4234,7 +4277,7 @@ TEST(CellComposition,
       (void)compose_cell_occurrences(
           first_over_graph, source_values({&source, &extra_source}),
           std::span<const QualifiedComponentType>{}),
-      CellCompositionError);
+      core::ProblemError);
 }
 
 }  // namespace

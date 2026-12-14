@@ -66,9 +66,11 @@ struct XArmVendorSettings final {
 [[nodiscard]] core::Result<XArmModelLaneRow> parse_xarm_lane_row(const std::string &component_yaml);
 
 /// Parses an I/O member's row as the host builds it (YAML or JSON):
-/// `{adapter: xarm, bank: controller | tool, inputs: [name], outputs: [name]}`.
-/// Signal names give the bit (`CIn`/`COn` 0-7, `DIn`/`DOn` 8-15, `TIn`/`TOn`
-/// 0-4).
+/// `{adapter: xarm, bank: controller | tool, inputs: [name], outputs: [name]}`
+/// plus the device settings of its Deployment row (OD-494 (9):
+/// `anomaly_reactions`, parsed by the family; `send_period_factor` is
+/// refused). Signal names give the bit (`CIn`/`COn` 0-7, `DIn`/`DOn` 8-15,
+/// `TIn`/`TOn` 0-4).
 [[nodiscard]] core::Result<XArmIoRow> parse_xarm_io_row(const std::string &row_yaml);
 
 /// Reads the adapter folder (`<share>/manyforge_xarm_control/vendor`).

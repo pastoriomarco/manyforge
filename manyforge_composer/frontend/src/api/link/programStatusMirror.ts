@@ -45,11 +45,6 @@ function array(value: JsonValue | undefined, what: string): JsonValue[] {
   return Array.isArray(value) ? value : fail(`${what} is not a list`);
 }
 
-function sequenceOf(value: JsonValue | undefined): bigint {
-  // An unsigned 64-bit integer: a number, or decimal text beyond 2^53 - 1.
-  return typeof value === 'number' || typeof value === 'string' ? BigInt(value) : fail('sequence is missing');
-}
-
 function set(target: JsonObject, key: string, value: JsonValue): void {
   Object.defineProperty(target, key, { value, enumerable: true, writable: true, configurable: true });
 }
@@ -58,7 +53,6 @@ export class ProgramStatusMirror {
   private cycle: JsonObject | null = null;
   /** The run's node ids by rank (P2RunOpened.node_ids / P2Snapshot.node_ids). */
   private nodeIds: string[] = [];
-  private sequence = 0n;
 
   /** The state on connect: replaces everything held. */
   snapshot(snapshot: JsonObject): ProgramStatusUpdate {
@@ -71,23 +65,19 @@ export class ProgramStatusMirror {
       typeof id === 'string' ? id : fail('a node id is not text')));
     for (const member of MANAGER_ONLY_CYCLE_MEMBERS) delete cycle[member];
     this.cycle = cycle;
-    this.sequence = sequenceOf(snapshot.sequence);
     return { programCycle: cycle, eventClass: 'critical' };
   }
 
-  /** One publication point's changes, after the snapshot, in sequence order. */
+  /** One publication point's changes, after the snapshot, in order. */
   delta(delta: JsonObject): ProgramStatusUpdate {
+    // The stream is ordered and lossless (C22, OD-509): no sequence check.
     const cycle = this.cycle ?? fail('a delta before the snapshot');
-    const sequence = sequenceOf(delta.sequence);
-    // Continuous status sequence numbers (OD-470 (bb)): a gap is a lost frame.
-    if (sequence !== this.sequence + 1n) fail('the delta sequence is not the next one');
     if (delta.cycle !== undefined) {
       // Replaces the cycle section (its members sit in program_cycle).
       for (const [key, value] of Object.entries(object(delta.cycle, 'cycle'))) set(cycle, key, value);
       for (const member of MANAGER_ONLY_CYCLE_MEMBERS) delete cycle[member];
     }
     if (delta.run !== undefined) this.applyRun(cycle, object(delta.run, 'run'));
-    this.sequence = sequence;
     const eventClass = delta.event_class === 'node_progress' ? 'node_progress' : 'critical';
     return { programCycle: cycle, eventClass };
   }

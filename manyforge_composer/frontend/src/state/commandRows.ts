@@ -4,12 +4,12 @@ import type {
   ApplyCommandRows,
   CommandRow,
   CommandRows,
-  FailureDetails,
   StructuredError,
 } from '../types/api';
-import type { CodedError } from '../types/components';
+import type { TypedError } from '../types/components';
 import type { BusyOperation } from './busyOperation';
 import { errorCatalogRow } from './commandRefusal';
+import { scalarDetails } from './structuredError';
 
 /**
  * What the operator reads from a command row (OD-214): which command, the
@@ -97,18 +97,17 @@ export function withApplyStep(
 }
 
 /**
- * A refused Apply-level row (no effect) as the typed error its HTTP refusal
- * used to carry, so it is shown where that refusal was; null for any other end.
+ * A refused Apply-level row's typed error (no effect), so it is shown where
+ * its HTTP refusal was; null for any other end.
  */
-export function applyRowRefusal(row: ApplyCommandRow): CodedError | null {
-  return row.end?.outcome === 'refused' && row.end.code !== null
-    ? { code: row.end.code, message: '' } : null;
+export function applyRowRefusal(row: ApplyCommandRow): TypedError | null {
+  return row.end?.outcome === 'refused' && row.end.error !== null ? row.end.error : null;
 }
 
 /** The activation preparer's typed cause a refused or failed preparation names, if any. */
 export function applyRowPreparationCause(row: ApplyCommandRow): string | null {
-  const cause = row.end?.code === 'activation_preparation_failed' ? row.end.details?.cause_code : null;
-  return typeof cause === 'string' && cause !== '' ? cause : null;
+  const error = row.end?.error;
+  return error?.code === 'activation_preparation_failed' ? error.cause?.code ?? null : null;
 }
 
 /**
@@ -117,8 +116,10 @@ export function applyRowPreparationCause(row: ApplyCommandRow): string | null {
  */
 export function commandEndText(row: CommandRow): string | null {
   const end = row.end;
-  if (end === null || end.outcome === 'succeeded' || end.code === null) return null;
-  const catalogue = errorCatalogRow(end.code);
+  if (end === null || end.outcome === 'succeeded') return null;
+  const code = end.error?.code ?? '';
+  if (code === '') return null;
+  const catalogue = errorCatalogRow(code);
   const reason = catalogue === null ? NO_CATALOGUE_TEXT
     : catalogue[1] === '' ? `${catalogue[0]}.` : `${catalogue[0]}. ${catalogue[1]}`;
   return `${commandKindLabel(row.kind)}: ${reason}`;
@@ -126,14 +127,12 @@ export function commandEndText(row: CommandRow): string | null {
 
 /** The end's typed code and scalar details, for code-based handling (never shown raw). */
 function commandEndError(row: CommandRow): StructuredError {
-  const details = row.end?.details ?? null;
+  const code = row.end?.error?.code ?? '';
+  const details = row.end?.error?.details ?? null;
   return {
-    code: row.end?.code ?? '',
+    code,
     message: '',
-    details: details === null ? null : Object.fromEntries(Object.entries(details).filter(
-      (entry): entry is [string, string | number | boolean | null] => entry[1] === null
-        || ['string', 'number', 'boolean'].includes(typeof entry[1]),
-    )) as FailureDetails,
+    details: scalarDetails(details),
     origin: null,
   };
 }

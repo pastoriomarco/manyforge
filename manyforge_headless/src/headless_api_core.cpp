@@ -29,12 +29,14 @@
 #include <manyforge_core/types/component_state.hpp>
 #include <manyforge_core/types/io_rule_state.hpp>
 #include <manyforge_core/types/error_catalog.generated.hpp>
+#include <manyforge_core/types/typed_error.hpp>
 #include <manyforge_deployment/artifact_codec.hpp>
 #include <manyforge_deployment/io_signal_catalog.hpp>
 #include <manyforge_deployment/prepared_activation_input.hpp>
 #include <manyforge_deployment/program_binding_outcome.hpp>
 #include <manyforge_deployment/program_reference_facts.hpp>
 #include <manyforge_deployment/retained_bundle.hpp>
+#include <manyforge_link_schema/schema_json.hpp>
 #include <optional>
 #include <set>
 #include <stdexcept>
@@ -66,15 +68,56 @@ constexpr std::string_view kRuntimeMonitorChecksStoppedAlarm =
 constexpr std::string_view kAlarmResourceRegistryHealthCode =
     "operator_alarm_resource_registry_unavailable";
 
-[[noreturn]] void CoreFail(const std::string &code,
-                           const std::string &message) {
-  throw OperatorAlarmError(code, message);
+constexpr std::string_view kProducer = "headless_api";
+
+/// The loss a History delivery raised: always `historian_projection_failure`
+/// at this package's producer, with the raised failure as its typed cause
+/// (C18) so a typed inner error keeps its own code and producer.
+[[nodiscard]] core::ErrorDTO DeliveryFailure() {
+  auto failure = core::MakeError("historian_projection_failure");
+  failure.producer = std::string(kProducer);
+  return failure;
 }
 
-void Require(const bool condition, const std::string &code,
-             const std::string &message) {
+[[nodiscard]] core::ErrorDTO DeliveryFailure(const std::exception &error) {
+  auto failure = DeliveryFailure();
+  core::SetCause(failure,
+                 core::CauseOf(error, "historian_projection_failure", kProducer));
+  return failure;
+}
+
+/// A runtime condition whose fact is the code alone (a closed core, an
+/// exhausted adapter, a held owner lock): no problem path exists, so the code
+/// is the whole error.
+[[noreturn]] void Fail(const std::string &code) {
+  throw OperatorAlarmError(core::MakeError(code));
+}
+
+void Require(const bool condition, const std::string &code) {
   if (!condition) {
-    CoreFail(code, message);
+    Fail(code);
+  }
+}
+
+[[noreturn]] void CoreFail(const std::string &code, std::string path,
+                           const core::ProblemKind kind) {
+  throw OperatorAlarmError(core::ProblemError(std::move(path), kind).AsError(code));
+}
+
+void Require(const bool condition, const std::string &code, std::string path,
+             const core::ProblemKind kind) {
+  if (!condition) {
+    CoreFail(code, std::move(path), kind);
+  }
+}
+
+/// A published error read in the one canonical form (a LinkError value).
+core::ErrorDTO StoredError(const CanonicalValue &value, std::string path,
+                           const std::string &code) {
+  try {
+    return core::ErrorFromCanonicalValue(value);
+  } catch (const link::schema_json::SchemaJsonError &) {
+    CoreFail(code, std::move(path), core::ProblemKind::mismatch);
   }
 }
 
@@ -86,17 +129,15 @@ HeadlessApiCoreConfig ValidateConfig(HeadlessApiCoreConfig config) {
               !config.alarm_catalog_path.empty() &&
               !config.historian_directory.empty(),
           "headless_api_configuration_invalid",
-          "install, artifact, node-catalog, node-environment "
-          "manifest, alarm-catalog, and historian "
-          "paths are required");
+          "config", core::ProblemKind::missing);
   Require(!config.cell_id.empty() && !config.owner_id.empty() &&
               !config.application_start_id.empty(),
           "headless_api_configuration_invalid",
-          "cell and owner identities are required");
+          "config", core::ProblemKind::missing);
   Require(!config.history_socket_root.empty() ||
               static_cast<bool>(config.history_store_for_test),
           "headless_api_configuration_invalid",
-          "the Manager run root of History is required");
+          "config.history_socket_root", core::ProblemKind::missing);
   return config;
 }
 
@@ -111,23 +152,25 @@ HeadlessApiCoreClocks ResolveClocks(HeadlessApiCoreClocks clocks) {
               static_cast<bool>(clocks.monotonic_time_ns) &&
               static_cast<bool>(clocks.wall_time_text),
           "headless_api_configuration_invalid",
-          "custom headless API clocks must be supplied as one complete set");
+          "clocks", core::ProblemKind::incomplete);
   return clocks;
 }
 
 const CanonicalValue &RequiredMember(const CanonicalValue &root,
                                      const std::string_view name) {
   const auto *value = root.find_object_member(name);
-  Require(value != nullptr, "headless_source_invalid",
-          "headless source is missing field " + std::string(name));
+  Require(value != nullptr,
+          "headless_source_invalid",
+          std::string(name), core::ProblemKind::missing);
   return *value;
 }
 
 const CanonicalValue &RequiredSection(const CanonicalValue &runtime,
                                       const std::string_view name) {
   const auto &sections = RequiredMember(runtime, "sections");
-  Require(sections.is_object(), "headless_source_invalid",
-          "headless runtime sections must be an object");
+  Require(sections.is_object(),
+          "headless_source_invalid",
+          "sections", core::ProblemKind::wrong_type);
   return RequiredMember(sections, name);
 }
 
@@ -135,9 +178,9 @@ std::string RequiredString(const CanonicalValue &root,
                            const std::string_view name) {
   const auto *value =
       std::get_if<std::string>(&RequiredMember(root, name).storage());
-  Require(value != nullptr && !value->empty(), "headless_source_invalid",
-          "headless source field " + std::string(name) +
-              " must be a non-empty string");
+  Require(value != nullptr && !value->empty(),
+          "headless_source_invalid",
+          std::string(name), core::ProblemKind::wrong_type);
   return *value;
 }
 
@@ -166,13 +209,15 @@ void ValidateApplicationEnd(const CanonicalValue &end, const std::string &code) 
   if (end.is_null()) return;
   Require(end.is_object() && end.as_object().size() == 4U &&
               RequiredString(end, "schema_version") == "manyforge.application_end.v1",
-          code, "previous-session application end is invalid");
+          code,
+          "application_end", core::ProblemKind::mismatch);
   const auto ended_by = RequiredString(end, "ended_by");
   Require((ended_by == "process_exit" || ended_by == "stop_signal" ||
            ended_by == "shutdown_runtime" || ended_by == "manager_failure" ||
            ended_by == "execution_host_stream_lost") &&
               PreviousSessionUtcText(RequiredMember(end, "ended_at_wall")),
-          code, "previous-session application end is invalid");
+          code,
+          "application_end.ended_by", core::ProblemKind::invalid_value);
   // A process exit names its process; a lost host event stream may name the
   // execution host's exit its stop reaped (OD-518); every other ending names
   // none.
@@ -180,10 +225,12 @@ void ValidateApplicationEnd(const CanonicalValue &end, const std::string &code) 
   const bool stream_lost = ended_by == "execution_host_stream_lost";
   Require(process.is_null() ? ended_by != "process_exit"
                             : ended_by == "process_exit" || stream_lost,
-          code, "previous-session application end is invalid");
+          code,
+          "application_end.process", core::ProblemKind::mismatch);
   if (process.is_null()) return;
-  Require(process.is_object() && process.as_object().size() == 5U, code,
-          "previous-session ended process is invalid");
+  Require(process.is_object() && process.as_object().size() == 5U,
+          code,
+          "application_end.process", core::ProblemKind::unknown_member);
   const auto role = RequiredString(process, "role");
   const auto nullable_integer = [&](const std::string_view name) {
     const auto &value = RequiredMember(process, name);
@@ -194,7 +241,8 @@ void ValidateApplicationEnd(const CanonicalValue &end, const std::string &code) 
               PreviousSessionInteger(RequiredMember(process, "pid"), 1.0) &&
               nullable_integer("exit_status") && nullable_integer("signal") &&
               std::holds_alternative<bool>(RequiredMember(process, "core_dumped").storage()),
-          code, "previous-session ended process is invalid");
+          code,
+          "application_end.process", core::ProblemKind::invalid_value);
 }
 
 // The v4 report's `archived_older_marker`: null, or the marker format of an
@@ -257,11 +305,13 @@ HistorianEvent PreviousSessionReportEvent(const CanonicalValue &report) {
   constexpr auto code = "headless_previous_session_report_invalid";
   Require(report.is_object() &&
               (report.as_object().size() == 11U || report.as_object().size() == 15U),
-          code, "previous-session report must contain its version's fixed fields");
+          code,
+          "report", core::ProblemKind::cardinality);
   const auto text = [&](const std::string_view field) {
     const auto value = RequiredString(report, field);
     Require(value.size() <= 1024U && content_identity::is_utf8_nfc(value),
-            code, "previous-session report text must be bounded NFC UTF-8");
+            code,
+            std::string(field), core::ProblemKind::too_large);
     return value;
   };
   // v4 is current: v3, how the previous run ended (`application_end`), the
@@ -277,13 +327,16 @@ HistorianEvent PreviousSessionReportEvent(const CanonicalValue &report) {
   const bool version5 = version == "manyforge.workbench_previous_session.v5";
   const bool version4 = version == "manyforge.workbench_previous_session.v4" || version5;
   Require(version == "manyforge.workbench_previous_session.v3" || version2 || version4,
-          code, "previous-session report version is unsupported");
-  Require(report.as_object().size() == (version4 ? 15U : 11U), code,
-          "previous-session report must contain its version's fixed fields");
+          code,
+          "schema_version", core::ProblemKind::version_unsupported);
+  Require(report.as_object().size() == (version4 ? 15U : 11U),
+          code,
+          "report", core::ProblemKind::cardinality);
   if (version4) {
     ValidateApplicationEnd(RequiredMember(report, "application_end"), code);
-    Require(PreviousSessionOlderMarker(RequiredMember(report, "archived_older_marker")), code,
-            "previous-session older marker format is invalid");
+    Require(PreviousSessionOlderMarker(RequiredMember(report, "archived_older_marker")),
+            code,
+            "archived_older_marker", core::ProblemKind::invalid_value);
   }
   const auto session_id = text("session_id");
   Require(session_id.size() == 32U &&
@@ -291,13 +344,13 @@ HistorianEvent PreviousSessionReportEvent(const CanonicalValue &report) {
                 return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
               }) &&
               text("archive_relative_path") == "previous-runs/" + session_id,
-          code, "previous-session archive identity is invalid");
+          code,
+          "session_id", core::ProblemKind::mismatch);
   const auto shutdown = text("shutdown");
   const auto effects = text("effects");
   Require((shutdown == "clean" || shutdown == "unknown") &&
               (effects == "closed" || effects == "unresolved" || effects == "unknown") &&
-              text("history_coverage") == "not_imported", code,
-          "previous-session report classification is invalid");
+              text("history_coverage") == "not_imported", code, "report", core::ProblemKind::invalid_value);
   static_cast<void>(text("message"));
   const auto &families = RequiredMember(report, "journal_families");
   std::vector<std::string_view> expected{"program_cycle", "manager", "kernel_operation"};
@@ -308,19 +361,22 @@ HistorianEvent PreviousSessionReportEvent(const CanonicalValue &report) {
     expected.erase(expected.begin());
   }
   Require(families.is_array() && families.as_array().size() == expected.size(),
-          code, "previous-session report must name its version's journal families");
+          code,
+          "journal_families", core::ProblemKind::cardinality);
   for (std::size_t i = 0U; i < expected.size(); ++i) {
     const auto *family = std::get_if<std::string>(&families.as_array()[i].storage());
-    Require(family != nullptr && *family == expected[i], code,
-            "previous-session report journal families differ from the fixed inventory");
+    Require(family != nullptr && *family == expected[i],
+            code,
+            "journal_families[" + std::to_string(i) + "]", core::ProblemKind::invalid_value);
   }
   // The previous run's unfinished operations: the first 64 and their count,
   // each marked host_replaced; both null when the journal was unreadable.
   const auto &unfinished = RequiredMember(report, "unfinished_operations");
   const auto &unfinished_count =
       RequiredMember(report, "unfinished_operation_count");
-  Require(unfinished.is_null() == unfinished_count.is_null(), code,
-          "previous-session unfinished operations and count are paired");
+  Require(unfinished.is_null() == unfinished_count.is_null(),
+          code,
+          "unfinished_operations", core::ProblemKind::mismatch);
   // The start the report describes, read from the previous run's Kernel
   // journal together with its operations: History files the report (and the
   // alarm rows that embed it) under that start.
@@ -330,25 +386,30 @@ HistorianEvent PreviousSessionReportEvent(const CanonicalValue &report) {
               (described_start.is_null() ||
                (described_start_text != nullptr &&
                 core::ParseApplicationStartId(*described_start_text).has_value())),
-          code, "previous-session start identity is invalid or not paired with its operations");
+          code,
+          "application_start_id", core::ProblemKind::mismatch);
   if (!unfinished.is_null()) {
-    Require(unfinished.is_array() && unfinished.as_array().size() <= 64U, code,
-            "previous-session report lists at most 64 unfinished operations");
+    Require(unfinished.is_array() && unfinished.as_array().size() <= 64U,
+            code,
+            "unfinished_operations", core::ProblemKind::cardinality);
     for (const auto &row : unfinished.as_array()) {
       Require(row.is_object() && row.as_object().size() == 2U &&
                   RequiredString(row, "disposition") == "host_replaced",
-              code, "previous-session unfinished operation is invalid");
+              code,
+              "unfinished_operations", core::ProblemKind::unknown_member);
       // The previous start's operation number (contract 1.5).
       const auto *operation =
           std::get_if<double>(&RequiredMember(row, "operation_id").storage());
       Require(operation != nullptr && std::isfinite(*operation) &&
                   *operation >= 1.0 && std::floor(*operation) == *operation &&
                   *operation <= static_cast<double>(kMaximumSafeInteger),
-              code, "previous-session unfinished operation is invalid");
+              code,
+              "unfinished_operations.operation_id", core::ProblemKind::out_of_range);
     }
     Require(RequiredCounter(report, "unfinished_operation_count", 0U) >=
                 unfinished.as_array().size(),
-            code, "previous-session unfinished operation count is invalid");
+            code,
+            "unfinished_operation_count", core::ProblemKind::cardinality);
   }
   // A v4 report is filed at the previous session's start (its UTC text; no
   // monotonic clock of that run applies), the time unknown when the launcher
@@ -364,7 +425,8 @@ HistorianEvent PreviousSessionReportEvent(const CanonicalValue &report) {
     const auto &started = RequiredMember(report, "started_at_wall");
     Require((started.is_null() || utc(started)) &&
                 utc(RequiredMember(report, "reported_at_wall")),
-            code, "previous-session report times are invalid");
+            code,
+            "reported_at_wall", core::ProblemKind::invalid_value);
     if (!started.is_null()) occurred_at_wall = started.as_string();
   }
   return MakeHistorianEvent("manyforge.workbench", "previous_session_report", "INFO", 0,
@@ -378,15 +440,17 @@ std::optional<std::string> OptionalStringMember(const CanonicalValue &root,
     return std::nullopt;
   }
   const auto *value = std::get_if<std::string>(&member.storage());
-  Require(value != nullptr && !value->empty(), "headless_source_invalid",
-          "headless source optional string is invalid");
+  Require(value != nullptr && !value->empty(),
+          "headless_source_invalid",
+          std::string(name), core::ProblemKind::wrong_type);
   return *value;
 }
 
 bool RequiredBool(const CanonicalValue &root, const std::string_view name) {
   const auto *value = std::get_if<bool>(&RequiredMember(root, name).storage());
-  Require(value != nullptr, "headless_source_invalid",
-          "headless source field " + std::string(name) + " must be boolean");
+  Require(value != nullptr,
+          "headless_source_invalid",
+          std::string(name), core::ProblemKind::wrong_type);
   return *value;
 }
 
@@ -394,14 +458,16 @@ std::vector<std::string> StringArray(const CanonicalValue &root,
                                      const std::string_view name) {
   const auto *values =
       std::get_if<CanonicalValue::Array>(&RequiredMember(root, name).storage());
-  Require(values != nullptr, "headless_source_invalid",
-          "headless source field " + std::string(name) + " must be an array");
+  Require(values != nullptr,
+          "headless_source_invalid",
+          std::string(name), core::ProblemKind::wrong_type);
   std::vector<std::string> result;
   result.reserve(values->size());
   for (const auto &value : *values) {
     const auto *text = std::get_if<std::string>(&value.storage());
-    Require(text != nullptr && !text->empty(), "headless_source_invalid",
-            "headless source string array is invalid");
+    Require(text != nullptr && !text->empty(),
+            "headless_source_invalid",
+            std::string(name), core::ProblemKind::wrong_type);
     result.push_back(*text);
   }
   return result;
@@ -421,8 +487,9 @@ CanonicalValue OptionalStringValue(const std::optional<std::string> &value) {
 }
 
 CanonicalValue Number(const std::uint64_t value, const std::string_view label) {
-  Require(value <= kMaximumSafeInteger, "headless_value_invalid",
-          std::string(label) + " exceeds the I-JSON safe integer range");
+  Require(value <= kMaximumSafeInteger,
+          "headless_value_invalid",
+          std::string(label), core::ProblemKind::out_of_range);
   return CanonicalValue(static_cast<double>(value));
 }
 
@@ -436,8 +503,7 @@ std::uint64_t RequiredCounter(const CanonicalValue &root,
               std::floor(*value) == *value &&
               *value <= static_cast<double>(kMaximumSafeInteger),
           "headless_operation_event_invalid",
-          "operation event field " + std::string(name) +
-              " must be a safe unsigned integer");
+          std::string(name), core::ProblemKind::invalid_value);
   return static_cast<std::uint64_t>(*value);
 }
 
@@ -454,8 +520,9 @@ const CanonicalValue::Array &RequiredArray(const CanonicalValue &root,
                                            const std::string_view name) {
   const auto *value =
       std::get_if<CanonicalValue::Array>(&RequiredMember(root, name).storage());
-  Require(value != nullptr, "headless_operation_event_invalid",
-          "operation event field " + std::string(name) + " must be an array");
+  Require(value != nullptr,
+          "headless_operation_event_invalid",
+          std::string(name), core::ProblemKind::wrong_type);
   return *value;
 }
 
@@ -475,8 +542,9 @@ ManagerApplyTransitionId(const CanonicalValue &runtime) {
     return std::nullopt;
   }
   const auto *rows = std::get_if<CanonicalValue::Array>(&records->storage());
-  Require(rows != nullptr, "headless_source_invalid",
-          "Manager Apply records must be an array");
+  Require(rows != nullptr,
+          "headless_source_invalid",
+          "payload.apply.records", core::ProblemKind::wrong_type);
   std::optional<std::string> transition;
   const auto admitted_phase = [](const std::string_view phase) noexcept {
     return phase == "fence_held" ||
@@ -491,14 +559,17 @@ ManagerApplyTransitionId(const CanonicalValue &runtime) {
            phase == "fence_release_pending";
   };
   for (const auto &row : *rows) {
-    Require(row.is_object(), "headless_source_invalid",
-            "Manager Apply record must be an object");
+    Require(row.is_object(),
+            "headless_source_invalid",
+            "payload.apply.records", core::ProblemKind::wrong_type);
     const auto *incomplete = row.find_object_member("incomplete");
-    Require(incomplete != nullptr, "headless_source_invalid",
-            "Manager Apply record has no completion state");
+    Require(incomplete != nullptr,
+            "headless_source_invalid",
+            "payload.apply.records.incomplete", core::ProblemKind::missing);
     const auto *pending = std::get_if<bool>(&incomplete->storage());
-    Require(pending != nullptr, "headless_source_invalid",
-            "Manager Apply completion state must be boolean");
+    Require(pending != nullptr,
+            "headless_source_invalid",
+            "payload.apply.records.incomplete", core::ProblemKind::wrong_type);
     if (!*pending || !admitted_phase(RequiredString(row, "phase"))) {
       continue;
     }
@@ -512,8 +583,9 @@ ManagerApplyTransitionId(const CanonicalValue &runtime) {
     for (const auto &value :
          RequiredArray(scope, "controllable_component_ids")) {
       const auto *component_id = std::get_if<std::string>(&value.storage());
-      Require(component_id != nullptr, "headless_source_invalid",
-              "Manager Apply component scope must contain strings");
+      Require(component_id != nullptr,
+              "headless_source_invalid",
+              "payload.apply.records.fence.scope.controllable_component_ids", core::ProblemKind::wrong_type);
       affected_components.insert(*component_id);
     }
     std::set<std::string> affected_units;
@@ -528,8 +600,9 @@ ManagerApplyTransitionId(const CanonicalValue &runtime) {
       for (const auto &value : RequiredArray(component, "runtime_unit_ids")) {
         const auto *runtime_unit_id =
             std::get_if<std::string>(&value.storage());
-        Require(runtime_unit_id != nullptr, "headless_source_invalid",
-                "runtime unit scope must contain strings");
+        Require(runtime_unit_id != nullptr,
+                "headless_source_invalid",
+                "payload.active.cell_graph.controllable_components.runtime_unit_ids", core::ProblemKind::wrong_type);
         affected_units.insert(*runtime_unit_id);
       }
     }
@@ -553,8 +626,9 @@ ManagerApplyTransitionId(const CanonicalValue &runtime) {
                                       affected_units != desired_units) {
       continue;
     }
-    Require(!transition.has_value(), "headless_source_invalid",
-            "Manager exposes more than one incomplete Apply");
+    Require(!transition.has_value(),
+            "headless_source_invalid",
+            "payload.apply.records", core::ProblemKind::duplicate);
     const auto generation = RequiredCounter(row, "apply_generation", 1U);
     transition = std::to_string(RequiredCounter(row, "apply_id", 1U)) + ":" +
                  std::to_string(generation);
@@ -578,10 +652,12 @@ void ValidateInterruptRuleStateProjection(const CanonicalValue &payload) {
   const auto closed = [&](const CanonicalValue &value,
                           std::initializer_list<std::string_view> fields) {
     Require(value.is_object() && value.as_object().size() == fields.size(),
-            code, "rule-state projection has an invalid closed shape");
+            code,
+            "payload", core::ProblemKind::cardinality);
     for (const auto field : fields)
-      Require(value.find_object_member(field) != nullptr, code,
-              "rule-state projection field is missing");
+      Require(value.find_object_member(field) != nullptr,
+              code,
+              std::string(field), core::ProblemKind::missing);
   };
   const auto counter = [&](const CanonicalValue &value, std::string_view field) {
     const auto text = RequiredString(value, field);
@@ -591,7 +667,8 @@ void ValidateInterruptRuleStateProjection(const CanonicalValue &payload) {
     Require(!text.empty() && text.front() != '0' &&
                 parsed.ec == std::errc{} &&
                 parsed.ptr == text.data() + text.size() && result != 0U,
-            code, "rule-state counter is not a canonical positive uint64 string");
+            code,
+            std::string(field), core::ProblemKind::invalid_value);
     return result;
   };
   const auto state = RequiredString(payload, "state");
@@ -613,7 +690,8 @@ void ValidateInterruptRuleStateProjection(const CanonicalValue &payload) {
       core::GraphRevision(RequiredString(payload, "graph_revision"))};
   Require(state == "inactive" || state == "clear" || state == "tripped" ||
               state == "unknown",
-          code, "rule-state projection has an unknown state");
+          code,
+          "state", core::ProblemKind::unsupported);
   const auto kind = state == "inactive" ? core::IoGlobalRuleState::kInactive
                   : state == "clear" ? core::IoGlobalRuleState::kClear
                   : state == "tripped" ? core::IoGlobalRuleState::kTripped
@@ -622,18 +700,9 @@ void ValidateInterruptRuleStateProjection(const CanonicalValue &payload) {
       core::InterruptPolicyId(RequiredString(payload, "rule_id")), kind,
       std::nullopt};
   if (state == "unknown") {
-    const auto &reason = RequiredMember(payload, "unavailable_reason");
-    closed(reason, {"code", "message", "details"});
-    const auto &message = RequiredMember(reason, "message");
-    Require(message.is_string(), code, "unavailable reason message must be text");
-    core::ErrorDTO error{RequiredString(reason, "code"), message.as_string(), {}};
-    const auto &details = RequiredMember(reason, "details");
-    Require(details.is_object(), code, "unavailable reason details must be an object");
-    for (const auto &[key, value] : details.as_object()) {
-      Require(value.is_string(), code, "unavailable reason detail must be text");
-      error.details.emplace(key, value.as_string());
-    }
-    rule.unavailable_reason = std::move(error);
+    rule.unavailable_reason =
+        StoredError(RequiredMember(payload, "unavailable_reason"),
+                    "unavailable_reason", code);
   }
   const auto &acquired = RequiredMember(payload, "triggering_acquisition");
   if (!acquired.is_null()) {
@@ -649,8 +718,9 @@ void ValidateInterruptRuleStateProjection(const CanonicalValue &payload) {
          core::InterruptSourceId(RequiredString(cursor, "source_id")),
          counter(cursor, "record_sequence")}};
   }
-  Require(!core::io_rule_state_field_error(context, rule), code,
-          "rule-state projection has invalid context or causal acquisition");
+  Require(!core::io_rule_state_field_error(context, rule),
+          code,
+          "triggering_acquisition", core::ProblemKind::invalid_value);
 }
 
 std::string
@@ -697,7 +767,9 @@ std::string ProductionWallText() {
   const std::time_t raw = std::chrono::system_clock::to_time_t(seconds);
   std::tm value{};
   if (::gmtime_r(&raw, &value) == nullptr) {
-    throw std::runtime_error("headless API wall clock conversion failed");
+    auto failure = core::MakeError("headless_api_internal_failure",
+                                   core::ErrorReason::wall_clock);
+    throw core::TypedError(std::move(failure));
   }
   std::array<char, 64> output{};
   const auto count = std::snprintf(
@@ -705,7 +777,9 @@ std::string ProductionWallText() {
       value.tm_year + 1900, value.tm_mon + 1, value.tm_mday, value.tm_hour,
       value.tm_min, value.tm_sec, static_cast<long long>(nanoseconds));
   if (count <= 0 || static_cast<std::size_t>(count) >= output.size()) {
-    throw std::runtime_error("headless API wall clock formatting failed");
+    auto failure = core::MakeError("headless_api_internal_failure",
+                                   core::ErrorReason::wall_clock);
+    throw core::TypedError(std::move(failure));
   }
   return std::string(output.data(), static_cast<std::size_t>(count));
 }
@@ -723,28 +797,29 @@ public:
         ::open(lock_path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW,
                S_IRUSR | S_IWUSR);
     if (descriptor < 0) {
-      CoreFail("headless_owner_lock_unavailable",
-               std::string("cannot open the headless owner lock: ") +
-                   std::system_error(errno, std::generic_category()).what());
+      auto failure = core::MakeError("headless_owner_lock_unavailable",
+                                     core::ErrorReason::open);
+      core::SetExternalText(
+          failure, std::system_error(errno, std::generic_category()).what());
+      throw OperatorAlarmError(std::move(failure));
     }
     struct stat status {};
     if (::fstat(descriptor, &status) != 0 || !S_ISREG(status.st_mode) ||
         status.st_uid != ::geteuid()) {
       static_cast<void>(::close(descriptor));
-      CoreFail("headless_owner_lock_unavailable",
-               "headless owner lock is not a same-user regular file");
+      Fail("headless_owner_lock_unavailable");
     }
     if (::flock(descriptor, LOCK_EX | LOCK_NB) != 0) {
       const int error = errno;
       static_cast<void>(::close(descriptor));
       if (error == EWOULDBLOCK || error == EAGAIN) {
-        CoreFail("headless_owner_conflict",
-                 "another headless Alarm Lifecycle Owner already owns this "
-                 "historian identity");
+        Fail("headless_owner_conflict");
       }
-      CoreFail("headless_owner_lock_unavailable",
-               std::string("cannot acquire the headless owner lock: ") +
-                   std::system_error(error, std::generic_category()).what());
+      auto failure = core::MakeError("headless_owner_lock_unavailable",
+                                     core::ErrorReason::acquire);
+      core::SetExternalText(
+          failure, std::system_error(error, std::generic_category()).what());
+      throw OperatorAlarmError(std::move(failure));
     }
     descriptor_ = descriptor;
   }
@@ -802,9 +877,6 @@ public:
   PackageRootDescriptor &operator=(const PackageRootDescriptor &) = delete;
 
   [[nodiscard]] std::filesystem::path root() const {
-    if (descriptor_ < 0) {
-      throw std::logic_error("Headless package root descriptor is closed");
-    }
     return std::filesystem::path("/proc/self/fd") / std::to_string(descriptor_);
   }
 
@@ -970,7 +1042,8 @@ HeadlessApiCore::HeadlessApiCore(HeadlessApiCoreConfig config,
       "manyforge.headless", "clock_anchor", "INFO", owner_monotonic_ns, wall,
       CanonicalValue(CanonicalValue::Object{
           {"clock_owner", CanonicalValue(clock_owner)},
-          {"message", CanonicalValue("Clock anchor of " + clock_owner)},
+          {"code", CanonicalValue(std::string(
+                       manyforge::core::event_codes::kHistoryClockAnchor.token))},
           {"owner_monotonic_ns",
            content_identity::nonnegative_int64_value(owner_monotonic_ns)},
           {"raw_monotonic_ns",
@@ -992,22 +1065,25 @@ HeadlessApiCore::ObserveProgramFailureCondition(CanonicalValue condition) {
   constexpr std::string_view definition = "manyforge.program.operation_failure";
   const std::string code = "headless_program_failure_condition_invalid";
   try {
-    Require(condition.is_object() && condition.as_object().size() == 10U, code,
-            "Program failure observation has unsupported fields");
+    Require(condition.is_object() && condition.as_object().size() == 10U,
+            code,
+            "condition", core::ProblemKind::unknown_member);
     const auto text = [&](const CanonicalValue &object, std::string_view name,
-                          std::size_t maximum, bool empty = false) {
+                          std::size_t maximum) {
       const auto *encoded =
           std::get_if<std::string>(&RequiredMember(object, name).storage());
-      Require(encoded != nullptr, code, "Program failure field must be text");
+      Require(encoded != nullptr, code, std::string(name), core::ProblemKind::wrong_type);
       const auto &value = *encoded;
-      Require((empty || !value.empty()) && value.size() <= maximum &&
+      Require(!value.empty() && value.size() <= maximum &&
                   content_identity::is_utf8_nfc(value),
-              code, "Program failure text is invalid: " + std::string(name));
+              code,
+              std::string(name), core::ProblemKind::too_large);
       return value;
     };
     Require(text(condition, "schema_version", 128U) ==
                 "manyforge.program_failure_condition.v3",
-            code, "Program failure observation version is unsupported");
+            code,
+            "schema_version", core::ProblemKind::version_unsupported);
     // The runner's conditions are one source for the whole start (its
     // owner is the role `program_runner` with this start's `A`, 1.16.4).
     const auto &epoch = config_.application_start_id;
@@ -1016,28 +1092,34 @@ HeadlessApiCore::ObserveProgramFailureCondition(CanonicalValue condition) {
         RequiredCounter(condition, "execution_control_revision", 1U);
     const auto run_revision = RequiredCounter(condition, "run_revision", 1U);
     const auto state = text(condition, "state", 16U);
-    Require(state == "active" || state == "clear" || state == "unknown", code,
-            "Program failure observation state is unsupported");
+    Require(state == "active" || state == "clear" || state == "unknown",
+            code,
+            "state", core::ProblemKind::unsupported);
     const auto &occurrence = RequiredMember(condition, "occurrence");
     const auto &operation = RequiredMember(condition, "operation");
     const auto &failure = RequiredMember(condition, "failure");
-    Require(occurrence.is_object() && occurrence.as_object().size() == 3U &&
-                operation.is_object() && operation.as_object().size() == 2U &&
-                failure.is_object() && failure.as_object().size() == 2U,
-            code, "Program failure provenance has unsupported fields");
+    Require(occurrence.is_object() && occurrence.as_object().size() == 3U,
+            code,
+            "occurrence", core::ProblemKind::unknown_member);
+    Require(operation.is_object() && operation.as_object().size() == 2U,
+            code,
+            "operation", core::ProblemKind::unknown_member);
+    // The run owner's typed error whole (C19): the alarm keeps it, and the
+    // History summary reads it as an error (event_historian.cpp).
+    static_cast<void>(StoredError(failure, "failure", code));
     const auto node = text(occurrence, "node_instance_id", 128U);
     const auto attempt = RequiredCounter(occurrence, "node_attempt_id", 1U);
-    Require(node.find('\0') == std::string::npos, code,
-            "Program node scope is invalid");
+    Require(node.find('\0') == std::string::npos,
+            code,
+            "occurrence.node_instance_id", core::ProblemKind::invalid_identifier);
     const auto facing_revision =
         RequiredCounter(occurrence, "operator_facing_run_revision", 1U);
-    Require(run_revision >= facing_revision, code,
-            "Program failure resolution does not follow its occurrence");
+    Require(run_revision >= facing_revision,
+            code,
+            "occurrence.operator_facing_run_revision", core::ProblemKind::mismatch);
     const auto operation_id = RequiredCounter(operation, "operation_id", 1U);
     const auto operation_revision =
         RequiredCounter(operation, "operation_revision", 1U);
-    static_cast<void>(text(failure, "code", 256U));
-    static_cast<void>(text(failure, "message", 4096U, true));
     // OD-457: a clear an accepted operator command caused names that
     // command's caller, who acknowledges this exact activation with it.
     std::optional<AlarmCallerAttribution> resolved_by;
@@ -1045,7 +1127,8 @@ HeadlessApiCore::ObserveProgramFailureCondition(CanonicalValue condition) {
         !caller.is_null()) {
       Require(state == "clear" && caller.is_object() &&
                   caller.as_object().size() == 6U,
-              code, "Program failure resolution caller is invalid");
+              code,
+              "resolved_by", core::ProblemKind::unknown_member);
       const auto &principal = RequiredMember(caller, "trusted_principal_id");
       resolved_by = AlarmCallerAttribution{
           text(caller, "request_key", 32U), text(caller, "source_label", 256U),
@@ -1058,18 +1141,18 @@ HeadlessApiCore::ObserveProgramFailureCondition(CanonicalValue condition) {
       ValidateAlarmCallerAttribution(*resolved_by);
     }
     auto resources = StringArray(condition, "resource_ids");
-    Require(
-        !resources.empty() &&
+    Require(!resources.empty() &&
             resources.size() <= kMaximumAlarmSubjectResources &&
             std::is_sorted(resources.begin(), resources.end()) &&
             std::adjacent_find(resources.begin(), resources.end()) ==
                 resources.end(),
         code,
-        "Program operation failure requires its exact sorted resource scope");
+        "resource_ids", core::ProblemKind::invalid_value);
     for (const auto &resource : resources)
       Require(!resource.empty() && resource.size() <= 1024U &&
                   content_identity::is_utf8_nfc(resource),
-              code, "Program failure resource is invalid");
+              code,
+              "resource_ids", core::ProblemKind::invalid_value);
     // Only the accepted internal Run source supplies operation applicability.
     // Resource IDs scope that operation; they do not classify a logic failure.
     const auto origin = CanonicalValue(CanonicalValue::Object{
@@ -1092,7 +1175,7 @@ HeadlessApiCore::ObserveProgramFailureCondition(CanonicalValue condition) {
         {"operator_facing_run_revision",
          Number(facing_revision, "operator_facing_run_revision")}});
     std::lock_guard lock(mutex_);
-    Require(!shutdown_, "headless_api_closed", "headless API core is closed");
+    Require(!shutdown_, "headless_api_closed");
     const auto response = [](std::string status, bool changed) {
       return CanonicalValue(CanonicalValue::Object{
           {"schema_version",
@@ -1117,7 +1200,8 @@ HeadlessApiCore::ObserveProgramFailureCondition(CanonicalValue condition) {
     Require(control_revision != program_failure_control_revision_ ||
                 program_failure_run_id_ == 0U ||
                 program_failure_run_id_ == run,
-            code, "one accepted Program control revision names different runs");
+            code,
+            "execution_control_revision", core::ProblemKind::mismatch);
     if (state == "unknown") {
       program_failure_control_revision_ = control_revision;
       program_failure_run_revision_ = run_revision;
@@ -1148,8 +1232,9 @@ HeadlessApiCore::ObserveProgramFailureCondition(CanonicalValue condition) {
     if (!active &&
         ((point && point->record && IsActive(point->record->lifecycle_state)) ||
          refused != refused_operation_conditions_.end()))
-      Require(control_revision > origin_control_revision, code,
-              "Program resolution must follow its accepted failure condition");
+      Require(control_revision > origin_control_revision,
+              code,
+              "execution_control_revision", core::ProblemKind::mismatch);
     bool duplicate = false;
     if (point) {
       if (!point->record) {
@@ -1162,7 +1247,7 @@ HeadlessApiCore::ObserveProgramFailureCondition(CanonicalValue condition) {
         Require(record.details == details &&
                     record.correlations == correlations,
                 code,
-                "one Program failure occurrence names conflicting provenance");
+                "correlations", core::ProblemKind::mismatch);
         duplicate = IsActive(record.lifecycle_state) == active;
         if (active && !IsActive(record.lifecycle_state))
           return response("stale", false);
@@ -1172,8 +1257,7 @@ HeadlessApiCore::ObserveProgramFailureCondition(CanonicalValue condition) {
       Require(refused->second.update.details == details &&
                   refused->second.update.correlations == correlations,
               code,
-              "one refused Program failure occurrence names conflicting "
-              "provenance");
+              "correlations", core::ProblemKind::mismatch);
       duplicate = active;
       if (!active)
         ForgetRefusedOperationConditionLocked(definition, tracking_id);
@@ -1182,8 +1266,7 @@ HeadlessApiCore::ObserveProgramFailureCondition(CanonicalValue condition) {
       duplicate = true; // Never create a condition merely to clear it.
     if (!duplicate) {
       Require(program_failure_adapter_.source_sequence < kMaximumSafeInteger,
-              "headless_adapter_sequence_exhausted",
-              "Program condition sequence is exhausted");
+              "headless_adapter_sequence_exhausted");
       AlarmConditionUpdate update{std::string(definition),
                                   subject,
                                   active,
@@ -1242,22 +1325,26 @@ CanonicalValue HeadlessApiCore::ObserveRuntimeFaultConditions(
     const auto result = RequiredString(value, key);
     Require(!result.empty() && result.size() <= maximum &&
                 content_identity::is_utf8_nfc(result),
-            code, "runtime fault text is invalid");
+            code,
+            std::string(key), core::ProblemKind::too_large);
     return result;
   };
   const auto closed = [&](const CanonicalValue &value,
                           std::initializer_list<std::string_view> keys) {
-    Require(value.is_object() && value.as_object().size() == keys.size(), code,
-            "runtime fault has an invalid closed shape");
+    Require(value.is_object() && value.as_object().size() == keys.size(),
+            code,
+            "runtime_faults", core::ProblemKind::cardinality);
     for (const auto key : keys)
-      Require(value.find_object_member(key) != nullptr, code,
-              "runtime fault field is missing");
+      Require(value.find_object_member(key) != nullptr,
+              code,
+              std::string(key), core::ProblemKind::missing);
   };
   closed(current_runtime_faults, {"operation_journal_write_fault",
                                   "program_runner_loss", "kernel_internal_fault"});
   Require(content_identity::canonical_json(current_runtime_faults).size() <=
               kMaximumRuntimeFaultSnapshotBytes,
-          code, "runtime fault snapshot exceeds its bound");
+          code,
+          "runtime_faults", core::ProblemKind::too_large);
   // Validate the complete snapshot before submitting either condition.
   for (const auto kind : {"operation_journal_write_fault",
                           "program_runner_loss", "kernel_internal_fault"}) {
@@ -1271,23 +1358,19 @@ CanonicalValue HeadlessApiCore::ObserveRuntimeFaultConditions(
       static_cast<void>(text(fact, "write_kind", 64U));
       // OD-215: the queue's "full" level, read by the disk check from the
       // event pump; not part of this alarm's facts.
-      Require(RequiredMember(fact, "queue_full").is_bool(), code,
-              "runtime fault queue level is invalid");
-      const auto &error = RequiredMember(fact, "error");
-      closed(error, {"code", "message", "details"});
-      static_cast<void>(text(error, "code", 256U));
-      const auto message = RequiredString(error, "message");
-      Require(message.size() <= 1024U && content_identity::is_utf8_nfc(message),
-              code, "runtime fault error message is invalid");
-      Require(RequiredMember(error, "details").is_object() &&
-                  RequiredMember(error, "details").as_object().empty(),
-              code, "runtime fault error details must be empty");
+      Require(RequiredMember(fact, "queue_full").is_bool(),
+              code,
+              std::string(kind) + ".queue_full", core::ProblemKind::wrong_type);
+      // The journal write's typed error, whole (OD-516 (3.2)).
+      static_cast<void>(StoredError(RequiredMember(fact, "error"),
+                                    std::string(kind) + ".error", code));
       for (const auto key : {"operation_id", "program_run_id"})
         if (!RequiredMember(fact, key).is_null())
           static_cast<void>(RequiredCounter(fact, key, 1U));
       if (!RequiredMember(fact, "request_key").is_null())
-        Require(IsRequestKeyText(RequiredString(fact, "request_key")), code,
-                "runtime fault request key is invalid");
+        Require(IsRequestKeyText(RequiredString(fact, "request_key")),
+                code,
+                std::string(kind) + ".request_key", core::ProblemKind::invalid_value);
       if (!RequiredMember(fact, "operation_revision").is_null())
         static_cast<void>(RequiredCounter(fact, "operation_revision", 1U));
       const auto &scope = RequiredMember(fact, "execution_scope");
@@ -1298,28 +1381,28 @@ CanonicalValue HeadlessApiCore::ObserveRuntimeFaultConditions(
       }
     } else if (std::string_view(kind) == "kernel_internal_fault") {
       // Its containment is a Halt, which cannot be refused (stop state model).
-      closed(fact, {"reason_code", "later_count"});
-      static_cast<void>(text(fact, "reason_code", 128U));
+      closed(fact, {"reason", "later_count"});
+      static_cast<void>(text(fact, "reason", 128U));
       static_cast<void>(RequiredCounter(fact, "later_count", 0U));
     } else {
       closed(fact, {"application_start_id", "established_cycle",
-                    "failure_predicate", "message", "fault_code"});
+                    "failure_predicate", "error"});
       static_cast<void>(text(fact, "application_start_id", 16U));
       const auto predicate = text(fact, "failure_predicate", 128U);
       Require(predicate == "program_runner_liveness_probe" ||
                   predicate == "program_runner_liveness_renewal" ||
                   predicate == "program_runner_reconciliation_renewal" ||
                   predicate == "program_runner_fault",
-              code, "runtime fault is not a Runner contact failure");
-      // Every Runner loss is typed: a Runner fault carries its own error
-      // code, a lost contact `program_runner_contact_lost` (OD-296 (a)).
-      const auto fault_code = text(fact, "fault_code", 128U);
+              code,
+              std::string(kind) + ".failure_predicate", core::ProblemKind::unsupported);
+      // Every Runner loss is typed: a Runner fault carries its own error, a
+      // lost contact `program_runner_contact_lost` (OD-296 (a), OD-516 (3.2)).
+      const auto loss_error = StoredError(RequiredMember(fact, "error"),
+                                          std::string(kind) + ".error", code);
       Require((predicate == "program_runner_fault") !=
-                  (fault_code == manyforge::core::kProgramRunnerContactLostCode),
-              code, "Runner loss carries the wrong typed code");
-      const auto message = RequiredString(fact, "message");
-      Require(message.size() <= 1024U && content_identity::is_utf8_nfc(message),
-              code, "Runner contact error message is invalid");
+                  (loss_error.code == manyforge::core::kProgramRunnerContactLostCode),
+              code,
+              std::string(kind) + ".error.code", core::ProblemKind::mismatch);
       const auto &cycle = RequiredMember(fact, "established_cycle");
       closed(cycle, {"cycle_generation", "state", "program_run_id",
                      "cycle_claim_generation",
@@ -1328,16 +1411,16 @@ CanonicalValue HeadlessApiCore::ObserveRuntimeFaultConditions(
       static_cast<void>(RequiredCounter(cycle, "cycle_generation", 1U));
       static_cast<void>(RequiredCounter(cycle, "cycle_claim_generation", 1U));
       const auto state = RequiredString(cycle, "state");
-      Require(
-          (state == "starting" || state == "running" || state == "stopping") &&
+      Require((state == "starting" || state == "running" || state == "stopping") &&
               RequiredMember(cycle, "accepted_reset").is_null() &&
               RequiredMember(cycle, "terminal_or_settlement_reference")
                   .is_null(),
-          code, "Runner loss requires an established active Program run");
+          code,
+          std::string(kind) + ".established_cycle.state", core::ProblemKind::unsupported);
     }
   }
   std::lock_guard lock(mutex_);
-  Require(!shutdown_, "headless_api_closed", "headless API core is closed");
+  Require(!shutdown_, "headless_api_closed");
   bool changed = false;
   for (const auto kind : {"operation_journal_write_fault",
                           "program_runner_loss", "kernel_internal_fault"}) {
@@ -1376,6 +1459,12 @@ CanonicalValue HeadlessApiCore::ObserveRuntimeFaultConditions(
           (key == "operation_id" || key == "execution_scope" ||
            key == "write_kind"))
         correlations.emplace_back(key, value);
+      // The alarm's details name the loss's error its `cause` and the
+      // internal fault's reason its `reason_code` (alarm_details shapes).
+      else if (std::string_view(kind) == "program_runner_loss" && key == "error")
+        details.emplace_back("cause", value);
+      else if (std::string_view(kind) == "kernel_internal_fault" && key == "reason")
+        details.emplace_back("reason_code", value);
       else
         details.emplace_back(key, value);
     }
@@ -1403,61 +1492,91 @@ CanonicalValue HeadlessApiCore::ObserveComponentFaults(CanonicalValue faults) {
   const auto text = [&](const CanonicalValue &value, const std::string_view key,
                         const bool allow_empty) {
     const auto *member = value.find_object_member(key);
-    Require(member != nullptr && member->is_string(), code,
-            "component fault text is missing");
+    Require(member != nullptr && member->is_string(),
+            code,
+            std::string(key), core::ProblemKind::missing);
     const auto &result = member->as_string();
     Require((allow_empty || !result.empty()) && result.size() <= 1024U &&
                 content_identity::is_utf8_nfc(result),
-            code, "component fault text is invalid");
+            code,
+            std::string(key), core::ProblemKind::invalid_value);
     return result;
   };
   // Validate the complete list before submitting any condition.
-  Require(faults.is_array(), code, "component faults must be a list");
+  Require(faults.is_array(), code, "component_faults", core::ProblemKind::wrong_type);
   std::map<std::string, const CanonicalValue *> current;
   for (const auto &entry : faults.as_array()) {
-    Require(entry.is_object() && entry.as_object().size() == 2U, code,
-            "component fault entry has an invalid closed shape");
+    Require(entry.is_object() && entry.as_object().size() == 2U,
+            code,
+            "component_faults", core::ProblemKind::cardinality);
     const auto component_id = text(entry, "component_id", false);
     const auto *fault = entry.find_object_member("fault");
-    Require(fault != nullptr && fault->is_object(), code,
-            "component fault entry has no fault");
-    std::size_t fields = 4U;
+    Require(fault != nullptr && fault->is_object(),
+            code,
+            "component_faults.fault", core::ProblemKind::missing);
+    std::size_t fields = 3U;  // code, clearable, operator_action
     Require(manyforge::core::parse_fault_code(text(*fault, "code", false))
                 .has_value(),
-            code, "component fault code is unknown");
-    static_cast<void>(text(*fault, "message", true));
+            code,
+            "component_faults.fault.code", core::ProblemKind::unsupported);
     const auto *clearable = fault->find_object_member("clearable");
-    Require(clearable != nullptr && clearable->is_bool(), code,
-            "component fault clearable flag is invalid");
+    Require(clearable != nullptr && clearable->is_bool(),
+            code,
+            "component_faults.fault.clearable", core::ProblemKind::wrong_type);
     Require(manyforge::core::parse_fault_operator_action(
                 text(*fault, "operator_action", false))
                 .has_value(),
-            code, "component fault operator action is unknown");
-    for (const auto key : {"vendor_code", "vendor_text"})
+            code,
+            "component_faults.fault.operator_action", core::ProblemKind::unsupported);
+    for (const auto key : {"vendor_code", "reason"})
       if (fault->find_object_member(key) != nullptr) {
         static_cast<void>(text(*fault, key, false));
         ++fields;
       }
+    // The controller text or process output tail (OD-518 C-5).
+    if (const auto *external = fault->find_object_member("external_text")) {
+      // Closed: {text, cut, history_event_id (when a record keeps it whole)}.
+      Require(external->is_object() &&
+                  std::all_of(external->as_object().begin(), external->as_object().end(),
+                              [](const auto &member) {
+                                return member.first == "text" || member.first == "cut" ||
+                                       member.first == "history_event_id";
+                              }),
+              code,
+              "component_faults.fault.external_text", core::ProblemKind::unknown_member);
+      static_cast<void>(text(*external, "text", true));
+      const auto *cut = external->find_object_member("cut");
+      Require(cut != nullptr && cut->is_bool(),
+              code,
+              "component_faults.fault.external_text.cut", core::ProblemKind::wrong_type);
+      if (external->find_object_member("history_event_id") != nullptr)
+        static_cast<void>(text(*external, "history_event_id", false));
+      ++fields;
+    }
     if (const auto *concerns = fault->find_object_member("concerns")) {
-      Require(concerns->is_array() && !concerns->as_array().empty(), code,
-              "component fault concerns are invalid");
+      Require(concerns->is_array() && !concerns->as_array().empty(),
+              code,
+              "component_faults.fault.concerns", core::ProblemKind::cardinality);
       for (const auto &member : concerns->as_array())
         Require(member.is_string() && !member.as_string().empty() &&
                     member.as_string().size() <= 1024U &&
                     content_identity::is_utf8_nfc(member.as_string()),
-                code, "component fault concern is invalid");
+                code,
+                "component_faults.fault.concerns", core::ProblemKind::invalid_value);
       ++fields;
     }
-    Require(fault->as_object().size() == fields, code,
-            "component fault has an invalid closed shape");
-    Require(current.emplace(component_id, fault).second, code,
-            "component fault lists a component twice");
+    Require(fault->as_object().size() == fields,
+            code,
+            "component_faults.fault", core::ProblemKind::unknown_member);
+    Require(current.emplace(component_id, fault).second,
+            code,
+            "component_faults", core::ProblemKind::duplicate);
   }
   const auto subject = [](const std::string &component_id) {
     return AlarmSubject{"component", component_id, {}};
   };
   std::lock_guard lock(mutex_);
-  Require(!shutdown_, "headless_api_closed", "headless API core is closed");
+  Require(!shutdown_, "headless_api_closed");
   bool changed = false;
   // One alarm per component, holding the code it was raised with. A fault
   // that ended, or whose code changed, returns its occurrence to normal; a
@@ -1494,18 +1613,18 @@ CanonicalValue HeadlessApiCore::ObserveComponentFaults(CanonicalValue faults) {
     RegisterAdapterEpochLocked(
         component_fault_adapter_,
         config_.application_start_id + ".component-faults");
-    // The fault's own code and message are the headline
-    // (`failure.message`); the rest names its action and vendor facts.
+    // The fault's own typed error is the headline (`failure`: its code,
+    // reason and external text); the rest names its action and vendor facts.
+    CanonicalValue::Object failure{{"code", RequiredMember(*fault, "code")}};
+    for (const auto key : {"reason", "external_text"})
+      if (const auto *member = fault->find_object_member(key))
+        failure.emplace_back(key, *member);
     CanonicalValue::Object details{
         {"clearable", RequiredMember(*fault, "clearable")},
-        {"failure",
-         CanonicalValue(CanonicalValue::Object{
-             {"code", RequiredMember(*fault, "code")},
-             {"message", RequiredMember(*fault, "message")},
-         })},
+        {"failure", CanonicalValue(std::move(failure))},
         {"operator_action", RequiredMember(*fault, "operator_action")},
     };
-    for (const auto key : {"concerns", "vendor_code", "vendor_text"})
+    for (const auto key : {"concerns", "vendor_code"})
       if (const auto *member = fault->find_object_member(key))
         details.emplace_back(key, *member);
     try {
@@ -1568,22 +1687,26 @@ HeadlessApiCore::ObserveDiskRecordsCondition(CanonicalValue condition) {
     const auto result = RequiredString(value, key);
     Require(!result.empty() && result.size() <= maximum &&
                 content_identity::is_utf8_nfc(result),
-            code, "disk condition text is invalid");
+            code,
+            std::string(key), core::ProblemKind::invalid_value);
     return result;
   };
   Require(condition.is_object() && condition.as_object().size() == 2U &&
               RequiredMember(condition, "active").is_bool(),
-          code, "disk condition has an invalid closed shape");
+          code,
+          "condition", core::ProblemKind::cardinality);
   const bool active = RequiredMember(condition, "active").as_bool();
   const auto &details = RequiredMember(condition, "details");
   Require(details.is_object() &&
               details.as_object().size() == (active ? 7U : 0U),
-          code, "disk condition details have an invalid closed shape");
+          code,
+          "condition.details", core::ProblemKind::cardinality);
   if (active) {
     // The facts fixed at entry (OD-215); `failure.message` is the headline.
     const auto cause = text(details, "cause", 16U);
-    Require(cause == "below_floor" || cause == "queue_full", code,
-            "disk condition cause is unsupported");
+    Require(cause == "below_floor" || cause == "queue_full",
+            code,
+            "condition.details.cause", core::ProblemKind::unsupported);
     static_cast<void>(text(details, "path", 4096U));
     counter(details, "free_bytes", true);
     counter(details, "floor_bytes", false);
@@ -1594,15 +1717,17 @@ HeadlessApiCore::ObserveDiskRecordsCondition(CanonicalValue condition) {
                       (writer.as_string() == "operation_journal" ||
                        writer.as_string() == "event_history")
                 : writer.is_null(),
-            code, "disk condition writer is invalid");
+            code,
+            "condition.details.writer", core::ProblemKind::unsupported);
     // The panel's headline (`failure.message`), composed from these facts.
     const auto &failure = RequiredMember(details, "failure");
-    Require(failure.is_object() && failure.as_object().size() == 1U, code,
-            "disk condition failure has an invalid closed shape");
+    Require(failure.is_object() && failure.as_object().size() == 1U,
+            code,
+            "condition.details.failure", core::ProblemKind::cardinality);
     static_cast<void>(text(failure, "message", 4096U));
   }
   std::lock_guard lock(mutex_);
-  Require(!shutdown_, "headless_api_closed", "headless API core is closed");
+  Require(!shutdown_, "headless_api_closed");
   const auto mutation = SubmitAdapterUpdateLocked(
       disk_records_adapter_, std::string(kDiskCannotKeepRecordsAlarm),
       AlarmSubject{"cell", config_.cell_id, {}}, active, details,
@@ -1618,7 +1743,7 @@ CanonicalValue HeadlessApiCore::AppendWorkbenchPreviousSessionReport(CanonicalVa
   std::shared_ptr<IRetainedHistoryStore> store;
   {
     std::lock_guard lock(mutex_);
-    Require(!shutdown_, "headless_api_closed", "headless API core is closed");
+    Require(!shutdown_, "headless_api_closed");
     store = history_store_;
   }
   // The commit precedes this receipt. Duplicate status also
@@ -1641,10 +1766,10 @@ CanonicalValue HeadlessApiCore::ObserveWorkbenchPreviousSessionReport(CanonicalV
   std::shared_ptr<IRetainedHistoryStore> store;
   {
     std::lock_guard lock(mutex_);
-    Require(!shutdown_, "headless_api_closed", "headless API core is closed");
+    Require(!shutdown_, "headless_api_closed");
     Require(!workbench_previous_session_id_ || *workbench_previous_session_id_ == identity,
             "headless_previous_session_report_invalid",
-            "only the current predecessor may be registered");
+            "session_id", core::ProblemKind::mismatch);
     store = history_store_;
   }
   static_cast<void>(store->Append(event));
@@ -1667,10 +1792,10 @@ CanonicalValue HeadlessApiCore::ObserveWorkbenchPreviousSessionReport(CanonicalV
       RequiredMember(RequiredMember(page.events.front().event.payload, "subject"),
                      "resource_ids").as_array().empty();
   std::lock_guard lock(mutex_);
-  Require(!shutdown_, "headless_api_closed", "headless API core is closed");
+  Require(!shutdown_, "headless_api_closed");
   Require(!workbench_previous_session_id_ || *workbench_previous_session_id_ == identity,
           "headless_previous_session_report_invalid",
-          "only the current predecessor may be registered");
+          "session_id", core::ProblemKind::mismatch);
   const bool visible = RequiredString(report, "shutdown") != "clean" ||
                        RequiredString(report, "effects") == "unresolved";
   if (!workbench_previous_session_id_ && visible && !acknowledged) {
@@ -1712,25 +1837,25 @@ CanonicalValue HeadlessApiCore::ObserveWorkbenchPreviousSessionReport(CanonicalV
 
 CanonicalValue HeadlessApiCore::RuntimeSnapshot() {
   std::lock_guard lock(mutex_);
-  Require(!shutdown_, "headless_api_closed", "headless API core is closed");
+  Require(!shutdown_, "headless_api_closed");
   return RefreshLocked().root;
 }
 
 CanonicalValue HeadlessApiCore::NodeEnvironmentProjection() {
   std::lock_guard lock(mutex_);
-  Require(!shutdown_, "headless_api_closed", "headless API core is closed");
+  Require(!shutdown_, "headless_api_closed");
   return NodeEnvironmentProjectionLocked(RefreshLocked());
 }
 
 CanonicalValue HeadlessApiCore::SourceModelProjection() {
   std::lock_guard lock(mutex_);
-  Require(!shutdown_, "headless_api_closed", "headless API core is closed");
+  Require(!shutdown_, "headless_api_closed");
   return SourceModelProjectionLocked(RefreshLocked());
 }
 
 CanonicalValue HeadlessApiCore::SourceModelContext() {
   std::lock_guard lock(mutex_);
-  Require(!shutdown_, "headless_api_closed", "headless API core is closed");
+  Require(!shutdown_, "headless_api_closed");
   const auto runtime = RefreshLocked();
   return CanonicalValue(CanonicalValue::Object{
       {"node_environment", NodeEnvironmentProjectionLocked(runtime)},
@@ -1743,7 +1868,7 @@ CanonicalValue HeadlessApiCore::SourceModelContext() {
 CanonicalValue
 HeadlessApiCore::AssistantModeContext(const std::string_view mode_id) {
   std::lock_guard lock(mutex_);
-  Require(!shutdown_, "headless_api_closed", "headless API core is closed");
+  Require(!shutdown_, "headless_api_closed");
   const auto runtime = RefreshLocked();
   return CanonicalValue(CanonicalValue::Object{
       {"assistant_mode", AssistantModeProjectionLocked(runtime, mode_id)},
@@ -1766,38 +1891,38 @@ CanonicalValue HeadlessApiCore::ActiveProgramSelectionLocked(
 
 CanonicalValue HeadlessApiCore::AppliedProgramSelection() {
   std::lock_guard lock(mutex_);
-  Require(!shutdown_, "headless_api_closed", "headless API core is closed");
+  Require(!shutdown_, "headless_api_closed");
   return ActiveProgramSelectionLocked(RefreshLocked());
 }
 
 CanonicalValue HeadlessApiCore::LookupComponentFrame(const CanonicalValue &request) {
   // One implementation, the Manager's too (component_frame_lookup).
   std::lock_guard lock(mutex_);
-  Require(!shutdown_, "headless_api_closed", "headless API core is closed");
+  Require(!shutdown_, "headless_api_closed");
   return applied_projection_.ComponentFrameLookup(RefreshLocked().root, request);
 }
 
 CanonicalValue HeadlessApiCore::ProgramFrameFacts(const CanonicalValue &identities) {
   std::lock_guard lock(mutex_);
-  Require(!shutdown_, "headless_api_closed", "headless API core is closed");
+  Require(!shutdown_, "headless_api_closed");
   return applied_projection_.FrameFacts(identities);
 }
 
 CanonicalValue HeadlessApiCore::AppliedProgramStatus() {
   std::lock_guard lock(mutex_);
-  Require(!shutdown_, "headless_api_closed", "headless API core is closed");
+  Require(!shutdown_, "headless_api_closed");
   return applied_projection_.Status(RefreshLocked().root);
 }
 
 CanonicalValue HeadlessApiCore::CommittedScenarioActivation() {
   std::lock_guard lock(mutex_);
-  Require(!shutdown_, "headless_api_closed", "headless API core is closed");
+  Require(!shutdown_, "headless_api_closed");
   return applied_projection_.CommittedActivation(RefreshLocked().root);
 }
 
 ViewerModelAsset HeadlessApiCore::ViewerModelUrdf() {
   std::lock_guard lock(mutex_);
-  Require(!shutdown_, "headless_api_closed", "headless API core is closed");
+  Require(!shutdown_, "headless_api_closed");
   return ViewerModelAssetLocked(RefreshLocked(), std::nullopt, std::nullopt);
 }
 
@@ -1805,21 +1930,21 @@ ViewerModelAsset HeadlessApiCore::ViewerModelResource(
     const std::string_view expected_retained_bundle_id,
     const std::string_view logical_uri) {
   std::lock_guard lock(mutex_);
-  Require(!shutdown_, "headless_api_closed", "headless API core is closed");
+  Require(!shutdown_, "headless_api_closed");
   return ViewerModelAssetLocked(RefreshLocked(), expected_retained_bundle_id,
                                 logical_uri);
 }
 
 CanonicalValue HeadlessApiCore::AssistantModeIndex() {
   std::lock_guard lock(mutex_);
-  Require(!shutdown_, "headless_api_closed", "headless API core is closed");
+  Require(!shutdown_, "headless_api_closed");
   return AssistantModeIndexLocked(RefreshLocked());
 }
 
 CanonicalValue
 HeadlessApiCore::AssistantModeProjection(const std::string_view mode_id) {
   std::lock_guard lock(mutex_);
-  Require(!shutdown_, "headless_api_closed", "headless API core is closed");
+  Require(!shutdown_, "headless_api_closed");
   return AssistantModeProjectionLocked(RefreshLocked(), mode_id);
 }
 
@@ -1828,7 +1953,7 @@ HeadlessApiCore::AlarmSnapshot(const std::optional<std::size_t> limit,
                                const std::set<AlarmLifecycleState> &states,
                                const AlarmSnapshotOrdering ordering) {
   std::lock_guard lock(mutex_);
-  Require(!shutdown_, "headless_api_closed", "headless API core is closed");
+  Require(!shutdown_, "headless_api_closed");
   static_cast<void>(RefreshLocked());
   return OperatorAlarmSnapshotValue(
       alarm_owner_.Snapshot(limit, states, ordering));
@@ -1836,7 +1961,7 @@ HeadlessApiCore::AlarmSnapshot(const std::optional<std::size_t> limit,
 
 CanonicalValue HeadlessApiCore::AlarmMetrics() {
   std::lock_guard lock(mutex_);
-  Require(!shutdown_, "headless_api_closed", "headless API core is closed");
+  Require(!shutdown_, "headless_api_closed");
   static_cast<void>(RefreshLocked());
   return OperatorAlarmMetricsValue(alarm_owner_.Metrics());
 }
@@ -1846,7 +1971,7 @@ CanonicalValue HeadlessApiCore::OperatorAlarmMotionAttention() {
   // source refresh, a bundle verification or any other long core operation.
   // The owner publishes an immutable projection at every generation advance;
   // this read only copies that pointer.
-  Require(!shutdown_, "headless_api_closed", "headless API core is closed");
+  Require(!shutdown_, "headless_api_closed");
   const auto overdue = [this]() {
     const auto refreshed_at_ns =
         alarm_sources_refreshed_at_ns_.load(std::memory_order_acquire);
@@ -1874,10 +1999,10 @@ CanonicalValue HeadlessApiCore::ApplyManagerStatusFrame(
   if (result.control_changed) ObserveManagerFault();
   return CanonicalValue(CanonicalValue::Object{
       {"control_changed", CanonicalValue(result.control_changed)},
-      // OD-400: History's recorder takes these on the follower thread.
-      {"scene_changes", result.scene_changes.has_value()
-                            ? std::move(*result.scene_changes)
-                            : CanonicalValue(nullptr)},
+      // OD-400: History's recorder takes it on the follower thread.
+      {"scene_change", result.scene_change.has_value()
+                           ? std::move(*result.scene_change)
+                           : CanonicalValue(nullptr)},
       {"tick_advanced", CanonicalValue(result.tick_advanced)},
       {"viewer_changed", CanonicalValue(result.viewer_changed)},
   });
@@ -1891,11 +2016,11 @@ void HeadlessApiCore::ObserveManagerFault() {
   // fingerprint makes a repeat a no-op).
   if (fault == nullptr) return;
   std::lock_guard lock(mutex_);
-  Require(!shutdown_, "headless_api_closed", "headless API core is closed");
+  Require(!shutdown_, "headless_api_closed");
   const auto mutation = SubmitAdapterUpdateLocked(
       manager_fault_adapter_, std::string(kManagerDescriptorsExhaustedAlarm),
       AlarmSubject{"cell", config_.cell_id, {}}, true,
-      RequiredMember(*fault, "details"), CanonicalValue(CanonicalValue::Object{}));
+      *fault, CanonicalValue(CanonicalValue::Object{}));
   static_cast<void>(DeliverFactsLocked(mutation.lifecycle_facts));
 }
 
@@ -1926,13 +2051,13 @@ CanonicalValue HeadlessApiCore::RefreshAlarmSources() {
   // current; only a due refresh takes the coordination lock.
   if (due()) {
     std::lock_guard lock(mutex_);
-    Require(!shutdown_, "headless_api_closed", "headless API core is closed");
+    Require(!shutdown_, "headless_api_closed");
     if (due()) {
       static_cast<void>(RefreshLocked());
       refreshed = true;
     }
   }
-  Require(!shutdown_, "headless_api_closed", "headless API core is closed");
+  Require(!shutdown_, "headless_api_closed");
   return CanonicalValue(CanonicalValue::Object{
       {"refreshed", CanonicalValue(refreshed)},
       {"refreshed_at_ns",
@@ -1949,7 +2074,7 @@ CanonicalValue HeadlessApiCore::AcknowledgeAlarm(
     const std::uint64_t expected_record_revision, AlarmCallerAttribution caller,
     std::optional<std::string> reason, const bool confirmed) {
   std::lock_guard lock(mutex_);
-  Require(!shutdown_, "headless_api_closed", "headless API core is closed");
+  Require(!shutdown_, "headless_api_closed");
   ValidateAlarmCallerAttribution(caller);
   static_cast<void>(RefreshLocked());
   const auto mutation = alarm_owner_.Acknowledge(
@@ -1965,9 +2090,9 @@ CanonicalValue HeadlessApiCore::AcknowledgeAllAlarms(
     std::optional<std::string> reason, const bool confirmed) {
   Require(members.size() <= kMaximumAlarmBulkMembers,
           "operator_alarm_acknowledge_all_members_invalid",
-          "acknowledge-all membership exceeds the 256-member bound");
+          "members", core::ProblemKind::too_large);
   std::lock_guard lock(mutex_);
-  Require(!shutdown_, "headless_api_closed", "headless API core is closed");
+  Require(!shutdown_, "headless_api_closed");
   ValidateAlarmCallerAttribution(caller);
   static_cast<void>(RefreshLocked());
   const auto mutation = alarm_owner_.AcknowledgeAll(
@@ -1981,7 +2106,7 @@ CanonicalValue HeadlessApiCore::HistoryPage(const HistorianQuery &query) {
   std::shared_ptr<IRetainedHistoryStore> store;
   {
     std::lock_guard lock(mutex_);
-    Require(!shutdown_, "headless_api_closed", "headless API core is closed");
+    Require(!shutdown_, "headless_api_closed");
     store = history_store_;
   }
   // History storage is intentionally outside the core coordination lock.
@@ -1992,12 +2117,13 @@ CanonicalValue HeadlessApiCore::HistoryPage(const HistorianQuery &query) {
 
 CanonicalValue HeadlessApiCore::HistoryQueryPage(const HistorianQuery &query,
                                                  const bool full_records) {
-  Require(query.limit >= 1U && query.limit <= 32U, "historian_query_invalid",
-          "public history page limit must be between 1 and 32");
+  Require(query.limit >= 1U && query.limit <= 32U,
+          "historian_query_invalid",
+          "query.limit", core::ProblemKind::out_of_range);
   std::shared_ptr<IRetainedHistoryStore> store;
   {
     std::lock_guard lock(mutex_);
-    Require(!shutdown_, "headless_api_closed", "headless API core is closed");
+    Require(!shutdown_, "headless_api_closed");
     store = history_store_;
   }
   // Keep both the durable read and list projection outside the coordination
@@ -2014,7 +2140,7 @@ CanonicalValue HeadlessApiCore::HistoryDiscovery(const std::string &kind,
   std::shared_ptr<IRetainedHistoryStore> store;
   {
     std::lock_guard lock(mutex_);
-    Require(!shutdown_, "headless_api_closed", "headless API core is closed");
+    Require(!shutdown_, "headless_api_closed");
     store = history_store_;
   }
   return store->Discover(kind, after, limit, application_start_id);
@@ -2025,7 +2151,7 @@ CanonicalValue HeadlessApiCore::HistoryCapturePage(
   std::shared_ptr<IRetainedHistoryStore> store;
   {
     std::lock_guard lock(mutex_);
-    Require(!shutdown_, "headless_api_closed", "headless API core is closed");
+    Require(!shutdown_, "headless_api_closed");
     store = history_store_;
   }
   // Read-only projection outside the coordination lock; capture state is
@@ -2037,12 +2163,23 @@ CanonicalValue HeadlessApiCore::HistoryDetail(const std::uint64_t sequence) {
   std::shared_ptr<IRetainedHistoryStore> store;
   {
     std::lock_guard lock(mutex_);
-    Require(!shutdown_, "headless_api_closed", "headless API core is closed");
+    Require(!shutdown_, "headless_api_closed");
     store = history_store_;
   }
   const auto stored = store->Read(sequence);
-  Require(stored.has_value(), "historian_event_not_found",
-          "the requested history event is not retained");
+  Require(stored.has_value(), "historian_event_not_found", "sequence", core::ProblemKind::missing);
+  return HistorianDetailValue(*stored);
+}
+
+CanonicalValue HeadlessApiCore::HistoryEvent(const std::string &event_id) {
+  std::shared_ptr<IRetainedHistoryStore> store;
+  {
+    std::lock_guard lock(mutex_);
+    Require(!shutdown_, "headless_api_closed");
+    store = history_store_;
+  }
+  const auto stored = store->ReadEvent(event_id);
+  Require(stored.has_value(), "historian_event_not_found", "event_id", core::ProblemKind::missing);
   return HistorianDetailValue(*stored);
 }
 
@@ -2078,22 +2215,25 @@ CanonicalValue HeadlessApiCore::RecordClientIncident(
               bounded_text(source_label, 256U) &&
               bounded_text(reason_code, 256U),
           "client_incident_invalid",
-          "client incident attribution must be bounded NFC text");
-  Require(allowed_kinds.contains(incident_kind), "client_incident_invalid",
-          "client incident kind is unsupported");
+          "client_incident", core::ProblemKind::invalid_value);
+  Require(allowed_kinds.contains(incident_kind),
+          "client_incident_invalid",
+          "incident_kind", core::ProblemKind::unsupported);
   Require(phase == "activated" || phase == "resolved",
-          "client_incident_invalid", "client incident phase is unsupported");
+          "client_incident_invalid",
+          "phase", core::ProblemKind::unsupported);
   Require(occurrence_count > 0U && occurrence_count <= kMaximumSafeInteger &&
               first_observed_ns <= last_observed_ns &&
               (!maximum_delay_ns.has_value() ||
                *maximum_delay_ns <= kMaximumSafeInteger),
           "client_incident_invalid",
-          "client incident counters or monotonic times are invalid");
+          "occurrence_count", core::ProblemKind::out_of_range);
 
   const bool warning = incident_kind == "control_delayed";
   const auto severity = warning ? "WARN" : "ERROR";
-  Require(causal_context.size() <= 24, "client_incident_invalid",
-          "incident context exceeds its fixed reference budget");
+  Require(causal_context.size() <= 24,
+          "client_incident_invalid",
+          "causal_context", core::ProblemKind::cardinality);
   const std::set<std::string> context_fields{"program_run_id",
                                              "cycle_generation",
                                              "cycle_state",
@@ -2119,7 +2259,7 @@ CanonicalValue HeadlessApiCore::RecordClientIncident(
   for (auto &[name, value] : causal_context) {
     Require(context_fields.contains(name) && bounded_text(value, 1024U),
             "client_incident_invalid",
-            "incident context contains an invalid reference");
+            "causal_context." + name, core::ProblemKind::invalid_value);
     context.emplace_back(name, CanonicalValue(std::move(value)));
   }
   CanonicalValue payload(CanonicalValue::Object{
@@ -2146,7 +2286,7 @@ CanonicalValue HeadlessApiCore::RecordClientIncident(
   });
 
   std::lock_guard lock(mutex_);
-  Require(!shutdown_, "headless_api_closed", "headless API core is closed");
+  Require(!shutdown_, "headless_api_closed");
   auto event = MakeHistorianEvent(
       "manyforge.composer", "client_incident_" + phase,
       phase == "resolved" ? "INFO" : severity, clocks_.monotonic_time_ns(),
@@ -2164,7 +2304,7 @@ CanonicalValue HeadlessApiCore::HistorianHealth() {
   std::shared_ptr<IRetainedHistoryStore> store;
   {
     std::lock_guard lock(mutex_);
-    Require(!shutdown_, "headless_api_closed", "headless API core is closed");
+    Require(!shutdown_, "headless_api_closed");
     store = history_store_;
   }
   // S1.10b: History's health is its owner's (the Manager's writer).
@@ -2175,7 +2315,7 @@ CanonicalValue HeadlessApiCore::HistorianHealth() {
 
 CanonicalValue HeadlessApiCore::RecordActivity(CanonicalValue record) {
   std::lock_guard lock(mutex_);
-  Require(!shutdown_, "headless_api_closed", "headless API core is closed");
+  Require(!shutdown_, "headless_api_closed");
   auto event = ActivityRecordEvent(std::move(record), config_.application_start_id,
                                    clocks_.monotonic_time_ns(),
                                    clocks_.wall_time_text());
@@ -2193,7 +2333,7 @@ HeadlessApiCore::CommitProgramModelAttempt(CanonicalValue record) {
   std::shared_ptr<IRetainedHistoryStore> store;
   {
     std::lock_guard lock(mutex_);
-    Require(!shutdown_, "headless_api_closed", "headless API core is closed");
+    Require(!shutdown_, "headless_api_closed");
     store = history_store_;
   }
   // OD-221: the synchronous write runs after the core lock; the store's
@@ -2213,14 +2353,15 @@ void ValidateParticipantExtensions(const CanonicalValue& state) {
     Require(participant.is_object() &&
                 participant.find_object_member("controller_goal_id") == nullptr &&
                 participant.find_object_member("controller_goal_generation") == nullptr,
-            "headless_operation_event_invalid", "common participant uses obsolete command identity");
+            "headless_operation_event_invalid",
+            "participants.controller_goal_id", core::ProblemKind::unknown_member);
     const auto participant_id =
         core::ParseOperationParticipantId(RequiredMember(participant, "participant_id"));
     const auto command_id =
         core::ParseControllerGoalId(RequiredMember(participant, "command_id"));
     Require(participant_id.has_value() && command_id.has_value(),
             "headless_operation_event_invalid",
-            "participant or command identity is not its integer object");
+            "participants.participant_id", core::ProblemKind::wrong_type);
     const auto* rules = participant.find_object_member("io_rule_outcomes");
     if (!rules) continue;
     const auto& capability = RequiredMember(participant, "capability_provider_binding_id");
@@ -2239,11 +2380,13 @@ void ValidateParticipantExtensions(const CanonicalValue& state) {
             core::ControlBindingId(RequiredString(participant, "control_binding_id")),
             core::ControlBindingRevision(RequiredString(participant, "control_binding_revision")),
             capability_binding}};
-    Require(identity.locally_valid(), "headless_operation_event_invalid",
-            "participant binding identity is invalid");
+    Require(identity.locally_valid(),
+            "headless_operation_event_invalid",
+            "participants.control_binding_id", core::ProblemKind::invalid_value);
     const auto decoded = core::DecodeIoRuleOutcomes(content_identity::canonical_json(*rules));
-    Require(decoded.ok() && !decoded.value().empty(), "headless_operation_event_invalid",
-            "I/O rule evidence is invalid or empty");
+    Require(decoded.ok() && !decoded.value().empty(),
+            "headless_operation_event_invalid",
+            "participants.io_rule_outcomes", core::ProblemKind::invalid_value);
     // Share the journal's historical chronology and exact containing tuple
     // checks. This observation never grants live execution authority.
     const auto qualified = core::ValidateIoRuleOutcomeParticipant(
@@ -2254,8 +2397,9 @@ void ValidateParticipantExtensions(const CanonicalValue& state) {
         core::CommandTargetId(RequiredString(participant, "command_target_id")),
         *command_id,
         decoded.value());
-    Require(qualified.ok(), "headless_operation_event_invalid",
-            "I/O rule evidence relabels its containing participant");
+    Require(qualified.ok(),
+            "headless_operation_event_invalid",
+            "participants.io_rule_outcomes", core::ProblemKind::mismatch);
   }
 }
 
@@ -2269,12 +2413,13 @@ HeadlessApiCore::ParsedOperationFacts HeadlessApiCore::ParseOperationFacts(
                                       const bool allow_facts) {
     ParsedOperationFacts result;
     for (const auto &participant : participants) {
-      Require(participant.is_object(), "headless_operation_event_invalid",
-              "operation participant must be an object");
+      Require(participant.is_object(),
+              "headless_operation_event_invalid",
+              "participants", core::ProblemKind::wrong_type);
       Require(participant.find_object_member("automatic_retry_context") ==
                   nullptr,
               "headless_operation_event_invalid",
-              "operation participant has unsupported fields");
+              "participants.automatic_retry_context", core::ProblemKind::unknown_member);
       const auto *error = participant.find_object_member("terminal_error");
       const auto *state_value = participant.find_object_member("state");
       const std::string_view participant_state =
@@ -2284,11 +2429,11 @@ HeadlessApiCore::ParsedOperationFacts HeadlessApiCore::ParseOperationFacts(
         Require(allow_facts && fact->is_object() &&
                     fact->as_object().size() == 3U,
                 "headless_operation_event_invalid",
-                "terminal fact has unsupported fields or version");
+                "participants.terminal_fact", core::ProblemKind::unknown_member);
         Require(IsOperationFaultState(participant_state) ||
                     IsNormalOperationTerminal(participant_state),
                 "headless_operation_event_invalid",
-                "terminal fact requires a terminal participant");
+                "participants.state", core::ProblemKind::mismatch);
         const auto kind = RequiredString(*fact, "kind");
         const auto effect = RequiredString(*fact, "effect");
         Require((kind == "computed_completion" || kind == "local_failure" ||
@@ -2298,28 +2443,18 @@ HeadlessApiCore::ParsedOperationFacts HeadlessApiCore::ParseOperationFacts(
                     (effect == "no_effect" || effect == "effect_settled" ||
                      effect == "effect_uncertain"),
                 "headless_operation_event_invalid",
-                "terminal fact vocabulary is unsupported");
+                "participants.terminal_fact", core::ProblemKind::unsupported);
         const auto &fact_error = RequiredMember(*fact, "error");
+        // Each error is null or a typed error (LinkError, OD-516 (3.2)).
         const auto validate_error_shape = [](const CanonicalValue &value) {
-          Require(value.is_null() ||
-                      (value.is_object() && value.as_object().size() == 3U &&
-                       RequiredMember(value, "code").is_string() &&
-                       RequiredMember(value, "message").is_string() &&
-                       RequiredMember(value, "details").is_object()),
-                  "headless_operation_event_invalid",
-                  "participant terminal error has unsupported fields");
-          if (value.is_object())
-            for (const auto &[key, detail] :
-                 RequiredMember(value, "details").as_object()) {
-              static_cast<void>(key);
-              Require(detail.is_string(), "headless_operation_event_invalid",
-                      "participant terminal error details must contain text "
-                      "values");
-            }
+          if (!value.is_null())
+            static_cast<void>(StoredError(value, "participants.terminal_error",
+                                          "headless_operation_event_invalid"));
         };
         validate_error_shape(fact_error);
-        Require(error != nullptr, "headless_operation_event_invalid",
-                "terminal fact requires the selected error field");
+        Require(error != nullptr,
+                "headless_operation_event_invalid",
+                "participants.terminal_error", core::ProblemKind::missing);
         validate_error_shape(*error);
         if (kind == "preempted_by_replacement") {
           const auto *preemption = state.find_object_member("preemption");
@@ -2328,7 +2463,7 @@ HeadlessApiCore::ParsedOperationFacts HeadlessApiCore::ParseOperationFacts(
                       participant_state == "stopped" &&
                       effect == "effect_settled" && fact_error.is_null(),
                   "headless_operation_event_invalid",
-                  "replacement fact requires a settled preempted participant");
+                  "participants.terminal_fact", core::ProblemKind::mismatch);
         }
         result.terminal_facts_present = true;
       }
@@ -2337,12 +2472,12 @@ HeadlessApiCore::ParsedOperationFacts HeadlessApiCore::ParseOperationFacts(
         Require(captured_origin_allowed && scope->is_object() &&
                     scope->as_object().size() == 2U,
                 "headless_operation_event_invalid",
-                "authored origin requires its exact journal version");
+                "participants.execution_scope", core::ProblemKind::unknown_member);
         const auto &node = RequiredString(*scope, "node_instance_id");
         static_cast<void>(RequiredCounter(*scope, "node_attempt_id", 1U));
         Require(node.size() <= 128U && node.find('\0') == std::string::npos,
                 "headless_operation_event_invalid",
-                "authored origin is invalid or unbounded");
+                "participants.execution_scope.node_instance_id", core::ProblemKind::invalid_identifier);
         result.captured_origin = true;
       }
     }
@@ -2351,7 +2486,7 @@ HeadlessApiCore::ParsedOperationFacts HeadlessApiCore::ParseOperationFacts(
   Require(state.find_object_member("motion_retry_candidate") == nullptr &&
               state.find_object_member("motion_retry_disposition") == nullptr,
           "headless_operation_event_invalid",
-          "operation state has unsupported fields");
+          "operation_state", core::ProblemKind::unknown_member);
   auto result = parse_participants(RequiredArray(state, "participants"),
                                    terminal_facts_allowed);
   if (result.captured_origin) {
@@ -2359,32 +2494,33 @@ HeadlessApiCore::ParsedOperationFacts HeadlessApiCore::ParseOperationFacts(
     Require(order.is_string() &&
                 content_identity::parse_nonnegative_int64(order) > 0,
             "headless_operation_event_invalid",
-            "authored origin requires an ordered snapshot");
+            "journal_capture_order", core::ProblemKind::invalid_value);
   }
   if (const auto *preemption = state.find_object_member("preemption")) {
     Require(preemption_allowed && result.captured_origin &&
                 preemption->is_object() && preemption->as_object().size() == 2U,
             "headless_operation_event_invalid",
-            "operation preemption requires its captured Program version");
+            "preemption", core::ProblemKind::incomplete);
     const auto kind = RequiredString(*preemption, "kind");
     const auto &by = RequiredMember(*preemption, "by");
     Require((kind == "preempted" || kind == "superseded_unsent") &&
                 by.is_object() && by.as_object().size() == 3U,
             "headless_operation_event_invalid",
-            "operation preemption has unsupported fields or kind");
+            "preemption", core::ProblemKind::unknown_member);
     const auto operation = RequiredCounter(by, "operation_id", 1U);
     const auto &node = RequiredString(by, "node_instance_id");
     static_cast<void>(RequiredCounter(by, "node_attempt_id", 1U));
     Require(node.size() <= 128U && node.find('\0') == std::string::npos &&
                 operation != RequiredCounter(state, "operation_id", 1U),
             "headless_operation_event_invalid",
-            "operation preemption actor is invalid or unbounded");
+            "preemption.by.node_instance_id", core::ProblemKind::invalid_value);
     result.preemption_present = true;
   }
   if (intent && intent->is_object()) {
     if (const auto *participants = intent->find_object_member("participants")) {
-      Require(participants->is_array(), "headless_operation_event_invalid",
-              "operation intent participants must be an array");
+      Require(participants->is_array(),
+              "headless_operation_event_invalid",
+              "intent.participants", core::ProblemKind::wrong_type);
       static_cast<void>(parse_participants(participants->as_array(), false));
     }
   }
@@ -2426,7 +2562,7 @@ CanonicalValue HeadlessApiCore::IngestOperationEvent(
               content_identity::is_sha256_digest(payload_digest) &&
               journal_payload.is_object(),
           "headless_operation_event_invalid",
-          "operation event envelope is malformed");
+          "event", core::ProblemKind::invalid_value);
   const std::set<std::string_view> supported_kinds{"operation_accepted",
                                                    "control_accepted",
                                                    "stop_event_accepted",
@@ -2438,13 +2574,13 @@ CanonicalValue HeadlessApiCore::IngestOperationEvent(
                                                    "state_observed"};
   Require(supported_kinds.contains(record_kind),
           "headless_operation_event_invalid",
-          "operation event record kind is unsupported");
+          "record_kind", core::ProblemKind::unsupported);
   const auto payload_json = content_identity::canonical_json(journal_payload);
   Require(content_identity::sha256_digest(payload_json) == payload_digest &&
               (rule_state_projection || stop_event_row ||
                RequiredString(journal_payload, "record_kind") == record_kind),
           "headless_operation_event_invalid",
-          "operation event payload does not match its durable envelope");
+          "journal_payload", core::ProblemKind::mismatch);
   const CanonicalValue *operation_state = nullptr;
   std::optional<std::uint64_t> stop_event_id;
   std::optional<std::uint64_t> stop_duration_ns;
@@ -2455,11 +2591,11 @@ CanonicalValue HeadlessApiCore::IngestOperationEvent(
                     "manyforge.active_tcp_change.v3" &&
                 !RequiredString(journal_payload, "component_id").empty(),
             "headless_operation_event_invalid",
-            "Active TCP change does not match its durable envelope");
+            "journal_payload.api_version", core::ProblemKind::version_unsupported);
   } else if (rule_state_projection) {
     Require(!request_key,
             "headless_operation_event_invalid",
-            "rule-state projection cannot name a request");
+            "request_key", core::ProblemKind::not_allowed);
     ValidateInterruptRuleStateProjection(journal_payload);
   } else if (stop_event_row) {
     // The rows carry the Kernel's event record as written (contract §5.11);
@@ -2498,7 +2634,7 @@ CanonicalValue HeadlessApiCore::IngestOperationEvent(
                 !RequiredString(journal_payload, "applied").empty() &&
                 covered_valid(stop_event_completed),
             "headless_operation_event_invalid",
-            "Stop event row does not match its durable envelope");
+            "journal_payload", core::ProblemKind::mismatch);
     if (stop_event_accepted) {
       Require(IsRequestKeyText(RequiredString(journal_payload, "request_key")) &&
                   !RequiredString(journal_payload, "requested").empty() &&
@@ -2511,7 +2647,7 @@ CanonicalValue HeadlessApiCore::IngestOperationEvent(
                   RequiredArray(journal_payload, "stale_diagnostics").size() <=
                       RequiredCounter(journal_payload, "stale_total"),
               "headless_operation_event_invalid",
-              "Stop event acceptance row is invalid");
+              "journal_payload", core::ProblemKind::invalid_value);
     } else {
       const auto completed_at_ns = content_identity::parse_nonnegative_int64(
           RequiredMember(journal_payload, "completed_at_ns"));
@@ -2519,7 +2655,7 @@ CanonicalValue HeadlessApiCore::IngestOperationEvent(
                        {"no_effect", "stopped", "stopped_escalated", "some_failed"}) &&
                   completed_at_ns >= accepted_at_ns,
               "headless_operation_event_invalid",
-              "Stop event completion row is invalid");
+              "journal_payload.result", core::ProblemKind::invalid_value);
       stop_duration_ns =
           static_cast<std::uint64_t>(completed_at_ns - accepted_at_ns);
       stop_result = RequiredString(journal_payload, "result");
@@ -2528,7 +2664,7 @@ CanonicalValue HeadlessApiCore::IngestOperationEvent(
     const auto record_api = RequiredString(journal_payload, "api_version");
     Require(record_api == "manyforge.operation_journal_record.v11",
             "headless_operation_event_invalid",
-            "operation event payload does not match its durable envelope");
+            "journal_payload.api_version", core::ProblemKind::version_unsupported);
     operation_state = &RequiredMember(journal_payload, "operation_state");
     const auto *capture_order =
         operation_state->find_object_member("journal_capture_order");
@@ -2536,14 +2672,14 @@ CanonicalValue HeadlessApiCore::IngestOperationEvent(
                 (capture_order->is_string() &&
                  content_identity::parse_nonnegative_int64(*capture_order) > 0),
             "headless_operation_event_invalid",
-            "operation journal capture order is invalid");
+            "operation_state.journal_capture_order", core::ProblemKind::invalid_value);
     Require(operation_state->is_object() &&
                 RequiredCounter(*operation_state, "operation_id", 1U) ==
                     *operation_id &&
                 RequiredCounter(*operation_state, "operation_revision", 1U) ==
                     *operation_revision,
             "headless_operation_event_invalid",
-            "operation event state does not match its durable envelope");
+            "operation_state", core::ProblemKind::mismatch);
     // "Did this operation have a Stop": its `stop_event_id` (stop state
     // model H2), an event id or null.
     const auto &stop_event = RequiredMember(*operation_state, "stop_event_id");
@@ -2592,13 +2728,13 @@ CanonicalValue HeadlessApiCore::IngestOperationEvent(
       }));
 
   std::lock_guard lock(mutex_);
-  Require(!shutdown_, "headless_api_closed", "headless API core is closed");
+  Require(!shutdown_, "headless_api_closed");
   RegisterOperationSourceLocked();
   if (source_sequence <= operation_native_sequence_) {
     if (source_sequence == operation_native_sequence_) {
       Require(native_record_digest == operation_native_record_digest_,
               "headless_operation_event_identity_conflict",
-              "one native operation event sequence names conflicting content");
+              "native_sequence", core::ProblemKind::mismatch);
     }
     return CanonicalValue(CanonicalValue::Object{
         {"event_id", CanonicalValue(nullptr)},
@@ -2624,7 +2760,7 @@ CanonicalValue HeadlessApiCore::IngestOperationEvent(
       {"record_kind", CanonicalValue(record_kind)},
       {"request_key", OptionalStringValue(request_key)},
       {"schema_version",
-       CanonicalValue("manyforge.operation_history_event.v2")},
+       CanonicalValue("manyforge.operation_history_event.v3")},
   };
   if (stop_event_id.has_value()) {
     history_fields.emplace_back("stop_event_id",
@@ -2633,12 +2769,6 @@ CanonicalValue HeadlessApiCore::IngestOperationEvent(
   if (stop_duration_ns.has_value()) {
     history_fields.emplace_back("duration_ns",
                                 Number(*stop_duration_ns, "duration_ns"));
-  }
-  if (operation_state != nullptr && std::string_view(severity) == "ERROR") {
-    auto message = OperationFailureHistoryMessage(*operation_state);
-    if (!message.empty())
-      history_fields.emplace_back("message",
-                                  CanonicalValue(std::move(message)));
   }
   CanonicalValue history_payload(std::move(history_fields));
   std::optional<std::string> event_id;
@@ -2651,12 +2781,9 @@ CanonicalValue HeadlessApiCore::IngestOperationEvent(
       event_id = candidate_event_id;
     }
   } catch (const std::exception &error) {
-    historian_.ReportDeliveryFailure("historian_projection_failure",
-                                     error.what());
+    historian_.ReportDeliveryFailure(DeliveryFailure(error));
   } catch (...) {
-    historian_.ReportDeliveryFailure(
-        "historian_projection_failure",
-        "operation historian delivery raised an unknown failure");
+    historian_.ReportDeliveryFailure(DeliveryFailure());
   }
 
   operation_native_sequence_ = source_sequence;
@@ -2673,14 +2800,13 @@ CanonicalValue HeadlessApiCore::CompleteOperationEventSnapshot(
     const std::uint64_t through_source_sequence) {
   Require(through_source_sequence <= kMaximumSafeInteger,
           "headless_operation_event_invalid",
-          "operation event snapshot identity is invalid");
+          "through_source_sequence", core::ProblemKind::out_of_range);
   std::lock_guard lock(mutex_);
-  Require(!shutdown_, "headless_api_closed", "headless API core is closed");
+  Require(!shutdown_, "headless_api_closed");
   RegisterOperationSourceLocked();
-  Require(
-      through_source_sequence == operation_native_sequence_,
+  Require(through_source_sequence == operation_native_sequence_,
       "headless_operation_event_snapshot_incomplete",
-      "operation event snapshot completion is ahead of or behind ingestion");
+      "through_source_sequence", core::ProblemKind::mismatch);
 
   // The operation source's quality follows the operations table
   // (`ObserveOperationTable`); History rows only advance the cursor.
@@ -2694,7 +2820,7 @@ CanonicalValue HeadlessApiCore::CompleteOperationEventSnapshot(
 
 CanonicalValue HeadlessApiCore::MarkOperationEventSourceUnknown() {
   std::lock_guard lock(mutex_);
-  Require(!shutdown_, "headless_api_closed", "headless API core is closed");
+  Require(!shutdown_, "headless_api_closed");
   // Before the first event of this start the source is not registered yet,
   // so there is nothing to mark.
   const bool current = !operation_adapter_.source_epoch.empty();
@@ -2749,22 +2875,20 @@ HeadlessApiCore::VerifiedActiveBundleLocked(
       selected = retained_bundle_source_.get_verified(
           manyforge::core::RetainedBundleId(std::string(retained_bundle_id)));
     } catch (const std::exception &error) {
-      CoreFail(
-          std::string(invalid_code),
-          "the selected retained bundle failed independent verification: " +
-              std::string(error.what()));
+      auto failure = core::MakeError(std::string(invalid_code));
+      core::SetCause(failure,
+                     core::CauseOf(error, std::string(invalid_code), kProducer));
+      throw OperatorAlarmError(std::move(failure));
     }
     if (selected == nullptr) {
-      CoreFail(std::string(unavailable_code),
-               "the Manager-selected retained bundle is absent");
+      Fail(std::string(unavailable_code));
     }
     Require(selected->value().cell_graph.cell_id.value() == config_.cell_id &&
                 selected->value().cell_graph.graph_revision.value() ==
                     graph_revision &&
                 selected->retained_bundle_id().value() == retained_bundle_id,
             std::string(invalid_code),
-            "the independently verified bundle does not match the active cell "
-            "and graph selection");
+            "managed_selection", core::ProblemKind::mismatch);
 
     // Retained bundles are immutable content-addressed products. Verify once
     // for each Manager-selected identity in this process, then reuse the
@@ -2776,16 +2900,14 @@ HeadlessApiCore::VerifiedActiveBundleLocked(
     assistant_mode_index_cache_.reset();
     assistant_mode_projection_cache_.clear();
   }
-  Require(
-      verified_active_bundle_->value().cell_graph.cell_id.value() ==
+  Require(verified_active_bundle_->value().cell_graph.cell_id.value() ==
               config_.cell_id &&
           verified_active_bundle_->value().cell_graph.graph_revision.value() ==
               graph_revision &&
           verified_active_bundle_->retained_bundle_id().value() ==
               retained_bundle_id,
       std::string(invalid_code),
-      "the cached verified bundle does not match the active cell and "
-      "graph selection");
+      "managed_selection", core::ProblemKind::mismatch);
   return verified_active_bundle_;
 }
 
@@ -2799,19 +2921,20 @@ CanonicalValue HeadlessApiCore::SourceModelProjectionLocked(
   const auto &manager_section = RequiredSection(runtime.root, "manager");
   const auto &manager_payload = RequiredMember(manager_section, "payload");
   if (std::holds_alternative<std::nullptr_t>(manager_payload.storage())) {
-    CoreFail("source_model_projection_unavailable",
-             "Manager has no current or last-valid active-bundle selection");
+    CoreFail("source_model_projection_unavailable", "manager.payload", core::ProblemKind::missing);
   }
-  Require(manager_payload.is_object(), "source_model_projection_invalid",
-          "Manager active-bundle selection is not an object");
+  Require(manager_payload.is_object(),
+          "source_model_projection_invalid",
+          "manager.payload", core::ProblemKind::wrong_type);
   const auto &active = RequiredMember(manager_payload, "active");
   const auto retained_bundle_id = RequiredString(active, "retained_bundle_id");
   const auto graph_revision = RequiredString(active, "graph_revision");
   const auto manager_ready = RequiredBool(manager_payload, "manager_ready");
   const auto &manager_runtime = RequiredMember(manager_payload, "runtime");
   const auto manager_converged = RequiredBool(manager_runtime, "converged");
-  Require(manager_ready == manager_converged, "source_model_projection_invalid",
-          "Manager readiness and runtime convergence disagree");
+  Require(manager_ready == manager_converged,
+          "source_model_projection_invalid",
+          "manager.payload.manager_ready", core::ProblemKind::mismatch);
 
   const auto active_bundle = VerifiedActiveBundleLocked(
       retained_bundle_id, graph_revision, "source_model_projection_invalid",
@@ -2824,7 +2947,10 @@ CanonicalValue HeadlessApiCore::SourceModelProjectionLocked(
     try {
       projection = source_model_projection_.Project(*active_bundle);
     } catch (const SourceModelProjectionError &error) {
-      CoreFail("source_model_projection_invalid", error.what());
+      throw OperatorAlarmError(
+          core::ProblemError(error.problem())
+              .Within("projection")
+              .AsError("source_model_projection_invalid"));
     }
     source_model_projection_cache_ = projection;
   }
@@ -2836,7 +2962,7 @@ CanonicalValue HeadlessApiCore::SourceModelProjectionLocked(
   } else if (semantic_digest != previous_source_model_digest_) {
     Require(source_model_generation_ < kMaximumSafeInteger,
             "source_model_projection_invalid",
-            "source model projection generation is exhausted");
+            "source_generation", core::ProblemKind::out_of_range);
     ++source_model_generation_;
   }
   previous_source_model_digest_ = semantic_digest;
@@ -2877,34 +3003,35 @@ ViewerModelAsset HeadlessApiCore::ViewerModelAssetLocked(
   const auto &manager_section = RequiredSection(runtime.root, "manager");
   const auto &manager_payload = RequiredMember(manager_section, "payload");
   if (std::holds_alternative<std::nullptr_t>(manager_payload.storage())) {
-    CoreFail("viewer_model_asset_unavailable",
-             "Manager has no current or last-valid active-bundle selection");
+    CoreFail("viewer_model_asset_unavailable", "manager.payload", core::ProblemKind::missing);
   }
-  Require(manager_payload.is_object(), "viewer_model_asset_invalid",
-          "Manager active-bundle selection is not an object");
+  Require(manager_payload.is_object(),
+          "viewer_model_asset_invalid",
+          "manager.payload", core::ProblemKind::wrong_type);
   const auto &active = RequiredMember(manager_payload, "active");
   const auto retained_bundle_id = RequiredString(active, "retained_bundle_id");
   const auto graph_revision = RequiredString(active, "graph_revision");
   const auto manager_ready = RequiredBool(manager_payload, "manager_ready");
   const auto &manager_runtime = RequiredMember(manager_payload, "runtime");
   const auto manager_converged = RequiredBool(manager_runtime, "converged");
-  Require(manager_ready == manager_converged, "viewer_model_asset_invalid",
-          "Manager readiness and runtime convergence disagree");
+  Require(manager_ready == manager_converged,
+          "viewer_model_asset_invalid",
+          "manager.payload.manager_ready", core::ProblemKind::mismatch);
 
   if (expected_retained_bundle_id.has_value()) {
     Require(content_identity::is_sha256_digest(*expected_retained_bundle_id),
             "viewer_model_asset_invalid",
-            "expected retained-bundle identity is not a SHA-256 digest");
+            "expected_retained_bundle_id", core::ProblemKind::invalid_value);
     Require(*expected_retained_bundle_id == retained_bundle_id,
             "viewer_model_selection_stale",
-            "requested viewer asset belongs to an inactive retained bundle");
+            "expected_retained_bundle_id", core::ProblemKind::stale);
   }
   if (logical_uri.has_value()) {
     Require(!logical_uri->empty() &&
                 logical_uri->size() <= kMaximumViewerModelResourceUriBytes &&
                 logical_uri->find('\0') == std::string_view::npos,
             "viewer_model_asset_invalid",
-            "viewer resource URI is outside its closed byte bound");
+            "logical_uri", core::ProblemKind::too_large);
   }
 
   const auto active_bundle = VerifiedActiveBundleLocked(
@@ -2912,8 +3039,9 @@ ViewerModelAsset HeadlessApiCore::ViewerModelAssetLocked(
       "viewer_model_asset_unavailable");
   const auto &viewer_product =
       active_bundle->value().compiled_products.viewer_model;
-  Require(viewer_product.has_value(), "viewer_model_asset_unavailable",
-          "the active retained bundle has no viewer-model product");
+  Require(viewer_product.has_value(),
+          "viewer_model_asset_unavailable",
+          "compiled_products.viewer_model", core::ProblemKind::missing);
 
   if (verified_viewer_model_ == nullptr) {
     std::optional<deployment::VerifiedRetainedViewerModel> selected;
@@ -2922,12 +3050,14 @@ ViewerModelAsset HeadlessApiCore::ViewerModelAssetLocked(
           deployment::RetainedViewerModelQuery{
               active_bundle->retained_bundle_id(), viewer_product->product_id});
     } catch (const std::exception &error) {
-      CoreFail("viewer_model_asset_invalid",
-               "the active viewer product failed independent verification: " +
-                   std::string(error.what()));
+      auto failure = core::MakeError("viewer_model_asset_invalid");
+      core::SetCause(failure,
+                     core::CauseOf(error, "viewer_model_asset_invalid", kProducer));
+      throw OperatorAlarmError(std::move(failure));
     }
-    Require(selected.has_value(), "viewer_model_asset_unavailable",
-            "the active viewer product is absent");
+    Require(selected.has_value(),
+            "viewer_model_asset_unavailable",
+            "compiled_products.viewer_model", core::ProblemKind::missing);
     verified_viewer_model_ =
         std::make_shared<deployment::VerifiedRetainedViewerModel>(
             std::move(*selected));
@@ -2937,7 +3067,7 @@ ViewerModelAsset HeadlessApiCore::ViewerModelAssetLocked(
               verified_viewer_model_->query().product_id ==
                   viewer_product->product_id,
           "viewer_model_asset_invalid",
-          "the cached viewer product does not match the active selection");
+          "compiled_products.viewer_model", core::ProblemKind::mismatch);
 
   const auto &output_records = active_bundle->value().provenance.output_records;
   const auto output = std::find_if(
@@ -2947,8 +3077,9 @@ ViewerModelAsset HeadlessApiCore::ViewerModelAssetLocked(
                candidate.product_kind ==
                    core::RetainedProductKind::kViewerModel;
       });
-  Require(output != output_records.end(), "viewer_model_asset_invalid",
-          "the active viewer product has no exact provenance output");
+  Require(output != output_records.end(),
+          "viewer_model_asset_invalid",
+          "provenance.output_records", core::ProblemKind::missing);
 
   std::optional<std::size_t> resource_index;
   if (logical_uri.has_value()) {
@@ -2962,7 +3093,7 @@ ViewerModelAsset HeadlessApiCore::ViewerModelAssetLocked(
     Require(resource != resources.end() &&
                 resource->logical_uri() == *logical_uri,
             "viewer_model_resource_not_found",
-            "the requested URI is not an active viewer-model resource");
+            "logical_uri", core::ProblemKind::missing);
     resource_index =
         static_cast<std::size_t>(std::distance(resources.begin(), resource));
   }
@@ -2976,15 +3107,16 @@ CanonicalValue HeadlessApiCore::AssistantModeProjectionLocked(
     const HeadlessRuntimeSnapshot &runtime, const std::string_view mode_id) {
   Require(!mode_id.empty() && mode_id.size() <= 256U,
           "assistant_mode_projection_invalid",
-          "assistant mode identity must be bounded non-empty text");
+          "mode_id", core::ProblemKind::too_large);
   const auto &manager_section = RequiredSection(runtime.root, "manager");
   const auto &manager_payload = RequiredMember(manager_section, "payload");
   if (std::holds_alternative<std::nullptr_t>(manager_payload.storage())) {
     CoreFail("assistant_mode_projection_unavailable",
-             "Manager has no current or last-valid active-bundle selection");
+             "manager.payload", core::ProblemKind::missing);
   }
-  Require(manager_payload.is_object(), "assistant_mode_projection_invalid",
-          "Manager active-bundle selection is not an object");
+  Require(manager_payload.is_object(),
+          "assistant_mode_projection_invalid",
+          "manager.payload", core::ProblemKind::wrong_type);
   const auto &active = RequiredMember(manager_payload, "active");
   const auto retained_bundle_id = RequiredString(active, "retained_bundle_id");
   const auto graph_revision = RequiredString(active, "graph_revision");
@@ -2993,7 +3125,7 @@ CanonicalValue HeadlessApiCore::AssistantModeProjectionLocked(
   const auto manager_converged = RequiredBool(manager_runtime, "converged");
   Require(manager_ready == manager_converged,
           "assistant_mode_projection_invalid",
-          "Manager readiness and runtime convergence disagree");
+          "manager.payload.manager_ready", core::ProblemKind::mismatch);
 
   const auto active_bundle = VerifiedActiveBundleLocked(
       retained_bundle_id, graph_revision, "assistant_mode_projection_invalid",
@@ -3008,7 +3140,7 @@ CanonicalValue HeadlessApiCore::AssistantModeProjectionLocked(
     try {
       projection = ProjectAssistantMode(*active_bundle, mode_id);
     } catch (const AssistantModeProjectionError &error) {
-      CoreFail(error.code(), error.what());
+      throw OperatorAlarmError(error.error());
     }
     assistant_mode_projection_cache_.emplace(mode_key, projection);
   }
@@ -3050,10 +3182,11 @@ CanonicalValue HeadlessApiCore::AssistantModeIndexLocked(
   const auto &manager_payload = RequiredMember(manager_section, "payload");
   if (std::holds_alternative<std::nullptr_t>(manager_payload.storage())) {
     CoreFail("assistant_mode_projection_unavailable",
-             "Manager has no current or last-valid active-bundle selection");
+             "manager.payload", core::ProblemKind::missing);
   }
-  Require(manager_payload.is_object(), "assistant_mode_projection_invalid",
-          "Manager active-bundle selection is not an object");
+  Require(manager_payload.is_object(),
+          "assistant_mode_projection_invalid",
+          "manager.payload", core::ProblemKind::wrong_type);
   const auto &active = RequiredMember(manager_payload, "active");
   const auto retained_bundle_id = RequiredString(active, "retained_bundle_id");
   const auto graph_revision = RequiredString(active, "graph_revision");
@@ -3062,7 +3195,7 @@ CanonicalValue HeadlessApiCore::AssistantModeIndexLocked(
   const auto manager_converged = RequiredBool(manager_runtime, "converged");
   Require(manager_ready == manager_converged,
           "assistant_mode_projection_invalid",
-          "Manager readiness and runtime convergence disagree");
+          "manager.payload.manager_ready", core::ProblemKind::mismatch);
 
   const auto active_bundle = VerifiedActiveBundleLocked(
       retained_bundle_id, graph_revision, "assistant_mode_projection_invalid",
@@ -3075,7 +3208,7 @@ CanonicalValue HeadlessApiCore::AssistantModeIndexLocked(
     try {
       projection = ProjectAssistantModeIndex(*active_bundle);
     } catch (const AssistantModeProjectionError &error) {
-      CoreFail(error.code(), error.what());
+      throw OperatorAlarmError(error.error());
     }
     assistant_mode_index_cache_ = projection;
   }
@@ -3226,7 +3359,7 @@ void HeadlessApiCore::RefreshSceneAdapterLocked(
       CanonicalValue::Object loss_fields{
           {"code", RequiredMember(loss, "code")},
           {"event_id", CanonicalValue(event_id)},
-          {"full_text", RequiredMember(loss, "full_text")},
+          {"error", RequiredMember(loss, "error")},
       };
       // The typed publication error of a fail-closed loss.
       if (const auto *signal_error = loss.find_object_member("signal_error"))
@@ -3289,15 +3422,18 @@ bool CapturedFailureEffectsKnown(const CanonicalValue::Array &participants) {
   bool has_failure = false;
   bool failure_effects_known = true;
   for (const auto &participant : participants) {
-    Require(participant.is_object(), kOperationTableInvalid,
-            "operations table participant must be an object");
+    Require(participant.is_object(),
+            kOperationTableInvalid,
+            "participants", core::ProblemKind::wrong_type);
     const auto state = RequiredString(participant, "state");
     const auto &error = RequiredMember(participant, "terminal_error");
     const auto &fact = RequiredMember(participant, "terminal_fact");
-    Require(error.is_null() || error.is_object(), kOperationTableInvalid,
-            "operations table participant error is invalid");
-    Require(fact.is_null() || fact.is_object(), kOperationTableInvalid,
-            "operations table participant fact is invalid");
+    Require(error.is_null() || error.is_object(),
+            kOperationTableInvalid,
+            "participants.terminal_error", core::ProblemKind::wrong_type);
+    Require(fact.is_null() || fact.is_object(),
+            kOperationTableInvalid,
+            "participants.terminal_fact", core::ProblemKind::wrong_type);
     all_captured = all_captured && RequiredBool(participant, "execution_scope");
     if (!error.is_null() || IsOperationFaultState(state)) {
       has_failure = true;
@@ -3314,52 +3450,60 @@ bool CapturedFailureEffectsKnown(const CanonicalValue::Array &participants) {
   return all_captured && has_failure && failure_effects_known;
 }
 
-// The first participant's terminal error in the alarm's details shape; a cut
-// message ends in "…" (the whole text stays in History).
+// The first participant's terminal error in the alarm's details: its code
+// and reason (OperationTableError, OD-511 (a); OD-518 D-C4), as published.
 CanonicalValue TableTerminalError(const CanonicalValue &error) {
   if (error.is_null()) return CanonicalValue(nullptr);
-  Require(error.is_object(), kOperationTableInvalid,
-          "operations table terminal error is invalid");
-  auto message = RequiredMember(error, "message");
-  Require(message.is_string(), kOperationTableInvalid,
-          "operations table error message is invalid");
-  if (RequiredBool(error, "message_truncated"))
-    message = CanonicalValue(message.as_string() + "\xe2\x80\xa6");  // "…"
-  CanonicalValue::Object details;
-  if (const auto &reason = RequiredMember(error, "reason"); reason.is_string())
-    details.emplace_back("reason", reason);
-  return CanonicalValue(CanonicalValue::Object{
-      {"code", RequiredMember(error, "code")},
-      {"details", CanonicalValue(std::move(details))},
-      {"message", std::move(message)},
-  });
+  Require(error.is_object(),
+          kOperationTableInvalid,
+          "terminal_error", core::ProblemKind::wrong_type);
+  Require(RequiredMember(error, "code").is_string(),
+          kOperationTableInvalid,
+          "terminal_error.code", core::ProblemKind::wrong_type);
+  CanonicalValue::Object typed{{"code", RequiredMember(error, "code")}};
+  if (const auto *reason = error.find_object_member("reason");
+      reason != nullptr && !reason->is_null()) {
+    Require(reason->is_string(),
+            kOperationTableInvalid,
+            "terminal_error.reason", core::ProblemKind::wrong_type);
+    typed.emplace_back("reason", *reason);
+  }
+  for (const auto &[name, value] : error.as_object()) {
+    static_cast<void>(value);
+    Require(name == "code" || name == "reason",
+            kOperationTableInvalid,
+            "terminal_error." + name, core::ProblemKind::unknown_member);
+  }
+  return CanonicalValue(std::move(typed));
 }
 
 } // namespace
 
 CanonicalValue HeadlessApiCore::ObserveOperationTable(CanonicalValue operations) {
-  Require(operations.is_object(), kOperationTableInvalid,
-          "operations table must be an object");
+  Require(operations.is_object(),
+          kOperationTableInvalid,
+          "operations", core::ProblemKind::wrong_type);
   static_cast<void>(RequiredCounter(operations, "change"));
   const auto &faulted = RequiredArray(operations, "faulted");
   const auto faulted_total = RequiredCounter(operations, "faulted_total");
-  Require(faulted.size() <= faulted_total, kOperationTableInvalid,
-          "operations table lists more entries than it counts");
+  Require(faulted.size() <= faulted_total,
+          kOperationTableInvalid,
+          "faulted", core::ProblemKind::cardinality);
   // Every operation is listed: an absent one no longer raises an alarm.
   const bool all_listed = faulted.size() == faulted_total;
   bool fully_read = all_listed;
   std::lock_guard lock(mutex_);
-  Require(!shutdown_, "headless_api_closed", "headless API core is closed");
+  Require(!shutdown_, "headless_api_closed");
   RegisterOperationSourceLocked();
   bool changed = false;
   std::set<std::string> listed;
   for (const auto &entry : faulted) {
-    Require(entry.is_object(), kOperationTableInvalid,
-            "operations table entry must be an object");
+    Require(entry.is_object(), kOperationTableInvalid, "faulted", core::ProblemKind::wrong_type);
     const auto operation_id =
         std::to_string(RequiredCounter(entry, "operation_id", 1U));
-    Require(listed.insert(operation_id).second, kOperationTableInvalid,
-            "operations table lists an operation twice");
+    Require(listed.insert(operation_id).second,
+            kOperationTableInvalid,
+            "faulted", core::ProblemKind::duplicate);
     fully_read = fully_read && RequiredBool(entry, "complete");
     auto key = content_identity::canonical_json(entry);
     const auto seen = observed_operation_table_entries_.find(operation_id);
@@ -3439,16 +3583,18 @@ void HeadlessApiCore::ReconcileOperationTableEntryLocked(const CanonicalValue &e
   const auto state_name = RequiredString(entry, "state");
   const bool complete = RequiredBool(entry, "complete");
   const auto &pending = RequiredMember(entry, "pending_control");
-  Require(pending.is_null() || pending.is_string(), kOperationTableInvalid,
-          "operations table pending control is invalid");
+  Require(pending.is_null() || pending.is_string(),
+          kOperationTableInvalid,
+          "pending_control", core::ProblemKind::wrong_type);
   // The Reset's acceptance: the Kernel keeps it pending until it settles.
   const bool reset_accepted = pending.is_string() && pending.as_string() == "reset";
   const auto &stop_event = RequiredMember(entry, "stop_event_id");
   if (!stop_event.is_null())
     static_cast<void>(RequiredCounter(entry, "stop_event_id", 1U));
   const auto &monitor_stop = RequiredMember(entry, "runtime_monitor_stop");
-  Require(monitor_stop.is_null() || monitor_stop.is_object(), kOperationTableInvalid,
-          "operations table runtime-monitor Stop is invalid");
+  Require(monitor_stop.is_null() || monitor_stop.is_object(),
+          kOperationTableInvalid,
+          "runtime_monitor_stop", core::ProblemKind::wrong_type);
   const CanonicalValue program_binding_id =
       complete ? RequiredMember(entry, "program_binding_id") : CanonicalValue(nullptr);
   const CanonicalValue program_run_id =
@@ -3477,7 +3623,7 @@ void HeadlessApiCore::ReconcileOperationTableEntryLocked(const CanonicalValue &e
     Require(!resources.empty() && total == resources.size() &&
                 total <= kMaximumAlarmSubjectResources,
             "headless_operation_event_invalid",
-            "operation fault scope must contain at most 16 exact resources");
+            "resources", core::ProblemKind::cardinality);
     return AlarmSubject{"operation", operation_id, std::move(resources)};
   };
 
@@ -3504,8 +3650,9 @@ void HeadlessApiCore::ReconcileOperationTableEntryLocked(const CanonicalValue &e
   //    is accepted.
   if (!reset_accepted && complete && monitor_stop.is_object()) {
     const auto &reason = RequiredMember(monitor_stop, "reason");
-    Require(IsRuntimeMonitorReason(reason), "headless_operation_event_invalid",
-            "kernel runtime-collision Stop event has invalid scope");
+    Require(IsRuntimeMonitorReason(reason),
+            "headless_operation_event_invalid",
+            "runtime_monitor_stop.reason", core::ProblemKind::unsupported);
     const auto alarm =
         reason.as_string() == manyforge::core::error_codes::kRuntimeMonitorObservationLost
             ? kRuntimeMonitorObservationLostAlarm
@@ -3513,8 +3660,9 @@ void HeadlessApiCore::ReconcileOperationTableEntryLocked(const CanonicalValue &e
             ? kRuntimeMonitorChecksStoppedAlarm
             : kRuntimeCollisionAlarm;
     const auto request_key = RequiredString(monitor_stop, "request_key");
-    Require(IsRequestKeyText(request_key), kOperationTableInvalid,
-            "operations table Stop request key is invalid");
+    Require(IsRequestKeyText(request_key),
+            kOperationTableInvalid,
+            "runtime_monitor_stop.request_key", core::ProblemKind::invalid_value);
     // OD-463 (2): one alarm occurrence per Stop; a later revision of the
     // same Stop (`stopping`, then `stopped`) is not submitted again.
     const auto raised = active_runtime_collisions_.find(operation_id);
@@ -3588,8 +3736,7 @@ void HeadlessApiCore::SubmitOperationTableConditionLocked(
     CanonicalValue details, CanonicalValue correlations,
     const OperationConditionKind kind, const std::string &operation_id) {
   Require(operation_adapter_.source_sequence < kMaximumSafeInteger,
-          "headless_adapter_sequence_exhausted",
-          "operation alarm adapter sequence is exhausted");
+          "headless_adapter_sequence_exhausted");
   ++operation_adapter_.source_sequence;
   // Observed from Kernel memory: the time is this observation's; the
   // History row of the same change carries the journal's evidence.
@@ -3647,7 +3794,9 @@ void HeadlessApiCore::SynchronizeAlarmResourceRegistryLocked(
     const auto signals =
         deployment::ResolveRetainedIoSignalCatalog(bundle->value().cell_graph);
     if (!signals.ok()) {
-      throw std::runtime_error(signals.error().message);
+      auto failure = signals.error();
+      if (failure.producer.empty()) failure.producer = std::string(kProducer);
+      throw core::TypedError(std::move(failure));
     }
     for (const auto &signal : signals.value()) {
       if (signal.descriptor.output_resource) {
@@ -3846,36 +3995,41 @@ std::optional<AlarmMutation> HeadlessApiCore::SubmitOperationConditionLocked(
            CanonicalValue(alarm_registry_identity_->first)},
       });
     }
+    const auto definition_version =
+        alarm_owner_.DefinitionVersion(update.definition_id);
     try {
+      CanonicalValue::Object rejection{
+          {"active", CanonicalValue(update.active)},
+          {"active_configuration", std::move(registry)},
+          {"correlations", update.correlations},
+          {"code", CanonicalValue(error.code())},
+          {"definition_id", CanonicalValue(update.definition_id)},
+          {"schema_version",
+           CanonicalValue("manyforge.alarm_condition_rejection.v2")},
+          {"source_epoch", CanonicalValue(update.source_epoch)},
+          {"source_id", CanonicalValue(update.source_id)},
+          {"source_sequence", Number(update.source_sequence, "source_sequence")},
+          {"subject",
+           CanonicalValue(CanonicalValue::Object{
+               {"resource_ids", StringArrayValue(update.subject.resource_ids)},
+               {"subject_id", CanonicalValue(update.subject.subject_id)},
+               {"subject_kind", CanonicalValue(update.subject.subject_kind)},
+           })},
+      };
+      // The catalog's version of the refused definition; a definition this
+      // catalog does not know has no version to name (the member is omittable).
+      if (definition_version.has_value()) {
+        rejection.emplace_back(
+            "definition_version",
+            Number(*definition_version, "definition_version"));
+      }
       auto event = MakeHistorianEvent(
           "manyforge.alarm", "alarm_condition_rejected", "ERROR",
           update.observed_at_ns, update.observed_at_wall,
-          CanonicalValue(CanonicalValue::Object{
-              {"active", CanonicalValue(update.active)},
-              {"active_configuration", std::move(registry)},
-              {"code", CanonicalValue(error.code())},
-              {"correlations", update.correlations},
-              {"definition_id", CanonicalValue(update.definition_id)},
-              {"message", CanonicalValue(std::string(error.what()))},
-              {"schema_version",
-               CanonicalValue("manyforge.alarm_condition_rejection.v1")},
-              {"source_epoch", CanonicalValue(update.source_epoch)},
-              {"source_id", CanonicalValue(update.source_id)},
-              {"source_sequence",
-               Number(update.source_sequence, "source_sequence")},
-              {"subject",
-               CanonicalValue(CanonicalValue::Object{
-                   {"resource_ids",
-                    StringArrayValue(update.subject.resource_ids)},
-                   {"subject_id", CanonicalValue(update.subject.subject_id)},
-                   {"subject_kind",
-                    CanonicalValue(update.subject.subject_kind)},
-               })},
-          }));
+          CanonicalValue(std::move(rejection)));
       static_cast<void>(historian_.TryEnqueue(std::move(event)));
     } catch (const std::exception &history_error) {
-      historian_.ReportDeliveryFailure("historian_projection_failure",
-                                       history_error.what());
+      historian_.ReportDeliveryFailure(DeliveryFailure(history_error));
     }
     SynchronizeAlarmScopeConditionLocked();
     return std::nullopt;
@@ -3888,8 +4042,7 @@ void HeadlessApiCore::RegisterAdapterEpochLocked(AdapterCursor &cursor,
     return;
   }
   Require(cursor.source_epoch_order < kMaximumSafeInteger,
-          "headless_adapter_epoch_exhausted",
-          "headless alarm adapter epoch order is exhausted");
+          "headless_adapter_epoch_exhausted");
   ++cursor.source_epoch_order;
   cursor.source_sequence = 0U;
   cursor.last_condition_fingerprint.clear();
@@ -3923,8 +4076,7 @@ AlarmMutation HeadlessApiCore::SubmitAdapterUpdateLocked(
             {},          {}};
   }
   Require(cursor.source_sequence < kMaximumSafeInteger,
-          "headless_adapter_sequence_exhausted",
-          "headless alarm adapter sequence is exhausted");
+          "headless_adapter_sequence_exhausted");
   ++cursor.source_sequence;
   AlarmConditionUpdate update{
       std::move(definition_id),
@@ -3957,12 +4109,9 @@ std::vector<std::string> HeadlessApiCore::DeliverFactsLocked(
       identities.push_back(event.event_id);
       static_cast<void>(historian_.TryEnqueue(std::move(event)));
     } catch (const std::exception &error) {
-      historian_.ReportDeliveryFailure("historian_projection_failure",
-                                       error.what());
+      historian_.ReportDeliveryFailure(DeliveryFailure(error));
     } catch (...) {
-      historian_.ReportDeliveryFailure(
-          "historian_projection_failure",
-          "historian delivery raised an unknown failure");
+      historian_.ReportDeliveryFailure(DeliveryFailure());
     }
   }
   return identities;

@@ -36,6 +36,7 @@ from .activity_history import (
     record_activity,
     runner_reply_outcome,
     scene_change_record,
+    typed_members,
     with_caller,
 )
 from .client import MAX_HTTP_RESPONSE_BYTES
@@ -107,8 +108,9 @@ from .native import HeadlessApiError, HeadlessCorePort, ViewerModelAsset, native
 from .activation_preparer import _program_catalog
 from .apply_follower import CommittedApplyFollower
 from .program_runner_client import ProgramRunnerClientError, ProgramRunnerPort
-from .program_cycle import MAXIMUM_ENDED_COMMAND_ROWS, program_operation_failures
+from .program_cycle import MAXIMUM_ENDED_COMMAND_ROWS, is_typed_error, program_operation_failures
 from .command_rows import CommandRowTable
+from .error_render import TypedError, link_error_json, render_error, typed_error
 from .program_binding_transport import ProgramBindingTransportError
 from .program_binding_projection import (
     validate_applied_program_selection,
@@ -328,10 +330,7 @@ def _valid_run_end(value: object) -> bool:
     error = details.get("error")
     return (
         details.get("stopped_by") in (None, "operator", "rule")
-        and (
-            error is None
-            or (isinstance(error, dict) and isinstance(error.get("code"), str))
-        )
+        and (error is None or is_typed_error(error))
         and all(
             details.get(name) is None or _bounded_text(details[name], maximum_bytes=512)
             for name in ("node_instance_id", "rule_id", "component_id")
@@ -793,8 +792,9 @@ class HeadlessService:
     @staticmethod
     def _admission_error(error: CellAdmissionError) -> HeadlessApiError:
         return HeadlessApiError(
-            error.code, str(error), details=error.details,
-            producer=error.producer or "headless_api",
+            error.code, error.message, reason=error.reason, details=error.details,
+            producer=error.producer or "headless_api", cause=error.cause,
+            external_text=error.external_text,
         )
 
     def authoring_admission(self) -> dict[str, Any]:
@@ -1028,10 +1028,11 @@ class HeadlessService:
         response = self._execution().component_model()
         if response.get("ok") is not True:
             error = response.get("error") if isinstance(response.get("error"), dict) else {}
-            raise HeadlessApiError(
-                str(error.get("code") or "execution_command_response_invalid"),
-                str(error.get("message") or "component model is unavailable"),
-            )
+            if not error.get("code"):
+                raise HeadlessApiError(
+                    "execution_command_response_invalid", "component model is unavailable"
+                )
+            raise HeadlessApiError.from_typed({**error, "producer": None})
         return parse_component_model(response)
 
     def components(self) -> list[ComponentState]:
@@ -1064,11 +1065,11 @@ class HeadlessService:
 
     def _action_refusal(self, response: dict[str, Any]) -> HeadlessApiError:
         error = response.get("error") if isinstance(response.get("error"), dict) else {}
-        return HeadlessApiError(
-            str(error.get("code") or "execution_command_response_invalid"),
-            str(error.get("message") or "component action was refused"),
-            details=error.get("details") if isinstance(error.get("details"), dict) else None,
-        )
+        if not error.get("code"):
+            return HeadlessApiError(
+                "execution_command_response_invalid", "component action was refused"
+            )
+        return HeadlessApiError.from_typed({**error, "producer": None})
 
     def component_action(self, component_id: str, action: str) -> dict[str, Any]:
         """Hand one action to the coordinator; its result is `last_action`."""
@@ -1081,7 +1082,7 @@ class HeadlessService:
             # Never dispatched, so the host publishes no `last_action` for it.
             record_activity(self.core, with_caller(component_action_record(
                 component_id, action, "refused",
-                {"code": refusal.code, "message": str(refusal)},
+                typed_members(refusal),
             )))
             raise
         return {"action": action}
@@ -1101,14 +1102,13 @@ class HeadlessService:
             response = self._execution().component_recover_enable(component_id, confirmation)
         except HeadlessApiError as error:
             record_activity(self.core, with_caller(component_action_record(
-                component_id, "enable", "unknown",
-                {"code": error.code, "message": str(error)},
+                component_id, "enable", "unknown", typed_members(error),
             )))
             raise
         if response.get("ok") is not True:
             refusal = self._action_refusal(response)
             record_activity(self.core, with_caller(component_action_record(
-                component_id, "enable", "refused", {"code": refusal.code, "message": str(refusal)},
+                component_id, "enable", "refused", typed_members(refusal),
             )))
             raise refusal
         accepted = response.get("accepted")
@@ -1118,7 +1118,7 @@ class HeadlessService:
                 or accepted["started_at_ns"] < 0):
             error = HeadlessApiError("execution_command_response_invalid", "recovery acceptance is malformed")
             record_activity(self.core, with_caller(component_action_record(
-                component_id, "enable", "unknown", {"code": error.code, "message": str(error)},
+                component_id, "enable", "unknown", typed_members(error),
             )))
             raise error
         return accepted["started_at_ns"]
@@ -1172,7 +1172,7 @@ class HeadlessService:
                         record_activity(self.core, component_action_record(
                             component_id, "enable", "refused", {
                                 "code": "component_recovery_confirmation_changed",
-                                "message": "Recovery facts changed; review and confirm them again.",
+                                "details": {"component_id": component_id, "action": "enable"},
                             },
                         ))
                         return
@@ -1335,8 +1335,9 @@ class HeadlessService:
                     record_activity(self.core, component_action_record(
                         component_id, step_action, "refused",
                         {"code": "owner_not_prepared",
-                         "message": f"{component_id} wasn't tried: its robot controller "
-                         f"{owner_of[component_id]} didn't prepare or recover"},
+                         "details": {"component_id": component_id,
+                                     "owner_id": owner_of[component_id],
+                                     "action": step_action}},
                     ))
                     continue
                 try:
@@ -1403,7 +1404,7 @@ class HeadlessService:
         """One manual output write into History, once it is answered."""
 
         if isinstance(error, HeadlessApiError):
-            error = {"code": error.code, "message": str(error), "details": error.details}
+            error = typed_members(error)
         record_activity(self.core, with_caller(io_output_record(signal_id, outcome, error, {
             "value": value,
             "origin": "manual",
@@ -2221,25 +2222,30 @@ class HeadlessService:
             or (proof.get("state") == "partial" and
                 (not proof.get("last_observed_remaining") or not proof.get("refused")))
             or not isinstance(proof.get("refused", []), list)
+            # P1SceneClearRefusal: {resource_id, error: LinkError} (p1_reply.fbs).
             or not all(isinstance(item, dict)
-                       and all(isinstance(item.get(key), str) and item[key]
-                       for key in ("resource_id", "code", "message"))
+                       and isinstance(item.get("resource_id"), str) and item["resource_id"]
+                       and is_typed_error(item.get("error"))
                        for item in proof.get("refused", []))
-            or (proof.get("state") in {"failed", "unknown"} and
-                (not isinstance(proof.get("reason"), str)
-                 or not isinstance(proof.get("message"), str)))):
+            or (proof.get("state") in {"failed", "unknown"}
+                and not isinstance(proof.get("reason"), str))
+            or (proof.get("cause") is not None and not is_typed_error(proof["cause"]))):
             raise ValueError("Program runner returned invalid Scene clear evidence")
         reason = None
         if proof["state"] in {"partial", "failed", "unknown"}:
-            reason = {"code": "scene_clear_" + proof["state"],
-                      "message": proof.get("message", "Some Scene objects remain"),
+            # The runner sends no text (C19): the headline is rendered from the
+            # catalog, its typed reason and typed cause.
+            cause = proof.get("cause")
+            code = "scene_clear_" + proof["state"]
+            reason = {"code": code,
+                      "message": render_error(TypedError(
+                          code, reason=proof.get("reason"),
+                          cause=None if cause is None else typed_error(cause))),
                       "details": {"reason": proof.get("reason"),
                           "resource_id": proof.get("resource_id"),
                           "refused": proof.get("refused", [])}}
-            if "cause_code" in proof:
-                reason["details"]["cause_code"] = proof["cause_code"]
-                if "cause_details" in proof:
-                    reason["details"]["cause_details"] = proof["cause_details"]
+            if cause is not None:
+                reason["details"]["cause"] = cause
         return {"state": proof["state"], "remaining": proof["last_observed_remaining"],
                 "reason": reason}
 
@@ -2321,9 +2327,12 @@ class HeadlessService:
     def _runner_error(error: ProgramRunnerClientError) -> HeadlessApiError:
         return HeadlessApiError(
             error.code,
-            str(error),
+            error.message,
+            reason=error.reason,
             details=error.details,
             producer=error.producer,
+            cause=error.cause,
+            external_text=error.external_text,
         )
 
     @staticmethod
@@ -2340,12 +2349,12 @@ class HeadlessService:
         expected_fields = {
             "active_operation_count",
             "capture",
-            "details",
+            # The node's or the owner's failure, its typed error whole.
+            "error",
             # The Halt that froze the run (null unless halting or halted).
             "halt",
             # Display state only: the look-ahead window and motion marks.
             "look_ahead",
-            "message",
             "motion_marks",
             # Memory only: since when each running node runs, what each
             # running wait last read.
@@ -2435,8 +2444,8 @@ class HeadlessService:
                 and (type(active_count) is not int or not 0 <= active_count <= 4_096)
             )
             or (reason is not None and not _bounded_text(reason, maximum_bytes=256))
-            or not isinstance(projection.get("message"), str)
-            or len(projection["message"].encode("utf-8")) > 4_096
+            or (reason is not None and projection["error"] is not None)
+            or (projection["error"] is not None and not is_typed_error(projection["error"]))
             or not isinstance(capture, dict)
             or set(capture) != capture_fields
             or capture.get("schema_version") != PROGRAM_RUN_CAPTURE_VERSION
@@ -2467,9 +2476,7 @@ class HeadlessService:
                 "Program runner returned an invalid run status",
             )
         try:
-            validate_failure_details_and_origin(
-                projection["details"], projection["origin"]
-            )
+            validate_failure_details_and_origin(None, projection["origin"])
             if state == "succeeded" and projection["origin"] is not None:
                 raise ValueError("a succeeded run carries no failure origin")
             program_operation_failures(projection)
@@ -2917,9 +2924,8 @@ class HeadlessService:
                 unavailable is not None
                 and (
                     not isinstance(unavailable, dict)
-                    or set(unavailable) != {"code", "message"}
-                    or not isinstance(unavailable.get("code"), str)
-                    or not unavailable["code"]
+                    or set(unavailable) != {"error"}
+                    or not is_typed_error(unavailable["error"])
                 )
             )
         ):
@@ -3013,9 +3019,9 @@ class HeadlessService:
                 )
             )
         except HeadlessApiError as error:
-            self.command_history.finished("persistent_value_write", "refused", {
-                "code": error.code, "message": str(error), "details": error.details,
-            }, facts, named)
+            self.command_history.finished(
+                "persistent_value_write", "refused", typed_members(error), facts, named
+            )
             raise
         outcome, error = runner_reply_outcome(reply)
         self.command_history.finished("persistent_value_write", outcome, error, facts, named)
@@ -3169,9 +3175,7 @@ class HeadlessService:
         """A refused acknowledgement into History (an accepted one is in the
         alarm journal)."""
 
-        self.command_history.finished(command, "refused", {
-            "code": refusal.code, "message": str(refusal), "details": refusal.details,
-        }, facts, caller(
+        self.command_history.finished(command, "refused", typed_members(refusal), facts, caller(
             request_key=request.request_key,
             source_label=request.source_label,
             principal_id=attribution.principal_id,
@@ -3252,6 +3256,9 @@ class HeadlessService:
 
     def history_detail(self, sequence: int) -> dict[str, Any]:
         return self.core.history_detail(sequence)
+
+    def history_event(self, event_id: str) -> dict[str, Any]:
+        return self.core.history_event(event_id)
 
     def history_captures(self, query: HistorianCaptureRequest) -> dict[str, Any]:
         page = self.core.history_captures(
@@ -3601,8 +3608,7 @@ class HeadlessService:
             self.activation_preparations.end(
                 key,
                 "refused" if refused(error.code) else "failed",
-                error.code,
-                error.details,
+                link_error_json(error),
             )
         except Exception as error:
             # An untyped failure: its effect is not established (OD-214).
@@ -3610,8 +3616,14 @@ class HeadlessService:
             self.activation_preparations.end(
                 key,
                 "unknown",
-                "program_runtime_control_outcome_unknown",
-                {"command_kind": "activation_preparation", "cause_code": type(error).__name__},
+                link_error_json({
+                    "code": "program_runtime_control_outcome_unknown",
+                    "details": {
+                        "command_kind": "activation_preparation",
+                        "cause_code": type(error).__name__,
+                    },
+                    "producer": "headless_api",
+                }),
             )
         else:
             digest = request.captured_input_digest
@@ -3743,9 +3755,9 @@ class HeadlessService:
                     )
         except HeadlessApiError as error:
             if error.code not in _SCENE_COMMIT_RULE_REFUSALS:
-                self._record_scene_change_failure(request, attribution, started_ns, "failed", {
-                    "code": error.code, "message": str(error), "details": error.details,
-                })
+                self._record_scene_change_failure(
+                    request, attribution, started_ns, "failed", typed_members(error)
+                )
             raise
         if _manager_refused_unread(response):
             self._record_scene_change_failure(

@@ -141,6 +141,8 @@ target_include_directories(manyforge_program_engine_core PUBLIC
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
   $<INSTALL_INTERFACE:include>)
 target_link_libraries(manyforge_program_engine_core PUBLIC
+  # First: core's headers need the object-API readers ahead of the plain ones.
+  manyforge::link_schema_object_api
   manyforge::engine_link
   manyforge::content_identity
   manyforge::deployment_verification_core
@@ -218,9 +220,8 @@ if(MANYFORGE_PROGRAM_ENGINE_BUILD_TESTING)
       test_node_e4
       test_halt_waits
       test_stop_outcome
-      # S2b A5: an owner refusal keeps its ExecutionError's details.
+      # S2b A5: an owner refusal keeps its LinkError whole.
       test_typed_error_owner_refusal
-      test_bounded_failure_details
       test_e_wave2_bounds
       test_run_owner
       test_owner_reaction

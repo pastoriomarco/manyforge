@@ -15,6 +15,7 @@
 #include <manyforge_link_schema/encoder.hpp>
 #include <manyforge_link_schema/l1_encode.generated.hpp>
 #include <manyforge_link_schema/link_catalog.generated.hpp>
+#include <manyforge_private_stream/engine_link.hpp>
 
 #include <flatbuffers/flatbuffers.h>
 
@@ -72,7 +73,7 @@ inline std::shared_ptr<const ProgramValues> Program(
   input.value_expressions = std::move(expressions);
   auto compiled = ProgramValues::Compile(std::move(input));
   if (auto *refused = std::get_if<TypedError>(&compiled)) {
-    ADD_FAILURE() << "the Program values were refused: " << refused->message();
+    ADD_FAILURE() << "the Program values were refused: " << ErrorJson(*refused);
     std::abort();
   }
   return std::get<std::shared_ptr<const ProgramValues>>(std::move(compiled));
@@ -134,7 +135,7 @@ class MemoryPersistent final : public PersistentValues {
     return std::nullopt;
   }
   void Drop(const KeyDeclaration &declaration, const std::string_view reason,
-            std::string) override {
+            const TypedError &) override {
     dropped.emplace_back(declaration.key, std::string(reason));
   }
   std::map<std::string, CanonicalValue> stored;
@@ -149,7 +150,7 @@ inline std::unique_ptr<ValueStore> OpenStore(
   auto opened = ValueStore::Open(std::move(program), run, persistent, restored,
                                  events, frames);
   if (auto *refused = std::get_if<TypedError>(&opened)) {
-    ADD_FAILURE() << "the store was refused: " << refused->message();
+    ADD_FAILURE() << "the store was refused: " << ErrorJson(*refused);
     std::abort();
   }
   return std::get<std::unique_ptr<ValueStore>>(std::move(opened));
@@ -187,9 +188,18 @@ inline PublicationScope RunScope(const std::optional<RunId> run = RunId{7}) {
 /// verified frame the publisher is given.
 class ResultBytes {
  public:
-  explicit ResultBytes(const link::L1ResultFrameIn &in) {
+  explicit ResultBytes(const link::L1ResultFrameIn &in) : ResultBytes(in, nullptr) {}
+  /// A refusal: `error` encoded first by engine_link::EncodeError (as the
+  /// host's link does: an arm named by its type alone becomes its empty
+  /// table), then the frame with it.
+  ResultBytes(link::L1ResultFrameIn in, const link::LinkErrorIn *error) {
     link::Encoder encoder(link::catalog::kL1FrameRequestBytes, 64U, false);
     encoder.Begin();
+    link::LinkErrorIn built;
+    if (error != nullptr) {
+      built.built = engine_link::EncodeError(encoder, *error);
+      in.error = &built;
+    }
     const auto bytes = encoder.Finish(link::Encode(encoder, in), nullptr);
     EXPECT_FALSE(bytes.empty()) << "the test's L1 result did not encode";
     bytes_.assign(bytes.begin(), bytes.end());
@@ -221,20 +231,10 @@ inline ResultBytes Accepted(const std::string &epoch = "epoch-1",
   return ResultBytes(result);
 }
 
-/// The host's refusal: `code`, and `reason` as a fallback detail member.
-inline ResultBytes Refused(const std::string &code, const std::string &reason = {}) {
-  const link::ExecutionErrorDetailEntryIn member{"reason", reason};
-  link::HistErrorDetailsFallbackIn details;
-  if (!reason.empty())
-    details.rest_members = link::Seq<link::ExecutionErrorDetailEntryIn>{&member, 1U};
-  link::LinkErrorIn error;
-  error.code = code;
-  error.message = "refused";
-  error.producer = "kernel";
-  error.details = {link::HistErrorDetails::fallback, &details};
-  link::L1ResultFrameIn result;
-  result.error = &error;
-  return ResultBytes(result);
+/// The host's refusal: `code` (its arm without members) and its `reason`.
+inline ResultBytes Refused(const std::string &code, const std::optional<link::ErrorReason> reason = std::nullopt) {
+  const link::LinkErrorIn error = engine_link::CodeError(code, reason, "kernel");
+  return ResultBytes(link::L1ResultFrameIn{}, &error);
 }
 
 inline const CanonicalValue &Member(const CanonicalValue::Object &object,

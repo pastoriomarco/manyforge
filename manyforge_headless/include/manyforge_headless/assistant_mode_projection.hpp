@@ -18,10 +18,13 @@ inline constexpr std::string_view kAssistantModeIndexApiVersion =
 inline constexpr std::uint64_t kMaximumAssistantModeProjectionBytes = 64ULL * 1024ULL * 1024ULL;
 inline constexpr std::uint64_t kMaximumAssistantModeIndexBytes = 8ULL * 1024ULL * 1024ULL;
 
+/// One assistant-mode projection refusal: the typed error whole (code, its
+/// typed problem and, when the failure came from outside, outside text). The
+/// boundary that catches it reports its code (`assistant_mode_projection_*`).
 class AssistantModeProjectionError : public manyforge::core::TypedError {
  public:
-  AssistantModeProjectionError(std::string code, std::string message)
-      : manyforge::core::TypedError(std::move(code), message) {}
+  explicit AssistantModeProjectionError(manyforge::core::ErrorDTO error)
+      : manyforge::core::TypedError(std::move(error)) {}
 };
 
 /// Build the native part of one mode projection from an independently

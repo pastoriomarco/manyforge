@@ -65,9 +65,14 @@ TEST(ComputedKeys, AFormulaThatReadsAFailingComputedKeyNamesThatKeysFailure) {
   ASSERT_TRUE(std::holds_alternative<ReadFailure>(read));
   const auto &failure = std::get<ReadFailure>(read);
   EXPECT_EQ(failure.problem, ReadProblem::kExpression);
-  EXPECT_NE(failure.message.find("key.b could not be computed"), std::string::npos)
-      << failure.message;
   EXPECT_EQ(ReadFailureOf(failure).code(), codes::kExpressionEvaluationFailed);
+  ASSERT_TRUE(failure.expression.has_value());
+  ASSERT_TRUE(failure.expression->diagnostic.has_value());
+  // The innermost diagnostic survives WithDependency and identifies the key
+  // whose value is missing (a), not the read key (b): dropping it would leave
+  // only the code and hide which dependency failed.
+  EXPECT_EQ(failure.expression->diagnostic->code, "missing_value");
+  EXPECT_EQ(failure.expression->diagnostic->name, "key.a");
 }
 
 TEST(ComputedKeys, ACycleIsRefusedWhenTheProgramValuesAreBuilt) {
@@ -88,9 +93,27 @@ TEST(Writes, UndeclaredComputedReadOnlyAndMistypedWritesAreRefusedByName) {
            {"missing", Int(1)}, {"ro", Int(2)}, {"c", Int(2)}, {"n", Text("x")}}) {
     auto written = store->WriteInput(key, value, OperatorOrigin());
     ASSERT_TRUE(std::holds_alternative<TypedError>(written)) << key;
-    EXPECT_EQ(std::get<TypedError>(written).code(), codes::kBlackboardWriteFailed);
-    EXPECT_NE(std::get<TypedError>(written).message().find(key == "n" ? "int64" : key),
-              std::string::npos);
+    const TypedError &refused = std::get<TypedError>(written);
+    EXPECT_EQ(refused.code(), codes::kBlackboardWriteFailed);
+    const auto *details = refused.error().details_as_blackboard();
+    ASSERT_NE(details, nullptr) << key;
+    ASSERT_NE(details->key(), nullptr) << key;
+    EXPECT_EQ(details->key()->string_view(), key);
+    if (key == "missing")
+      EXPECT_TRUE(refused.has_reason(ErrorReason::key_undeclared)) << key;
+    else if (key == "ro")
+      EXPECT_TRUE(refused.has_reason(ErrorReason::key_not_writable)) << key;
+    else if (key == "c")
+      EXPECT_TRUE(refused.has_reason(ErrorReason::key_computed)) << key;
+    else
+      EXPECT_TRUE(refused.has_reason(ErrorReason::value_refused)) << key;
+    if (key == "n") {
+      ASSERT_NE(details->problem(), nullptr) << key;
+      EXPECT_EQ(details->problem()->path()->string_view(), key);
+      EXPECT_EQ(details->problem()->problem(), link::ProblemKind::wrong_type);
+    } else {
+      EXPECT_EQ(details->problem(), nullptr) << key;
+    }
     auto prepared = store->PrepareResultWrite({KeyWrite{key, value}}, NodeOrigin("w"));
     ASSERT_TRUE(std::holds_alternative<NodeFailure>(prepared)) << key;
   }
@@ -183,9 +206,13 @@ TEST(NodeOutcome, AResetOfAnUndeclaredOutcomeKeyIsATypedInternalError) {
   auto store = OpenStore(Program({Key("count", "int64")}));
   auto reset = store->ResetNodeOutcome("not_a_motion");
   ASSERT_TRUE(std::holds_alternative<TypedError>(reset));
-  EXPECT_EQ(std::get<TypedError>(reset).code(), codes::kBlackboardWriteFailed);
-  EXPECT_NE(std::get<TypedError>(reset).message().find("node_outcome.not_a_motion"),
-            std::string::npos);
+  const TypedError &refused = std::get<TypedError>(reset);
+  EXPECT_EQ(refused.code(), codes::kBlackboardWriteFailed);
+  EXPECT_TRUE(refused.has_reason(ErrorReason::key_undeclared));
+  const auto *details = refused.error().details_as_blackboard();
+  ASSERT_NE(details, nullptr);
+  ASSERT_NE(details->key(), nullptr);
+  EXPECT_EQ(details->key()->string_view(), NodeOutcomeKey("not_a_motion"));
 }
 
 TEST(NodeOutcome, OnlyTheNodeItselfWritesItsOutcomeAndOnlyAnEndedOutcome) {

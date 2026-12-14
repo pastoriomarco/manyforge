@@ -684,6 +684,45 @@ bool is_source_symbol(std::string_view text, std::size_t max_code_points) {
   return true;
 }
 
+std::string utf8_nfc_escaping_invalid(const std::string_view bytes) {
+  static constexpr char kHex[] = "0123456789ABCDEF";
+  std::string valid;
+  valid.reserve(bytes.size());
+  const auto *data = reinterpret_cast<const utf8proc_uint8_t *>(bytes.data());
+  const auto size = static_cast<utf8proc_ssize_t>(bytes.size());
+  utf8proc_ssize_t offset = 0;
+  while (offset < size) {
+    utf8proc_int32_t code_point = 0;
+    // utf8proc_iterate refuses overlong forms, surrogates, scalars above
+    // U+10FFFF and truncated sequences.
+    const utf8proc_ssize_t consumed = utf8proc_iterate(data + offset, size - offset, &code_point);
+    if (consumed > 0) {
+      valid.append(bytes.substr(static_cast<std::size_t>(offset), static_cast<std::size_t>(consumed)));
+      offset += consumed;
+      continue;
+    }
+    const auto byte = static_cast<unsigned char>(bytes[static_cast<std::size_t>(offset)]);
+    valid += "\\x";
+    valid += kHex[byte >> 4U];
+    valid += kHex[byte & 0x0fU];
+    ++offset;
+  }
+  // One normalisation, only when there is non-ASCII text (ASCII is NFC).
+  // NFC runs after escaping, so an escape's last hex letter (A-F) followed by
+  // a combining mark composes with it (`\xCA` + U+0301 becomes `\xC` +
+  // U+00C1, as Unicode defines): the escape is diagnostic text, not reversible.
+  if (std::all_of(valid.begin(), valid.end(), [](unsigned char byte) { return byte <= 0x7fU; }))
+    return valid;
+  utf8proc_uint8_t *raw_normalized = nullptr;
+  const auto options = static_cast<utf8proc_option_t>(UTF8PROC_STABLE | UTF8PROC_COMPOSE);
+  const utf8proc_ssize_t length =
+      utf8proc_map(reinterpret_cast<const utf8proc_uint8_t *>(valid.data()),
+                   static_cast<utf8proc_ssize_t>(valid.size()), &raw_normalized, options);
+  Utf8procBuffer normalized(raw_normalized, &std::free);
+  if (length < 0) throw std::bad_alloc();  // valid UTF-8 fails only for memory
+  return std::string(reinterpret_cast<const char *>(normalized.get()), static_cast<std::size_t>(length));
+}
+
 void require_utf8_nfc(std::string_view text, std::string_view context) {
   const NfcInspection result = inspect_utf8_nfc(text);
   if (!result.is_nfc) {

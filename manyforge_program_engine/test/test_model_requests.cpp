@@ -136,9 +136,8 @@ class Applied {
   auto action = rig.Make(node_id, std::move(parameters));
   auto context = rig.Context();
   const LeafStep entered = action->Enter(context);
-  EXPECT_TRUE(entered.running()) << (entered.failure().has_value() ? std::string(entered.failure()->code()) + ": " +
-                                                            std::string(entered.failure()->message())
-                                                      : std::string());
+  EXPECT_TRUE(entered.running())
+      << (entered.failure().has_value() ? ErrorJson(*entered.failure()) : std::string());
   if (context.sent.size() != 1U) {
     ADD_FAILURE() << node_id << " sent " << context.sent.size() << " requests";
     return {};

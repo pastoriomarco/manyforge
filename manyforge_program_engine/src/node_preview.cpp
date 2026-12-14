@@ -5,7 +5,7 @@
 
 #include <manyforge_content_identity/content_identity.hpp>
 #include <manyforge_core/types/error_catalog.generated.hpp>
-#include <manyforge_deployment/program_value_path.hpp>
+#include <manyforge_core/types/typed_error.hpp>
 
 #include <algorithm>
 #include <array>
@@ -32,21 +32,52 @@ constexpr link::NodeParameters kInterruptMotionKinds[] = {link::NodeParameters::
   return std::find(std::begin(set), std::end(set), value) != std::end(set);
 }
 
-/// `program_node_preview_input_invalid` has no details shape of its own
-/// (error_details.fbs): the fallback arm, the proposal problem's text
-/// members, in key order.
-[[nodiscard]] TypedError Invalid(const std::string &message, const std::optional<FrameRefusal> &frame = std::nullopt) {
-  if (!frame.has_value())
-    return TypedError::Plain(codes::kProgramNodePreviewInputInvalid, message);
-  // A captured-frame refusal names its frame (text members, key order).
-  const std::array<link::ExecutionErrorDetailEntryIn, 3U> members{
-      link::ExecutionErrorDetailEntryIn{"component_id", frame->component_id},
-      link::ExecutionErrorDetailEntryIn{"frame_id", frame->frame_id},
-      link::ExecutionErrorDetailEntryIn{"reason", frame->ambiguous ? "reference_ambiguous" : "frame_missing"}};
-  return TypedError::Plain(codes::kProgramNodePreviewInputInvalid, message, {}, {members.data(), members.size()});
+/// `program_node_preview_input_invalid` (arm `program_node`) of a proposal
+/// the preview refuses for `reason`; a captured-frame refusal names its frame,
+/// `cause` is a refused motion's typed error.
+[[nodiscard]] TypedError Invalid(const ErrorReason reason, const std::optional<FrameRefusal> &frame = std::nullopt,
+                                 const link::LinkError *cause = nullptr) {
+  link::ErrorDetailsProgramNodeIn details;
+  if (frame.has_value()) {
+    details.component_id = frame->component_id;
+    details.frame_id = frame->frame_id;
+    details.input_reason = frame->ambiguous ? ErrorReason::reference_ambiguous : ErrorReason::frame_missing;
+  }
+  return TypedError::Encode(codes::kProgramNodePreviewInputInvalid, reason, details, {.cause = cause});
 }
 
-[[nodiscard]] std::string Quoted(const std::string_view text) { return "'" + std::string(text) + "'"; }
+/// The same of a validator's problem (OD-516 (3.1)) at `path`: the value's
+/// schema refused it.
+[[nodiscard]] TypedError InvalidProblem(const std::string &path, const ProblemKind problem,
+                                        const std::optional<FrameRefusal> &frame = std::nullopt) {
+  const std::string at(path);
+  link::ValidationProblemIn finding;
+  finding.path = at;
+  finding.problem = problem;
+  link::ErrorDetailsProgramNodeIn details;
+  details.problem = &finding;
+  if (frame.has_value()) {
+    details.component_id = frame->component_id;
+    details.frame_id = frame->frame_id;
+    details.input_reason = frame->ambiguous ? ErrorReason::reference_ambiguous : ErrorReason::frame_missing;
+  }
+  return TypedError::Encode(codes::kProgramNodePreviewInputInvalid, ErrorReason::parameter_schema_invalid, details);
+}
+
+/// A refused path's problem kind (deployment::ValuePathError's closed codes).
+[[nodiscard]] ProblemKind PathProblem(const std::string_view code) noexcept {
+  if (code == "path_empty")
+    return ProblemKind::empty;
+  if (code == "path_too_long")
+    return ProblemKind::too_large;
+  if (code == "path_too_deep")
+    return ProblemKind::out_of_range;
+  if (code == "path_name_invalid")
+    return ProblemKind::invalid_identifier;
+  if (code == "path_index_invalid")
+    return ProblemKind::invalid_value;
+  return ProblemKind::syntax;
+}
 
 /// `path_covers(a, b)`: `a` is `b` or one of its ancestors.
 [[nodiscard]] bool Covers(const deployment::ValuePath &a, const deployment::ValuePath &b) {
@@ -89,18 +120,18 @@ constexpr link::NodeParameters kInterruptMotionKinds[] = {link::NodeParameters::
             [&declared](const std::size_t a, const std::size_t b) { return declared[a].id < declared[b].id; });
   for (const std::size_t parameter : checked)
     if (auto problem = capture.rules.CheckParameter(parameters, parameter, capture.store))
-      return Invalid("node[" + node_id + "].parameters." + problem->path + ": " + problem->message, problem->frame);
+      return InvalidProblem("node[" + node_id + "].parameters." + problem->path, problem->problem, problem->frame);
   return std::nullopt;
 }
 
-/// A proposal the parameters could not take: the schema's message when the
+/// A proposal the parameters could not take: the schema's problem when the
 /// value has the wrong shape.
 [[nodiscard]] TypedError SetRefused(const std::string &node_id, const SetProblem &problem,
                                     const std::string &path) {
   if (problem.schema.has_value())
-    return Invalid("node[" + node_id + "].parameters." + problem.schema->path + ": " + problem.schema->message,
-                   problem.schema->frame);
-  return Invalid("proposed input " + Quoted(path) + " " + std::string(ValueProblemText(problem.code)));
+    return InvalidProblem("node[" + node_id + "].parameters." + problem.schema->path, problem.schema->problem,
+                          problem.schema->frame);
+  return InvalidProblem("node[" + node_id + "].parameters." + path, ProblemKind::invalid_value);
 }
 
 }  // namespace
@@ -127,7 +158,7 @@ std::variant<NodePreviewOutcome, TypedError> PreviewNode(const NodePreviewCaptur
   const std::string node_id(leaf.node_id());
   const NodeKindRules *rules = capture.rules.Kind(leaf.kind);
   if (rules == nullptr)
-    return Invalid("node " + Quoted(node_id) + " is not in the node catalog");
+    return Invalid(ErrorReason::node_not_in_catalog);
   const auto fixed = FixedParameters(*rules, leaf.kind);
   struct Proposal {
     deployment::ValuePath segments;
@@ -147,28 +178,28 @@ std::variant<NodePreviewOutcome, TypedError> PreviewNode(const NodePreviewCaptur
     try {
       segments = deployment::parse_value_path(proposal.path);
     } catch (const deployment::ValuePathError &error) {
-      return Invalid("proposed input path " + Quoted(proposal.path) + " is invalid: " + error.what());
+      return InvalidProblem(proposal.path, PathProblem(error.code()));
     }
     if (segments.empty() || !std::holds_alternative<std::string>(segments.front()))
-      return Invalid("proposed input path " + Quoted(proposal.path) + " names no parameter");
+      return Invalid(ErrorReason::path_names_no_parameter);
     const std::string &root = std::get<std::string>(segments.front());
     const auto parameter = ParameterIndex(leaf.kind, root);
     if (!parameter.has_value())
-      return Invalid("node " + Quoted(node_id) + " has no parameter " + Quoted(root));
+      return Invalid(ErrorReason::parameter_unknown);
     if (fixed.contains(*parameter))
-      return Invalid("node parameter " + Quoted(root) + " selects captured binding meaning");
+      return Invalid(ErrorReason::parameter_binding_meaning);
     // A collision rule's selections name captured collision bodies; only a
     // row's clearance is a plain value of the move.
     if (root == "collision_rules" &&
         !(segments.size() == 3U && std::holds_alternative<std::string>(segments[2]) &&
           std::get<std::string>(segments[2]) == "clearance_m"))
-      return Invalid("only the clearance_m of a collision rule row can be proposed");
+      return Invalid(ErrorReason::only_clearance_proposable);
     for (const auto &other : proposals)
       if (Covers(segments, other.segments) || Covers(other.segments, segments))
-        return Invalid("proposed input path " + Quoted(proposal.path) + " overlaps another proposal");
+        return Invalid(ErrorReason::paths_overlap);
     auto target = CompileValuePath(leaf.kind, segments);
     if (!target.has_value())
-      return Invalid("proposed input " + Quoted(proposal.path) + " names no value of node " + Quoted(node_id));
+      return Invalid(ErrorReason::input_not_of_node);
     if (segments.size() == 1U) {
       if (auto problem =
               SetParameterValue(capture.rules, fresh.parameters, *target, *parameter, segments, proposal.value))
@@ -188,9 +219,9 @@ std::variant<NodePreviewOutcome, TypedError> PreviewNode(const NodePreviewCaptur
   NodePreviewOutcome outcome;
   auto resolved = ResolveAttemptInputs(capture.store, capture.rules, fresh);
   if (auto *failure = std::get_if<NodeFailure>(&resolved)) {
-    // A sourced input other than the proposals cannot be resolved now.
-    outcome.unavailable.emplace(std::string(failure->code()),
-                                std::string(failure->message().empty() ? failure->code() : failure->message()));
+    // A sourced input other than the proposals cannot be resolved now: the
+    // resolver's typed failure itself.
+    outcome.unavailable = *failure;
     return outcome;
   }
   AttemptInputs inputs = std::move(std::get<AttemptInputs>(resolved));
@@ -200,7 +231,7 @@ std::variant<NodePreviewOutcome, TypedError> PreviewNode(const NodePreviewCaptur
     if (auto problem = SetParameterValue(capture.rules, inputs.parameters, proposal.target, proposal.parameter,
                                          proposal.segments, *proposal.value)) {
       if (problem->code == params::ValueProblem::kNoValueAtPath)
-        return Invalid("proposed input " + Quoted(*proposal.path) + " names no value of node " + Quoted(node_id));
+        return Invalid(ErrorReason::input_not_of_node);
       return SetRefused(node_id, *problem, *proposal.path);
     }
   }
@@ -215,27 +246,22 @@ std::variant<NodePreviewOutcome, TypedError> PreviewNode(const NodePreviewCaptur
   // production_ports.py `motion_preview_intent`.
   const bool interrupt = OneOf(leaf.kind, kInterruptMotionKinds);
   if (!interrupt && !OneOf(leaf.kind, kMotionKinds)) {
-    outcome.unavailable.emplace(std::string(codes::kNodeMotionPreviewUnsupported),
-                                "node " + Quoted(node_id) + " has no native motion preview");
+    outcome.unavailable = TypedError::Make(codes::kNodeMotionPreviewUnsupported);
     return outcome;
   }
   // One preview request names one preview: its own key.
   auto built = MotionPayload(capture.binding, node_id, inputs, request.request_key);
   if (auto *failure = std::get_if<NodeFailure>(&built))
-    return Invalid(std::string(failure->message()));  // execution would refuse these inputs identically
+    return Invalid(ErrorReason::execution_would_refuse, std::nullopt, &failure->error());
   auto &parts = std::get<MotionPayloadParts>(built);
   // The native preview plans only an already-resolved absolute target in
   // the moving robot's base frame.
   if (parts.payload.target_mode != link::MotionTargetMode::absolute) {
-    outcome.unavailable.emplace("relative_motion_preview_unsupported",
-                                "the native motion preview cannot resolve a relative target; execution resolves "
-                                "it only at motion admission");
+    outcome.unavailable = TypedError::Make(codes::kRelativeMotionPreviewUnsupported);
     return outcome;
   }
   if (parts.payload.goal_frame_reference.has_value()) {
-    outcome.unavailable.emplace("goal_frame_motion_preview_unsupported",
-                                "the native motion preview cannot resolve a goal stated outside the moving robot's "
-                                "base frame; execution resolves it only at motion admission");
+    outcome.unavailable = TypedError::Make(codes::kGoalFrameMotionPreviewUnsupported);
     return outcome;
   }
   intent::OperationIntentParticipant participant{{parts.target.component_id, parts.target.command_target_id},

@@ -2,10 +2,11 @@ import { StrictMode, act, useLayoutEffect } from 'react';
 import { afterEach, expect, it, vi } from 'vitest';
 import type {
   AppliedProgramSelection,
-  CommandEnd,
   CommandRow,
   PersistentKeyValues,
   ProgramRuntimeControlProjection,
+  CommandEnd,
+  RunnerCommandRow,
   RunnerCommandRowKind,
   ProgramWorkspaceResponse,
 } from '../types/api';
@@ -295,7 +296,7 @@ function failRun(value: ReturnType<typeof facts>, programRunId = 1, runRevision 
     state: 'terminal_awaiting_reset', programRunId, runRevision,
     allowedCommands: [{ commandKind: 'program_reset', allowed: true, disabledReason: null, semanticTarget: {} }],
     run: { ...heldRun(), state: 'failed', runRevision, treeStatus: 'failure',
-      nodeStatuses: { move: 'failure' }, activeOperationCount: 0, reason: null,
+      nodeStatuses: { move: 'failure' }, activeOperationCount: 0, error: null,
       capture: { ...heldRun().capture, programRunId } } };
 }
 function cycleState(
@@ -631,11 +632,15 @@ it('clears a Run or Resume once the owner applied a newer selection, whatever th
 const ROW_KEY = '0f1e2d3c4b5a69788796a5b4c3d2e1f0';
 function commandRow(
   kind: RunnerCommandRowKind, step: string | null, end: CommandEnd | null = null,
-): CommandRow<RunnerCommandRowKind> {
+): RunnerCommandRow {
   return { kind, requestKey: ROW_KEY, step, acceptedAtNs: '1763112345678901234', end };
 }
 function rowEnd(outcome: CommandEnd['outcome'], code: string | null): CommandEnd {
-  return { outcome, code, details: null, finishedAtNs: '1763112345700000000' };
+  return {
+    outcome,
+    error: code === null ? null : { code, details: {}, producer: 'program_runner' },
+    finishedAtNs: '1763112345700000000',
+  };
 }
 const accepted = (row: CommandRow) => ({ disposition: 'received', requestKey: ROW_KEY, command: row });
 const BUSY = 'Not available while another Program command is running';

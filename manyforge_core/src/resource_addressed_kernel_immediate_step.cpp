@@ -28,31 +28,25 @@ Result<OperationAcceptedDTO> ResourceAddressedExecutionKernel::execute_immediate
     const bool manual = registration.intrinsic_direct_control;
     // Manual work has no run; Program work names the run the Kernel holds.
     if (manual == intent.program_run_id.has_value()) {
-      return reject<OperationAcceptedDTO>(manual ? "manual work cannot name a Program run"
-                                                 : "Program work requires its Program run",
-                                          "direct_control_product_mismatch");
+      return reject<OperationAcceptedDTO>(ErrorReason::direct_control_product_mismatch);
     }
     if (manual ? intent.participants.front().execution_scope.has_value()
                : intent.manual_handover.has_value()) {
-      return reject<OperationAcceptedDTO>(
-          "manual work carries no Program-node authority, and only manual work names a hold",
-          "direct_control_product_mismatch");
+      return reject<OperationAcceptedDTO>(ErrorReason::direct_control_product_mismatch);
     }
     std::optional<ResolvedManualProgramHandover> handover;
     if (intent.manual_handover) {
       auto held = resolve_manual_program_handover(registration);
       if (!held.ok()) return Result<OperationAcceptedDTO>::Err(held.error());
       if (!held.value()) {
-        return reject<OperationAcceptedDTO>("manual handover has no current Program",
-                                            "manual_handover_scope_stale");
+        return reject<OperationAcceptedDTO>(ErrorReason::manual_handover_scope_stale);
       }
       const auto& capture = held.value()->capture;
       const ManualProgramHandoverContextDTO current{capture.program_run_id,
                                                     capture.claim_generation,
                                                     held.value()->hold_revision};
       if (current != *intent.manual_handover) {
-        return reject<OperationAcceptedDTO>("manual handover differs from its current hold",
-                                            "manual_handover_scope_stale");
+        return reject<OperationAcceptedDTO>(ErrorReason::manual_handover_scope_stale);
       }
       handover = std::move(held.value());
     }
@@ -103,8 +97,7 @@ Result<OperationAcceptedDTO> ResourceAddressedExecutionKernel::execute_immediate
           std::any_of(active_operations_.begin(), active_operations_.end(), [&](const auto& item) {
             return item.second->participant_for(engine) != nullptr;
           })) {
-        return reject<OperationAcceptedDTO>("the component is busy with another operation",
-                                            "participant_engine_busy");
+        return reject<OperationAcceptedDTO>(ErrorReason::participant_engine_busy);
       }
       immediate_step_engines_.insert(engine);
       holding = true;
@@ -130,10 +123,18 @@ Result<OperationAcceptedDTO> ResourceAddressedExecutionKernel::execute_immediate
     // A failure after admission carries the accepted receipt, so the
     // caller tells it from a refusal before admission (nothing ran). The
     // step's own reason stays; nothing is resident or replayed.
+    // The receipt's identities are the accepted operation's (the caller
+    // holds them); the error carries the `immediate_step` member of its arm.
     auto failed = ran.error();
-    failed.details.insert_or_assign("immediate_step", "admitted");
-    failed.details.insert_or_assign("request_key", RequestKeyText(intent.request_context.request_key));
-    failed.details.insert_or_assign("operation_id", std::to_string(accepted->operation_id.value()));
+    const auto mark = [](auto* arm) {
+      if (arm != nullptr)
+        arm->immediate_step = decltype(arm->immediate_step)::value_type::admitted;
+      return arm != nullptr;
+    };
+    mark(DetailsOf<link::ErrorDetailsInvalidRequestT>(failed)) ||
+        mark(DetailsOf<link::ErrorDetailsKernelRefusalT>(failed)) ||
+        mark(DetailsOf<link::ErrorDetailsPlanningFailureT>(failed)) ||
+        mark(DetailsOf<link::ErrorDetailsRuleHoldT>(failed));
     return Result<OperationAcceptedDTO>::Err(std::move(failed));
   }
   return Result<OperationAcceptedDTO>::Ok(std::move(*accepted));
@@ -147,9 +148,7 @@ Result<OperationAcceptedDTO> ResourceAddressedExecutionKernel::execute_set_tcp(
       intent, [&](const RuntimeParticipantExecutionRegistration& registration)
                   -> Result<ImmediateComponentStep> {
         if (!registration.set_tcp) {
-          return reject<ImmediateComponentStep>("this robot target cannot set its Active TCP",
-                                                "set_tcp_unavailable",
-                                                ErrorCode::kUnsupportedCapability);
+          return reject<ImmediateComponentStep>(ErrorReason::set_tcp_unavailable, ErrorCode::kUnsupportedCapability);
         }
         const auto& binding = registration.binding.value();
         const auto owner =
@@ -158,8 +157,7 @@ Result<OperationAcceptedDTO> ResourceAddressedExecutionKernel::execute_set_tcp(
             std::get<SetTcpParticipantIntentDTO>(intent.participants.front().payload);
         // The registry checked target and frame; the owner is the registration's.
         if (!tcp_selector_admits(payload.tcp, *binding.motion_endpoint, owner)) {
-          return reject<ImmediateComponentStep>("Set TCP lacks the robot's exact runtime mapping",
-                                                "runtime_motion_mapping_incomplete");
+          return reject<ImmediateComponentStep>(ErrorReason::runtime_motion_mapping_incomplete);
         }
         return Result<ImmediateComponentStep>::Ok(ImmediateComponentStep{
             registration.set_tcp->holds_robot,

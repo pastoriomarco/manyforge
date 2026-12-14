@@ -59,6 +59,17 @@ struct RequestRef {
 /// arrival turn only (until EventLoop::Arrive returns). Trivially copyable;
 /// copying it copies the views, never the frame. Nothing keeps it past the
 /// turn.
+/// OD-510 (2): the link rule a receiver frame breaks (EventLoop::Admit),
+/// typed (C19): the frame's part (a static name) and the problem; the link
+/// then closes as the peer's violation (`link_rule_broken`). No allocation.
+/// The request's id is not carried (OD-521, D-E4): the receiver's own log
+/// has it.
+struct LinkBreach {
+  std::string_view path;
+  link::ProblemKind problem{};
+  friend bool operator==(const LinkBreach &, const LinkBreach &) = default;
+};
+
 class LinkFrame {
  public:
   enum class Kind : std::uint8_t { kAccepted, kResult, kFact };
@@ -154,6 +165,10 @@ struct LinkLost {
                : engine_link::ErrorOf(WireLink(link), closed->error_frame);
   }
 };
+
+/// The link's typed error (OD-517 E-5): its connection-lost code with the
+/// close cause as reason; the peer's error frame, when it sent one, as cause.
+[[nodiscard]] TypedError LinkClosedError(const LinkLost &lost);
 
 /// The node a command or a request addresses: its attempt.
 struct NodeAddress {

@@ -80,13 +80,19 @@ from_message(const std::uint8_t value) {
 }
 
 [[nodiscard]] SimulationCall
-failed(std::string code, std::string message,
-       std::optional<std::string> vendor_code = std::nullopt,
+failed(std::string code, std::optional<std::string> vendor_code = std::nullopt,
        std::optional<std::string> vendor_text = std::nullopt) {
-  return SimulationCall{core::ActionOutcome::kFailed,
-                        core::ActionError{std::move(code), std::move(message),
-                                          std::move(vendor_code),
-                                          std::move(vendor_text)}};
+  core::ActionError error{std::move(code), std::nullopt, std::move(vendor_code),
+                          std::nullopt, {}};
+  if (vendor_text) {
+    // The simulator's own answer text (C19): cut where it enters.
+    const auto kept = link::CutToCeiling(*vendor_text, link::kExternalTextBytes);
+    core::ExternalText outside;
+    outside.text = std::string(kept.text);
+    outside.cut = kept.cut;
+    error.external_text = std::move(outside);
+  }
+  return SimulationCall{core::ActionOutcome::kFailed, std::move(error)};
 }
 
 /// Sends one request and waits for its response, the response timeout or a
@@ -97,29 +103,23 @@ template <class Service, class Accept>
                                   typename Service::Request::SharedPtr request,
                                   const std::chrono::nanoseconds timeout,
                                   const std::stop_token &stop, Accept accept) {
-  if (!client.service_is_ready())
-    return failed("simulator_unreachable",
-                  "The simulator doesn't offer " +
-                      std::string(client.get_service_name()) + ".");
+  if (!client.service_is_ready()) return failed("simulator_unreachable");
   auto sent = client.async_send_request(request);
   const auto deadline = std::chrono::steady_clock::now() + timeout;
   while (sent.future.wait_for(std::chrono::milliseconds(20)) !=
          std::future_status::ready) {
     if (stop.stop_requested() || std::chrono::steady_clock::now() >= deadline) {
       client.remove_pending_request(sent.request_id);
-      return SimulationCall{
-          core::ActionOutcome::kUnknown,
-          core::ActionError{"simulation_no_response",
-                            "The simulator didn't answer the request.",
-                            std::nullopt, std::nullopt}};
+      return SimulationCall{core::ActionOutcome::kUnknown,
+                            core::ActionError{"simulation_no_response", std::nullopt,
+                                              std::nullopt, std::nullopt, {}}};
     }
   }
   const auto response = sent.future.get();
   const auto &result = response->result;
   if (!accept(*response))
-    return failed("simulation_request_failed",
-                  "The simulator refused the request.",
-                  std::to_string(result.result), result.error_message);
+    return failed("simulation_request_failed", std::to_string(result.result),
+                  result.error_message);
   return SimulationCall{core::ActionOutcome::kSucceeded, std::nullopt};
 }
 

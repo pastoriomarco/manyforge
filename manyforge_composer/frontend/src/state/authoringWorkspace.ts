@@ -289,9 +289,12 @@ export function authoringContainmentNotices(
  * The local fence of one authoring request: the application start the
  * snapshot belongs to (`A`) and the request's own key name the request.
  */
+/** What a local fence reads from the shell snapshot. */
+export type LocalFenceSnapshot = Pick<ComposerHeadlessState, 'authoringAdmission' | 'applicationStartId'>;
+
 export function programLocalFence(
   published: PublishedAuthoringWorkspace,
-  snapshot: ComposerHeadlessState,
+  snapshot: LocalFenceSnapshot,
   requestKey: string,
 ): LocalWorkspaceFenceRequest {
   return programLocalFenceFromAdmission(
@@ -319,7 +322,7 @@ export function programLocalFenceFromAdmission(
 /** The same local fence for Deployment routes, which check the Deployment Draft. */
 export function deploymentLocalFence(
   published: PublishedAuthoringWorkspace,
-  snapshot: ComposerHeadlessState,
+  snapshot: LocalFenceSnapshot,
   requestKey: string,
 ): LocalWorkspaceFenceRequest {
   return {
@@ -331,7 +334,7 @@ export function deploymentLocalFence(
 
 export function scenarioLocalFence(
   published: PublishedAuthoringWorkspace,
-  snapshot: ComposerHeadlessState,
+  snapshot: LocalFenceSnapshot,
   requestKey: string,
 ): ScenarioDocumentFenceRequest {
   return {

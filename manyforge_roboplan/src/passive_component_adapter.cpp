@@ -42,9 +42,8 @@ core::ActionResult PassiveComponentAdapter::Run(const core::ComponentAction acti
     break;
   }
   result.outcome = core::ActionOutcome::kFailed;
-  result.error = core::ActionError{"component_action_unsupported",
-                                   "This component does not offer this action", std::nullopt,
-                                   std::nullopt};
+  result.error = core::ActionError{"component_action_unsupported", std::nullopt,
+                                   std::nullopt, std::nullopt, {}};
   return result;
 }
 

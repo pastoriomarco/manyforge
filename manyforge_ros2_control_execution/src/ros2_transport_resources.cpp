@@ -461,23 +461,23 @@ void Ros2TransportResources::start() {
   {
     std::unique_lock<std::mutex> dispatch_lock(dispatch_mutex_);
     if (dispatch_stopping_)
-      throw core::TypedError("component_not_ready", "ROS transport is closing",
-                             {{"reason", "owner_closing"}});
+      throw core::TypedError(core::MakeError("component_not_ready", core::ErrorReason::owner_closing,
+                                           link::ErrorDetailsComponentActionT{}));
     dispatch_starting_ = true;
     dispatch_cv_.wait(dispatch_lock, [this] {
       return foreign_invocations_ == 0 || dispatch_stopping_;
     });
     if (dispatch_stopping_) {
       dispatch_starting_ = false;
-      throw core::TypedError("component_not_ready", "ROS transport is closing",
-                             {{"reason", "owner_closing"}});
+      throw core::TypedError(core::MakeError("component_not_ready", core::ErrorReason::owner_closing,
+                                           link::ErrorDetailsComponentActionT{}));
     }
   }
   try {
     std::lock_guard<std::mutex> lock(lifecycle_mutex_);
     if (quiesced_)
-      throw core::TypedError("component_not_ready", "ROS transport is closing",
-                             {{"reason", "owner_closing"}});
+      throw core::TypedError(core::MakeError("component_not_ready", core::ErrorReason::owner_closing,
+                                           link::ErrorDetailsComponentActionT{}));
     spin_thread_ = std::thread([this]() {
     static_cast<void>(::pthread_setname_np(::pthread_self(), "mf_comp_owner"));
     {
@@ -557,8 +557,8 @@ void Ros2TransportResources::start() {
   {
     std::lock_guard<std::mutex> lock(lifecycle_mutex_);
     if (quiesced_)
-      throw core::TypedError("component_not_ready", "ROS transport is closing",
-                             {{"reason", "owner_closing"}});
+      throw core::TypedError(core::MakeError("component_not_ready", core::ErrorReason::owner_closing,
+                                           link::ErrorDetailsComponentActionT{}));
     if (spin_finished_.load(std::memory_order_acquire)) {
       spin_thread_.join();
       throw std::runtime_error("ROS transport executor exited during startup");
@@ -651,11 +651,9 @@ void Ros2TransportResources::invoke_impl(std::function<void()> work,
     lock.unlock();
     if (notifier_failed || executor_failure_started_.load(std::memory_order_acquire) ||
         executor_fault())
-      throw core::TypedError("ros_transport_executor_failed",
-                             "ROS transport executor failed; entity was not created");
-    throw core::TypedError("component_not_ready",
-                           "ROS transport is closing; entity was not created",
-                           {{"reason", "owner_closing"}});
+      throw core::TypedError(core::MakeError("ros_transport_executor_failed", link::ErrorDetailsComponentActionT{}));
+    throw core::TypedError(core::MakeError("component_not_ready", core::ErrorReason::owner_closing,
+                                           link::ErrorDetailsComponentActionT{}));
   }
   if (inline_owner) {
     auto *const previous_task = active_task_;
@@ -781,13 +779,11 @@ void Ros2TransportResources::invoke_impl(std::function<void()> work,
       if (creation && (notifier_failed ||
                        executor_failure_started_.load(std::memory_order_acquire) ||
                        executor_fault()))
-        throw core::TypedError("ros_transport_executor_failed",
-                               "ROS transport executor failed; entity was not created");
+        throw core::TypedError(core::MakeError("ros_transport_executor_failed", link::ErrorDetailsComponentActionT{}));
       if (creation) {
         if (!retirement_state_->joined.load(std::memory_order_acquire))
-          throw core::TypedError("component_not_ready",
-                                 "ROS transport is closing; entity was not created",
-                                 {{"reason", "owner_closing"}});
+          throw core::TypedError(core::MakeError("component_not_ready", core::ErrorReason::owner_closing,
+                                           link::ErrorDetailsComponentActionT{}));
         // Serialize post-join creation with post-join finalization.
         std::lock_guard finalizer(retirement_state_->finalizer_mutex);
         task.work();
@@ -984,8 +980,8 @@ void Ros2TransportResources::check_rebuild_allowed() {
        owner_thread_id_ == std::this_thread::get_id()) ||
       (!time_critical_spin_finished_.load(std::memory_order_acquire) &&
        time_critical_thread_id_ == std::this_thread::get_id()))
-    throw core::TypedError("component_not_ready",
-                           "ROS transport cannot rebuild from its owner thread");
+    throw core::TypedError(core::MakeError("component_not_ready", core::ErrorReason::transport_rebuild_on_owner_thread,
+                                           link::ErrorDetailsComponentActionT{}));
 }
 
 void Ros2TransportResources::check_replacement_healthy() {
@@ -999,19 +995,18 @@ void Ros2TransportResources::check_replacement_healthy() {
   }
   if (notifier_failed || executor_failure_started_.load(std::memory_order_acquire) ||
       executor_fault())
-    throw core::TypedError("ros_transport_executor_failed",
-                           "replacement ROS transport executor failed during preparation");
+    throw core::TypedError(core::MakeError("ros_transport_executor_failed", link::ErrorDetailsComponentActionT{}));
   if (!started() || quiesced_ || dispatch_closed)
-    throw core::TypedError("component_not_ready",
-                           "replacement ROS transport is not running");
+    throw core::TypedError(core::MakeError("component_not_ready", core::ErrorReason::transport_replacement_not_running,
+                                           link::ErrorDetailsComponentActionT{}));
 }
 
 bool Ros2TransportResources::record_executor_fault(
     const char *exception_text) noexcept {
   (void)std::fprintf(stderr,
                      "manyforge_fault code=ros_transport_executor_failed "
-                     "exception=%s\n",
-                     exception_text);
+                     "owner=%s exception=%s\n",
+                     owner_name_.c_str(), exception_text);
   {
     std::lock_guard<std::mutex> lock(executor_fault_mutex_);
     if (executor_fault_)

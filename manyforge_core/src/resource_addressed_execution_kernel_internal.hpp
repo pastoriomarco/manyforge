@@ -26,6 +26,7 @@
 #include <manyforge_core/stop_scope_resolver.hpp>
 #include <manyforge_core/types/capability_definition.hpp>
 #include <manyforge_core/types/error_catalog.generated.hpp>
+#include <manyforge_core/types/typed_error.hpp>
 #include <numeric>
 #include <pthread.h>
 #include <sched.h>
@@ -65,53 +66,63 @@ ScopeExit(Function) -> ScopeExit<Function>;
   return number ? std::optional<OperationNumber>(*number) : std::nullopt;
 }
 
-[[nodiscard]] inline ErrorDTO error(std::string code, std::string message, std::string reason) {
-  return ErrorDTO{std::move(code), std::move(message), {{"reason", std::move(reason)}}};
-}
-
 /// The journal write fault's error for records not written without a write
 /// error of their own (a full queue, a reused Stop ring slot).
 [[nodiscard]] inline ErrorDTO journal_records_lost_error() {
-  return ErrorDTO{"operation_journal_records_lost",
-                  "operation records were dropped before they could be written", {}};
+  return MakeError("operation_journal_records_lost");
+}
+
+/// The error of a call that threw at a Kernel boundary: the site's code and
+/// reason; a ManyForge exception's typed error is its cause (C18), any other
+/// exception's `what()` its outside text.
+[[nodiscard]] inline ErrorDTO caught_error(const ErrorCode code, const ErrorReason reason,
+                                           const std::exception& exception) {
+  auto error = MakeError(code, reason);
+  if (dynamic_cast<const TypedError*>(&exception) != nullptr ||
+      dynamic_cast<const ProblemError*>(&exception) != nullptr) {
+    SetCause(error, CauseOf(exception, to_string(code), {}));
+  } else {
+    SetExternalText(error, exception.what());
+  }
+  return error;
 }
 
 template <typename T>
-[[nodiscard]] inline Result<T> reject(std::string message, std::string reason,
-                               ErrorCode code = ErrorCode::kExecutionRejected) {
-  return Result<T>::Err(error(std::string(to_string(code)), std::move(message), std::move(reason)));
+[[nodiscard]] inline Result<T> reject(const ErrorReason reason,
+                                      const ErrorCode code = ErrorCode::kExecutionRejected) {
+  return Result<T>::Err(MakeError(code, reason));
 }
 
 [[nodiscard]] inline std::vector<RuntimeParticipantBinding> extract_bindings(
     const std::vector<RuntimeParticipantExecutionRegistration>& registrations) {
   std::vector<RuntimeParticipantBinding> bindings;
   bindings.reserve(registrations.size());
-  for (const auto& registration : registrations) {
+  for (std::size_t index = 0; index < registrations.size(); ++index) {
+    const auto& registration = registrations[index];
+    const auto path = [index](const std::string_view member) {
+      return "registrations[" + std::to_string(index) + "]." + std::string(member);
+    };
     if (registration.engine == nullptr) {
-      throw std::invalid_argument("runtime participant registration has no execution engine");
+      throw ProblemError(path("engine"), ProblemKind::missing);
     }
     if (registration.stop_readiness.has_value() && registration.stop_execution_port == nullptr) {
-      throw std::invalid_argument(
-          "Stop-qualified runtime participant registration has no Stop-stage port");
+      throw ProblemError(path("stop_execution_port"), ProblemKind::missing);
     }
     if (registration.stop_readiness.has_value() &&
         registration.stop_readiness->value().controllable_component_id !=
             registration.binding.value().controllable_component_id) {
-      throw std::invalid_argument(
-          "runtime participant registration Stop readiness crosses its binding");
+      throw ProblemError(path("stop_readiness.controllable_component_id"), ProblemKind::mismatch);
     }
     if (registration.participant_policy.has_value() &&
         (registration.participant_policy->value().controllable_component_id !=
              registration.binding.value().controllable_component_id ||
          registration.participant_policy->value().command_target_id !=
              registration.binding.value().command_target_id)) {
-      throw std::invalid_argument(
-          "runtime participant registration policy selection crosses its binding");
+      throw ProblemError(path("participant_policy"), ProblemKind::mismatch);
     }
     if (registration.participant_policy.has_value() &&
         registration.prepared_motion_engine == nullptr) {
-      throw std::invalid_argument(
-          "motion runtime participant registration has no prepared execution engine");
+      throw ProblemError(path("prepared_motion_engine"), ProblemKind::missing);
     }
     bindings.push_back(registration.binding);
   }
@@ -179,8 +190,8 @@ extract_active_control_configurations(
                          [](const auto& left, const auto& right) {
                            return left.control_domain_id == right.control_domain_id;
                          }) != configurations.end()) {
-    throw std::invalid_argument(
-        "runtime participants disagree on one active control configuration");
+    throw ProblemError("registrations[].binding.control_path.active_control_configuration_id",
+                       ProblemKind::mismatch);
   }
   return configurations;
 }
@@ -248,9 +259,7 @@ derive_route_readiness_projection(
     const std::vector<RuntimeParticipantExecutionRegistration>& registrations) {
   if (!configuration.locally_valid() ||
       configuration.state != ActiveControlConfigurationStateDTO::kReconciled) {
-    return reject<std::vector<RouteReadinessPublicationRowDTO>>(
-        "route readiness requires one reconciled active configuration",
-        "runtime_route_configuration_unreconciled", ErrorCode::kInvalidRequest);
+    return reject<std::vector<RouteReadinessPublicationRowDTO>>(ErrorReason::runtime_route_configuration_unreconciled, ErrorCode::kInvalidRequest);
   }
 
   std::map<ControlBindingId, RouteReadinessPublicationRowDTO> rows_by_binding;
@@ -291,9 +300,7 @@ derive_route_readiness_projection(
         path.active_control_configuration_generation !=
             configuration.active_control_configuration_generation ||
         !registration.stop_readiness.has_value()) {
-      return reject<std::vector<RouteReadinessPublicationRowDTO>>(
-          "runtime registration differs from the published route configuration",
-          "runtime_route_registration_mismatch", ErrorCode::kInvariantViolation);
+      return reject<std::vector<RouteReadinessPublicationRowDTO>>(ErrorReason::runtime_route_registration_mismatch, ErrorCode::kInvariantViolation);
     }
     const auto& readiness = registration.stop_readiness->value();
     const auto& expected = readiness.expected_controller_domain;
@@ -312,9 +319,7 @@ derive_route_readiness_projection(
         plan.source_runtime_unit_id != configuration.source_runtime_unit_id ||
         plan.source_runtime_epoch != configuration.source_runtime_epoch ||
         plan.source_sequence != configuration.source_sequence) {
-      return reject<std::vector<RouteReadinessPublicationRowDTO>>(
-          "runtime Stop readiness differs from the published route configuration",
-          "runtime_route_readiness_mismatch", ErrorCode::kInvariantViolation);
+      return reject<std::vector<RouteReadinessPublicationRowDTO>>(ErrorReason::runtime_route_readiness_mismatch, ErrorCode::kInvariantViolation);
     }
 
     RouteReadinessPublicationRowDTO row{
@@ -324,9 +329,7 @@ derive_route_readiness_projection(
     if (found == rows_by_binding.end()) {
       rows_by_binding.emplace(path.control_binding_id, std::move(row));
     } else if (found->second != row) {
-      return reject<std::vector<RouteReadinessPublicationRowDTO>>(
-          "runtime aliases disagree on one selected binding readiness row",
-          "runtime_route_alias_readiness_mismatch", ErrorCode::kInvariantViolation);
+      return reject<std::vector<RouteReadinessPublicationRowDTO>>(ErrorReason::runtime_route_alias_readiness_mismatch, ErrorCode::kInvariantViolation);
     }
   }
 
@@ -336,18 +339,14 @@ derive_route_readiness_projection(
     const auto found = rows_by_binding.find(selected.control_binding_id);
     if (found == rows_by_binding.end() ||
         found->second.control_binding_revision != selected.control_binding_revision) {
-      return reject<std::vector<RouteReadinessPublicationRowDTO>>(
-          "runtime readiness does not cover every selected control binding",
-          "runtime_route_readiness_incomplete", ErrorCode::kMissingReference);
+      return reject<std::vector<RouteReadinessPublicationRowDTO>>(ErrorReason::runtime_route_readiness_incomplete, ErrorCode::kMissingReference);
     }
     rows.push_back(found->second);
   }
   std::sort(rows.begin(), rows.end(), CanonicalRouteReadinessPublicationRowLess);
   if (rows.size() != configuration.binding_routes.size() ||
       !std::all_of(rows.begin(), rows.end(), [](const auto& row) { return row.locally_valid(); })) {
-    return reject<std::vector<RouteReadinessPublicationRowDTO>>(
-        "runtime readiness projection has an invalid closed shape",
-        "runtime_route_readiness_invalid", ErrorCode::kInvariantViolation);
+    return reject<std::vector<RouteReadinessPublicationRowDTO>>(ErrorReason::runtime_route_readiness_invalid, ErrorCode::kInvariantViolation);
   }
   return Result<std::vector<RouteReadinessPublicationRowDTO>>::Ok(std::move(rows));
 }
@@ -499,13 +498,12 @@ struct StopStaticFacts final {
   if (registrations.empty()) {
     if (config.empty_runtime_retained_bundle_id.has_value() !=
         config.empty_runtime_graph_revision.has_value()) {
-      throw std::invalid_argument(
-          "empty runtime retained-bundle and graph identities must be supplied together");
+      throw ProblemError("config.empty_runtime_retained_bundle_id", ProblemKind::incomplete);
     }
     if (config.empty_runtime_retained_bundle_id.has_value() &&
         (config.empty_runtime_retained_bundle_id->empty() ||
          config.empty_runtime_graph_revision->empty())) {
-      throw std::invalid_argument("empty runtime retained-bundle or graph identity is invalid");
+      throw ProblemError("config.empty_runtime_retained_bundle_id", ProblemKind::empty);
     }
     retained_bundle_id = config.empty_runtime_retained_bundle_id;
   }
@@ -518,15 +516,13 @@ struct StopStaticFacts final {
       retained_bundle_id = binding.retained_bundle_id;
     }
     if (binding.retained_bundle_id != *retained_bundle_id) {
-      throw std::invalid_argument(
-          "runtime participants do not share one retained bundle for Stop terminal truth");
+      throw ProblemError("registrations[].binding.retained_bundle_id", ProblemKind::mismatch);
     }
     if (!graph_revision.has_value()) {
       graph_revision = binding.graph_revision;
     }
     if (binding.graph_revision != *graph_revision) {
-      throw std::invalid_argument(
-          "runtime participants do not share one current graph revision for Stop resolution");
+      throw ProblemError("registrations[].binding.graph_revision", ProblemKind::mismatch);
     }
     if (!registration.stop_readiness) {
       // Unqualified registrations do not self-attest lifecycle membership.
@@ -537,25 +533,24 @@ struct StopStaticFacts final {
     auto [component, inserted] = components.try_emplace(
         component_id, StopScopeComponentSnapshotDTO{component_id, generation, {}});
     if (!inserted && component->second.component_lifecycle_generation != generation) {
-      throw std::invalid_argument(
-          "runtime participant Stop readiness disagrees on component lifecycle generation");
+      throw ProblemError("registrations[].stop_readiness.component_lifecycle_generation",
+                         ProblemKind::mismatch);
     }
     for (const auto& resource : binding.resources) {
       const auto [owner, owner_inserted] = resource_owners.emplace(resource.resource_id, component_id);
       if (!owner_inserted && owner->second != component_id) {
-        throw std::invalid_argument(
-            "runtime Stop readiness assigns one resource to multiple components");
+        throw ProblemError("registrations[].binding.resources", ProblemKind::duplicate);
       }
       component->second.resources.push_back(resource.resource_id);
     }
   }
 
   if (!graph_revision.has_value() || graph_revision->empty()) {
-    throw std::invalid_argument("runtime Stop resolution has no current graph revision");
+    throw ProblemError("graph_revision", ProblemKind::missing);
   }
 
   if (!retained_bundle_id.has_value() || retained_bundle_id->empty()) {
-    throw std::invalid_argument("runtime Stop terminal truth has no retained-bundle identity");
+    throw ProblemError("retained_bundle_id", ProblemKind::missing);
   }
 
   StopStaticFacts facts{std::move(*retained_bundle_id), std::move(*graph_revision), {}};
@@ -639,16 +634,17 @@ struct StopStaticFacts final {
 [[nodiscard]] inline Result<std::vector<CollisionRule>> admit_collision_rules(
     const MotionParticipantIntentDTO& motion, const RuntimeParticipantBindingDTO& binding) {
   using Admitted = Result<std::vector<CollisionRule>>;
-  const auto unresolved = [](const CollisionRuleDTO& rule, std::string message,
-                             std::string selection_kind, std::string reference_id) {
-    auto error = reject<std::vector<CollisionRule>>(std::move(message),
-                                                    "collision_rule_selection_unresolved",
-                                                    ErrorCode::kMissingReference)
-                     .error();
-    error.details.emplace("collision_rule_id", rule.rule_id);
-    error.details.emplace("selection_kind", std::move(selection_kind));
-    error.details.emplace("reference_id", std::move(reference_id));
-    return Admitted::Err(std::move(error));
+  // `missing_reference` shares the `ambiguous_reference` arm.
+  using SelectionKind = decltype(link::ErrorDetailsStateMismatchT::selection_kind)::value_type;
+  const auto unresolved = [](const CollisionRuleDTO& rule, const SelectionKind selection_kind,
+                             std::string reference_id) {
+    link::ErrorDetailsStateMismatchT facts;
+    facts.collision_rule_id = rule.rule_id;
+    facts.selection_kind = selection_kind;
+    facts.reference_id = std::move(reference_id);
+    return Admitted::Err(MakeError(ErrorCode::kMissingReference,
+                                   ErrorReason::collision_rule_selection_unresolved,
+                                   std::move(facts)));
   };
   const auto body_ids_of = [](const auto& bodies) {
     std::vector<CollisionBodyId> ids;
@@ -680,9 +676,7 @@ struct StopStaticFacts final {
         if (const auto* body = std::get_if<CollisionRuleCollisionBodySelection>(&selection)) {
           const auto* bound = bound_body(body->body);
           if (bound == nullptr) {
-            return unresolved(rule, "collision rule selects a collision body the Program "
-                                    "Binding does not hold",
-                              "collision_body",
+            return unresolved(rule, SelectionKind::collision_body,
                               body->body.component_id.value() + "/" +
                                   body->body.collision_body_id.value());
           }
@@ -695,9 +689,7 @@ struct StopStaticFacts final {
           const auto* bound = bound_body(ProgramCollisionBodyReferenceDTO{
               attached->component_id, CollisionBodyRoleId(*attached->collision_body_role_id)});
           if (bound == nullptr) {
-            return unresolved(rule, "collision rule selects the objects carried by a collision "
-                                    "body the Program Binding does not hold",
-                              "attached_object",
+            return unresolved(rule, SelectionKind::attached_object,
                               attached->component_id.value() + "/" +
                                   *attached->collision_body_role_id);
           }
@@ -707,9 +699,7 @@ struct StopStaticFacts final {
                        selection)) {
           if (!binding.motion_endpoint ||
               binding.motion_endpoint->contact_body_bindings.empty()) {
-            return unresolved(rule, "collision rule selects the TCP's contact bodies and the "
-                                    "move's TCP has none",
-                              "active_tcp_contact_bodies", {});
+            return unresolved(rule, SelectionKind::active_tcp_contact_bodies, {});
           }
           selections->push_back(CollisionRuleResolvedBodiesSelection{
               body_ids_of(binding.motion_endpoint->contact_body_bindings)});
@@ -717,9 +707,7 @@ struct StopStaticFacts final {
                        std::get_if<CollisionRuleModelGroupSelection>(&selection)) {
           // Model groups are resolved by the execution host for cell rules;
           // a move's rules cannot name one.
-          return unresolved(rule, "collision rule on a move selects a model group; model "
-                                  "groups are available on the Deployment's rules only",
-                            "model_group",
+          return unresolved(rule, SelectionKind::model_group,
                             group->component_id.value() + "/" + group->group);
         } else if (const auto* component =
                        std::get_if<CollisionRuleComponentSelection>(&selection)) {
@@ -757,8 +745,7 @@ struct StopStaticFacts final {
     const double initial_runtime_scale, const std::uint64_t initial_runtime_scale_sequence = 0U) {
   const auto& participant_policy = *registration.participant_policy;
   if (binding.model_groups.size() != 1U) {
-    return reject<ExecuteRequestDTO>("motion requires exactly one retained model group",
-                                     "motion_model_group_cardinality_invalid");
+    return reject<ExecuteRequestDTO>(ErrorReason::motion_model_group_cardinality_invalid);
   }
   const auto* base = find_frame(binding, motion.base_frame);
   const auto* tcp =
@@ -769,16 +756,13 @@ struct StopStaticFacts final {
           ? &binding.motion_endpoint->frame
           : nullptr;
   if (base == nullptr || tcp == nullptr) {
-    return reject<ExecuteRequestDTO>("motion frame roles do not resolve through the exact binding",
-                                     "motion_frame_role_unresolved");
+    return reject<ExecuteRequestDTO>(ErrorReason::motion_frame_role_unresolved);
   }
 
   const auto& model_group = binding.model_groups.front();
   const auto* group_model = find_model(binding, model_group.model_instance_id);
   if (group_model == nullptr || !binding.control_path.has_value()) {
-    return reject<ExecuteRequestDTO>(
-        "motion model group or control path is absent from the exact binding",
-        "motion_runtime_binding_incomplete", ErrorCode::kInvariantViolation);
+    return reject<ExecuteRequestDTO>(ErrorReason::motion_runtime_binding_incomplete, ErrorCode::kInvariantViolation);
   }
   std::vector<std::string> compiled_joint_names;
   compiled_joint_names.reserve(binding.resources.size());
@@ -788,9 +772,7 @@ struct StopStaticFacts final {
         std::count(model_group.expanded_compiled_joint_names.begin(),
                    model_group.expanded_compiled_joint_names.end(),
                    resource.compiled_resource_name) != 1) {
-      return reject<ExecuteRequestDTO>(
-          "motion requires all-angular resources belonging to the exact retained model group",
-          "motion_resource_projection_not_all_angular", ErrorCode::kInvariantViolation);
+      return reject<ExecuteRequestDTO>(ErrorReason::motion_resource_projection_not_all_angular, ErrorCode::kInvariantViolation);
     }
     compiled_joint_names.push_back(resource.compiled_resource_name);
   }
@@ -798,9 +780,7 @@ struct StopStaticFacts final {
   const auto planner_capability = required_planner_capability(motion.motion);
   const auto* planner_definition = find_builtin_capability_definition(planner_capability);
   if (planner_definition == nullptr) {
-    return reject<ExecuteRequestDTO>("motion kind has no registered planning capability",
-                                     "motion_planner_capability_unregistered",
-                                     ErrorCode::kInvariantViolation);
+    return reject<ExecuteRequestDTO>(ErrorReason::motion_planner_capability_unregistered, ErrorCode::kInvariantViolation);
   }
   const CapabilityDefinitionRevision planner_revision(
       std::string(planner_definition->capability_definition_revision));
@@ -812,9 +792,7 @@ struct StopStaticFacts final {
                             candidate.capability_definition_revision == planner_revision;
                    });
   if (planner_path == binding.supporting_capability_provider_paths.end()) {
-    return reject<ExecuteRequestDTO>(
-        "motion planner capability does not resolve through the exact binding",
-        "motion_planner_capability_unresolved", ErrorCode::kMissingReference);
+    return reject<ExecuteRequestDTO>(ErrorReason::motion_planner_capability_unresolved, ErrorCode::kMissingReference);
   }
   std::vector<PlannerModelBindingDTO> models;
   models.reserve(binding.model_bindings.size());
@@ -894,9 +872,7 @@ struct StopStaticFacts final {
   request.move_id = motion.move_id.value();
   request.tolerances = motion.tolerances;
   if (!registration.deployment_maximum_tcp_linear_speed_mps.has_value()) {
-    return reject<ExecuteRequestDTO>(
-        "motion target has no applied Deployment TCP linear-speed maximum",
-        "deployment_motion_speed_missing", ErrorCode::kMissingReference);
+    return reject<ExecuteRequestDTO>(ErrorReason::deployment_motion_speed_missing, ErrorCode::kMissingReference);
   }
   auto effective_speed = apply_deployment_motion_speed_limit(
       *registration.deployment_maximum_tcp_linear_speed_mps,
@@ -909,8 +885,7 @@ struct StopStaticFacts final {
   auto effective_interrupt_scopes = motion.motion_interrupt_scopes;
   if (registration.captured_node_interrupt_scope) {
     if (!effective_interrupt_scopes.empty())
-      return reject<ExecuteRequestDTO>("captured node scopes cannot be supplied by the caller",
-                                       "captured_node_interrupt_scope_conflict");
+      return reject<ExecuteRequestDTO>(ErrorReason::captured_node_interrupt_scope_conflict);
     effective_interrupt_scopes.push_back(*registration.captured_node_interrupt_scope);
   }
   auto interrupt_admission = validate_motion_interrupt_scope_admission(
@@ -975,9 +950,7 @@ struct StopStaticFacts final {
       const auto* resource = find_source_joint(binding, joint_name);
       if (resource == nullptr || resource->coordinate_kind != CoordinateKind::kAngular ||
           !seen_joint_names.insert(joint_name).second) {
-        return reject<ExecuteRequestDTO>(
-            "joint goal source joints are missing, duplicated, or non-angular",
-            "joint_goal_source_joint_unresolved");
+        return reject<ExecuteRequestDTO>(ErrorReason::joint_goal_source_joint_unresolved);
       }
       resolved_resources.push_back(resource->resource_id);
       compiled_names.push_back(resource->compiled_resource_name);
@@ -989,9 +962,7 @@ struct StopStaticFacts final {
   } else if (const auto* path = std::get_if<CartesianPathDTO>(&motion.motion)) {
     request.motion = *path;
   } else {
-    return reject<ExecuteRequestDTO>(
-        "named targets require the retained Program target map before planning",
-        "named_target_resolution_unavailable", ErrorCode::kMissingReference);
+    return reject<ExecuteRequestDTO>(ErrorReason::named_target_resolution_unavailable, ErrorCode::kMissingReference);
   }
 
   auto policy_limits = apply_runtime_participant_motion_jerk_policy(
@@ -1008,14 +979,11 @@ struct StopStaticFacts final {
     for (const auto& [joint_name, ceiling] : registration.direct_control_joint_limits) {
       if (ceiling.max_jerk_rad_s3 && participant_policy.value().ordinary_motion_jerk &&
           !participant_policy.value().ordinary_motion_jerk->enabled)
-        return reject<ExecuteRequestDTO>(
-            "manual jerk cap conflicts with the disabled ordinary-motion profile",
-            "ordinary_motion_jerk_disabled");
+        return reject<ExecuteRequestDTO>(ErrorReason::ordinary_motion_jerk_disabled);
       for (const auto& value :
            {ceiling.max_velocity_rad_s, ceiling.max_acceleration_rad_s2, ceiling.max_jerk_rad_s3}) {
         if (value.has_value() && (!std::isfinite(*value) || *value <= 0.0)) {
-          return reject<ExecuteRequestDTO>("retained manual dynamics ceiling is invalid",
-                                           "direct_control_joint_limit_invalid");
+          return reject<ExecuteRequestDTO>(ErrorReason::direct_control_joint_limit_invalid);
         }
       }
       auto& limit = joint_limits[joint_name];
@@ -1027,9 +995,7 @@ struct StopStaticFacts final {
   for (const auto& [joint_name, limit] : joint_limits) {
     const auto* resource = find_source_joint(binding, joint_name);
     if (resource == nullptr || resource->coordinate_kind != CoordinateKind::kAngular) {
-      return reject<ExecuteRequestDTO>(
-          "motion dynamics source joint does not resolve to an angular resource",
-          "motion_dynamics_source_joint_unresolved");
+      return reject<ExecuteRequestDTO>(ErrorReason::motion_dynamics_source_joint_unresolved);
     }
     request.per_resource_dynamics_limits.push_back(ResolvedResourceDynamicsLimitDTO{
         resource->resource_id, resource->compiled_resource_name, limit});
@@ -1052,9 +1018,7 @@ struct StopStaticFacts final {
     GripperActuationKind actuation = GripperActuationKind::kPositionCommanded,
     GripperOutputMode output = GripperOutputMode::kCommanded) {
   if (binding.model_groups.size() > 1U || binding.resources.size() != 1U) {
-    return reject<GripperCommandRequestDTO>(
-        "the retained gripper mechanism requires one exact command resource",
-        "gripper_command_scope_unsupported");
+    return reject<GripperCommandRequestDTO>(ErrorReason::gripper_command_scope_unsupported);
   }
   const auto& resource = binding.resources.front();
   const bool model_backed = resource.source_joint_name.has_value();
@@ -1065,15 +1029,11 @@ struct StopStaticFacts final {
                  resource.compiled_resource_name) == 1;
   const bool exact_component_local_scope = !model_backed && binding.model_groups.empty();
   if (!exact_model_scope && !exact_component_local_scope) {
-    return reject<GripperCommandRequestDTO>(
-        "the retained gripper resource has no exact model-backed or component-local scope",
-        "gripper_command_scope_unsupported");
+    return reject<GripperCommandRequestDTO>(ErrorReason::gripper_command_scope_unsupported);
   }
   if (command.command_schema_id.value() != kGripperPositionCommandSchemaId ||
       command.command_schema_revision.value() != kGripperPositionCommandSchemaRevision) {
-    return reject<GripperCommandRequestDTO>("the command is not the qualified gripper schema",
-                                            "gripper_command_schema_unsupported",
-                                            ErrorCode::kUnsupportedCapability);
+    return reject<GripperCommandRequestDTO>(ErrorReason::gripper_command_schema_unsupported, ErrorCode::kUnsupportedCapability);
   }
 
   double command_duration_s = 0.0;
@@ -1086,18 +1046,14 @@ struct StopStaticFacts final {
     } else if (option.option_id.value() == "wait_for_duration" && value_bool != nullptr) {
       wait_for_duration = *value_bool;
     } else {
-      return reject<GripperCommandRequestDTO>(
-          "the command carries an option not declared by its schema", "command_option_unsupported",
-          ErrorCode::kInvalidRequest);
+      return reject<GripperCommandRequestDTO>(ErrorReason::command_option_unsupported, ErrorCode::kInvalidRequest);
     }
   }
 
   const auto& value = command.command_value;
   const auto kind = coordinate_kind(value.position);
   if (kind != binding.resources.front().coordinate_kind) {
-    return reject<GripperCommandRequestDTO>(
-        "gripper command unit differs from its retained resource",
-        "gripper_command_coordinate_kind_mismatch", ErrorCode::kInvalidRequest);
+    return reject<GripperCommandRequestDTO>(ErrorReason::gripper_command_coordinate_kind_mismatch, ErrorCode::kInvalidRequest);
   }
   const double target_position = kind == CoordinateKind::kAngular
                                      ? std::get<AngularPositionDTO>(value.position).value_rad
@@ -1179,9 +1135,7 @@ struct StopStaticFacts final {
   const auto* motion = std::get_if<PreparedMotionExecutionDTO>(&participant.payload);
   if (motion == nullptr ||
       !motion->validation_evidence.noncollision_result.trajectory_metrics.has_value()) {
-    return reject<PreparedMotionDiagnosticsDTO>(
-        "prepared motion is missing accepted-trajectory diagnostics",
-        "prepared_motion_diagnostics_missing", ErrorCode::kInvariantViolation);
+    return reject<PreparedMotionDiagnosticsDTO>(ErrorReason::prepared_motion_diagnostics_missing, ErrorCode::kInvariantViolation);
   }
   return Result<PreparedMotionDiagnosticsDTO>::Ok(PreparedMotionDiagnosticsDTO{
       participant.participant_id, participant.prepared_contract_digest, motion->move_id,
@@ -1401,10 +1355,9 @@ struct StopStaticFacts final {
   return std::nullopt;
 }
 
+/// A participant's terminal error known only by its status code.
 [[nodiscard]] inline ErrorDTO status_error(ErrorCode code) {
-  return ErrorDTO{std::string(to_string(code)),
-                  "subordinate participant reached a terminal error state",
-                  {{"reason", "subordinate_terminal_error"}}};
+  return MakeError(code, ErrorReason::subordinate_terminal_error);
 }
 
 [[nodiscard]] inline RuntimeScaleParticipantStatusDTO initial_scale_status(
@@ -1445,14 +1398,10 @@ struct StopStaticFacts final {
                ? engine.CancelPreparedMotion(preparation_id)
                : engine.CancelPreparedCapabilityCommand(preparation_id);
   } catch (const std::exception& exception) {
-    return Result<void>::Err(
-        error(std::string(to_string(ErrorCode::kInvariantViolation)),
-              std::string("prepared participant cancellation threw: ") + exception.what(),
-              "prepared_participant_cancel_threw"));
+    return Result<void>::Err(caught_error(ErrorCode::kInvariantViolation,
+                                          ErrorReason::prepared_participant_cancel_threw, exception));
   } catch (...) {
-    return Result<void>::Err(error(std::string(to_string(ErrorCode::kInvariantViolation)),
-                                   "prepared participant cancellation threw",
-                                   "prepared_participant_cancel_threw"));
+    return Result<void>::Err(MakeError(ErrorCode::kInvariantViolation, ErrorReason::prepared_participant_cancel_threw));
   }
 }
 
@@ -1627,35 +1576,34 @@ struct ResourceAddressedExecutionKernel::ProgramCycleClaimRun::MotionContinuatio
   std::optional<ErrorDTO> resume_refusal{};
 };
 
+/// A runtime collision the monitor or look-ahead proved: in contact, by a
+/// detected collision, with no contact-rule violation and a clean query.
 [[nodiscard]] inline bool conclusive_runtime_collision(const ErrorDTO& collision) {
-  const auto& details = collision.details;
-  const auto matches = [&](const char* key, const char* value) {
-    const auto found = details.find(key);
-    return found != details.end() && found->second == value;
-  };
-  return matches("in_collision", "true") &&
-      (matches("runtime_collision_reason", "runtime_collision_detected") ||
-       matches("runtime_collision_reason", "runtime_lookahead_collision")) &&
-      !details.contains("contact_rule_violation") &&
-      !details.contains("collision_result_raw_contact_rule_violation") &&
-      (!details.contains("runtime_query_engine_status") || matches("runtime_query_engine_status", "ok")) &&
-      !details.contains("runtime_query_failure_reason");
+  using EngineStatus =
+      decltype(link::ErrorDetailsExecutionAbortT::runtime_query_engine_status)::value_type;
+  const auto* facts = DetailsOf<link::ErrorDetailsExecutionAbortT>(collision);
+  return facts != nullptr && facts->in_collision.value_or(false) &&
+         (facts->runtime_collision_reason == ErrorReason::runtime_collision_detected ||
+          facts->runtime_collision_reason == ErrorReason::runtime_lookahead_collision) &&
+         !(facts->contact_rule && facts->contact_rule->contact_rule_violation) &&
+         !(facts->collision_result && facts->collision_result->contact_release_violation) &&
+         (!facts->runtime_query_engine_status ||
+          *facts->runtime_query_engine_status == EngineStatus::ok) &&
+         !facts->runtime_query_failure_reason;
 }
 
 /// The runtime monitor stopped motion because the measured robot state it
 /// checks was missing, stale or incomplete, not because of contact: the
 /// moving robot's own, or that of another component of the cell (its stream
 /// condition, with `peer_component_id`).
-[[nodiscard]] inline bool runtime_monitor_observation_lost(
-    const std::map<std::string, std::string>& details) {
-  const auto contact = details.find("in_collision");
-  const auto reason = details.find("reason");
-  return (contact == details.end() || contact->second != "true") && reason != details.end() &&
-         (reason->second == "stale_observed_robot_state" ||
-          reason->second == "observed_state_unavailable" ||
-          reason->second == "observed_state_incomplete" ||
-          reason->second == error_codes::kComponentStreamStale ||
-          reason->second == error_codes::kComponentStreamAbsent);
+[[nodiscard]] inline bool runtime_monitor_observation_lost(const ErrorDTO& observation) {
+  const auto* facts = DetailsOf<link::ErrorDetailsExecutionAbortT>(observation);
+  return !(facts != nullptr && facts->in_collision.value_or(false)) &&
+         (HasReason(observation, ErrorReason::stale_observed_robot_state) ||
+          HasReason(observation, ErrorReason::observed_state_unavailable) ||
+          HasReason(observation, ErrorReason::observed_state_incomplete) ||
+          HasReason(observation, ErrorReason::component_stream_stale) ||
+          HasReason(observation, ErrorReason::component_stream_absent));
 }
 
 [[nodiscard]] inline std::optional<std::int64_t> motion_takeover_budget_ns(
@@ -1886,9 +1834,7 @@ inline void observe_prepared_cancellation_terminal(StopParticipantWork& work,
     return;
   }
   auto terminal_failure =
-      failure.value_or(error(std::string(to_string(ErrorCode::kExecutionAborted)),
-                             "prepared participant failed while settling pre-dispatch cancellation",
-                             "prepared_cancel_terminal_failed"));
+      failure.value_or(MakeError(ErrorCode::kExecutionAborted, ErrorReason::prepared_cancel_terminal_failed));
   if (work.payload_kind == OperationParticipantPayloadKind::kMotion) {
     if (!work.unclassified_prepared_terminal.has_value())
       work.unclassified_prepared_terminal = std::move(terminal_failure);
@@ -1967,11 +1913,14 @@ struct ActiveOperationParticipant final {
   std::uint64_t handover_source_execution_id{};
   std::shared_ptr<const detail::MotionResumeIntent> continuation{};
   std::size_t continuation_node_index{};
-  /// Runtime collision observed outside an active Stop, or (OD-379) the
-  /// component fault whose Stop started this participant's attempt; that
-  /// containment Stop ends it with this cause (InterventionRequired unless a
+  /// Runtime collision observed outside an active Stop; that containment Stop
+  /// ends this participant with this cause (InterventionRequired unless a
   /// clean collision Stop) and its recovery class is `runtime_collision`.
   std::optional<ErrorDTO> runtime_collision_error{};
+  /// OD-379 / OD-491: component fault whose Stop started this participant's
+  /// attempt, held via shared pointer + table index (zero allocations on the
+  /// Stop hot path); materialized into `terminal_error` off the hot path.
+  std::optional<ResourceAddressedExecutionKernel::ComponentFaultCause> component_fault_cause{};
   /// A Stop that did not wait for this command's still-returning dispatch
   /// leaves its exact local settlement here; the dispatch return performs it.
   std::optional<AddressedParticipantStopSettlementRequestDTO> deferred_stop_settlement{};
@@ -2322,9 +2271,7 @@ struct ResourceAddressedExecutionKernel::ActiveOperation final {
       if (row.state == OperationStateKind::kCompleted) continue;
       if (row.state != OperationStateKind::kFailed ||
           !participants[index].finishes_current_gripper_transaction() ||
-          !row.terminal_error ||
-          !row.terminal_error->details.contains("pneumatic_transaction_final") ||
-          row.terminal_error->details.at("pneumatic_transaction_final") != "true") return false;
+          !row.terminal_error || !row.pneumatic_transaction_final) return false;
       failed = true;
     }
     return failed;
@@ -2605,17 +2552,13 @@ class ResourceAddressedExecutionKernel::OperationCommitGuard final {
            std::all_of(participants.begin(), participants.end(), [&](const auto& participant) {
              return participant.state == OperationStateKind::kCompleted ||
                     participant.state == state ||
-                    ((participant.state == OperationStateKind::kFailed &&
-                      participant.terminal_error &&
-                      participant.terminal_error->details.contains("pneumatic_transaction_final") &&
-                      participant.terminal_error->details.at("pneumatic_transaction_final") ==
-                          "true"));
+                    (participant.state == OperationStateKind::kFailed &&
+                     participant.terminal_error && participant.pneumatic_transaction_final);
            });
   };
   const auto final_pneumatic_failure = [](const auto& row) {
     return row.state == OperationStateKind::kFailed && row.terminal_error &&
-           row.terminal_error->details.contains("pneumatic_transaction_final") &&
-           row.terminal_error->details.at("pneumatic_transaction_final") == "true";
+           row.pneumatic_transaction_final;
   };
   if (any_state(OperationStateKind::kInterventionRequired) ||
       any_state(OperationStateKind::kInterrupted) ||
@@ -2671,15 +2614,11 @@ class ResourceAddressedExecutionKernel::OperationCommitGuard final {
           snapshot.slots.begin(), snapshot.slots.end(), resource,
           [](const auto& slot, const ResourceId& id) { return slot.resource_id < id; });
       if (found == snapshot.slots.end() || found->resource_id != resource) {
-        return reject<std::vector<ResourceSlotReservationOwnerDTO>>(
-            "operation participant resource disappeared from the slot table",
-            "operation_control_resource_missing", ErrorCode::kInvariantViolation);
+        return reject<std::vector<ResourceSlotReservationOwnerDTO>>(ErrorReason::operation_control_resource_missing, ErrorCode::kInvariantViolation);
       }
       if (found->owner.has_value()) {
         if (*found->owner != participant.slot_owner) {
-          return reject<std::vector<ResourceSlotReservationOwnerDTO>>(
-              "operation participant resource has a different current owner",
-              "operation_control_resource_owner_mismatch", ErrorCode::kInvariantViolation);
+          return reject<std::vector<ResourceSlotReservationOwnerDTO>>(ErrorReason::operation_control_resource_owner_mismatch, ErrorCode::kInvariantViolation);
         }
         any_owned = true;
       } else {
@@ -2687,9 +2626,7 @@ class ResourceAddressedExecutionKernel::OperationCommitGuard final {
       }
     }
     if (any_owned && any_unowned) {
-      return reject<std::vector<ResourceSlotReservationOwnerDTO>>(
-          "operation participant resource ownership is only partially retained",
-          "operation_control_partial_resource_ownership", ErrorCode::kInvariantViolation);
+      return reject<std::vector<ResourceSlotReservationOwnerDTO>>(ErrorReason::operation_control_partial_resource_ownership, ErrorCode::kInvariantViolation);
     }
     if (any_owned) {
       rows.push_back(
@@ -2712,34 +2649,40 @@ inline constexpr std::string_view kZeroSpeedHoldStopReason = "zero_speed_hold_ti
 /// motion and the fallback hard stop did. The operation still ends
 /// Stopped; this error explains the downgrade.
 [[nodiscard]] inline ErrorDTO degraded_stop_error(const ErrorDTO& cause,
-                                           const PreparedParticipantStopPlanDTO& plan,
-                                           const std::size_t containing_stage_index) {
-  const auto cause_reason = cause.details.find("reason");
-  const bool deadline = cause_reason != cause.details.end() &&
-                        (cause_reason->second == "participant_stop_stage_deadline_expired" ||
-                         cause_reason->second == "participant_stop_stage_command_phase_expired");
-  ErrorDTO degraded{
-      std::string(kErrorMotionInterruptBackendStopFailed),
-      deadline ? "Controlled Stop exceeded the effective Stop deadline; the hard-stop floor "
-                 "stopped the motion"
-               : "Controlled Stop failed; the hard-stop floor stopped the motion",
-      {{"reason", deadline ? "in_stop_completion_timeout" : "operator_stop_profile_failed"},
-       {"controlled_stop_error_code", cause.code},
-       {"emergency_fallback", "legacy_stop_succeeded"},
-       {"hard_stop_transitioned", "true"}}};
-  if (cause_reason != cause.details.end()) {
-    degraded.details.emplace("controlled_stop_error_reason", cause_reason->second);
-  }
+                                                  const PreparedParticipantStopPlanDTO& plan,
+                                                  const std::size_t containing_stage_index) {
+  using Facts = link::ErrorDetailsStopFailureT;
+  using Mode = decltype(Facts::requested_stop_mode)::value_type;
+  const bool deadline = HasReason(cause, ErrorReason::participant_stop_stage_deadline_expired);
+  Facts facts;
+  facts.emergency_fallback = decltype(facts.emergency_fallback)::value_type::legacy_stop_succeeded;
+  facts.hard_stop_transitioned = true;
   if (plan.participant_stop_profile.has_value()) {
-    degraded.details.emplace(
-        "requested_stop_mode",
-        std::string(stop_mode_string(plan.participant_stop_profile->stop_mode)));
+    switch (plan.participant_stop_profile->stop_mode) {
+      case MotionInterruptStopMode::kSpringBackHold:
+        facts.requested_stop_mode = Mode::spring_back_hold;
+        break;
+      case MotionInterruptStopMode::kSoftOnPath:
+        facts.requested_stop_mode = Mode::soft_on_path;
+        break;
+      case MotionInterruptStopMode::kHardDeceleration:
+        facts.requested_stop_mode = Mode::hard_deceleration;
+        break;
+      case MotionInterruptStopMode::kSpringBackFast:
+        facts.requested_stop_mode = Mode::spring_back_fast;
+        break;
+    }
   }
   if (containing_stage_index < plan.stage_commands.size()) {
-    degraded.details.emplace(
-        "hard_stop_floor", plan.stage_commands[containing_stage_index]
-                               .resolved_stage.stop_escalation_stage_id.value());
+    facts.hard_stop_floor = plan.stage_commands[containing_stage_index]
+                                .resolved_stage.stop_escalation_stage_id.value();
   }
+  auto degraded = MakeError(kErrorMotionInterruptBackendStopFailed,
+                            deadline ? ErrorReason::in_stop_completion_timeout
+                                     : ErrorReason::operator_stop_profile_failed,
+                            std::move(facts));
+  // The failed controlled Stop's own error (its code and reason) is the cause.
+  SetCause(degraded, cause);
   return degraded;
 }
 
@@ -2750,10 +2693,12 @@ inline constexpr std::string_view kZeroSpeedHoldStopReason = "zero_speed_hold_ti
 /// used as a fallback after a failed soft Stop or spring-back keeps the
 /// degraded error.
 [[nodiscard]] inline bool planner_selected_hard_stop(const ErrorDTO& cause) {
-  const auto disposition = cause.details.find("stop_disposition");
-  return disposition != cause.details.end() &&
-         (disposition->second == "planner_selected_hard_stop" ||
-          disposition->second == "applied_factor_zero_hard_stop");
+  using Disposition =
+      decltype(link::ErrorDetailsStopFailureT::stop_disposition)::value_type;
+  const auto* facts = DetailsOf<link::ErrorDetailsStopFailureT>(cause);
+  return facts != nullptr && facts->stop_disposition.has_value() &&
+         (*facts->stop_disposition == Disposition::planner_selected_hard_stop ||
+          *facts->stop_disposition == Disposition::applied_factor_zero_hard_stop);
 }
 
 /// A Stop ramp that ended with the robot outside the controller's goal
@@ -2763,9 +2708,7 @@ inline constexpr std::string_view kZeroSpeedHoldStopReason = "zero_speed_hold_ti
       result.outcome != ParticipantStopStageOutcomeDTO::kFailed || !result.error.has_value()) {
     return false;
   }
-  const auto reason = result.error->details.find("reason");
-  return reason != result.error->details.end() &&
-         reason->second == "stop_goal_tolerance_violated";
+  return HasReason(*result.error, ErrorReason::stop_goal_tolerance_violated);
 }
 
 [[nodiscard]] inline Result<std::vector<OperationControlEffectRequest>> reset_effect_requests(
@@ -2776,9 +2719,7 @@ inline constexpr std::string_view kZeroSpeedHoldStopReason = "zero_speed_hold_ti
   for (const auto& participant : participants) {
     if (participant.non_motion_transaction() && participant.stop_cancelled_pre_dispatch) {
       if (participant.permanent_preparation_no_effect()) continue;
-      return reject<std::vector<OperationControlEffectRequest>>(
-          "cancelled command still lacks permanent returned-owner no-effect proof",
-          "operation_effect_in_flight", ErrorCode::kInvalidStateTransition);
+      return reject<std::vector<OperationControlEffectRequest>>(ErrorReason::operation_effect_in_flight, ErrorCode::kInvalidStateTransition);
     }
     // A prepared motion already owns process-local ExecutionKernel state even
     // when Stop cancels it before controller dispatch. The Stop transaction
@@ -2797,9 +2738,7 @@ inline constexpr std::string_view kZeroSpeedHoldStopReason = "zero_speed_hold_ti
         (participant.payload_kind == OperationParticipantPayloadKind::kCapabilityCommand &&
          (participant.subordinate_generation == 0U ||
           participant.binding.value().command_target_id.empty()))) {
-      return reject<std::vector<OperationControlEffectRequest>>(
-          "dispatched Reset participant has incomplete subordinate identity",
-          "operation_reset_subordinate_identity_invalid", ErrorCode::kInvariantViolation);
+      return reject<std::vector<OperationControlEffectRequest>>(ErrorReason::operation_reset_subordinate_identity_invalid, ErrorCode::kInvariantViolation);
     }
     requests.push_back(
         OperationControlEffectRequest{participant.engine,
@@ -3263,7 +3202,8 @@ struct ResourceAddressedExecutionKernel::EngineEventIngress final
   void Open(ResourceAddressedExecutionKernel& value) {
     std::lock_guard lock(mutex);
     if (owner != nullptr || entered != 0U) {
-      throw std::logic_error("Kernel event ingress was opened more than once");
+      throw TypedError(
+          MakeError(ErrorCode::kInvariantViolation, ErrorReason::kernel_event_ingress_reopened));
     }
     owner = &value;
   }
@@ -3317,15 +3257,11 @@ struct ResourceAddressedExecutionKernel::PreviewSession final : IAddressedMotion
       return Result<RuntimeParticipantExecutionRegistration>::Err(resolved.error());
     }
     if (resolved.value().engine != &primary_engine_) {
-      return reject<RuntimeParticipantExecutionRegistration>(
-          "linked preview motions cross their exact execution engine",
-          "motion_preview_engine_changed", ErrorCode::kInvariantViolation);
+      return reject<RuntimeParticipantExecutionRegistration>(ErrorReason::motion_preview_engine_changed, ErrorCode::kInvariantViolation);
     }
     if (!resolved.value().participant_policy.has_value() ||
         resolved.value().participant_policy->value() != primary_participant_policy_.value()) {
-      return reject<RuntimeParticipantExecutionRegistration>(
-          "linked preview motions cross their exact participant motion policy",
-          "motion_preview_participant_policy_changed", ErrorCode::kInvariantViolation);
+      return reject<RuntimeParticipantExecutionRegistration>(ErrorReason::motion_preview_participant_policy_changed, ErrorCode::kInvariantViolation);
     }
     const auto available = owner_.validate_preview_participant(intent, resolved.value());
     if (!available.ok())
@@ -3343,18 +3279,13 @@ struct ResourceAddressedExecutionKernel::PreviewSession final : IAddressedMotion
     }
     if (!same_linked_preview_participant(resolved.value().binding.value(),
                                          primary_binding_.value())) {
-      return reject<ExecuteRequestDTO>(
-          "linked preview motions cross their exact runtime participant",
-          "motion_preview_binding_changed");
+      return reject<ExecuteRequestDTO>(ErrorReason::motion_preview_binding_changed);
     }
     if (!std::holds_alternative<MotionParticipantIntentDTO>(intent.participants.front().payload)) {
-      return reject<ExecuteRequestDTO>("preview preparation requires a motion participant",
-                                       "motion_preview_payload_not_motion",
-                                       ErrorCode::kInvalidRequest);
+      return reject<ExecuteRequestDTO>(ErrorReason::motion_preview_payload_not_motion, ErrorCode::kInvalidRequest);
     }
     if (next_preview_id_ == 0U || next_preview_id_ == std::numeric_limits<std::uint64_t>::max()) {
-      return reject<ExecuteRequestDTO>("preview identity space is exhausted",
-                                       "motion_preview_id_exhausted", ErrorCode::kInternalError);
+      return reject<ExecuteRequestDTO>(ErrorReason::motion_preview_id_exhausted, ErrorCode::kInternalError);
     }
 
     const PreviewNumber preview(next_preview_id_++);
@@ -3398,9 +3329,7 @@ struct ResourceAddressedExecutionKernel::PreviewSession final : IAddressedMotion
     if (!intent.expected_scene_revision.has_value() ||
         *intent.expected_scene_revision !=
             projection_inventory.projection_binding.projection_revision.scene_revision) {
-      return reject<MotionPreviewResultDTO>(
-          "preview intent does not name the exact retained scene revision",
-          "motion_preview_scene_revision_mismatch", ErrorCode::kSceneChangedDuringValidation);
+      return reject<MotionPreviewResultDTO>(ErrorReason::motion_preview_scene_revision_mismatch, ErrorCode::kSceneChangedDuringValidation);
     }
     auto prepared = prepare_motion(intent);
     if (!prepared.ok()) {

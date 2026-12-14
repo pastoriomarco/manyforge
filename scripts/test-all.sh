@@ -795,40 +795,11 @@ run_composer_backend_tests() {
     fi
 }
 
-run_composer_frontend_build() {
-    section "Composer frontend build"
-    local frontend_dir="$WORKSPACE/manyforge_composer/frontend"
-    if ! command -v npm >/dev/null 2>&1; then
-        skip "npm not available"
-        return
-    fi
-    if [ ! -f "$frontend_dir/package.json" ]; then
-        skip "Composer frontend package.json not found"
-        return
-    fi
-    cd "$frontend_dir"
-    if npm run build; then
-        PASS=$((PASS + 1))
-    else
-        FAIL=$((FAIL + 1))
-    fi
-}
-
-run_composer_frontend_tests() {
-    section "Composer structural frontend unit tests"
-    local frontend_dir="$WORKSPACE/manyforge_composer/frontend"
-    if ! command -v npm >/dev/null 2>&1; then
-        echo -e "${RED}  FAIL: npm is required for the retained structural frontend tests${NC}"
-        FAIL=$((FAIL + 1))
-        return
-    fi
-    if [ ! -f "$frontend_dir/package.json" ]; then
-        echo -e "${RED}  FAIL: Composer frontend package.json not found${NC}"
-        FAIL=$((FAIL + 1))
-        return
-    fi
-    cd "$frontend_dir"
-    if npm test; then
+run_composer_frontend() {
+    section "Composer frontend: generate, install, type-check, tests, bundle"
+    # The one frontend build entry (OD-562 (2)); it needs the Lyrical image's
+    # flatc and FlatBuffers TypeScript runtime.
+    if bash "$WORKSPACE/scripts/frontend-check.sh"; then
         PASS=$((PASS + 1))
     else
         FAIL=$((FAIL + 1))
@@ -1217,8 +1188,7 @@ case "$FILTER" in
         ;;
     composer)
         run_composer_backend_tests
-        run_composer_frontend_build
-        run_composer_frontend_tests
+        run_composer_frontend
         ;;
     bridge)
         run_bridge_tests
@@ -1255,8 +1225,7 @@ case "$FILTER" in
         run_observability_client_tests
         run_bridge_tests
         run_composer_backend_tests
-        run_composer_frontend_build
-        run_composer_frontend_tests
+        run_composer_frontend
         ;;
     *)
         echo "Usage: $0 [retained|cpp|headless|engine|roboplan|bindings|python|composer|bridge|deployment-composition|integration|ros|ros-e2e|contract|e2e|stress]"

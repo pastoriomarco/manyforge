@@ -118,7 +118,7 @@ TEST(RuntimeRef8H05, AFailedPositionResetIsRetriedByTheNextReset) {
 TEST(RuntimeRef8H05, AFailedStartWithAHostRunIsStoppedAndReleasedOnceByReset) {
   CycleRig rig;
   rig.starter.build_refusal =
-      TypedError::Plain("program_run_admission_failed", "query_model has no retained assistant projection");
+      TypedError::Make("program_run_admission_failed", ErrorReason::assistant_projection_missing);
   rig.Start();
   ASSERT_EQ(rig.owner.state(), CycleState::kTerminalAwaitingReset);
   EXPECT_EQ(FailureCode(rig), "program_run_started_then_failed");

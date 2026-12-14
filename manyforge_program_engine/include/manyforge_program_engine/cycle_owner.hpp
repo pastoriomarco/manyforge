@@ -27,7 +27,10 @@
 //   readiness, the applied selection, the node environment) and the cell
 //   claim are S2.5's and S1.8's; RunStarter carries what they give.
 // - Reset (R1, RP-14): phases stopping, settling, restoring_scene,
-//   restoring_position, releasing, then idle_after_reset; options
+//   restoring_position, releasing, then idle_after_reset. An idle Reset
+//   (OD-563) keeps the cycle as it is through its checks, then enters
+//   restoring_scene or restoring_position; the stored values alone never
+//   leave Idle. Options
 //   reload_initial_scene, reset_robot_position, reset_stored_values, all off
 //   by default. A failed phase leaves terminal_awaiting_reset with the typed
 //   cause.
@@ -168,8 +171,7 @@ class RunStarter {
       const AppliedProgram &applied, const KeptFact *targets) {
     static_cast<void>(applied);
     static_cast<void>(targets);
-    return TypedError::Plain("program_node_availability_incompatible",
-                             "the Program engine cannot read a captured Program yet (S2.7)");
+    return TypedError::Make("program_node_availability_incompatible", link::ErrorReason::capture_unreadable_yet);
   }
   /// RP-11 P1 `preview_node_correction` (runtime.py): the reply
   /// (`manyforge.program_node_correction_preview_intent.v3`) for one node
@@ -184,8 +186,7 @@ class RunStarter {
     static_cast<void>(run_revision);
     static_cast<void>(held);
     static_cast<void>(request);
-    return TypedError::Plain("program_runner_unavailable",
-                             "the Program engine cannot preview a node correction here");
+    return TypedError::Make("program_runner_unavailable", link::ErrorReason::node_correction_preview_unsupported);
   }
 };
 
@@ -244,7 +245,7 @@ class CycleOwner final : public LoopClient,
   void OnUnroutedRunFact(RunId run, const LinkFrame &fact) override;
   void OnGlobalFact(const LinkFrame &fact) override;
   /// OD-470 (bd): a lost link latches the engine's component fault.
-  void OnLinkClosed(LinkId link) override;
+  void OnLinkClosed(const LinkLost &lost) override;
   void OnTurnEnd() override;
   [[nodiscard]] std::optional<Nanoseconds> Deadline() const override;
 
@@ -353,6 +354,8 @@ class CycleOwner final : public LoopClient,
   enum class Phase : std::uint8_t {
     kNone,
     kOpening,
+    /// OD-563: an idle Reset's checks; the cycle keeps its state (no phase shown).
+    kAdmitting,
     kStopping,
     kSettling,
     kRestoringScene,
@@ -410,6 +413,9 @@ class CycleOwner final : public LoopClient,
   void RecordReset(const Row &row, const std::optional<TypedError> &refusal);
   void StartScene(ScenePreparation::Options options, SceneFor purpose);
   void ResetNext();
+  /// The Reset's selected effects in order: the stored values, the scene,
+  /// then the position step (ResetNext `kRestoringScene`).
+  void ResetEffects();
   void ResetFailed(TypedError cause);
   /// The scene preparation failure the cycle carries: `failure_` itself, or
   /// the one nested beneath it.
@@ -420,7 +426,7 @@ class CycleOwner final : public LoopClient,
   [[nodiscard]] static std::string_view PhaseName(Phase phase) noexcept;
   /// runtime.py `_command_end`: succeeded, refused, failed or unknown.
   [[nodiscard]] static std::string_view RowOutcome(const Row &row, const std::optional<TypedError> &refusal);
-  /// An idle Reset refused before any effect: the cycle stays Idle (runtime.py
+  /// An idle Reset refused before any effect: the cycle keeps its state (runtime.py
   /// `_reset_idle_cycle` 7130-7133, 7167-7171; S2.8).
   void IdleResetRefused(TypedError cause);
   void FinishReset();
@@ -502,8 +508,8 @@ class CycleOwner final : public LoopClient,
   /// (`dirty_`); the status follows at BuildStatus.
   void Changed();
   /// When something changed since the last publication (OD-467 (f)): P2's
-  /// delta, a transition (critical) at once, progress alone within NM-7's
-  /// window. At the end of a turn after which no run is ready (the loop
+  /// delta, a transition at once, progress alone within NM-7's window
+  /// (StatusChange). At the end of a turn after which no run is ready (the loop
   /// goes idle), and before an accepted command's reply (OD-467 (1)).
   void BuildStatus();
   /// An accepted command's reply (to `reply_id`: a resent key's reply is
@@ -540,9 +546,6 @@ class CycleOwner final : public LoopClient,
   /// both as they are.
   std::optional<std::string> lifecycle_kind_;
   std::optional<std::string> causal_key_;
-  /// Their values before an idle Reset that is refused before any effect.
-  std::optional<std::string> refused_reset_kind_;
-  std::optional<std::string> refused_reset_key_;
   std::optional<RunId> run_;
   /// OD-429: the run's starting scope, from its `open_run` answer, until the
   /// run's owner takes it.

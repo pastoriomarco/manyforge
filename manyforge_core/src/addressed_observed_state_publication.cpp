@@ -1,5 +1,6 @@
 #include <algorithm>
 #include <manyforge_core/addressed_observed_state_publication.hpp>
+#include <manyforge_core/types/typed_error.hpp>
 #include <set>
 #include <shared_mutex>
 #include <stdexcept>
@@ -9,10 +10,8 @@
 namespace manyforge::core {
 namespace {
 
-[[nodiscard]] ErrorDTO state_error(std::string reason) {
-  return ErrorDTO{"invalid_request",
-                  "addressed observed state is unavailable",
-                  {{"reason", std::move(reason)}}};
+[[nodiscard]] ErrorDTO state_error(ErrorReason reason) {
+  return MakeError("invalid_request", reason);
 }
 
 [[nodiscard]] ObservedRobotStateAuthorityProfile authority_profile(StateAuthorityClass authority) {
@@ -24,7 +23,7 @@ namespace {
     case StateAuthorityClass::kPredicted:
       return ObservedRobotStateAuthorityProfile::kPredictedNative;
   }
-  throw std::invalid_argument("unknown state-authority class");
+  throw ProblemError("state_authority_class", ProblemKind::invalid_value);
 }
 
 [[nodiscard]] bool source_kind_matches_authority(ObservedRobotStateSourceKind source,
@@ -112,12 +111,12 @@ void validate_config(const AddressedObservedStatePublicationConfig& config) {
       context.provider_instance_id.empty() || context.provider_manifest_id.empty() ||
       context.provider_manifest_revision.empty() || context.runtime_epoch.empty() ||
       context.state_authority_id.empty() || config.authority_generation == 0U) {
-    throw std::invalid_argument("addressed observed-state publication has incomplete identity");
+    throw ProblemError("query_context", ProblemKind::incomplete);
   }
   if (context.resources.empty() || context.resources.size() != context.joint_names.size() ||
       context.resources.size() != context.coordinate_kinds.size() ||
       context.resources.size() > config.maximum_source_resource_count) {
-    throw std::invalid_argument("addressed observed-state publication has invalid resource shape");
+    throw ProblemError("query_context.resources", ProblemKind::cardinality);
   }
   std::set<ResourceId> resources;
   std::set<std::string> names;
@@ -125,23 +124,23 @@ void validate_config(const AddressedObservedStatePublicationConfig& config) {
     if (context.resources[index].empty() || context.joint_names[index].empty() ||
         !resources.insert(context.resources[index]).second ||
         !names.insert(context.joint_names[index]).second) {
-      throw std::invalid_argument("addressed observed-state resources must be nonempty and unique");
+      throw ProblemError("query_context.resources[" + std::to_string(index) + "]", ProblemKind::duplicate);
     }
   }
   if (context.freshness_budget_ns < 0 ||
       (context.state_authority_class == StateAuthorityClass::kMeasured &&
        context.freshness_budget_ns <= 0)) {
-    throw std::invalid_argument("measured addressed state requires a positive freshness budget");
+    throw ProblemError("query_context.freshness_budget_ns", ProblemKind::out_of_range);
   }
   if (config.source_precedence.empty()) {
-    throw std::invalid_argument("addressed observed-state publication requires a source");
+    throw ProblemError("source_precedence", ProblemKind::empty);
   }
   const auto expected_profile = authority_profile(context.state_authority_class);
   for (const auto& source : config.source_precedence) {
     if (source.source_id.empty() || source.authority_profile != expected_profile ||
         source.freshness_budget_ns != context.freshness_budget_ns ||
         !source_kind_matches_authority(source.kind, context.state_authority_class)) {
-      throw std::invalid_argument("observed-state source disagrees with the retained authority");
+      throw ProblemError("source_precedence", ProblemKind::mismatch);
     }
   }
 }
@@ -166,14 +165,14 @@ Result<void> AddressedObservedStatePublication::rebind_route_context(
         config_.maximum_source_resource_count};
     validate_config(candidate_config);
     if (transition_time_ns < 0) {
-      return Result<void>::Err(state_error("observed_state_route_rebind_not_permitted"));
+      return Result<void>::Err(state_error(ErrorReason::observed_state_route_rebind_not_permitted));
     }
     std::lock_guard lock(route_context_mutex_);
     if (query_context == current_query_context_) {
       return Result<void>::Ok();
     }
     if (!same_physical_query_context(current_query_context_, query_context)) {
-      return Result<void>::Err(state_error("observed_state_route_rebind_identity_mismatch"));
+      return Result<void>::Err(state_error(ErrorReason::observed_state_route_rebind_identity_mismatch));
     }
     if (query_context.state_authority_class == StateAuthorityClass::kMeasured) {
       // A measurement is never re-stamped: only samples published after this
@@ -184,12 +183,12 @@ Result<void> AddressedObservedStatePublication::rebind_route_context(
     }
     auto latest = publication_.acquire_latest();
     if (!latest || !latest.complete() || !latest.velocities_complete()) {
-      return Result<void>::Err(state_error("observed_state_route_rebind_source_unavailable"));
+      return Result<void>::Err(state_error(ErrorReason::observed_state_route_rebind_source_unavailable));
     }
     if (!validate_observed_state_snapshot(make_snapshot(latest, current_query_context_),
                                           transition_time_ns)
              .ok()) {
-      return Result<void>::Err(state_error("observed_state_route_rebind_source_not_current"));
+      return Result<void>::Err(state_error(ErrorReason::observed_state_route_rebind_source_not_current));
     }
 
     // A source sample received after the transition is current
@@ -199,15 +198,15 @@ Result<void> AddressedObservedStatePublication::rebind_route_context(
         publication_.publish(latest.source_kind(), latest.joint_names(), latest.positions_rad(),
                              latest.velocities_rad_s(), seeded_at, seeded_at);
     if (!seeded.published || !seeded.complete || !seeded.velocities_complete) {
-      return Result<void>::Err(state_error("observed_state_route_rebind_publish_failed"));
+      return Result<void>::Err(state_error(ErrorReason::observed_state_route_rebind_publish_failed));
     }
     current_query_context_ = std::move(query_context);
     context_first_sequence_ = seeded.sequence;
     return Result<void>::Ok();
   } catch (const std::exception&) {
-    return Result<void>::Err(state_error("observed_state_route_rebind_capacity_unavailable"));
+    return Result<void>::Err(state_error(ErrorReason::observed_state_route_rebind_capacity_unavailable));
   } catch (...) {
-    return Result<void>::Err(state_error("observed_state_route_rebind_capacity_unavailable"));
+    return Result<void>::Err(state_error(ErrorReason::observed_state_route_rebind_capacity_unavailable));
   }
 }
 
@@ -312,12 +311,12 @@ Result<ObservedStateSnapshotDTO> AddressedObservedStatePublication::current_stat
     const ObservedStateQueryContextDTO& context, std::int64_t now_ns) const {
   std::shared_lock lock(route_context_mutex_, std::try_to_lock);
   if (!lock.owns_lock()) {
-    return Result<ObservedStateSnapshotDTO>::Err(state_error("observed_state_route_context_busy"));
+    return Result<ObservedStateSnapshotDTO>::Err(state_error(ErrorReason::observed_state_route_context_busy));
   }
   const auto& current = current_query_context_;
   if (context != current) {
     return Result<ObservedStateSnapshotDTO>::Err(
-        state_error("observed_state_query_context_mismatch"));
+        state_error(ErrorReason::observed_state_query_context_mismatch));
   }
   // The caller's timestamp defines the observation boundary. A concurrent
   // publisher may commit a newer sample after that timestamp but before this
@@ -329,11 +328,11 @@ Result<ObservedStateSnapshotDTO> AddressedObservedStatePublication::current_stat
     view = publication_.acquire(now_ns);
   }
   if (!view) {
-    return Result<ObservedStateSnapshotDTO>::Err(state_error("observed_state_not_published"));
+    return Result<ObservedStateSnapshotDTO>::Err(state_error(ErrorReason::observed_state_not_published));
   }
   if (view.sequence() < context_first_sequence_) {
     return Result<ObservedStateSnapshotDTO>::Err(
-        state_error("observed_state_context_not_current_at_evaluation_time"));
+        state_error(ErrorReason::observed_state_context_not_current_at_evaluation_time));
   }
   auto snapshot = make_snapshot(view, current);
   if (auto valid = validate_observed_state_snapshot(snapshot, now_ns); !valid.ok()) {
@@ -348,21 +347,21 @@ Result<ObservedStatePublicationDTO> AddressedObservedStatePublication::publicati
   std::shared_lock lock(route_context_mutex_, std::try_to_lock);
   if (!lock.owns_lock()) {
     return Result<ObservedStatePublicationDTO>::Err(
-        state_error("observed_state_route_context_busy"));
+        state_error(ErrorReason::observed_state_route_context_busy));
   }
   const auto& context = current_query_context_;
   if (control_binding_id != context.control_binding_id ||
       control_binding_revision != context.control_binding_revision) {
     return Result<ObservedStatePublicationDTO>::Err(
-        state_error("observed_state_publication_binding_mismatch"));
+        state_error(ErrorReason::observed_state_publication_binding_mismatch));
   }
   auto view = publication_.acquire_latest();
   if (!view) {
-    return Result<ObservedStatePublicationDTO>::Err(state_error("observed_state_not_published"));
+    return Result<ObservedStatePublicationDTO>::Err(state_error(ErrorReason::observed_state_not_published));
   }
   if (view.sequence() < context_first_sequence_) {
     return Result<ObservedStatePublicationDTO>::Err(
-        state_error("observed_state_context_not_current_at_evaluation_time"));
+        state_error(ErrorReason::observed_state_context_not_current_at_evaluation_time));
   }
   return Result<ObservedStatePublicationDTO>::Ok(make_publication(view, context));
 }
@@ -373,22 +372,22 @@ Result<ObservedStatePublicationDTO> AddressedObservedStatePublication::publicati
   std::shared_lock lock(route_context_mutex_, std::try_to_lock);
   if (!lock.owns_lock()) {
     return Result<ObservedStatePublicationDTO>::Err(
-        state_error("observed_state_route_context_busy"));
+        state_error(ErrorReason::observed_state_route_context_busy));
   }
   const auto& context = current_query_context_;
   if (control_binding_id != context.control_binding_id ||
       control_binding_revision != context.control_binding_revision) {
     return Result<ObservedStatePublicationDTO>::Err(
-        state_error("observed_state_publication_binding_mismatch"));
+        state_error(ErrorReason::observed_state_publication_binding_mismatch));
   }
   if (now_ns < 0) {
     return Result<ObservedStatePublicationDTO>::Err(
-        state_error("observed_state_evaluation_time_invalid"));
+        state_error(ErrorReason::observed_state_evaluation_time_invalid));
   }
   auto view = publication_.acquire_as_of(now_ns);
   if (!view || view.sequence() < context_first_sequence_) {
     return Result<ObservedStatePublicationDTO>::Err(
-        state_error("observed_state_unavailable_at_evaluation_time"));
+        state_error(ErrorReason::observed_state_unavailable_at_evaluation_time));
   }
   auto result = make_publication(view, context);
   if (auto valid = validate_observed_state_publication(result, now_ns); !valid.ok()) {
@@ -404,7 +403,7 @@ AddressedAngularObservedRobotStateAdapter::AddressedAngularObservedRobotStateAda
   if (kinds.empty() || !std::all_of(kinds.begin(), kinds.end(), [](CoordinateKind kind) {
         return kind == CoordinateKind::kAngular;
       })) {
-    throw std::invalid_argument("legacy observed-state projection requires an all-angular target");
+    throw ProblemError("query_context.coordinate_kinds", ProblemKind::unsupported);
   }
 }
 
@@ -420,7 +419,7 @@ Result<RobotStateDTO> AddressedAngularObservedRobotStateAdapter::current_state(
   for (const auto& position : result.value().positions) {
     const auto* angular = std::get_if<AngularPositionDTO>(&position);
     if (angular == nullptr) {
-      return Result<RobotStateDTO>::Err(state_error("legacy_angular_projection_unit_mismatch"));
+      return Result<RobotStateDTO>::Err(state_error(ErrorReason::legacy_angular_projection_unit_mismatch));
     }
     state.positions_rad.push_back(angular->value_rad);
   }
@@ -429,7 +428,7 @@ Result<RobotStateDTO> AddressedAngularObservedRobotStateAdapter::current_state(
     for (const auto& velocity : *result.value().velocities) {
       const auto* angular = std::get_if<AngularVelocityDTO>(&velocity);
       if (angular == nullptr) {
-        return Result<RobotStateDTO>::Err(state_error("legacy_angular_projection_unit_mismatch"));
+        return Result<RobotStateDTO>::Err(state_error(ErrorReason::legacy_angular_projection_unit_mismatch));
       }
       state.velocities_rad_s.push_back(angular->value_rad_s);
     }

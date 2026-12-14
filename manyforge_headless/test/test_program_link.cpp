@@ -43,11 +43,9 @@ class ProgramLinkTest : public ::testing::Test {
   std::filesystem::path root_;
 };
 
-std::string TransportError(const GatewayError &error) {
-  for (const auto &[name, value] : error.details())
-    if (name == "transport_error")
-      return value.as_string();
-  return {};
+/// The reason the link failure names (the transport failure, typed).
+std::optional<link::ErrorReason> TransportError(const GatewayError &error) {
+  return error.error().reason;
 }
 
 /// One accepted connection of `socket` (bounded wait), blocking.
@@ -109,7 +107,7 @@ TEST_F(ProgramLinkTest, AServerThatEndsWithoutAReplyIsUnavailable) {
     FAIL() << "a reply was returned";
   } catch (const GatewayError &error) {
     EXPECT_EQ(error.code(), "program_runner_unavailable");
-    EXPECT_EQ(TransportError(error), "closed_without_reply");
+    EXPECT_EQ(TransportError(error), link::ErrorReason::closed_without_reply);
   }
   serve.join();
 }
@@ -133,7 +131,7 @@ TEST_F(ProgramLinkTest, AReplyCutShortByTheServersEndIsUnavailable) {
     FAIL() << "a cut reply was returned";
   } catch (const GatewayError &error) {
     EXPECT_EQ(error.code(), "program_runner_unavailable");
-    EXPECT_EQ(TransportError(error), "closed_mid_reply");
+    EXPECT_EQ(TransportError(error), link::ErrorReason::closed_mid_reply);
   }
   serve.join();
 }
@@ -147,7 +145,7 @@ TEST_F(ProgramLinkTest, ALimitedCallEndsAtItsLimitAsReadTimeout) {
     FAIL() << "the call returned without a reply";
   } catch (const GatewayError &error) {
     EXPECT_EQ(error.code(), "program_runner_unavailable");
-    EXPECT_EQ(TransportError(error), "read_timeout");
+    EXPECT_EQ(TransportError(error), link::ErrorReason::read_timeout);
   }
 }
 
@@ -159,7 +157,12 @@ TEST_F(ProgramLinkTest, NoServerIsUnavailable) {
   } catch (const GatewayError &error) {
     EXPECT_EQ(error.code(), "program_runner_unavailable");
     EXPECT_EQ(error.producer(), "program_runner");
-    EXPECT_EQ(TransportError(error), "connect_failed");
+    EXPECT_EQ(TransportError(error), link::ErrorReason::connect_failed);
+    // The socket root's own typed failure is the cause (C18), not text.
+    ASSERT_NE(error.error().cause, nullptr);
+    EXPECT_EQ(error.error().cause->code, "program_runner_unavailable");
+    EXPECT_EQ(error.error().cause->reason, link::ErrorReason::stat);
+    EXPECT_EQ(error.error().external_text, nullptr);
   }
 }
 
@@ -199,7 +202,7 @@ TEST_F(ProgramLinkTest, ASubscriptionSendsItsHelloAndReadsWholeMessages) {
     static_cast<void>(subscription->Next(5000ms));
     FAIL() << "the ended subscription read a message";
   } catch (const GatewayError &error) {
-    EXPECT_EQ(TransportError(error), "closed_by_runner");
+    EXPECT_EQ(TransportError(error), link::ErrorReason::closed_by_runner);
   }
 }
 

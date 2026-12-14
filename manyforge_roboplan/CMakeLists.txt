@@ -176,6 +176,21 @@ target_link_libraries(manyforge_roboplan_native_state_projection PUBLIC
   roboplan::roboplan)
 
 
+# The vendor-neutral, ROS-free I/O write model (IO_BANK_DESIGN.md §11.0): the
+# bank, xArm and loop-back adapters carry it.
+add_library(manyforge_io_write_model STATIC
+  src/io_write_model.cpp
+  src/io_model_component.cpp
+  src/io_scheduled_device.cpp
+  src/io_device_tick.cpp
+  src/io_loop_back_device.cpp)
+set_target_properties(manyforge_io_write_model PROPERTIES POSITION_INDEPENDENT_CODE ON)
+target_include_directories(manyforge_io_write_model PUBLIC
+  $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+  $<INSTALL_INTERFACE:include>)
+target_link_libraries(manyforge_io_write_model PUBLIC
+  manyforge_core manyforge::content_identity)
+
 # One synthetic model per canonical output channel, subordinate to the existing
 # command owner. This leaf has no ROS, input ingress, timer or process surface.
 add_library(manyforge_mock_boolean_output_provider
@@ -367,12 +382,14 @@ if(MANYFORGE_BUILD_ROS2_CONTROL_RUNTIME)
   find_package(std_srvs REQUIRED)
   find_package(control_msgs REQUIRED)
   add_library(manyforge_ros_boolean_output_provider
-    src/ros_boolean_output_provider.cpp)
+    src/ros_boolean_output_provider.cpp
+    src/ros_boolean_io_device.cpp)
   target_include_directories(manyforge_ros_boolean_output_provider PUBLIC
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
     $<INSTALL_INTERFACE:include>)
   target_link_libraries(manyforge_ros_boolean_output_provider PUBLIC
-    manyforge_core rclcpp::rclcpp ${std_srvs_TARGETS} ${control_msgs_TARGETS}
+    manyforge_core manyforge_io_write_model rclcpp::rclcpp ${std_srvs_TARGETS}
+    ${control_msgs_TARGETS}
     PRIVATE Threads::Threads manyforge_ros2_control_execution)
   add_library(manyforge_ros_boolean_input_provider
     src/ros_boolean_input_provider.cpp
@@ -411,6 +428,7 @@ if(MANYFORGE_BUILD_ROS2_CONTROL_RUNTIME)
   target_include_directories(manyforge_roboplan_ros2_control_runtime PRIVATE
     "${_MANYFORGE_REPOSITORY_SOURCE_ROOT}/manyforge_component_manager/include")
   target_link_libraries(manyforge_roboplan_ros2_control_runtime PUBLIC
+    manyforge_io_write_model
     manyforge_geometric_contact_input_provider
     manyforge_mock_boolean_input_provider
     manyforge_ros_boolean_input_provider
@@ -506,6 +524,8 @@ if(MANYFORGE_BUILD_ROS2_CONTROL_RUNTIME)
       src/io_bank_adapter_family.cpp
       src/io_bank_component.cpp
       src/ros_io_bank_link.cpp)
+    target_link_libraries(manyforge_io_bank_adapter_family PRIVATE
+      manyforge_io_write_model)
     target_include_directories(manyforge_io_bank_adapter_family PRIVATE
       "${CMAKE_CURRENT_SOURCE_DIR}/src")
     target_link_libraries(manyforge_io_bank_adapter_family PRIVATE
@@ -918,6 +938,32 @@ if(BUILD_TESTING)
     gtest_discover_tests(test_mock_boolean_input_provider
       PROPERTIES TIMEOUT ${MANYFORGE_GTEST_TIMEOUT_SECONDS})
 
+    # The I/O write model with a fake adapter per capability set (§11.10).
+    add_executable(test_io_write_model
+      test/test_io_write_model.cpp
+      test/test_io_bank_tracker.cpp)
+    target_link_libraries(test_io_write_model PRIVATE
+      manyforge_io_write_model GTest::gtest_main)
+    gtest_discover_tests(test_io_write_model
+      PROPERTIES TIMEOUT ${MANYFORGE_GTEST_TIMEOUT_SECONDS})
+
+    # The device tick of the I/O write model and its hand-off latency
+    # (OD-498 (h)).
+    add_executable(test_io_device_tick
+      test/test_io_device_tick.cpp)
+    target_link_libraries(test_io_device_tick PRIVATE
+      manyforge_io_write_model manyforge_roboplan_execution_host_support GTest::gtest_main)
+    gtest_discover_tests(test_io_device_tick
+      PROPERTIES TIMEOUT ${MANYFORGE_GTEST_TIMEOUT_SECONDS})
+
+    # The loop-back I/O device (Mock and Isaac lanes, OD-494 (9)).
+    add_executable(test_io_loop_back_device
+      test/test_io_loop_back_device.cpp)
+    target_link_libraries(test_io_loop_back_device PRIVATE
+      manyforge_io_write_model GTest::gtest_main)
+    gtest_discover_tests(test_io_loop_back_device
+      PROPERTIES TIMEOUT ${MANYFORGE_GTEST_TIMEOUT_SECONDS})
+
     add_executable(test_geometric_contact_input_provider
       test/test_geometric_contact_input_provider.cpp)
     target_link_libraries(test_geometric_contact_input_provider PRIVATE
@@ -1085,12 +1131,13 @@ if(BUILD_TESTING)
 
       # Isolated OD55 timing build: only this binary instruments GPIO leaves.
       add_executable(test_od55_gpio_leaf_timing
-        test/test_ros_boolean_output_provider.cpp src/ros_boolean_output_provider.cpp)
+        test/test_ros_boolean_output_provider.cpp src/ros_boolean_output_provider.cpp
+        src/ros_boolean_io_device.cpp)
       target_compile_definitions(test_od55_gpio_leaf_timing PRIVATE MANYFORGE_LEAF_TIMING)
       target_include_directories(test_od55_gpio_leaf_timing PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/include)
       target_link_libraries(test_od55_gpio_leaf_timing PRIVATE
-        manyforge_core rclcpp::rclcpp ${std_srvs_TARGETS} ${control_msgs_TARGETS}
+        manyforge_core manyforge_io_write_model rclcpp::rclcpp ${std_srvs_TARGETS} ${control_msgs_TARGETS}
         Threads::Threads manyforge_ros2_control_execution GTest::gtest_main)
       add_test(NAME od55_gpio_leaf_recovery_cut
         COMMAND ${CMAKE_CROSSCOMPILING_EMULATOR}
@@ -1272,13 +1319,12 @@ if(BUILD_TESTING)
       # The shared I/O bank tracker and the `ros_io_bank` component (ROS-free,
       # with a fake link).
       add_executable(test_io_bank_component
-        test/test_io_bank_tracker.cpp
         test/test_io_bank_component.cpp
         src/io_bank_component.cpp)
       target_include_directories(test_io_bank_component PRIVATE
         "${CMAKE_CURRENT_SOURCE_DIR}/include")
       target_link_libraries(test_io_bank_component PRIVATE
-        manyforge_core manyforge::content_identity GTest::gtest_main)
+        manyforge_io_write_model GTest::gtest_main)
       gtest_discover_tests(test_io_bank_component
         PROPERTIES TIMEOUT ${MANYFORGE_GTEST_TIMEOUT_SECONDS})
 
@@ -1513,7 +1559,6 @@ if(BUILD_TESTING)
         COAL_DISABLE_HPP_FCL_WARNINGS
         MANYFORGE_ROS2_CONTROL_EXECUTION_HOST=1)
       target_link_libraries(test_execution_host_io_output_lane PRIVATE
-        manyforge_roboplan_link_json_view
         manyforge_roboplan_managed_kernel_apply_fence
         manyforge_deployment_program_io_condition_compiler
         manyforge_roboplan_cell_admission_command_codec
@@ -1530,6 +1575,9 @@ if(BUILD_TESTING)
         manyforge::scene_value_codec
         manyforge_deployment
         manyforge::persistence
+        # After the Core libraries: its schema include directory has no
+        # object API (error_code.hpp needs the object-API headers first).
+        manyforge_roboplan_link_json_view
         SQLite::SQLite3
         Threads::Threads
         GTest::gtest_main)
@@ -1636,6 +1684,15 @@ if(BUILD_TESTING)
     target_link_libraries(test_execution_event_stream PRIVATE
       manyforge_core manyforge::content_identity manyforge::private_stream
       manyforge::link_schema Threads::Threads GTest::gtest_main)
+
+    add_executable(test_execution_host_history_record
+      test/test_execution_host_history_record.cpp
+      src/execution_host_history_record.cpp)
+    target_include_directories(test_execution_host_history_record PRIVATE
+      ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    target_link_libraries(test_execution_host_history_record PRIVATE
+      manyforge_core manyforge::content_identity manyforge::private_stream
+      manyforge::link_schema GTest::gtest_main)
 
     add_executable(test_roboplan_worker_protocol
       test/test_roboplan_worker_protocol.cpp)
@@ -2268,6 +2325,10 @@ if(BUILD_TESTING)
         ENVIRONMENT "LD_LIBRARY_PATH=${_LIB_PATHS}"
         TIMEOUT ${MANYFORGE_GTEST_TIMEOUT_SECONDS})
     gtest_discover_tests(test_execution_event_stream
+      PROPERTIES
+        ENVIRONMENT "LD_LIBRARY_PATH=${_LIB_PATHS}"
+        TIMEOUT ${MANYFORGE_GTEST_TIMEOUT_SECONDS})
+    gtest_discover_tests(test_execution_host_history_record
       PROPERTIES
         ENVIRONMENT "LD_LIBRARY_PATH=${_LIB_PATHS}"
         TIMEOUT ${MANYFORGE_GTEST_TIMEOUT_SECONDS})

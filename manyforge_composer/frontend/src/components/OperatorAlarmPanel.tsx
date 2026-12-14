@@ -1,4 +1,6 @@
 import { ERROR_CATALOG } from '../api/errorCatalog.generated';
+import { parseTypedError } from '../api/parsers/components';
+import { typedErrorText } from '../state/componentPresentation';
 import { KernelErrorPanel } from './KernelErrorPanel';
 import type { KernelErrorPresentation } from './KernelErrorPanel';
 
@@ -30,9 +32,11 @@ function programRunnerFaultCause(details: Record<string, unknown>): string | und
 }
 
 /**
- * What went wrong, for the headline: the owner's failure message when the
- * record carries one, a Program Runner fault's catalog text, else the alarm
- * message. The definition title is the category and goes into the status line.
+ * What went wrong, for the headline: the owner's typed failure rendered from
+ * the catalog (a Program operation failure carries the run owner's error
+ * whole, C19), a composed failure message (session, disk), a Program Runner
+ * fault's catalog text, else the alarm message. The definition title is the
+ * category and goes into the status line.
  */
 export function operatorAlarmCause(
   alarm: { definitionId: string; message: string; details: Record<string, unknown> },
@@ -41,6 +45,10 @@ export function operatorAlarmCause(
     return programRunnerFaultCause(alarm.details) ?? alarm.message;
   }
   const failure = alarm.details.failure;
+  if (failure !== null && typeof failure === 'object' && !Array.isArray(failure)
+    && 'producer' in failure) {
+    return typedErrorText(parseTypedError(failure, 'alarm.details.failure'));
+  }
   const message = failure !== null && typeof failure === 'object' && !Array.isArray(failure)
     ? (failure as Record<string, unknown>).message
     : undefined;

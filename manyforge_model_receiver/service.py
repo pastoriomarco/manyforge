@@ -22,6 +22,7 @@ from hashlib import sha256
 import math
 from threading import Event, RLock
 import time
+import unicodedata
 from types import MappingProxyType
 from typing import Any, Callable, Final
 
@@ -73,6 +74,8 @@ from manyforge_behavior.request_keys import (
     program_key,
 )
 
+from manyforge_model_receiver.audit import ModelAttemptAuditCommitError
+
 
 MODEL_NODE_IDS: Final = frozenset(
     {
@@ -96,11 +99,19 @@ _ATTEMPT_OUTCOMES: Final = frozenset(
 
 
 class ModelNodeFailure(RuntimeError):
-    """The node's typed failure: its reason code, message and details.
+    """The node's typed failure: its code (``reason_code``) and the code's typed
+    ``details`` members; ``message`` is the local text of the failure (the
+    audit record's ``error.external_text`` when it is outside text), never
+    sent on the link.
 
-    ``history_event_id``: the History record that keeps the failure's whole
-    text (the external model attempt's audit record), when one does; a
-    refusal whose text is cut names it (OD-501 (3), OD-506 (77) S2).
+    ``cause``: the peer's typed error (its ErrorCause members, C18) when the
+    failure is a peer's refusal; the refusal and the attempt record carry it.
+
+    ``outside_text``: the message is text from outside ManyForge (a library's
+    or the model transport's own text); the refusal carries it as its one
+    ``external_text`` (C19). ``history_event_id``: the History record that
+    keeps that text whole (the external model attempt's audit record), when
+    one does; a refusal whose text is cut names it (OD-501 (3), OD-506 (77) S2).
     """
 
     def __init__(
@@ -109,12 +120,37 @@ class ModelNodeFailure(RuntimeError):
         message: str,
         details: Mapping[str, Any] | None = None,
         *,
+        outside_text: bool = False,
         history_event_id: str | None = None,
+        cause: Mapping[str, Any] | None = None,
     ) -> None:
         super().__init__(message)
         self.reason_code = reason_code
         self.details = dict(details or {})
+        # The peer's typed error (ErrorCause members, C18), when the failure
+        # is a peer's refusal.
+        self.cause = None if cause is None else dict(cause)
+        self.outside_text = outside_text
         self.history_event_id = history_event_id
+
+
+def _record_error(failure: ModelNodeFailure) -> dict[str, Any]:
+    """The failure as the attempt record's one typed error (v3): its code,
+    typed details and producer; the text only when it entered from outside
+    ManyForge (C19), whole up to History's record ceiling (OD-547)."""
+
+    error: dict[str, Any] = {
+        "code": failure.reason_code,
+        "details": dict(failure.details),
+        "producer": "model_receiver",
+    }
+    if failure.outside_text:
+        text = unicodedata.normalize("NFC", str(failure))
+        kept = _bounded_nfc_text(text, maximum_bytes=_MAX_MODEL_TEXT_BYTES)
+        error["external_text"] = {"text": kept, "cut": kept != text}
+    if failure.cause is not None:
+        error["cause"] = dict(failure.cause)
+    return error
 
 
 class ModelAuditSink:
@@ -177,7 +213,12 @@ def _assistant(call: ModelCall) -> Mapping[str, Any] | None:
 
 
 def authored_failure_policy(call: ModelCall, reason_code: str) -> dict[str, Any]:
-    """The authored failure policy of a failed model node (R22)."""
+    """The authored failure policy of a failed model node (R22).
+
+    PENDING the maintainer's decision: no model_* code has an error-details
+    arm member for it, so the receiver no longer sends it with a refusal; the
+    function is kept (tests use it) until that decision (add a member to the
+    arms, or delete the function)."""
 
     parameter: str | None = None
     if call.node_id == "assistant.query_model":
@@ -248,7 +289,9 @@ class ModelNodeService:
 
         if call.node_id not in MODEL_NODE_IDS:
             raise ModelNodeFailure(
-                "assistant_task_invalid", f"unsupported assistant node {call.node_id!r}"
+                "assistant_task_invalid",
+                f"unsupported assistant node {call.node_id!r}",
+                {"node_id": call.node_id},
             )
         call.started_at_s = self.clock()
         if call.node_id != "assistant.query_model":
@@ -291,9 +334,11 @@ class ModelNodeService:
         except ModelNodeFailure:
             raise
         except (ProgramAssistantPortError, SceneSelectionError) as exc:
-            raise ModelNodeFailure("assistant_task_invalid", str(exc)) from exc
+            raise ModelNodeFailure(
+                "assistant_task_invalid", str(exc), outside_text=True
+            ) from exc
         except Exception as exc:
-            raise ModelNodeFailure("assistant_task_failed", str(exc)) from exc
+            raise ModelNodeFailure("assistant_task_failed", str(exc), outside_text=True) from exc
 
     # -- Selection nodes ----------------------------------------------------
 
@@ -380,6 +425,7 @@ class ModelNodeService:
                 raise ModelNodeFailure(
                     "model_template_variables_mismatched",
                     f"template variable {variable_id!r} is not a {variable_type} value",
+                    {"variable_id": variable_id, "variable_type": variable_type},
                 )
             raw_values[variable_id] = value
             prompt_values[variable_id] = _stringify_template_value(value)
@@ -418,7 +464,7 @@ class ModelNodeService:
                     cancel_event=call.cancel_event,
                 )
             except ProgramSnapshotSourceError as exc:
-                raise ModelNodeFailure(exc.reason_code, str(exc)) from exc
+                raise ModelNodeFailure(exc.reason_code, str(exc), cause=exc.cause) from exc
             except Exception as exc:
                 raise ModelNodeFailure(
                     "model_snapshot_capture_failed", "Program snapshot capture failed"
@@ -443,7 +489,9 @@ class ModelNodeService:
             expected_name = response_tool["name"]
             if response.tool_name != expected_name:
                 raise ModelNodeFailure(
-                    "model_tool_call_mismatched", f"expected model tool {expected_name!r}"
+                    "model_tool_call_mismatched",
+                    f"expected model tool {expected_name!r}",
+                    {"expected_name": expected_name},
                 )
             if isinstance(response.tool_arguments, Mapping):
                 return _thaw(response.tool_arguments)
@@ -475,7 +523,7 @@ class ModelNodeService:
         )
         audit_policy = assistant["audit_policy"]
         record = {
-            "schema_version": "manyforge.program_model_attempt.v2",
+            "schema_version": "manyforge.program_model_attempt.v3",
             "model_attempt_id": attempt_id,
             "application_start_id": self._application_start_id,
             "program_run_id": call.program_run_id,
@@ -512,7 +560,9 @@ class ModelNodeService:
                 )
             )
         except ValueError as exc:
-            raise ModelNodeFailure("model_audit_record_invalid", str(exc)) from exc
+            raise ModelNodeFailure(
+                "model_audit_record_invalid", str(exc), outside_text=True
+            ) from exc
         with call.audit_lock:
             if ordinal in call.external_attempts:
                 raise ModelNodeFailure(
@@ -531,8 +581,7 @@ class ModelNodeService:
         ordinal: int,
         *,
         outcome: str,
-        error_code: str | None = None,
-        error_message: str = "",
+        failure: ModelNodeFailure | None = None,
         response: ProgramModelResponse | None = None,
         raw_response: Any = None,
         validated_output: Any = None,
@@ -585,12 +634,11 @@ class ModelNodeService:
                         {
                             **dict(attempt.record),
                             "outcome": outcome,
-                            "error_code": error_code,
-                            # OD-506 (77) S2, OD-501 (3): the whole text;
-                            # History keeps it up to its record ceiling.
-                            "error_message": _bounded_nfc_text(
-                                error_message, maximum_bytes=_MAX_MODEL_TEXT_BYTES
-                            ),
+                            "error_code": None if failure is None else failure.reason_code,
+                            # v3: null on success, else the typed error; its
+                            # outside text is kept whole up to History's
+                            # record ceiling (OD-506 (77) S2, OD-501 (3)).
+                            "error": None if failure is None else _record_error(failure),
                             "response_digest": response_digest,
                             "validated_output_digest": (
                                 None
@@ -625,9 +673,17 @@ class ModelNodeService:
             record = attempt.pending_terminal_record
             try:
                 attempt.history_event_id = self._audit_sink.commit(record)
+            except ModelAttemptAuditCommitError as exc:
+                # The History owner's typed refusal is the cause (C18); a
+                # receiver-local invariant has none.
+                raise ModelNodeFailure(
+                    "model_audit_commit_failed", str(exc), cause=exc.cause
+                ) from exc
             except Exception as exc:
                 raise ModelNodeFailure(
-                    "model_audit_commit_failed", str(exc) or type(exc).__name__
+                    "model_audit_commit_failed",
+                    str(exc) or type(exc).__name__,
+                    outside_text=True,
                 ) from exc
             attempt.terminal_outcome = record["outcome"]
             return True
@@ -641,7 +697,7 @@ class ModelNodeService:
             return None if attempt is None else attempt.history_event_id
 
     def commit_active_model_attempt(
-        self, call: ModelCall, *, outcome: str, error_code: str, error_message: str
+        self, call: ModelCall, *, outcome: str, failure: ModelNodeFailure
     ) -> bool | None:
         """Ends the call's open external attempt (a cancel or the timeout).
 
@@ -658,16 +714,9 @@ class ModelNodeService:
             has_attempts = bool(call.external_attempts)
             if active:
                 ordinal = max(active)
-                pending = call.external_attempts[ordinal].pending_terminal_record
-                return self.commit_model_attempt(
-                    call,
-                    ordinal,
-                    outcome=outcome if pending is None else pending["outcome"],
-                    error_code=error_code if pending is None else pending.get("error_code"),
-                    error_message=(
-                        error_message if pending is None else pending.get("error_message", "")
-                    ),
-                )
+                # A pending terminal record (an earlier refused commit) is
+                # re-sent as it is; outcome and failure apply only without one.
+                return self.commit_model_attempt(call, ordinal, outcome=outcome, failure=failure)
         return False if has_attempts else None
 
     def _query_model(self, call: ModelCall) -> dict[str, Any]:
@@ -693,6 +742,7 @@ class ModelNodeService:
                 "assistant_ai_model_absent",
                 f"model endpoint {endpoint_alias!r} has no AI model component "
                 "in the active Deployment",
+                {"endpoint_alias": endpoint_alias},
             )
         try:
             self._model_transport.validate_endpoint(
@@ -706,6 +756,7 @@ class ModelNodeService:
                 "assistant_task_invalid",
                 f"model endpoint {endpoint_alias!r} is not available to the selected site "
                 "transport",
+                {"endpoint_alias": endpoint_alias},
             ) from exc
         raw_variables, prompt_variables = self._template_variables(call, template["variables"])
         declaration = _context_member(call, "output_declaration")
@@ -716,7 +767,9 @@ class ModelNodeService:
             output_schema = _resolve_output_schema_template(schema_template, raw_variables)
             prompt = _render_prompt_template(template["template_text"], prompt_variables)
         except (ModelOutputValidationError, TypeError, ValueError) as exc:
-            raise ModelNodeFailure("model_output_contract_invalid", str(exc)) from exc
+            raise ModelNodeFailure(
+                "model_output_contract_invalid", str(exc), outside_text=True
+            ) from exc
         response_contract = template["response_contract"]
         response_mode = response_contract["response_mode"]
         response_tool = None
@@ -731,7 +784,9 @@ class ModelNodeService:
                     raw_variables,
                 )
             except (ModelOutputValidationError, TypeError, ValueError) as exc:
-                raise ModelNodeFailure("model_output_contract_invalid", str(exc)) from exc
+                raise ModelNodeFailure(
+                    "model_output_contract_invalid", str(exc), outside_text=True
+                ) from exc
         attachment = self._attachment(call)
         timeout_s = deadline_s - started_at_s
         minimum_confidence = parameters.get("min_confidence", 0.0)
@@ -780,16 +835,13 @@ class ModelNodeService:
                 response = self._model_transport.complete(request, call.cancel_event)
             except Exception as exc:
                 if call.cancel_event.is_set():
-                    self.commit_model_attempt(
-                        call,
-                        ordinal,
-                        outcome="cancelled",
-                        error_code="model_request_cancelled",
-                        error_message="model request was cancelled",
-                    )
-                    raise ModelNodeFailure(
+                    cancelled = ModelNodeFailure(
                         "model_request_cancelled", "model request was cancelled"
-                    ) from exc
+                    )
+                    self.commit_model_attempt(
+                        call, ordinal, outcome="cancelled", failure=cancelled
+                    )
+                    raise cancelled from exc
                 timed_out = self.clock() >= deadline_s or "timed out" in str(exc).lower()
                 reason = (
                     exc.reason_code
@@ -798,44 +850,36 @@ class ModelNodeService:
                     if timed_out
                     else "model_request_failed"
                 )
+                failed = ModelNodeFailure(reason, str(exc), outside_text=True)
                 self.commit_model_attempt(
                     call,
                     ordinal,
                     outcome="timeout" if reason == "model_request_timeout" else "transport_error",
-                    error_code=reason,
-                    error_message=str(exc),
+                    failure=failed,
                 )
-                raise ModelNodeFailure(
-                    reason,
-                    str(exc),
-                    history_event_id=self.attempt_history_event_id(call, ordinal),
-                ) from exc
+                failed.history_event_id = self.attempt_history_event_id(call, ordinal)
+                raise failed from exc
             if not isinstance(response, ProgramModelResponse):
-                self.commit_model_attempt(
-                    call,
-                    ordinal,
-                    outcome="invalid_response",
-                    error_code="model_transport_response_invalid",
-                    error_message="model transport returned an invalid response type",
-                )
-                raise ModelNodeFailure(
+                invalid = ModelNodeFailure(
                     "model_transport_response_invalid",
                     "model transport returned an invalid response type",
                 )
+                self.commit_model_attempt(call, ordinal, outcome="invalid_response", failure=invalid)
+                raise invalid
             raw_response = response.tool_arguments if response_mode == "tool_call" else response.text
             if isinstance(raw_response, Mapping):
                 raw_response = _thaw(raw_response)
             if call.cancel_event.is_set():
+                cancelled = ModelNodeFailure("model_request_cancelled", "model request was cancelled")
                 self.commit_model_attempt(
                     call,
                     ordinal,
                     outcome="cancelled",
-                    error_code="model_request_cancelled",
-                    error_message="model request was cancelled",
+                    failure=cancelled,
                     response=response,
                     raw_response=raw_response,
                 )
-                raise ModelNodeFailure("model_request_cancelled", "model request was cancelled")
+                raise cancelled
             try:
                 parsed = self._parse_model_response(
                     response, response_mode=response_mode, response_tool=response_tool
@@ -845,8 +889,7 @@ class ModelNodeService:
                     call,
                     ordinal,
                     outcome="parse_error",
-                    error_code=exc.reason_code,
-                    error_message=str(exc),
+                    failure=exc,
                     response=response,
                     raw_response=raw_response,
                 )
@@ -883,6 +926,7 @@ class ModelNodeService:
                 if "below minimum" in str(exc)
                 else "model_response_schema_invalid"
             )
+            failed = ModelNodeFailure(reason, str(exc))
             self.commit_model_attempt(
                 call,
                 attempt + 1,
@@ -891,28 +935,24 @@ class ModelNodeService:
                     if reason == "model_confidence_below_threshold"
                     else "schema_error"
                 ),
-                error_code=reason,
-                error_message=str(exc),
+                failure=failed,
                 response=response,
                 raw_response=raw_response,
             )
-            raise ModelNodeFailure(
-                reason,
-                str(exc),
-                history_event_id=self.attempt_history_event_id(call, attempt + 1),
-            ) from exc
+            failed.history_event_id = self.attempt_history_event_id(call, attempt + 1)
+            raise failed from exc
         completed_at = self.clock()
         if completed_at > deadline_s:
+            timed_out_failure = ModelNodeFailure("model_request_timeout", "model request timed out")
             self.commit_model_attempt(
                 call,
                 attempt + 1,
                 outcome="timeout",
-                error_code="model_request_timeout",
-                error_message="model request timed out",
+                failure=timed_out_failure,
                 response=response,
                 raw_response=raw_response,
             )
-            raise ModelNodeFailure("model_request_timeout", "model request timed out")
+            raise timed_out_failure
         self.commit_model_attempt(
             call,
             attempt + 1,

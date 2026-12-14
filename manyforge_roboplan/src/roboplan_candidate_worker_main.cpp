@@ -36,6 +36,8 @@
 #include "manyforge_roboplan/roboplan_scene_factory.hpp"
 #include <manyforge_collision/scene_asset_root.hpp>
 #include <manyforge_core/process_diagnostics.hpp>
+#include <manyforge_core/types/error_code.hpp>
+#include <manyforge_core/types/typed_error.hpp>
 
 namespace manyforge::roboplan_backend {
 namespace {
@@ -45,21 +47,47 @@ using worker_protocol::MessageType;
 
 constexpr std::size_t kHeaderBytes = 16U;
 constexpr std::size_t kMaximumFrameBytes = 256U * 1024U * 1024U;
+/// The producer named on every error this worker frames (the wire requires
+/// one).
+constexpr std::string_view kProducer = "candidate_worker";
 
 /// A captured scene mesh is missing from the content root or its bytes differ
-/// from its digest. Its text starts with kSceneMeshUnavailableDetailPrefix,
-/// which the client maps to the typed reason `scene_mesh_unavailable`.
+/// from its digest: `mesh` is its identity, `external_text` the outside text
+/// that explained the failed open, when there was one.
 class SceneMeshUnavailable final : public std::runtime_error {
  public:
-  explicit SceneMeshUnavailable(const std::string& detail)
-      : std::runtime_error(
-            std::string(worker_protocol::kSceneMeshUnavailableDetailPrefix) +
-            detail) {}
+  explicit SceneMeshUnavailable(std::string mesh,
+                                std::string external_text = {})
+      : std::runtime_error("captured scene mesh content is unavailable"),
+        mesh(std::move(mesh)),
+        external_text(std::move(external_text)) {}
+
+  std::string mesh;
+  std::string external_text;
+};
+
+/// The worker's own refusal: `external_text` is the outside (OS, library)
+/// text that came with it, when there was one. `what()` is ManyForge prose
+/// for the log only, never external text.
+class WorkerFailure final : public std::runtime_error {
+ public:
+  explicit WorkerFailure(std::string message, std::string external_text = {})
+      : std::runtime_error(external_text.empty()
+                               ? std::move(message)
+                               : std::move(message) + ": " + external_text),
+        external_text(std::move(external_text)) {}
+
+  std::string external_text;
 };
 
 [[noreturn]] void fail(std::string message) {
-  throw std::runtime_error("RoboPlan candidate worker: " +
-                           std::move(message));
+  throw WorkerFailure("RoboPlan candidate worker: " + std::move(message));
+}
+
+/// As fail(), carrying the outside text that explained the condition.
+[[noreturn]] void fail_outside(std::string message, std::string external_text) {
+  throw WorkerFailure("RoboPlan candidate worker: " + std::move(message),
+                      std::move(external_text));
 }
 
 void read_all(int descriptor, void* output, std::size_t size) {
@@ -71,7 +99,7 @@ void read_all(int descriptor, void* output, std::size_t size) {
       continue;
     }
     if (count < 0) {
-      fail("read failed: " + std::string(std::strerror(errno)));
+      fail_outside("read failed", std::strerror(errno));
     }
     if (count == 0) {
       fail("protocol peer closed");
@@ -90,7 +118,7 @@ void write_all(int descriptor, const void* input, std::size_t size) {
       continue;
     }
     if (count < 0) {
-      fail("write failed: " + std::string(std::strerror(errno)));
+      fail_outside("write failed", std::strerror(errno));
     }
     if (count == 0) {
       fail("protocol write made no progress");
@@ -283,21 +311,16 @@ void add_geometry(roboplan::Scene& scene,
           const auto& digest = shape.content_digest;
           const auto store_path = collision::scene_mesh_store_path(digest);
           if (store_path.empty()) {
-            throw SceneMeshUnavailable("scene mesh " + shape.resource_uri +
-                                       " has no exact content digest");
+            throw SceneMeshUnavailable(shape.resource_uri);
           }
           std::string error;
           const auto opened = collision::OpenedSceneMesh::open(
               worker_protocol::kSceneContentRootDescriptor, store_path, error);
           if (!opened.has_value()) {
-            throw SceneMeshUnavailable("scene mesh " + shape.resource_uri +
-                                       " (content " + digest +
-                                       ") is unavailable: " + error);
+            throw SceneMeshUnavailable(shape.resource_uri, std::move(error));
           }
           if (opened->content_digest() != digest) {
-            throw SceneMeshUnavailable("scene mesh " + shape.resource_uri +
-                                       " store bytes do not match content " +
-                                       digest);
+            throw SceneMeshUnavailable(shape.resource_uri);
           }
           return scene.addMeshGeometry(
               geometry.native_geometry_name, parent_frame,
@@ -306,7 +329,7 @@ void add_geometry(roboplan::Scene& scene,
       },
       geometry.shape);
   if (!result.has_value()) {
-    fail("could not add resolved scene geometry: " + result.error());
+    fail_outside("could not add resolved scene geometry", result.error());
   }
 }
 
@@ -372,7 +395,8 @@ void add_geometry(roboplan::Scene& scene,
     }
     const auto result = scene->setCollisions(pair.first, pair.second, false);
     if (!result.has_value()) {
-      fail("could not apply resolved collision policy: " + result.error());
+      fail_outside("could not apply resolved collision policy",
+                   result.error());
     }
   }
   for (const auto& geometry : model.geometries) {
@@ -380,7 +404,8 @@ void add_geometry(roboplan::Scene& scene,
     const auto result = scene->updateGeometryPlacement(
         geometry.native_geometry_name, geometry.compiled_parent_frame, pose);
     if (!result.has_value()) {
-      fail("could not place resolved scene geometry: " + result.error());
+      fail_outside("could not place resolved scene geometry",
+                   result.error());
     }
   }
   return scene;
@@ -417,7 +442,7 @@ void apply_pair_margins(roboplan::Scene& scene,
   }
   const auto result = scene.setCollisionPairMargins(values);
   if (!result.has_value()) {
-    fail("could not apply clearance margins: " + result.error());
+    fail_outside("could not apply clearance margins", result.error());
   }
   applied = margins;
 }
@@ -437,24 +462,24 @@ void apply_contact_pairs(
     result = scene.setCollisionPairsActive(pairs, false);
   }
   if (!result.has_value()) {
-    fail("could not apply contact-rule pairs: " + result.error());
+    fail_outside("could not apply contact-rule pairs", result.error());
   }
   applied = pairs;
 }
 
 void constrain_process(pid_t expected_parent) {
   if (::prctl(PR_SET_PDEATHSIG, SIGKILL) != 0) {
-    fail("PR_SET_PDEATHSIG failed: " + std::string(std::strerror(errno)));
+    fail_outside("PR_SET_PDEATHSIG failed", std::strerror(errno));
   }
   if (::getppid() != expected_parent) {
     fail("parent exited before worker containment was established");
   }
   if (::prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0) {
-    fail("PR_SET_NO_NEW_PRIVS failed: " + std::string(std::strerror(errno)));
+    fail_outside("PR_SET_NO_NEW_PRIVS failed", std::strerror(errno));
   }
   rlimit core_limit{0U, 0U};
   if (::setrlimit(RLIMIT_CORE, &core_limit) != 0) {
-    fail("could not disable worker core dumps");
+    fail_outside("could not disable worker core dumps", std::strerror(errno));
   }
 }
 
@@ -553,9 +578,9 @@ int run_worker(int descriptor) {
           if (remaining <= 0.0) {
             send_frame(descriptor, MessageType::kPlanResult,
                        worker_protocol::encode_trajectory_result(
-                           core::Result<core::TrajectoryDTO>::Err(core::ErrorDTO{
-                               "planning_timeout", "Moving suffix planning budget expired",
-                               {{"reason", "planning_timeout"}}})));
+                           core::Result<core::TrajectoryDTO>::Err(
+                               core::MakeError("planning_timeout",
+                                               core::ErrorReason::planning_timeout))));
             break;
           }
           candidate.moving_replacement->remaining_planning_budget_s = remaining;
@@ -580,27 +605,23 @@ int run_worker(int descriptor) {
           };
         }
         std::optional<core::ControlledStateDTO> qualified_target;
-        auto result = (candidate.collision_mode == core::PlannerCollisionMode::kDiagnosticDisabled &&
-                       (!diagnostic_computer || control.deadline_expired()))
-            ? core::Result<core::TrajectoryDTO>::Err(core::ErrorDTO{
-                  "planning_timeout", "Diagnostic planning timed out", {{"reason", "planning_timeout"}}})
+        auto result =
+            (candidate.collision_mode ==
+                 core::PlannerCollisionMode::kDiagnosticDisabled &&
+             (!diagnostic_computer || control.deadline_expired()))
+            ? core::Result<core::TrajectoryDTO>::Err(
+                  core::MakeError("planning_timeout",
+                                  core::ErrorReason::planning_timeout))
             : (diagnostic_computer ? diagnostic_computer.get() : &computer)->compute(
                   candidate, control, &qualified_target);
         if (control.deadline_expired && control.deadline_expired()) {
-          core::ErrorDTO error{"planning_timeout",
-              candidate.collision_mode == core::PlannerCollisionMode::kDiagnosticDisabled
-                  ? "Diagnostic planning timed out" : "Moving replacement preparation timed out", {}};
+          // The expiry is the answer; the underlying failure keeps its typed
+          // error as the cause.
+          auto error = core::MakeError("planning_timeout",
+                                       core::ErrorReason::planning_timeout);
           if (!result.ok()) {
-            const auto &underlying = result.error();
-            error.details = underlying.details;
-            error.details.try_emplace("underlying_error_code", underlying.code);
-            error.details.try_emplace("underlying_error_message", underlying.message);
-            if (const auto reason = underlying.details.find("reason");
-                reason != underlying.details.end()) {
-              error.details.try_emplace("underlying_error_reason", reason->second);
-            }
+            core::SetCause(error, result.error());
           }
-          error.details["reason"] = "planning_timeout";
           result = core::Result<core::TrajectoryDTO>::Err(std::move(error));
         }
         send_frame(descriptor, MessageType::kPlanResult,
@@ -635,10 +656,13 @@ int run_worker(int descriptor) {
           apply_pair_margins(*scene, {}, applied_margins);
           apply_contact_pairs(*scene, candidate.contact_allowed_pairs, applied_contact_pairs);
         }
-        auto result = (candidate.collision_mode == core::PlannerCollisionMode::kDiagnosticDisabled &&
-                       (!diagnostic_computer || control.deadline_expired()))
-            ? core::Result<std::vector<double>>::Err(core::ErrorDTO{
-                  "planning_timeout", "Diagnostic IK timed out", {{"reason", "planning_timeout"}}})
+        auto result =
+            (candidate.collision_mode ==
+                 core::PlannerCollisionMode::kDiagnosticDisabled &&
+             (!diagnostic_computer || control.deadline_expired()))
+            ? core::Result<std::vector<double>>::Err(
+                  core::MakeError("planning_timeout",
+                                  core::ErrorReason::planning_timeout))
             : (diagnostic_computer ? diagnostic_computer.get() : &computer)->solve_ik(
                   candidate.goal, candidate.base_frame, candidate.tcp_frame,
                   candidate.seed_state, candidate.timeout_s, control,
@@ -658,6 +682,17 @@ int run_worker(int descriptor) {
   }
 }
 
+/// Frames `value` as the worker's answer to a request it could not answer; a
+/// failed send ends the worker either way.
+void send_protocol_error(int descriptor,
+                         worker_protocol::ProtocolErrorDTO value) {
+  try {
+    send_frame(descriptor, MessageType::kProtocolError,
+               worker_protocol::encode_protocol_error(value));
+  } catch (...) {
+  }
+}
+
 }  // namespace
 }  // namespace manyforge::roboplan_backend
 
@@ -670,12 +705,77 @@ int main(int argc, char** argv) {
     const auto parent = parse_parent_pid(argc, argv);
     constrain_process(parent);
     return run_worker(descriptor);
-  } catch (const std::exception& error) {
-    try {
-      send_frame(descriptor, worker_protocol::MessageType::kProtocolError,
-                 worker_protocol::encode_protocol_error(error.what()));
-    } catch (...) {
+  } catch (const SceneMeshUnavailable& mesh_error) {
+    manyforge::link::ErrorDetailsPlanningFailureT details;
+    details.mesh = mesh_error.mesh;
+    auto error = manyforge::core::MakeError(
+        "planning_failed", manyforge::core::ErrorReason::scene_mesh_unavailable,
+        std::move(details));
+    if (!mesh_error.external_text.empty()) {
+      manyforge::core::SetExternalText(error, mesh_error.external_text);
     }
+    error.producer = std::string(kProducer);
+    const auto report = manyforge::core::ErrorJson(error);
+    send_protocol_error(
+        descriptor,
+        {worker_protocol::ProtocolErrorKind::kSceneMeshUnavailable,
+         mesh_error.mesh, std::move(error)});
+    manyforge::core::LogLine(manyforge::core::LogSeverity::kError, report);
+    return 2;
+  } catch (const WorkerFailure& failure) {
+    auto error = manyforge::core::MakeError(
+        "internal_error", manyforge::core::ErrorReason::native_worker_failure);
+    if (!failure.external_text.empty()) {
+      manyforge::core::SetExternalText(error, failure.external_text);
+    }
+    error.producer = std::string(kProducer);
+    send_protocol_error(descriptor,
+                        {worker_protocol::ProtocolErrorKind::kProtocol, {},
+                         std::move(error)});
+    manyforge::core::LogLine(manyforge::core::LogSeverity::kError,
+                             failure.what());
+    return 2;
+  } catch (const worker_protocol::ProtocolViolation& violation) {
+    auto error = manyforge::core::MakeError(
+        "internal_error", manyforge::core::ErrorReason::native_worker_failure);
+    error.producer = std::string(kProducer);
+    send_protocol_error(descriptor,
+                        {worker_protocol::ProtocolErrorKind::kProtocol, {},
+                         std::move(error)});
+    manyforge::core::LogLine(manyforge::core::LogSeverity::kError,
+                             violation.what());
+    return 2;
+  } catch (const manyforge::core::ProblemError& problem) {
+    auto error = problem.AsError<manyforge::link::ErrorDetailsExecutionTimingT>(
+        "internal_error", manyforge::core::ErrorReason::native_worker_failure,
+        kProducer);
+    send_protocol_error(descriptor,
+                        {worker_protocol::ProtocolErrorKind::kProtocol, {},
+                         std::move(error)});
+    manyforge::core::LogLine(manyforge::core::LogSeverity::kError,
+                             problem.what());
+    return 2;
+  } catch (const manyforge::core::TypedError& inner) {
+    // The worker's code stays; the inner typed refusal is its cause (C18).
+    auto error = manyforge::core::MakeError(
+        "internal_error", manyforge::core::ErrorReason::native_worker_failure);
+    error.producer = std::string(kProducer);
+    manyforge::core::SetCause(error, inner.error());
+    send_protocol_error(descriptor,
+                        {worker_protocol::ProtocolErrorKind::kProtocol, {},
+                         std::move(error)});
+    manyforge::core::LogLine(manyforge::core::LogSeverity::kError,
+                             inner.what());
+    return 2;
+  } catch (const std::exception& error) {
+    // Everything left came from outside ManyForge (RoboPlan, the operating
+    // system, a parser): its text enters as external_text, cut at 1 KiB.
+    auto typed = manyforge::core::CauseOf(
+        error, "internal_error", kProducer,
+        manyforge::core::ErrorReason::native_worker_failure);
+    send_protocol_error(descriptor,
+                        {worker_protocol::ProtocolErrorKind::kProtocol, {},
+                         std::move(typed)});
     manyforge::core::LogLine(manyforge::core::LogSeverity::kError,
                              error.what());
     return 2;

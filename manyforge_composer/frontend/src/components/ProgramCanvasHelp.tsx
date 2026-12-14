@@ -1,4 +1,4 @@
-import type { RefObject } from 'react';
+import { memo, type RefObject } from 'react';
 
 import { OverlayPanel } from './OverlayPanel';
 import { ProgramCategoryIcon, ProgramHeldBadge, ProgramKindSymbol } from './programNodeGlyphs';
@@ -33,7 +33,8 @@ const SHORTCUTS = [
  * Legend and short how-to for the Program tree editor, opened by its "?"
  * button. Presentation only.
  */
-export function ProgramCanvasHelp({
+// Static help: memoized, it renders again only when it opens or closes.
+export const ProgramCanvasHelp = memo(function ProgramCanvasHelp({
   open,
   onClose,
   returnFocusRef,
@@ -130,4 +131,4 @@ export function ProgramCanvasHelp({
       </div>
     </OverlayPanel>
   );
-}
+});

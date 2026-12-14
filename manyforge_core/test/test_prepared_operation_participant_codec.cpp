@@ -1,4 +1,5 @@
 #include <gtest/gtest.h>
+#include <manyforge_core/types/typed_error.hpp>
 
 #include <algorithm>
 #include <array>
@@ -115,7 +116,7 @@ namespace {
       value.runtime_unit_epochs.begin(), value.runtime_unit_epochs.end(),
       [](const auto& lhs, const auto& rhs) { return lhs.runtime_unit_id < rhs.runtime_unit_id; });
   auto verified = verify_runtime_participant_binding(std::move(value));
-  if (!verified.ok()) throw std::logic_error(verified.error().message);
+  if (!verified.ok()) throw TypedError(verified.error());
   return std::move(verified.value());
 }
 
@@ -172,7 +173,7 @@ namespace {
       {{path.control_binding_id, path.control_binding_revision, path.control_route_id,
         EndpointRoleId("endpoint.command"), "controller.command", true, false}}};
   auto verified = verify_controller_lifecycle_expected_domain(std::move(value));
-  if (!verified.ok()) throw std::logic_error(verified.error().message);
+  if (!verified.ok()) throw TypedError(verified.error());
   return std::move(verified.value());
 }
 
@@ -189,7 +190,7 @@ struct SealedInputs final {
       {binding.value().controllable_component_id, ComponentLifecycleGeneration(9U), domain.value(),
        base},
       binding, domain);
-  if (!readiness.ok()) throw std::logic_error(readiness.error().message);
+  if (!readiness.ok()) throw TypedError(readiness.error());
   return {std::move(binding), std::move(domain), std::move(readiness.value())};
 }
 
@@ -228,7 +229,7 @@ struct SealedInputs final {
   auto stop =
       MakePreparedParticipantStopPlan(readiness.value().resolved_stop_base_plan,
                                       std::move(stop_context), binding.resources, DefaultLimits());
-  if (!stop.ok()) throw std::logic_error(stop.error().details.at("reason"));
+  if (!stop.ok()) throw TypedError(stop.error());
   const auto& domain = readiness.value().expected_controller_domain;
   const auto& interface_binding = domain.expected_bindings.front();
   PreparedParticipantSelectedRouteDTO route{domain.expected_endpoints};
@@ -445,7 +446,7 @@ TEST(PreparedOperationParticipantCodecTest, SealsAndEncodesBothPayloadTags) {
   auto command = MakePreparedOperationParticipant(
       Candidate(command_inputs.binding, command_inputs.readiness, CommandPayload()),
       command_inputs.binding, command_inputs.readiness);
-  ASSERT_TRUE(command.ok()) << command.error().details.at("reason");
+  ASSERT_TRUE(command.ok()) << ErrorJson(command.error());
   // Current candidates prove deterministic construction.
   const auto rebuilt = MakePreparedOperationParticipant(
       Candidate(command_inputs.binding, command_inputs.readiness, CommandPayload()),
@@ -459,7 +460,7 @@ TEST(PreparedOperationParticipantCodecTest, SealsAndEncodesBothPayloadTags) {
   auto motion = MakePreparedOperationParticipant(
       Candidate(motion_inputs.binding, motion_inputs.readiness, capped_payload),
       motion_inputs.binding, motion_inputs.readiness);
-  ASSERT_TRUE(motion.ok()) << motion.error().details.at("reason");
+  ASSERT_TRUE(motion.ok()) << ErrorJson(motion.error());
   EXPECT_FALSE(motion.value().motion_endpoint.has_value());
   // Byte-identity guard: the prepared contract of both fixture products. K3
   // (sealed Stop plans) left these bytes unchanged; they moved only with the
@@ -496,15 +497,13 @@ TEST(PreparedOperationParticipantCodecTest, RejectsCartesianMilestonesForAnother
   };
   auto wrong_kind = seal();
   ASSERT_FALSE(wrong_kind.ok());
-  EXPECT_EQ(wrong_kind.error().details.at("reason"),
-            "prepared_cartesian_waypoint_milestones_mismatch");
+  EXPECT_TRUE(HasReason(wrong_kind.error(), ErrorReason::prepared_cartesian_waypoint_milestones_mismatch));
   CartesianPathDTO path;
   path.waypoints.resize(3U);
   payload.plan_request.motion = path;
   auto wrong_count = seal();
   ASSERT_FALSE(wrong_count.ok());
-  EXPECT_EQ(wrong_count.error().details.at("reason"),
-            "prepared_cartesian_waypoint_milestones_mismatch");
+  EXPECT_TRUE(HasReason(wrong_count.error(), ErrorReason::prepared_cartesian_waypoint_milestones_mismatch));
 }
 
 TEST(PreparedOperationParticipantCodecTest, CollisionRulesArePartOfThePreparedContract) {
@@ -547,13 +546,13 @@ TEST(PreparedOperationParticipantCodecTest, BackendBindingRejectsCrossedParticip
   EXPECT_EQ(
       prepared_participant_backend_binding_field_error(
           made.value(), inputs.binding, PreparedParticipantPayloadKindDTO::kCapabilityCommand),
-      "prepared_participant_backend_shape_invalid");
+      std::optional(ErrorReason::prepared_participant_backend_shape_invalid));
 
   auto crossed = made.value();
   crossed.controller().control_route_id = ControlRouteId("route.other");
   EXPECT_EQ(prepared_participant_backend_binding_field_error(
                 crossed, inputs.binding, PreparedParticipantPayloadKindDTO::kMotionExecution),
-            "prepared_participant_backend_control_route_id_mismatch");
+            std::optional(ErrorReason::prepared_participant_backend_control_route_id_mismatch));
 }
 
 TEST(PreparedOperationParticipantCodecTest,
@@ -569,12 +568,12 @@ TEST(PreparedOperationParticipantCodecTest,
   physical_value.program_revision = ProgramRevision(Digest('e'));
   physical_value.program_binding_id = ProgramBindingId(Digest('f'));
   auto physical = verify_runtime_participant_binding(std::move(physical_value));
-  ASSERT_TRUE(physical.ok()) << physical.error().message;
+  ASSERT_TRUE(physical.ok()) << ErrorJson(physical.error());
 
   EXPECT_EQ(
       prepared_participant_backend_binding_field_error(
           made.value(), physical.value(), PreparedParticipantPayloadKindDTO::kMotionExecution),
-      "prepared_participant_backend_program_revision_mismatch");
+      std::optional(ErrorReason::prepared_participant_backend_program_revision_mismatch));
   EXPECT_FALSE(
       prepared_participant_backend_physical_binding_field_error(
           made.value(), physical.value(), PreparedParticipantPayloadKindDTO::kMotionExecution)
@@ -588,7 +587,7 @@ TEST(PreparedOperationParticipantCodecTest,
   shared_frame.reference.frame_id = FrameRoleId("shared_frame_role");
   shared_value.frame_bindings.push_back(std::move(shared_frame));
   auto shared = verify_runtime_participant_binding(std::move(shared_value));
-  ASSERT_TRUE(shared.ok()) << shared.error().message;
+  ASSERT_TRUE(shared.ok()) << ErrorJson(shared.error());
   EXPECT_FALSE(
       prepared_participant_backend_physical_binding_field_error(
           made.value(), shared.value(), PreparedParticipantPayloadKindDTO::kMotionExecution)
@@ -598,7 +597,7 @@ TEST(PreparedOperationParticipantCodecTest,
   crossed.controller().control_route_id = ControlRouteId("route.other");
   EXPECT_EQ(prepared_participant_backend_physical_binding_field_error(
                 crossed, physical.value(), PreparedParticipantPayloadKindDTO::kMotionExecution),
-            "prepared_participant_backend_control_route_id_mismatch");
+            std::optional(ErrorReason::prepared_participant_backend_control_route_id_mismatch));
 }
 
 TEST(PreparedOperationParticipantCodecTest,
@@ -622,7 +621,7 @@ TEST(PreparedOperationParticipantCodecTest,
   auto interrupted_result =
       MakePreparedOperationParticipant(std::move(interrupted), inputs.binding, inputs.readiness);
   ASSERT_FALSE(interrupted_result.ok());
-  EXPECT_EQ(interrupted_result.error().details.at("reason"), "motion_interrupt_scope_invalid");
+  EXPECT_TRUE(HasReason(interrupted_result.error(), ErrorReason::motion_interrupt_scope_invalid));
 
   auto weaker = candidate;
   std::get<PreparedMotionExecutionDTO>(weaker.payload)
@@ -630,7 +629,7 @@ TEST(PreparedOperationParticipantCodecTest,
   auto weaker_result =
       MakePreparedOperationParticipant(std::move(weaker), inputs.binding, inputs.readiness);
   ASSERT_FALSE(weaker_result.ok());
-  EXPECT_EQ(weaker_result.error().details.at("reason"), "motion_payload_join_invalid");
+  EXPECT_TRUE(HasReason(weaker_result.error(), ErrorReason::motion_payload_join_invalid));
   auto unexpectedly_lower = candidate;
   std::get<PreparedMotionExecutionDTO>(unexpectedly_lower.payload)
       .plan_request.speed_profile.max_tcp_linear_speed_mps = 0.25;
@@ -664,7 +663,7 @@ TEST(PreparedOperationParticipantCodecTest,
   auto stop =
       MakePreparedParticipantStopPlan(inputs.readiness.value().resolved_stop_base_plan, context,
                                       inputs.binding.value().resources, DefaultLimits());
-  ASSERT_TRUE(stop.ok()) << stop.error().message;
+  ASSERT_TRUE(stop.ok()) << ErrorJson(stop.error());
   std::get<PreparedMotionExecutionDTO>(candidate.payload)
       .interrupt_scopes.push_back({MotionInterruptScopeId("search.scope"),
                                    InterruptPolicyId("search.policy"),
@@ -677,7 +676,7 @@ TEST(PreparedOperationParticipantCodecTest,
                                    stop.value()});
   const auto made =
       MakePreparedOperationParticipant(candidate, inputs.binding, inputs.readiness);
-  ASSERT_TRUE(made.ok()) << made.error().message;
+  ASSERT_TRUE(made.ok()) << ErrorJson(made.error());
   const auto& scope =
       std::get<PreparedMotionExecutionDTO>(made.value().payload).interrupt_scopes.front();
   EXPECT_EQ(scope.stop_plan, stop.value());
@@ -708,7 +707,7 @@ TEST(PreparedOperationParticipantCodecTest,
   auto candidate = Candidate(inputs.binding, inputs.readiness, MotionPayload(inputs));
   auto prepared =
       MakePreparedOperationParticipant(candidate, inputs.binding, inputs.readiness);
-  ASSERT_TRUE(prepared.ok()) << prepared.error().message;
+  ASSERT_TRUE(prepared.ok()) << ErrorJson(prepared.error());
   candidate = prepared.value();
   auto& scopes = std::get<PreparedMotionExecutionDTO>(candidate.payload).interrupt_scopes;
   scopes.push_back({MotionInterruptScopeId("fault.scope"),
@@ -723,7 +722,7 @@ TEST(PreparedOperationParticipantCodecTest,
                     InterruptPreemptionAction::kPreemptTrajectory});
   const auto sealed =
       MakePreparedOperationParticipant(candidate, inputs.binding, inputs.readiness);
-  ASSERT_TRUE(sealed.ok()) << sealed.error().message;
+  ASSERT_TRUE(sealed.ok()) << ErrorJson(sealed.error());
   candidate = sealed.value();
   // The fault scope is part of the prepared contract.
   EXPECT_NE(candidate.prepared_contract_digest, prepared.value().prepared_contract_digest);
@@ -753,7 +752,7 @@ TEST(PreparedOperationParticipantCodecTest,
                                             std::nullopt,
                                             MotionInterruptNodeCategory::kGeneric},
       binding.resources, DefaultLimits());
-  ASSERT_TRUE(foreign_plan.ok()) << foreign_plan.error().message;
+  ASSERT_TRUE(foreign_plan.ok()) << ErrorJson(foreign_plan.error());
   crossed = candidate;
   std::get<PreparedMotionExecutionDTO>(crossed.payload).interrupt_scopes.front().stop_plan =
       foreign_plan.value();
@@ -766,7 +765,7 @@ TEST(PreparedOperationParticipantCodecTest, MovingPrefixKeepsItsCapAndExactPrepa
   const auto payload = MovingPayload(inputs);
   auto made = MakePreparedOperationParticipant(Candidate(inputs.binding, inputs.readiness, payload),
                                                inputs.binding, inputs.readiness);
-  ASSERT_TRUE(made.ok()) << made.error().details.at("reason");
+  ASSERT_TRUE(made.ok()) << ErrorJson(made.error());
   const auto& restored = std::get<PreparedMotionExecutionDTO>(made.value().payload);
   ASSERT_TRUE(restored.plan_request.moving_replacement);
   ASSERT_TRUE(restored.validation_evidence.noncollision_result.moving_replacement);
@@ -847,7 +846,7 @@ TEST(PreparedOperationParticipantCodecTest,
       .command_qualification.controlled_substitution_contract->fallback_stop_modes.push_back(
           MotionControlledStopMode::kSpringBackFast);
   const auto remade_base = MakeResolvedStopBasePlan(std::move(base_candidate));
-  ASSERT_TRUE(remade_base.ok()) << remade_base.error().message;
+  ASSERT_TRUE(remade_base.ok()) << ErrorJson(remade_base.error());
   const auto base = remade_base.value();
   const auto inputs = Inputs(base, false);
   auto candidate = Candidate(inputs.binding, inputs.readiness, MotionPayload(inputs));
@@ -866,7 +865,7 @@ TEST(PreparedOperationParticipantCodecTest,
   defaults.fallback_stop_modes = {MotionInterruptStopMode::kSpringBackHold,
                                   MotionInterruptStopMode::kSpringBackFast};
   const auto selected = SelectIoRuleStopProfile(defaults, MotionInterruptStopMode::kSpringBackHold);
-  ASSERT_TRUE(selected.ok()) << selected.error().message;
+  ASSERT_TRUE(selected.ok()) << ErrorJson(selected.error());
   const auto profile = selected.value();
   EXPECT_EQ(profile.fallback_stop_modes, (std::vector{MotionInterruptStopMode::kSpringBackFast}));
   PreparedParticipantStopPlanContextDTO context{
@@ -883,7 +882,7 @@ TEST(PreparedOperationParticipantCodecTest,
   const auto plan =
       MakePreparedParticipantStopPlan(inputs.readiness.value().resolved_stop_base_plan, context,
                                       inputs.binding.value().resources, DefaultLimits());
-  ASSERT_TRUE(plan.ok()) << plan.error().message;
+  ASSERT_TRUE(plan.ok()) << ErrorJson(plan.error());
   const auto& prepared_plan = *plan.value();
   ASSERT_EQ(prepared_plan.stage_commands.size(), base.escalation_stages.size());
   for (std::size_t index = 0; index < base.escalation_stages.size(); ++index)
@@ -916,7 +915,7 @@ TEST(PreparedOperationParticipantCodecTest,
                                    entry.value()});
   const auto sealed =
       MakePreparedOperationParticipant(candidate, inputs.binding, inputs.readiness);
-  ASSERT_TRUE(sealed.ok()) << sealed.error().message;
+  ASSERT_TRUE(sealed.ok()) << ErrorJson(sealed.error());
   candidate = sealed.value();
   const auto& scope =
       std::get<PreparedMotionExecutionDTO>(candidate.payload).interrupt_scopes.front();
@@ -945,7 +944,7 @@ TEST(PreparedOperationParticipantCodecTest, CapturesQualifiedTcpAndRejectsCrosse
                                        ModelRevision("model.revision"), "robot_fingertip"},
                                       {}};
   auto selected = verify_runtime_participant_binding(value);
-  ASSERT_TRUE(selected.ok()) << selected.error().message;
+  ASSERT_TRUE(selected.ok()) << ErrorJson(selected.error());
   inputs.binding = std::move(selected.value());
   auto payload = MotionPayload(inputs);
   payload.plan_request.tcp_frame = ResolvedComponentModelFrameDTO{
@@ -954,7 +953,7 @@ TEST(PreparedOperationParticipantCodecTest, CapturesQualifiedTcpAndRejectsCrosse
       value.motion_endpoint->frame.model_revision};
   auto prepared = MakePreparedOperationParticipant(
       Candidate(inputs.binding, inputs.readiness, payload), inputs.binding, inputs.readiness);
-  ASSERT_TRUE(prepared.ok()) << prepared.error().details.at("reason");
+  ASSERT_TRUE(prepared.ok()) << ErrorJson(prepared.error());
   EXPECT_EQ(prepared.value().motion_endpoint, value.motion_endpoint);
   auto wrong_frame = payload;
   wrong_frame.plan_request.tcp_frame = ResolvedComponentModelFrameDTO{
@@ -971,7 +970,7 @@ TEST(PreparedOperationParticipantCodecTest, CapturesQualifiedTcpAndRejectsCrosse
   const auto restamped = MakePreparedOperationParticipant(
       Candidate(inputs.binding, inputs.readiness, owner_stamped), inputs.binding, inputs.readiness);
   ASSERT_FALSE(restamped.ok());
-  EXPECT_EQ(restamped.error().details.at("reason"), "prepared_motion_endpoint_frame_mismatch");
+  EXPECT_TRUE(HasReason(restamped.error(), ErrorReason::prepared_motion_endpoint_frame_mismatch));
   EXPECT_EQ(prepared_motion_tcp_entry(prepared.value()),
             std::optional(TcpEntryReferenceDTO{
                 {ControllableComponentId("robot.1"), CommandTargetId("arm")},

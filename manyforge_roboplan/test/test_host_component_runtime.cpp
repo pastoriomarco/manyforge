@@ -35,10 +35,13 @@ class InstantAdapter final : public core::IComponentAdapter {
     ComponentState state;
     state.lifecycle = lifecycle_;
     state.activity = activity_;
-    if (lifecycle_ == ComponentLifecycle::kFault)
-      state.fault = core::Fault{core::FaultCode::kProtectiveStop, "Protective stop", true,
-                                core::FaultOperatorAction::kEnable, std::nullopt,
-                                std::nullopt, {}, 0};
+    if (lifecycle_ == ComponentLifecycle::kFault) {
+      core::Fault fault;
+      fault.code = core::FaultCode::kProtectiveStop;
+      fault.clearable = true;
+      fault.operator_action = core::FaultOperatorAction::kEnable;
+      state.fault = std::make_shared<const core::Fault>(std::move(fault));
+    }
     state.observed_at_ns = now_ns;
     return state;
   }
@@ -84,7 +87,7 @@ HostComponentRuntime::Hooks HooksFor(Recorder &recorder) {
         std::lock_guard lock(recorder.mutex);
         recorder.opened.push_back(component_id);
         if (recorder.refuse_routes)
-          return core::Result<void>::Err({"route_refused", "routes refused", {}});
+          return core::Result<void>::Err(core::MakeError("route_refused"));
         return core::Result<void>::Ok();
       },
       [&] {
@@ -310,10 +313,11 @@ TEST(HostComponentRuntime, SharedTransportRecoveryUsesTheRecordedMemberAction) {
   auto hooks = HooksFor(recorder);
   hooks.shared_transport_fault = [&](const std::string &id) -> std::optional<core::Fault> {
     if (id != "io" || !faulted.load()) return std::nullopt;
-    return core::Fault{core::FaultCode::kRosTransportFailed,
-                       "ROS transport executor thread failed: test (owner /manyforge_generic_io)",
-                       true, core::FaultOperatorAction::kRecover, std::nullopt,
-                       std::nullopt, {}, 0};
+    core::Fault fault;
+    fault.code = core::FaultCode::kRosTransportFailed;
+    fault.clearable = true;
+    fault.operator_action = core::FaultOperatorAction::kRecover;
+    return fault;
   };
   hooks.prepare_shared_transport_recovery = [&](const std::string &id)
       -> core::IComponentAdapter::PreparedRecovery {
@@ -370,10 +374,11 @@ TEST(HostComponentRuntime, SharedTransportFaultIsPublishedWithUnknownActivity) {
   auto hooks = HooksFor(recorder);
   hooks.shared_transport_fault = [](const std::string &id) -> std::optional<core::Fault> {
     if (id != "io") return std::nullopt;
-    return core::Fault{core::FaultCode::kRosTransportFailed,
-                       "ROS transport executor thread failed: test (owner /manyforge_generic_io)",
-                       true, core::FaultOperatorAction::kRecover, std::nullopt,
-                       std::nullopt, {}, 0};
+    core::Fault fault;
+    fault.code = core::FaultCode::kRosTransportFailed;
+    fault.clearable = true;
+    fault.operator_action = core::FaultOperatorAction::kRecover;
+    return fault;
   };
   HostComponentRuntime runtime(clock, std::move(hooks));
   auto io = std::make_shared<InstantAdapter>();
@@ -386,7 +391,6 @@ TEST(HostComponentRuntime, SharedTransportFaultIsPublishedWithUnknownActivity) {
   EXPECT_EQ(states[0].activity, ComponentActivity::kUnknown);
   ASSERT_TRUE(states[0].fault);
   EXPECT_EQ(states[0].fault->code, core::FaultCode::kRosTransportFailed);
-  EXPECT_NE(states[0].fault->message.find("/manyforge_generic_io"), std::string::npos);
 }
 
 TEST(HostComponentRuntime, BusyTransportRefusesBeforeOpeningRoutes) {
@@ -395,8 +399,10 @@ TEST(HostComponentRuntime, BusyTransportRefusesBeforeOpeningRoutes) {
   auto hooks = HooksFor(recorder);
   hooks.enter_transport_effect = [](const std::string &, bool)
       -> core::Result<std::shared_ptr<void>> {
+    link::ErrorDetailsComponentActionT details;
+    details.effect = "none";
     return core::Result<std::shared_ptr<void>>::Err(
-        {"component_action_in_progress", "transport recovery in progress", {}});
+        core::MakeError("component_action_in_progress", std::move(details)));
   };
   HostComponentRuntime runtime(clock, std::move(hooks));
   auto io = std::make_shared<InstantAdapter>();
@@ -531,8 +537,7 @@ class SendingWriter final : public core::IComponentAdapter, public IIoOutputWrit
   std::vector<core::Capability> capabilities() const override { return {}; }
   SetOutputResult SetOutput(std::string_view, std::variant<bool, double>, std::stop_token stop) override {
     if (stop.stop_requested())
-      return {ActionOutcome::kFailed,
-              core::ActionError{"component_action_interrupted_by_stop", "not sent", std::nullopt, std::nullopt}};
+      return {ActionOutcome::kFailed, core::MakeError("component_action_interrupted_by_stop")};
     ++sent;
     if (on_send) on_send();
     return {ActionOutcome::kSucceeded, std::nullopt};

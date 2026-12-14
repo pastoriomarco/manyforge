@@ -38,23 +38,26 @@ const std::string kRevisionId = Digest('d');
   return Obj({{"component_id", Text(component)}, {"frame_id", Text(frame)}});
 }
 
-/// A refusal of `ref` carrying its reason (the Kernel's refusal shape).
-[[nodiscard]] HeldEvent RefusedWith(const RequestRef ref, std::string code, std::string reason) {
-  return RefusalOf(ref, std::move(code), {{"reason", Text(std::move(reason))}});
+/// A refusal of `ref` carrying its typed `reason`.
+[[nodiscard]] HeldEvent RefusedWith(const RequestRef ref, std::string code,
+                                    const std::optional<link::ErrorReason> reason = std::nullopt) {
+  return RefusalOf(ref, std::move(code), {}, reason);
 }
 
 /// The scene owner's failed commit of `ref` (OD-499 (47); manager_daemon.cpp
 /// SendSceneCommit): the commit's result with the owner's `error` and its
 /// typed `projection_status`, as test_production_ports.py `_scene_rejection`
 /// answers (`not_attempted`).
-[[nodiscard]] HeldEvent SceneRefusedWith(const RequestRef ref, std::string code, std::string reason,
+[[nodiscard]] HeldEvent SceneRefusedWith(const RequestRef ref, std::string code,
+                                         const std::optional<ErrorReason> reason = std::nullopt,
                                          std::string projection_status = "not_attempted") {
+  Object error{{"code", Text(code)}, {"details", Obj(WithNullableArmMembers(code, {}))},
+               {"producer", Text("manager")}};
+  if (reason.has_value())
+    error.emplace_back("reason", Text(std::string(link::EnumNameErrorReason(*reason))));
   return ResultOf(ref, "scene_scene_commit",
                   {{"committed_projection_revision", CanonicalValue()},
-                   {"error", Obj({{"code", Text(std::move(code))},
-                                  {"message", Text("refused")},
-                                  {"details", Obj({{"reason", Text(std::move(reason))}})},
-                                  {"producer", Text("manager")}})},
+                   {"error", Obj(std::move(error))},
                    {"projection_status", Text(std::move(projection_status))},
                    {"replay_status", Text("accepted_new")},
                    {"request_key", Text("key")},
@@ -491,7 +494,8 @@ TEST(SetTcpNode, AdmittedSetTcpFailureKeepsItsCodeBeforeTheFailure) {
   auto action = bench.rig.Make("motion.set_tcp", SetTcpInputs(FlangeEntry()), "set-tcp");
   auto context = bench.rig.Context("set-tcp");
   ASSERT_TRUE(action->Enter(context).running());
-  const LeafStep step = JudgeAct(*action, context, RefusedWith(context.LastRef(), "execution_rejected", "tcp_offset_not_applied"));
+  const LeafStep step =
+      JudgeAct(*action, context, RefusedWith(context.LastRef(), "execution_rejected"));
   ASSERT_TRUE(step.failed());
   EXPECT_EQ(step.failure()->code(), "execution_rejected");
 }
@@ -536,19 +540,18 @@ void CellFacts(FakeContext &context, const std::int64_t admission_generation) {
 }
 
 // KEEP-AS-REFERENCE test_production_ports.py::test_scene_node_never_retries_a_refused_commit
-// The Python rows are (code, reason): ("stale_revision", "scene_advanced")
-// and ("stale_generation", "claim_owner_epoch_stale"). The node sends one
-// commit and ends with the refusal's code; no second send.
+// The Python rows' codes (each with its own reason there: "scene_advanced",
+// "claim_owner_epoch_stale"). The node sends one commit and ends with the
+// refusal's code; no second send.
 TEST(SceneCommitNode, SceneNodeNeverRetriesARefusedCommit) {
-  for (const auto &[code, reason] : std::vector<std::pair<std::string, std::string>>{
-           {"stale_revision", "scene_advanced"}, {"stale_generation", "claim_owner_epoch_stale"}}) {
+  for (const std::string code : {"stale_revision", "stale_generation"}) {
     SCOPED_TRACE(code);
     Bench bench;
     auto action = bench.rig.Make("scene.attach_carried_object", AttachParameters(), "attach");
     auto context = bench.rig.Context("attach");
     SceneFacts(context);
     ASSERT_TRUE(action->Enter(context).running());
-    const LeafStep step = JudgeAct(*action, context, SceneRefusedWith(context.LastRef(), code, reason));
+    const LeafStep step = JudgeAct(*action, context, SceneRefusedWith(context.LastRef(), code));
     ASSERT_TRUE(step.failed());
     EXPECT_EQ(step.failure()->code(), code);
     EXPECT_EQ(context.sent.size(), 1U);
@@ -556,8 +559,8 @@ TEST(SceneCommitNode, SceneNodeNeverRetriesARefusedCommit) {
 }
 
 // KEEP-AS-REFERENCE test_production_ports.py::test_scene_node_failure_keeps_the_owner_reason
-// Partial: the owner's refusal code is kept (the message's reason suffix is
-// the Python port's rendering, not compared).
+// The owner's refusal code and typed reason are kept; the node fails with the
+// owner's error whole.
 TEST(SceneCommitNode, SceneNodeFailureKeepsTheOwnerReason) {
   Bench bench;
   auto action = bench.rig.Make("scene.detach_carried_object",
@@ -570,12 +573,13 @@ TEST(SceneCommitNode, SceneNodeFailureKeepsTheOwnerReason) {
                              {"carried_object_attachment_id", Text("attachment-1")},
                              {"carried_object_attachment_revision", Text("revision-1")}})});
   ASSERT_TRUE(action->Enter(context).running());
-  const LeafStep step =
-      JudgeAct(*action, context, SceneRefusedWith(context.LastRef(), "invalid_request", "observed_state_unavailable_at_evaluation_time"));
+  const LeafStep step = JudgeAct(*action, context,
+                                 SceneRefusedWith(context.LastRef(), "invalid_request",
+                                                  ErrorReason::observed_state_unavailable_at_evaluation_time));
   ASSERT_TRUE(step.failed());
   EXPECT_EQ(step.failure()->code(), "invalid_request");
-  const Object details = PresentedDetails(*step.failure());
-  EXPECT_EQ(*FindMember(details, "reason"), Text("observed_state_unavailable_at_evaluation_time"));
+  EXPECT_EQ(step.failure()->reason(),
+            std::optional<ErrorReason>(ErrorReason::observed_state_unavailable_at_evaluation_time));
 }
 
 // KEEP-AS-REFERENCE test_production_ports.py::test_scene_node_commit_key_follows_the_admission_generation
@@ -610,17 +614,22 @@ TEST(SceneCommitNode, ALostSceneReplyIsAnUnknownOutcomeNeverResubmitted) {
   const LeafStep step = JudgeAct(*action, context, LinkLost{LinkId::kManager, nullptr});
   ASSERT_TRUE(step.failed());
   EXPECT_EQ(step.failure()->code(), "scene_program_request_failed");
-  const Object details = PresentedDetails(*step.failure());
-  EXPECT_EQ(*FindMember(details, "outcome"), Text("unknown"));
-  EXPECT_EQ(*FindMember(details, "reason"), Text("manager_connection_lost"));
+  EXPECT_EQ(step.failure()->reason(), std::optional<ErrorReason>(ErrorReason::link_lost));
+  const auto *details = step.failure()->error().details_as_scene_object();
+  ASSERT_NE(details, nullptr);
+  EXPECT_EQ(details->outcome(),
+            std::optional<link::ErrorDetailsApplyOutcome>(link::ErrorDetailsApplyOutcome::unknown));
+  // The link's own error travels whole as the cause.
+  ASSERT_NE(step.failure()->cause(), nullptr);
+  EXPECT_EQ(step.failure()->cause()->code()->string_view(), "manager_connection_lost");
   EXPECT_EQ(context.sent.size(), 1U);
 }
 
 // KEEP-AS-REFERENCE test_production_ports.py::test_scene_commit_transport_failure_keeps_its_typed_cause_as_unknown
 // The transport's failure leaves the outcome unknown: the Python port raises
 // SceneOutcomeUnknownError, which has no `code` (the node fails with
-// scene_program_request_failed, production_ports.py scene `invoke`), its
-// typed cause kept (`cause_code`): the node's reason. Sent once.
+// scene_program_request_failed, production_ports.py scene `invoke`), the
+// transport's error whole as its cause. Sent once.
 TEST(SceneCommitNode, SceneCommitTransportFailureKeepsItsTypedCauseAsUnknown) {
   Bench bench;
   auto action = bench.rig.Make("scene.attach_carried_object", AttachParameters(), "attach");
@@ -628,34 +637,45 @@ TEST(SceneCommitNode, SceneCommitTransportFailureKeepsItsTypedCauseAsUnknown) {
   SceneFacts(context);
   ASSERT_TRUE(action->Enter(context).running());
   const LeafStep step =
-      // The details' reason is the schema's closed enum (error_details.fbs
-      // HistErrorDetailsManagerCommandUnavailable: `limit_expired` only;
-      // 0.4.1's `connect_refused` text cannot be carried, R8).
-      JudgeAct(*action, context, RefusedWith(context.LastRef(), "manager_command_unavailable", "limit_expired"));
+      // The owner's reason is `limit_expired` (error_details.yaml,
+      // manager_command_unavailable): the node fails with the outcome
+      // unknown, the owner's error as its cause.
+      JudgeAct(*action, context,
+               RefusedWith(context.LastRef(), "manager_command_unavailable", ErrorReason::limit_expired));
   ASSERT_TRUE(step.failed());
   EXPECT_EQ(step.failure()->code(), "scene_program_request_failed");
-  const Object details = PresentedDetails(*step.failure());
-  EXPECT_EQ(*FindMember(details, "outcome"), Text("unknown"));
-  EXPECT_EQ(*FindMember(details, "reason"), Text("manager_command_unavailable"));
+  EXPECT_EQ(step.failure()->reason(), std::optional<ErrorReason>(ErrorReason::outcome_unconfirmed));
+  const auto *details = step.failure()->error().details_as_scene_object();
+  ASSERT_NE(details, nullptr);
+  EXPECT_EQ(details->outcome(),
+            std::optional<link::ErrorDetailsApplyOutcome>(link::ErrorDetailsApplyOutcome::unknown));
+  ASSERT_NE(step.failure()->cause(), nullptr);
+  EXPECT_EQ(step.failure()->cause()->code()->string_view(), "manager_command_unavailable");
   EXPECT_EQ(context.sent.size(), 1U);
 }
 
 // production_ports.py `_scene_result`: a refusal whose projection is
 // uncertain (`failed_projection_uncertain`) has no proven result: unknown,
-// scene_program_request_failed with the owner's code as its reason.
+// scene_program_request_failed caused by the owner's error.
 TEST(SceneCommitNode, AnUncertainProjectionRefusalIsAnUnknownOutcome) {
   Bench bench;
   auto action = bench.rig.Make("scene.attach_carried_object", AttachParameters(), "attach");
   auto context = bench.rig.Context("attach");
   SceneFacts(context);
   ASSERT_TRUE(action->Enter(context).running());
-  const LeafStep step = JudgeAct(*action,
-      context, SceneRefusedWith(context.LastRef(), "scene_projection_failed", "provider_lost", "failed_projection_uncertain"));
+  const LeafStep step =
+      JudgeAct(*action, context,
+               SceneRefusedWith(context.LastRef(), "scene_projection_failed", std::nullopt,
+                                "failed_projection_uncertain"));
   ASSERT_TRUE(step.failed());
   EXPECT_EQ(step.failure()->code(), "scene_program_request_failed");
-  const Object details = PresentedDetails(*step.failure());
-  EXPECT_EQ(*FindMember(details, "outcome"), Text("unknown"));
-  EXPECT_EQ(*FindMember(details, "reason"), Text("scene_projection_failed"));
+  EXPECT_EQ(step.failure()->reason(), std::optional<ErrorReason>(ErrorReason::outcome_unconfirmed));
+  const auto *details = step.failure()->error().details_as_scene_object();
+  ASSERT_NE(details, nullptr);
+  EXPECT_EQ(details->outcome(),
+            std::optional<link::ErrorDetailsApplyOutcome>(link::ErrorDetailsApplyOutcome::unknown));
+  ASSERT_NE(step.failure()->cause(), nullptr);
+  EXPECT_EQ(step.failure()->cause()->code()->string_view(), "scene_projection_failed");
   EXPECT_EQ(context.sent.size(), 1U);
 }
 
@@ -726,18 +746,20 @@ TEST(MotionResult, ANewcomerRefusedByPriorityNamesTheWinner) {
   ASSERT_TRUE(action->Enter(context).running());
   const LeafStep step = JudgeAct(*action, context,
                                  RefusalFrame(context.LastRef().link, context.LastRef().request_id, "refused_by_priority",
-                                              {{"winner_operation_id", Text("1")},
+                                              {{"winner_operation_id", IntegerValue(1)},
                                                {"winner_node_instance_id", Text("winner")},
-                                               {"winner_node_attempt_id", Text("1")}},
-                                              "a higher-priority motion holds the robot", "kernel"));
+                                               {"winner_node_attempt_id", IntegerValue(1)}},
+                                              std::nullopt, "kernel"));
   ASSERT_TRUE(step.failed());
   EXPECT_EQ(step.failure()->code(), "refused_by_priority");
-  const Object details = PresentedDetails(*step.failure());
-  const CanonicalValue *winner = FindMember(details, "winner_operation_id");
-  ASSERT_NE(winner, nullptr);
-  EXPECT_EQ(*winner, Text("1"));
-  EXPECT_EQ(*FindMember(details, "winner_node_instance_id"), Text("winner"));
-  EXPECT_EQ(*FindMember(details, "winner_node_attempt_id"), Text("1"));
+  const auto *details = step.failure()->error().details_as_kernel_refusal();
+  ASSERT_NE(details, nullptr);
+  ASSERT_TRUE(details->winner_operation_id().has_value());
+  EXPECT_EQ(*details->winner_operation_id(), 1U);
+  ASSERT_NE(details->winner_node_instance_id(), nullptr);
+  EXPECT_EQ(details->winner_node_instance_id()->string_view(), "winner");
+  ASSERT_TRUE(details->winner_node_attempt_id().has_value());
+  EXPECT_EQ(*details->winner_node_attempt_id(), 1U);
 }
 
 // KEEP-AS-REFERENCE test_production_ports.py::test_rules_set_active_is_one_immediate_kernel_call
@@ -757,7 +779,7 @@ TEST(ControlResult, RulesSetActiveIsOneImmediateKernelCall) {
     auto action = bench.rig.Make("rules.set_active", {{"rule_id", Text("missing")}, {"active", Flag(false)}}, "rule.2");
     auto context = bench.rig.Context("rule.2");
     ASSERT_TRUE(action->Enter(context).running());
-    const LeafStep step = JudgeAct(*action, context, RefusedWith(context.LastRef(), "rule_unknown", "Rule missing is not in the Deployment"));
+    const LeafStep step = JudgeAct(*action, context, RefusedWith(context.LastRef(), "rule_unknown"));
     ASSERT_TRUE(step.failed());
     EXPECT_EQ(step.failure()->code(), "rule_unknown");
   }
@@ -865,9 +887,7 @@ TEST(PneumaticGripper, FinalPneumaticFailureKeepsItsResult) {
                         {{"outcome", Text("failed")},
                          {"position", Text("open")},
                          {"valves_written", Int(1)},
-                         {"error", Obj({{"code", Text("command_failed")},
-                                        {"message", Text("pneumatic output was not confirmed as sent")},
-                                        {"details", Obj({{"reason", Text("delivery_reply_lost")}})}})}}));
+                         {"error", Obj({{"code", Text("command_failed")}, {"details", Obj({})}, {"producer", Text("kernel")}})}}));
   ASSERT_TRUE(step.failed());
   EXPECT_EQ(step.failure()->code(), "command_failed");
 }
@@ -906,7 +926,9 @@ TEST(PneumaticGripper, UnadmittedPneumaticCommandRemainsHeldWithoutAFailure) {
   auto action = bench.rig.Make("gripper.command_position", PneumaticInputs(Named("open")));
   auto context = bench.rig.Context();
   ASSERT_TRUE(action->Enter(context).running());
-  const LeafStep step = JudgeAct(*action, context, RefusedWith(context.LastRef(), "program_node_stop_fence_active", "held"));
+  const LeafStep step = JudgeAct(*action, context,
+                                 RefusedWith(context.LastRef(), "program_node_stop_fence_active",
+                                             ErrorReason::held_before_admission));
   EXPECT_FALSE(step.failed());
 }
 
@@ -1013,7 +1035,7 @@ TEST(GripperStatus, GripperStatusReadCarriesTypedGraspEvidence) {
 }
 
 // KEEP-AS-REFERENCE test_production_ports.py::test_pick_no_feasible_candidate_preserves_authored_policy_and_diagnostics
-// Partial: the failure's code, its message and the authored failure policy.
+// Partial: the failure's code and its typed details (the authored policy).
 // The per-candidate reports are the planning result's, not the node's output.
 TEST(PlanningNode, PickNoFeasibleCandidatePreservesAuthoredPolicyAndDiagnostics) {
   Bench bench({Key("plan", "pick_planning_result")}, Targets(Descriptor("linear_m"), Identity()));
@@ -1026,20 +1048,21 @@ TEST(PlanningNode, PickNoFeasibleCandidatePreservesAuthoredPolicyAndDiagnostics)
   CanonicalValue::Array reports{Obj({{"candidate_index", Int(1)},
                                      {"stages", Arr({Obj({{"stage", Text("approach")}, {"succeeded", Flag(false)},
                                                           {"error", Obj({{"code", Text("invalid_request")},
-                                                                         {"details", Obj({{"reason", Text("motion_start_state_in_collision")}})},
-                                                                         {"message", Text("start state is in collision")}})},
+                                                                         {"details", Obj({})},
+                                                                         {"producer", Text("kernel")}})},
                                                           {"trajectory_duration_s", Num(0.0)},
                                                           {"trajectory_waypoint_count", Int(0)}})})}})};
   const LeafStep step = JudgeAct(*action, context, ResultOf(context, context.LastRef(), PlanningJob("pick", sequence_id, "no_feasible_candidate", std::move(reports))));
   ASSERT_TRUE(step.failed());
   EXPECT_EQ(step.failure()->code(), "no_feasible_candidate");
-  EXPECT_EQ(step.failure()->message(),
-            "No feasible pick/place candidate was found; last rejection at approach: start state is in collision");
-  const Object details = PresentedDetails(*step.failure());
-  EXPECT_EQ(FindMember(details, "authored_failure_policy") != nullptr
-                ? *FindMember(details, "authored_failure_policy")
-                : CanonicalValue(),
-            Text("condition_failure"));
+  const auto *details = step.failure()->error().details_as_operation_stop();
+  ASSERT_NE(details, nullptr);
+  ASSERT_NE(details->sequence_id(), nullptr);
+  EXPECT_EQ(details->sequence_id()->string_view(), sequence_id);
+  ASSERT_NE(details->authored_failure_policy(), nullptr);
+  EXPECT_EQ(details->authored_failure_policy()->string_view(), "condition_failure");
+  ASSERT_NE(details->authored_failure_policy_parameter(), nullptr);
+  EXPECT_EQ(details->authored_failure_policy_parameter()->string_view(), "no_feasible_plan_policy");
 }
 
 // KEEP-AS-REFERENCE test_production_ports.py::test_place_intent_preserves_authored_pose_and_has_no_grasp_exception
@@ -1152,7 +1175,7 @@ TEST(MotionControlResult, CloseOperationIsFencedWithoutAFreshAttemptAndRetiresTh
   const RequestRef first = context.LastRef();
   ASSERT_TRUE(JudgeAct(*action, context, FactOf(first, "operation_assessment", CloseAssessment(3, true))).running());
   const LeafStep failed = JudgeAct(*action, context, ResultOf(context, first, SubmitResultOf({{"outcome", Text("failed")},
-                                                                  {"terminal_error", Obj({{"code", Text("planning_failed")}, {"message", Text("no plan")}, {"details", Obj({})}})}})));
+                                                                  {"terminal_error", Obj({{"code", Text("planning_failed")}, {"details", Obj({})}, {"producer", Text("kernel")}})}})));
   ASSERT_TRUE(failed.failed());
   ASSERT_FALSE(bench.rig.after.requests.empty());
   const SentRequest &close = bench.rig.after.requests.back();
@@ -1176,7 +1199,7 @@ TEST(MotionControlResult, ARefusedCloseKeepsTheOperationRetainedForReset) {
   const RequestRef first = context.LastRef();
   ASSERT_TRUE(JudgeAct(*action, context, FactOf(first, "operation_assessment", CloseAssessment(3, true))).running());
   const LeafStep failed = JudgeAct(*action, context, ResultOf(context, first, SubmitResultOf({{"outcome", Text("failed")},
-                                                                  {"terminal_error", Obj({{"code", Text("planning_failed")}, {"message", Text("no plan")}, {"details", Obj({})}})}})));
+                                                                  {"terminal_error", Obj({{"code", Text("planning_failed")}, {"details", Obj({})}, {"producer", Text("kernel")}})}})));
   ASSERT_TRUE(failed.failed());
   EXPECT_EQ(failed.failure()->code(), "planning_failed");
   EXPECT_EQ(bench.rig.after.requests.size(), 1U);
@@ -1201,7 +1224,7 @@ TEST(MotionControlResult, ARuleHoldsRefusalIsTheKernelsOwnAdmissionRefusal) {
   auto action = bench.rig.Make("motion.move_to_pose", MovePoseParams());
   auto context = bench.rig.Context();
   ASSERT_TRUE(action->Enter(context).running());
-  const LeafStep step = JudgeAct(*action, context, RefusedWith(context.LastRef(), "rule_holds", "a rule holds the motion"));
+  const LeafStep step = JudgeAct(*action, context, RefusedWith(context.LastRef(), "rule_holds"));
   ASSERT_TRUE(step.failed());
   EXPECT_EQ(step.failure()->code(), "rule_holds");
 }

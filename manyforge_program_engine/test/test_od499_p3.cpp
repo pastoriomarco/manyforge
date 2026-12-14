@@ -53,8 +53,7 @@ TEST(Od499P3, AWaitOnAStillEmptyKeyIsEnteredAndWaits) {
   auto store = OpenStore(Program({Key("part_present", "bool", KeyAccess::kReadWrite)}));
   const auto resolved = ResolveAttemptInputs(*store, CatalogParameterRules::Build(),
                                              Request("logic.wait_for_value", Comparison()));
-  ASSERT_TRUE(std::holds_alternative<AttemptInputs>(resolved))
-      << std::get<NodeFailure>(resolved).code() << ": " << std::get<NodeFailure>(resolved).message();
+  ASSERT_TRUE(std::holds_alternative<AttemptInputs>(resolved)) << ErrorJson(std::get<NodeFailure>(resolved));
   // No value yet: the attempt carries none for the key (the wait watches it).
   EXPECT_FALSE(std::get<AttemptInputs>(resolved).blackboard.contains("key"));
 }

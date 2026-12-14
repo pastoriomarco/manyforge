@@ -4,10 +4,10 @@
 
 #include <cstdint>
 #include <manyforge_core/types/strong_id.hpp>
+#include <manyforge_core/types/typed_error.hpp>
 #include <manyforge_deployment/verified_retained_bundle.hpp>
 #include <optional>
 #include <span>
-#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -20,10 +20,11 @@ struct HostStatus;
 
 namespace manyforge::component_manager {
 
-class ExecutionHostUnitAdmissionError final
-    : public std::invalid_argument {
+/// A launch descriptor, host reply or admission fact that breaks its rules:
+/// the typed problem (path, kind) and, where a library text entered, that text.
+class ExecutionHostUnitAdmissionError final : public core::ProblemError {
 public:
-  using std::invalid_argument::invalid_argument;
+  using core::ProblemError::ProblemError;
 };
 
 /// Effect-free admission for one exact retained execution product.

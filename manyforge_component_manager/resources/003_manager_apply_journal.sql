@@ -1,5 +1,8 @@
--- ManyForge UA4 typed named-Apply journal, version 26.
+-- ManyForge UA4 typed named-Apply journal, version 27.
 --
+-- Version 27: the retained failure is one typed error (code, reason, typed
+-- details, typed cause, outside text) in one column, not a
+-- code/message/cause-code/cause-details/producer column set.
 -- Version 26: record digests use the shared content-identity scheme (OD-470).
 -- Version 25: no Deployment artifact id; the Deployment revision identifies
 -- the candidate (OD-369).
@@ -17,10 +20,10 @@
 -- private selected-bundle materialization, public publication,
 -- exact Kernel-fence release intent and
 -- receipt, and exactly one terminal outcome per operation: either the
--- successful publication, or the first retained failure with its effect
--- certainty, its typed inner cause (cause code, bounded cause details and
--- the producing owner) and whether its source proved it happened before any
--- configuration, runtime, component or Scene change (an admission claim, a
+-- successful publication, or the first retained failure as one typed error
+-- (code, reason, typed details, typed cause, outside text, producing owner)
+-- with its effect certainty and whether its source proved it happened before
+-- any configuration, runtime, component or Scene change (an admission claim, a
 -- Kernel fence and fail-closed readiness may still exist). A terminal failure is never repaired, retried or
 -- rolled back.
 -- It is deliberately not a mutable phase/event journal. Records are never
@@ -31,12 +34,12 @@
 -- with every row it owns. accepted_sequence orders Applies for that choice.
 
 PRAGMA application_id = 1296450128;
-PRAGMA user_version = 26;
+PRAGMA user_version = 27;
 
 CREATE TABLE IF NOT EXISTS apply_journal_metadata (
     singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
     schema_id TEXT NOT NULL,
-    schema_version INTEGER NOT NULL CHECK (schema_version = 26),
+    schema_version INTEGER NOT NULL CHECK (schema_version = 27),
     schema_artifact_digest TEXT NOT NULL,
     cell_id TEXT NOT NULL,
     maximum_apply_intents INTEGER NOT NULL
@@ -410,16 +413,14 @@ CREATE TABLE IF NOT EXISTS manager_apply_terminal_outcomes (
     candidate_scene_content_hash TEXT,
     intent_digest TEXT,
     failure_phase TEXT,
-    failure_code TEXT,
-    failure_message TEXT,
+    failure_error TEXT,
+    failure_external_text TEXT,
+    failure_cause_external_text TEXT,
     effect_disposition TEXT
         CHECK (
             effect_disposition IS NULL
             OR effect_disposition IN ('known', 'unknown')
         ),
-    cause_code TEXT,
-    cause_details TEXT,
-    producer TEXT,
     effect_boundary TEXT
         CHECK (
             effect_boundary IS NULL
@@ -441,12 +442,10 @@ CREATE TABLE IF NOT EXISTS manager_apply_terminal_outcomes (
             AND candidate_scene_content_hash IS NOT NULL
             AND intent_digest IS NULL
             AND failure_phase IS NULL
-            AND failure_code IS NULL
-            AND failure_message IS NULL
+            AND failure_error IS NULL
+            AND failure_external_text IS NULL
+            AND failure_cause_external_text IS NULL
             AND effect_disposition IS NULL
-            AND cause_code IS NULL
-            AND cause_details IS NULL
-            AND producer IS NULL
             AND effect_boundary IS NULL
         )
         OR (
@@ -461,12 +460,8 @@ CREATE TABLE IF NOT EXISTS manager_apply_terminal_outcomes (
             AND candidate_scene_content_hash IS NULL
             AND intent_digest IS NOT NULL
             AND failure_phase IS NOT NULL
-            AND failure_code IS NOT NULL
-            AND failure_message IS NOT NULL
+            AND failure_error IS NOT NULL
             AND effect_disposition IS NOT NULL
-            AND cause_code IS NOT NULL
-            AND cause_details IS NOT NULL
-            AND producer IS NOT NULL
             AND effect_boundary IS NOT NULL
             AND (
                 effect_boundary = 'unknown'

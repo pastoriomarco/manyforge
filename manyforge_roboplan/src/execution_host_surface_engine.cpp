@@ -40,13 +40,10 @@ using engine_elements::Lane;
 using flatbuffers::FlatBufferBuilder;
 using flatbuffers::Offset;
 
-[[nodiscard]] core::ErrorDTO HostError(std::string code, std::string message,
-                                       std::map<std::string, std::string> details = {}) {
-  return core::ErrorDTO{std::move(code), std::move(message), std::move(details)};
-}
-
+/// The refusal of a command sent while an Apply holds the execution
+/// composition: the same condition the ordinary command lane reports.
 [[nodiscard]] core::ErrorDTO Busy() {
-  return HostError("apply_in_progress", "an Apply holds the execution composition; send the request again");
+  return core::MakeError("apply_in_progress");
 }
 
 /// The bodies of the commands the port builds itself (a motion's Stop, a
@@ -162,10 +159,12 @@ bool Terminal(const core::OperationStateKind state) noexcept {
       detail::SealedProgramRunSourcesOf(kernel.program_run_resolution_context(query.program_run_id));
   if (sources == nullptr || !sources->binding ||
       sources->binding->program_binding_id() != query.program_binding_id)
-    return RefuseKernel("execution_operation_target_unavailable", "no exact retained Program Binding");
+    return RefuseKernel(core::MakeError("execution_operation_target_unavailable",
+                                        core::ErrorReason::program_binding_not_exact));
   const auto &targets = sources->binding->value().target_bindings;
   if (std::none_of(targets.begin(), targets.end(), [&](const auto &row) { return row.target == query.target; }))
-    return RefuseKernel("execution_operation_target_unavailable", "no declared target");
+    return RefuseKernel(core::MakeError("execution_operation_target_unavailable",
+                                        core::ErrorReason::target_not_declared));
   return ResidentOperationReply(query, kernel, fbb);
 }
 
@@ -182,7 +181,7 @@ ReplyOutcome ExecutionCommandSurface::RuleEffectResponse(const Command &command,
                       : command.kind == CommandKind::kResetRuleActivation
                           ? owner.reset_rule_activation()
                           : owner.clear_outside_change(*command.outside_change_output);
-  if (!result.ok()) return RefuseKernel(result.error().code, result.error().message, result.error().details);
+  if (!result.ok()) return RefuseKernel(result.error());
   if (command.kind == CommandKind::kSetRuleActive)
     return Ok(link::Reply::set_rule_active, link::CreateSetRuleActiveReply(fbb));
   if (command.kind == CommandKind::kResetRuleActivation)
@@ -238,7 +237,7 @@ ReplyOutcome ExecutionCommandSurface::EngineResponse(const Command &command, con
     // At once on the link thread: the composition only by try_lock.
     std::shared_lock composition_lock(composition_access_.mutex, std::try_to_lock);
     if (!composition_lock.owns_lock())
-      return RefuseKernel("apply_in_progress", "an Apply holds the execution composition; send the request again");
+      return RefuseKernel(Busy());
     if (composition_access_.product() == nullptr) return OwnerNotReadyResponse(command);
     if (composition_access_.current == nullptr)
       return ExecuteLogicalProduct(command, *composition_access_.product(), fbb);
@@ -385,7 +384,7 @@ ReplyOutcome ExecutionCommandSurface::EngineHostPort::Run(const link::Command ty
   } catch (const std::exception &error) {
     return Refuse(ExecutionCommandExceptionError(error));
   } catch (...) {
-    return Refuse(HostError("internal_error", "the engine request failed"));
+    return Refuse(core::MakeError("internal_error", core::ErrorReason::engine_request_failed));
   }
 }
 
@@ -406,8 +405,8 @@ std::optional<engine_elements::MotionEndRead> ExecutionCommandSurface::EngineHos
     const bool resident = projection.ok() && projection.value().resident;
     return engine_elements::MotionEndRead{std::move(state.value()), resident, std::nullopt};
   } catch (...) {
-    return engine_elements::MotionEndRead{std::nullopt, false,
-                                          HostError("internal_error", "the motion's end read failed")};
+    return engine_elements::MotionEndRead{
+        std::nullopt, false, core::MakeError("internal_error", core::ErrorReason::motion_end_read_failed)};
   }
 }
 
@@ -442,7 +441,7 @@ std::optional<core::ErrorDTO> ExecutionCommandSurface::EngineHostPort::CancelMot
   } catch (const std::exception &error) {
     return ExecutionCommandExceptionError(error);
   } catch (...) {
-    return HostError("internal_error", "the motion cancel failed");
+    return core::MakeError("internal_error", core::ErrorReason::motion_cancel_failed);
   }
 }
 
@@ -474,7 +473,7 @@ std::variant<std::optional<core::Pose3DTO>, core::ErrorDTO> ExecutionCommandSurf
   } catch (const std::exception &error) {
     return ExecutionCommandExceptionError(error);
   } catch (...) {
-    return HostError("internal_error", "the stop pose failed");
+    return core::MakeError("internal_error", core::ErrorReason::stop_pose_failed);
   }
 }
 
@@ -488,7 +487,8 @@ std::optional<engine_elements::StopEndRead> ExecutionCommandSurface::EngineHostP
     if (!status.value().complete) return std::nullopt;
     return engine_elements::StopEndRead{std::move(status.value()), std::nullopt};
   } catch (...) {
-    return engine_elements::StopEndRead{std::nullopt, HostError("internal_error", "the Stop's end read failed")};
+    return engine_elements::StopEndRead{
+        std::nullopt, core::MakeError("internal_error", core::ErrorReason::stop_end_read_failed)};
   }
 }
 
@@ -506,11 +506,12 @@ std::optional<engine_elements::ControlEndRead> ExecutionCommandSurface::EngineHo
     if (!last.has_value() || last->request_key != request_key ||
         last->operation_revision_after_acceptance.value() != revision_after_acceptance)
       return ControlEndRead{link::ControlOutcome::failed, std::nullopt,
-                            HostError("operation_control_superseded", "another control replaced this Reset")};
+                            core::MakeError("operation_control_superseded",
+                                            core::ErrorReason::another_control_replaced_reset)};
     if (projection.control_pending) return std::nullopt;
     if (!projection.resident) return ControlEndRead{link::ControlOutcome::succeeded, false, std::nullopt};
     return ControlEndRead{link::ControlOutcome::failed, std::nullopt,
-                          HostError("operation_reset_failed", "the operation is still resident after its Reset")};
+                          core::MakeError("operation_reset_failed", core::ErrorReason::operation_still_resident)};
   } catch (...) {
     return ControlEndRead{link::ControlOutcome::unknown, std::nullopt, std::nullopt};
   }
@@ -522,7 +523,7 @@ std::variant<Offset<link::PlanningJob>, core::ErrorDTO> ExecutionCommandSurface:
   try {
     auto decoded = DecodeCommand(type, body);
     if (!IsPlanningJobCommand(decoded.kind))
-      return HostError("execution_command_invalid", "not a pick/place planning request");
+      return core::MakeError("execution_command_invalid", core::ErrorReason::not_planning_job_request);
     const bool pick = decoded.kind == CommandKind::kPlanPick;
     const auto &sequence_id = pick ? decoded.pick_planning->sequence_id : decoded.place_planning->sequence_id;
     const auto &approach =
@@ -541,7 +542,7 @@ std::variant<Offset<link::PlanningJob>, core::ErrorDTO> ExecutionCommandSurface:
   } catch (const std::exception &error) {
     return ExecutionCommandExceptionError(error);
   } catch (...) {
-    return HostError("internal_error", "the planning job failed");
+    return core::MakeError("internal_error", core::ErrorReason::planning_job_failed);
   }
 }
 
@@ -573,9 +574,12 @@ std::variant<engine_elements::OpenRunRead, core::ErrorDTO> ExecutionCommandSurfa
                              : detail::ResolveSealedProgramCapture(*decoded.program_capture, product->program,
                                                                    product->program_binding, *product->bundle);
     if (!capture.ok()) return capture.error();
-    if (capture.value().program_run_id.value() != program_run_id || !capture.value().table)
-      return HostError("execution_command_invalid", "open_run's capture names another run",
-                       {{"program_run_id", std::to_string(program_run_id)}});
+    if (capture.value().program_run_id.value() != program_run_id || !capture.value().table) {
+      link::ErrorDetailsProgramRunT details;
+      details.program_run_id = program_run_id;
+      return core::MakeError("execution_command_invalid", core::ErrorReason::capture_names_another_run,
+                             std::move(details));
+    }
     auto *owner = surface_.composition_access_.current != nullptr
                       ? surface_.composition_access_.current->active_addressed_kernel()
                       : &surface_.StableKernel();
@@ -596,7 +600,7 @@ std::variant<engine_elements::OpenRunRead, core::ErrorDTO> ExecutionCommandSurfa
   } catch (const std::exception &error) {
     return ExecutionCommandExceptionError(error);
   } catch (...) {
-    return HostError("internal_error", "open_run failed");
+    return core::MakeError("internal_error", core::ErrorReason::open_run_failed);
   }
 }
 
@@ -617,9 +621,9 @@ namespace {
   bool failed = false;
   for (const auto &row : operation.participants) {
     if (row.state == core::OperationStateKind::kCompleted) continue;
-    if (row.state != core::OperationStateKind::kFailed || !row.terminal_error) return false;
-    const auto final_fact = row.terminal_error->details.find("pneumatic_transaction_final");
-    if (final_fact == row.terminal_error->details.end() || final_fact->second != "true") return false;
+    if (row.state != core::OperationStateKind::kFailed || !row.terminal_error ||
+        !row.pneumatic_transaction_final)
+      return false;
     failed = true;
   }
   return failed;
@@ -631,17 +635,15 @@ std::optional<core::ErrorDTO> ExecutionCommandSurface::EngineHostPort::RetireRun
     const std::uint64_t program_run_id, const std::stop_token stop) noexcept {
   try {
     auto &kernel = surface_.StableKernel();
-    const core::ProgramRunNumber run(program_run_id);
     const auto retired = [](const core::ErrorDTO &error) {
-      const auto reason = error.details.find("reason");
-      return error.code == "missing_reference" && reason != error.details.end() &&
-             reason->second == "operation_not_resident";
+      return error.code == core::kErrorMissingReference &&
+             core::HasReason(error, core::ErrorReason::operation_not_resident);
     };
+    const core::ProgramRunNumber run(program_run_id);
     for (const auto &operation : kernel.get_resident_operations(run)) {
       if (operation.program_run_id != run) continue;
       const auto operation_id = operation.operation_id;
       const auto submit_key = kernel.resident_operation_submit_key(operation_id);
-      const std::map<std::string, std::string> identity{{"operation_id", std::to_string(operation_id.value())}};
       auto seen = core::execution_event_change_signal().Generation();
       bool reset_accepted = false;
       while (!stop.stop_requested()) {
@@ -652,9 +654,12 @@ std::optional<core::ErrorDTO> ExecutionCommandSurface::EngineHostPort::RetireRun
         }
         const auto &current = observed.value();
         if (!current.resident) break;
-        if (!Terminal(current.operation.state))
-          return HostError("invalid_state_transition", "cannot reset a Program run with active native operations",
-                           identity);
+        if (!Terminal(current.operation.state)) {
+          link::ErrorDetailsStateMismatchT details;
+          details.operation_id = operation_id.value();
+          return core::MakeError("invalid_state_transition", core::ErrorReason::active_native_operations,
+                                 std::move(details));
+        }
         if (KernelRetires(current.operation)) {
           // OD-450: the Kernel retires a completed operation (and consumes a
           // pneumatic final failure) itself; one still resident here waits
@@ -662,7 +667,11 @@ std::optional<core::ErrorDTO> ExecutionCommandSurface::EngineHostPort::RetireRun
           WaitForChange(seen, stop);
           continue;
         }
-        if (!submit_key) return HostError("internal_error", "resident Program operation has no submit key", identity);
+        if (!submit_key) {
+          link::ErrorDetailsExecutionTimingT details;
+          details.operation_id = operation_id.value();
+          return core::MakeError("internal_error", core::ErrorReason::submit_key_missing, std::move(details));
+        }
 
         // production_ports.py _reset_scope: the operation's exact submit key
         // with Part.OPERATION_RESET, and its observed operation revision.
@@ -681,21 +690,24 @@ std::optional<core::ErrorDTO> ExecutionCommandSurface::EngineHostPort::RetireRun
           reset_accepted = true;
           continue;
         }
-        if (!current.control_pending)
-          return HostError("operation_reset_failed", "the Program operation remained resident after Reset", identity);
+        if (!current.control_pending) {
+          link::ErrorDetailsOperationStopT details;
+          details.operation_id = operation_id.value();
+          return core::MakeError("operation_reset_failed", core::ErrorReason::operation_still_resident,
+                                 std::move(details));
+        }
         // The generation was captured before the read. Retirement that races
         // the read or immediate Reset acceptance cannot lose its wake-up.
         WaitForChange(seen, stop);
       }
       if (stop.stop_requested())
-        return HostError("execution_owner_connection_lost", "the host stopped before the Program run retired",
-                         identity);
+        return core::MakeError("execution_owner_connection_lost", core::ErrorReason::closed_here);
     }
     return std::nullopt;
   } catch (const std::exception &error) {
     return ExecutionCommandExceptionError(error);
   } catch (...) {
-    return HostError("internal_error", "close_run failed");
+    return core::MakeError("internal_error", core::ErrorReason::close_run_failed);
   }
 }
 
@@ -716,7 +728,7 @@ std::variant<std::uint64_t, core::ErrorDTO> ExecutionCommandSurface::EngineHostP
   } catch (const std::exception &error) {
     return ExecutionCommandExceptionError(error);
   } catch (...) {
-    return HostError("internal_error", "the rule-state watch failed");
+    return core::MakeError("internal_error", core::ErrorReason::rule_state_watch_failed);
   }
 }
 
@@ -875,7 +887,7 @@ bool ExecutionCommandSurface::EngineHostPort::ReadServoGrasp(const engine_elemen
     std::shared_lock composition_lock(surface_.composition_access_.mutex);
     auto *current = surface_.composition_access_.current;
     if (current == nullptr) return false;
-    const auto response = surface_.QueryTargetResponse(query, *current, fbb);
+    const auto response = surface_.QueryTargetResponse(query, *current, fbb, false);
     composition_lock.unlock();
     const auto *value = std::get_if<ReplyValue>(&response);
     if (value == nullptr) return false;
@@ -893,11 +905,11 @@ bool ExecutionCommandSurface::EngineHostPort::ReadServoGrasp(const engine_elemen
 std::variant<engine_elements::PneumaticPlan, core::ErrorDTO> ExecutionCommandSurface::EngineHostPort::ResolvePneumatic(
     const std::uint64_t program_run_id, const link::GripperCommandMembers &members) noexcept {
   try {
-    const auto refuse = [](std::string message) {
-      return HostError("pneumatic_route_unavailable", std::move(message));
+    const auto refuse = [](const core::ErrorReason reason) {
+      return core::MakeError("pneumatic_route_unavailable", reason);
     };
     const auto run = FindRun(program_run_id);
-    if (!run || run->binding == nullptr) return refuse("the run has no registered capture on this host");
+    if (!run || run->binding == nullptr) return refuse(core::ErrorReason::run_capture_missing);
     const auto &binding = run->binding;
     const auto component = members.target()->component_id()->string_view();
     const auto command_target = members.target()->command_target_id()->string_view();
@@ -907,7 +919,7 @@ std::variant<engine_elements::PneumaticPlan, core::ErrorDTO> ExecutionCommandSur
                  bound.target.command_target_id.value() == command_target;
         });
     if (row == binding->target_bindings.end() || !row->pneumatic_io)
-      return refuse("the target has no captured pneumatic route");
+      return refuse(core::ErrorReason::pneumatic_route_not_captured);
     const bool open = members.position() == link::PneumaticPosition::open;
     engine_elements::PneumaticPlan plan;
     // Today's order (production_ports.py:5444-5456): by value, then signal.
@@ -930,7 +942,7 @@ std::variant<engine_elements::PneumaticPlan, core::ErrorDTO> ExecutionCommandSur
     plan.inputs.reserve(members.required_inputs()->size());
     for (const auto *item : *members.required_inputs()) {
       const auto *row_input = declared(item->input()->string_view());
-      if (row_input == nullptr) return refuse("a required input is not declared in the pneumatic route");
+      if (row_input == nullptr) return refuse(core::ErrorReason::required_input_not_declared);
       plan.inputs.push_back(engine_elements::PneumaticInput{SignalKeyOf(row_input->signal), item->value()});
     }
     // A Close's grasp evidence (a `required` policy): its mapped
@@ -943,7 +955,7 @@ std::variant<engine_elements::PneumaticPlan, core::ErrorDTO> ExecutionCommandSur
   } catch (const std::exception &error) {
     return ExecutionCommandExceptionError(error);
   } catch (...) {
-    return HostError("internal_error", "the pneumatic route failed");
+    return core::MakeError("internal_error", core::ErrorReason::pneumatic_route_failed);
   }
 }
 
@@ -962,7 +974,7 @@ std::optional<core::ErrorDTO> ExecutionCommandSurface::EngineHostPort::AdmitValv
   } catch (const std::exception &error) {
     return ExecutionCommandExceptionError(error);
   } catch (...) {
-    return HostError("internal_error", "the valve admission failed");
+    return core::MakeError("internal_error", core::ErrorReason::valve_admission_failed);
   }
 }
 
@@ -1013,7 +1025,7 @@ std::variant<link::ActionOutcome, core::ErrorDTO> ExecutionCommandSurface::Engin
   } catch (const std::exception &error) {
     return ExecutionCommandExceptionError(error);
   } catch (...) {
-    return HostError("internal_error", "the valve write failed");
+    return core::MakeError("internal_error", core::ErrorReason::valve_write_failed);
   }
 }
 
@@ -1033,7 +1045,8 @@ std::variant<bool, core::ErrorDTO> ExecutionCommandSurface::EngineHostPort::Awai
     const std::optional<std::chrono::steady_clock::time_point> deadline, const std::stop_token cancel) noexcept {
   try {
     const auto run = FindRun(program_run_id);
-    if (!run) return HostError("pneumatic_route_unavailable", "the run has no registered capture on this host");
+    if (!run)
+      return core::MakeError("pneumatic_route_unavailable", core::ErrorReason::run_capture_missing);
     // A level watch at the source (the runner's way today); kept until met.
     std::optional<core::IoWatchRegistrationDTO> registration;
     {
@@ -1081,7 +1094,7 @@ std::variant<bool, core::ErrorDTO> ExecutionCommandSurface::EngineHostPort::Awai
   } catch (const std::exception &error) {
     return ExecutionCommandExceptionError(error);
   } catch (...) {
-    return HostError("internal_error", "the input wait failed");
+    return core::MakeError("internal_error", core::ErrorReason::input_wait_failed);
   }
 }
 
@@ -1090,7 +1103,8 @@ std::variant<bool, core::ErrorDTO> ExecutionCommandSurface::EngineHostPort::Read
     const engine_elements::PneumaticInput &input) noexcept {
   try {
     const auto run = FindRun(program_run_id);
-    if (!run) return HostError("pneumatic_route_unavailable", "the run has no registered capture on this host");
+    if (!run)
+      return core::MakeError("pneumatic_route_unavailable", core::ErrorReason::run_capture_missing);
     // The runner's io.check_input queries the bound sample once. The grasp
     // signal need not be a watch declared by the gripper node.
     auto &fbb = CommandBuilder();
@@ -1105,12 +1119,12 @@ std::variant<bool, core::ErrorDTO> ExecutionCommandSurface::EngineHostPort::Read
         ReplyTable<link::QueryTargetReply>(reply, std::get<ReplyValue>(answer))->target_observation_as_io_signal();
     if (observation != nullptr && observation->value()->quality() == link::IoSignalQuality::fresh)
       if (const auto level = observation->value()->value(); level.has_value()) return *level;
-    return HostError(std::string(core::error_codes::kIoInputUnavailable),
-                     "only a fresh boolean input can confirm the pneumatic command");
+    return core::MakeError(core::error_codes::kIoInputUnavailable,
+                           core::ErrorReason::fresh_boolean_input_missing);
   } catch (const std::exception &error) {
     return ExecutionCommandExceptionError(error);
   } catch (...) {
-    return HostError("internal_error", "the input read failed");
+    return core::MakeError("internal_error", core::ErrorReason::input_read_failed);
   }
 }
 
@@ -1153,7 +1167,7 @@ ExecutionCommandSurface::EngineHostPort::RecordLogicalPosition(const link::Submi
   } catch (const std::exception &error) {
     return ExecutionCommandExceptionError(error);
   } catch (...) {
-    return HostError("internal_error", "the logical position failed");
+    return core::MakeError("internal_error", core::ErrorReason::logical_position_failed);
   }
 }
 
@@ -1182,7 +1196,9 @@ std::variant<engine_elements::SimulationEnd, core::ErrorDTO> ExecutionCommandSur
         if (!requests) requests = peer->simulation_requests;
     }
   } catch (...) {
-    return HostError("internal_error", "the simulator element failed", {{"element", "simulator"}});
+    link::ErrorDetailsExecutionTimingT details;
+    details.element = "simulator";
+    return core::MakeError("internal_error", core::ErrorReason::simulator_element_failed, std::move(details));
   }
   return engine_elements::ServeSimulationRequest(requests.get(), row, body, cancel);
 }

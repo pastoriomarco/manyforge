@@ -326,7 +326,35 @@ describe('viewerModelPresentation', () => {
     })).toMatchObject({ status: 'unavailable' });
   });
 
-  it('hides the retained model when the live Manager control projection disconnects', () => {
+  it('retains the verified model while a connected session reports semantic synchronizing', () => {
+    const loaded = manifest();
+    if (loaded.status !== 'ready') throw new Error('fixture manifest is not ready');
+    const result = viewerModelPresentation(
+      snapshot(), 'connected', 'synchronizing', false, sourceModel(), loaded,
+    );
+    expect(result).toMatchObject({ status: 'retained', reason: 'semantic_synchronizing' });
+    expect(result.status === 'retained' && result.manifest).toBe(loaded.data);
+    // Identity checks still apply below the semantic status.
+    expect(viewerModelPresentation(
+      snapshot({ activeBundleId: 'sha256:bundle-b' }), 'connected', 'synchronizing', false,
+      sourceModel(), loaded,
+    )).toMatchObject({ status: 'synchronizing', reason: 'identity_mismatch' });
+    // Scenario activation and semantic unavailable still hide geometry.
+    expect(viewerModelPresentation(
+      snapshot(), 'connected', 'synchronizing', true, sourceModel(), loaded,
+    )).toMatchObject({ status: 'synchronizing', reason: 'transition' });
+    const unavailable = viewerModelPresentation(
+      snapshot(), 'connected', 'unavailable', false, sourceModel(), loaded,
+    );
+    expect(unavailable.status).toBe('unavailable');
+    expect(unavailable).not.toHaveProperty('manifest');
+    // No snapshot: nothing verified to retain.
+    expect(viewerModelPresentation(
+      null, 'connected', 'synchronizing', false, sourceModel(), loaded,
+    )).toMatchObject({ status: 'synchronizing', reason: 'connecting' });
+  });
+
+  it('hides the model when the live Manager control projection disconnects or reconnects', () => {
     const result = viewerModelPresentation(
       snapshot(),
       'disconnected',
@@ -385,9 +413,8 @@ describe('viewerModelPresentation', () => {
       // Accepted activation or a pending Manager Apply.
       delayed(snapshot(), sourceModel(), manifest(), true),
       delayed(snapshot({ applyRecords: [{ incomplete: true }] })),
-      // Stale Manager projection, semantic synchronization, no snapshot.
+      // Stale Manager projection, no snapshot.
       delayed(snapshot({ freshness: 'stale' })),
-      delayed(snapshot(), sourceModel(), manifest(), false, 'synchronizing'),
       delayed(null),
       // Unavailable composition.
       delayed(snapshot({ managerReady: false })),

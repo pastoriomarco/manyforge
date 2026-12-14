@@ -24,6 +24,7 @@ from manyforge_headless_api.component_model import (
     wait_for_action,
 )
 from manyforge_headless_api.component_overview import build_component_overview
+from manyforge_headless_api.error_render import render_error, typed_error
 from manyforge_headless_api.control_state import (
     _component_model_events,
     control_shell_fact_key,
@@ -51,13 +52,39 @@ def _state(component_id: str, lifecycle: str = "enabled", **extra: Any) -> dict[
     }
 
 
+# The host's FaultValue / ComponentStopValue (execution_host_responses.cpp):
+# no text of ManyForge's own (OD-518 D-C4), the controller's text marked.
 _FAULT = {
     "code": "fault_protective_stop",
-    "message": "Robot stopped itself",
+    "external_text": {"text": "Robot stopped itself", "cut": False},
     "clearable": True,
     "operator_action": "enable",
     "since_ns": 3,
+    "since_utc_ns": 4,
 }
+
+
+def _stop(**extra: Any) -> dict[str, Any]:
+    return {"code": "estop", "since_ns": 1, "since_utc_ns": 2, **extra}
+
+
+def _typed(reasons: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """The typed reasons without the REST-rendered `message`."""
+
+    return [{key: value for key, value in reason.items() if key != "message"}
+            for reason in reasons]
+
+
+def _fault_cause(component_id: str, fault: dict[str, Any] = _FAULT) -> dict[str, Any]:
+    """A component fault as a readiness reason's typed cause (C18)."""
+
+    cause: dict[str, Any] = {
+        "code": "component_fault", "reason": "component_fault",
+        "details": {"component_id": component_id, "fault_code": fault["code"]},
+        "producer": "component_manager"}
+    if "external_text" in fault:
+        cause["external_text"] = fault["external_text"]
+    return cause
 
 
 def _reply(**overrides: Any) -> dict[str, Any]:
@@ -93,28 +120,29 @@ def test_parse_keeps_the_contract_field_names() -> None:
 
 
 def test_estop_state_and_latch_cause_block_readiness_without_a_fault() -> None:
-    stop = {"code": "estop", "message": "Emergency stop (C2)", "since_ns": 1,
-            "vendor_code": "C2", "vendor_text": "Emergency input"}
+    stop = _stop(vendor_code="C2", external_text={"text": "Emergency input", "cut": False})
     owner = _state("controller", "prepared", stop=stop)
     member = _state("robot", "prepared", owner_id="controller",
-                    reason={"code": "stopped_by_estop", "message": "Stopped by e-stop"})
+                    reason={"code": "stopped_by_estop"})
     model = _model(component_states=[owner, member], cell_latch={
         "latched": True, "causes": [{"component_id": "controller", "kind": "stop", "stop": stop}],
     })
     assert model.component_states[0]["stop"] == stop
     readiness = _ready(model)
-    assert any(row["code"] == "cell_latched" and "Emergency stop (C2)" in row["message"]
-               for row in readiness["blocked_reasons"])
+    # C20: an omittable member is absent, never null.
+    stop_cause = {"code": "stopped_by_estop", "details": {},
+                  "producer": "component_manager", "external_text": stop["external_text"]}
     assert not readiness["can_execute"]
-    assert any(row["code"] == "cell_latched" for row in readiness["blocked_reasons"])
-    assert any(row.get("component_id") == "controller" and row["code"] == "component_unhealthy"
-               for row in readiness["blocked_reasons"])
+    typed = _typed(readiness["blocked_reasons"])
+    assert {"code": "cell_latched", "component_id": "controller", "cause": stop_cause} in typed
+    assert {"code": "component_unhealthy", "component_id": "controller",
+            "cause": stop_cause} in typed
 
 
 def test_estop_precedes_simulation_paused_readiness_exemption() -> None:
-    stop = {"code": "estop", "message": "Emergency stop (C2)", "since_ns": 1}
+    stop = _stop()
     state = _state("robot", "prepared", stop=stop,
-                   reason={"code": "simulation_paused", "message": "Simulation paused"})
+                   reason={"code": "simulation_paused"})
     readiness = _ready(_model(component_states=[state]))
     assert not readiness["can_execute"]
     assert any(row["code"] == "component_unhealthy" and row.get("component_id") == "robot"
@@ -123,30 +151,29 @@ def test_estop_precedes_simulation_paused_readiness_exemption() -> None:
 
 def test_stop_change_is_visible_to_component_event_deduplication() -> None:
     before = {"component_state": [_state("controller", "prepared")]}
-    after = {"component_state": [_state("controller", "prepared", stop={
-        "code": "estop", "message": "E-stop (C2)", "since_ns": 1, "vendor_code": "C2",
-    })]}
+    after = {"component_state": [_state("controller", "prepared", stop=_stop(vendor_code="C2"))]}
     assert control_shell_fact_key(before, "component_state") != control_shell_fact_key(after, "component_state")
 
 
 def test_component_stop_and_fault_carry_their_utc_time() -> None:
-    stop = {"code": "estop", "message": "E-stop", "since_ns": 1,
-            "since_utc_ns": "1795122990477663500"}
-    fault = {"code": "fault_process_exited", "message": "exited", "clearable": True,
+    stop = _stop(since_utc_ns="1795122990477663500")
+    # An exited launch: its typed facts and its output tail as outside text.
+    fault = {"code": "fault_process_exited", "clearable": True,
              "operator_action": "recover", "since_ns": 3, "since_utc_ns": 7,
-             "details": {"output_tail": "last line"}}
+             "external_text": {"text": "last line", "cut": False},
+             "details": {"pid": 42, "core_dumped": False}}
     model = _model(component_states=[_state("robot", "fault", stop=stop, fault=fault)])
     assert model.component_states[0]["stop"] == stop
     assert model.component_states[0]["fault"] == fault
 
 
-@pytest.mark.parametrize("stop", [None, {}, {"code": "estop", "message": "x", "since_ns": True},
-                                   {"code": "other", "message": "x", "since_ns": 1},
-                                   {"code": "estop", "message": "x", "since_ns": 1, "extra": 1},
-                                   {"code": "estop", "message": "x", "since_ns": 1,
-                                    "since_utc_ns": "01"},
-                                   {"code": "estop", "message": "x", "since_ns": 1,
-                                    "since_utc_ns": -1}])
+@pytest.mark.parametrize("stop", [None, {}, _stop(since_ns=True), _stop(code="other"),
+                                   _stop(extra=1), _stop(since_utc_ns="01"),
+                                   _stop(since_utc_ns=-1), {"code": "estop", "since_ns": 1},
+                                   _stop(message="E-stop"),
+                                   _stop(external_text="C2"),
+                                   _stop(external_text={"text": "C2"}),
+                                   _stop(vendor_code=2)])
 def test_malformed_component_stop_is_refused(stop: object) -> None:
     with pytest.raises(HeadlessApiError):
         _model(component_states=[_state("robot", stop=stop)])
@@ -208,7 +235,7 @@ def test_parse_keeps_owner_role_concerns_and_owner_unavailable() -> None:
     owner_fault = {**_FAULT, "concerns": ["lite6_arm", "lite6_controller_io"]}
     member = _state(
         "lite6_arm", "offline", owner_id="lite6", role="arm",
-        reason={"code": "owner_unavailable", "message": "through lite6: rebooting"},
+        reason={"code": "owner_unavailable"},
     )
     model = _model(component_states=[_state("lite6", "fault", fault=owner_fault), member,
                                      _state("gripper")])
@@ -216,12 +243,13 @@ def test_parse_keeps_owner_role_concerns_and_owner_unavailable() -> None:
     assert owner["fault"]["concerns"] == ["lite6_arm", "lite6_controller_io"]
     assert "owner_id" not in owner and "role" not in owner
     assert (arm["owner_id"], arm["role"]) == ("lite6", "arm")
-    assert arm["reason"] == {"code": "owner_unavailable", "message": "through lite6: rebooting"}
+    assert arm["reason"] == {"code": "owner_unavailable"}
     assert "owner_id" not in gripper
-    # The member's own reason travels into Execute's blocked reasons.
-    blocked = _ready(model)["blocked_reasons"]
-    assert {"code": "component_unhealthy", "component_id": "lite6_arm",
-            "message": "lite6_arm is offline: through lite6: rebooting"} in blocked
+    # The offline member is unhealthy on its own; its owner names its fault.
+    blocked = _typed(_ready(model)["blocked_reasons"])
+    assert {"code": "component_unhealthy", "component_id": "lite6_arm"} in blocked
+    assert {"code": "component_unhealthy", "component_id": "lite6",
+            "cause": _fault_cause("lite6", owner_fault)} in blocked
 
 
 @pytest.mark.parametrize("extra", [{"owner_id": 3}, {"role": None}])
@@ -278,8 +306,8 @@ def test_all_enabled_and_idle_cycle_can_execute() -> None:
 def test_a_latched_cell_blocks_with_its_summary() -> None:
     latch = {"latched": True, "causes": [{"component_id": "robot", "kind": "fault", "fault": _FAULT}]}
     readiness = _ready(_model(cell_latch=latch))
-    assert _codes(readiness) == ["cell_latched"]
-    assert readiness["blocked_reasons"][0]["message"] == "robot: Robot stopped itself"
+    assert _typed(readiness["blocked_reasons"]) == [
+        {"component_id": "robot", "cause": _fault_cause("robot"), "code": "cell_latched"}]
 
 
 def test_a_prepared_component_is_not_enabled_with_its_id() -> None:
@@ -287,8 +315,8 @@ def test_a_prepared_component_is_not_enabled_with_its_id() -> None:
         _model(component_states=[_state("robot", "prepared"), _state("gripper")])
     )
     assert readiness["can_execute"] is False
-    assert readiness["blocked_reasons"] == [
-        {"code": "component_not_enabled", "message": "robot is not enabled", "component_id": "robot"}
+    assert _typed(readiness["blocked_reasons"]) == [
+        {"code": "component_not_enabled", "component_id": "robot"}
     ]
 
 
@@ -297,17 +325,17 @@ def test_a_simulation_that_is_not_playing_never_blocks_execute() -> None:
     simulator itself (`prepared`, paused or stopped) doesn't block, so the
     Program's own nodes can play it."""
 
-    not_playing = {"code": "simulation_not_playing", "message": "The simulation is not playing"}
+    not_playing = {"code": "simulation_not_playing"}
     readiness = _ready(
         _model(
             component_states=[
                 _state("isaac_robot", reason=not_playing,
                        streams=[{"stream_id": "measured_joints", "freshness": "stale"}]),
                 _state("isaac_sim", "prepared",
-                       reason={"code": "simulation_paused", "message": "The simulation is paused."},
+                       reason={"code": "simulation_paused"},
                        capabilities=["sim_reset"]),
                 _state("isaac_sim_2", "prepared",
-                       reason={"code": "simulation_stopped", "message": "The simulation is stopped."},
+                       reason={"code": "simulation_stopped"},
                        capabilities=["sim_reset"]),
             ]
         )
@@ -322,8 +350,8 @@ def test_a_simulation_that_is_not_playing_never_blocks_execute() -> None:
 @pytest.mark.parametrize(
     ("lifecycle", "state_fields"),
     [
-        ("offline", {"reason": {"code": "simulator_unreachable", "message": "The simulator doesn't answer."}}),
-        ("fault", {"fault": {**_FAULT, "code": "fault_process_exited", "message": "The simulator process exited."}}),
+        ("offline", {"reason": {"code": "simulator_unreachable"}}),
+        ("fault", {"fault": {**_FAULT, "code": "fault_process_exited"}}),
     ],
 )
 def test_an_unavailable_simulator_does_not_block_execute_but_stays_visible(
@@ -341,10 +369,10 @@ def test_an_unavailable_simulator_does_not_block_execute_but_stays_visible(
 def test_an_unanswered_simulator_action_result_does_not_block_execute() -> None:
     simulator = _state(
         "isaac_sim", "offline", capabilities=["sim_reset"],
-        reason={"code": "simulator_unreachable", "message": "The simulator doesn't answer."},
+        reason={"code": "simulator_unreachable"},
         last_action={
             "action": "sim_reset", "outcome": "unknown",
-            "error": {"code": "simulation_no_response", "message": "No response."},
+            "error": {"code": "simulation_no_response"},
             "started_at_ns": 1, "finished_at_ns": 2,
         },
     )
@@ -364,7 +392,7 @@ def test_an_unanswered_simulator_action_result_does_not_block_execute() -> None:
         ),
         (
             "offline",
-            {"reason": {"code": "process_exited", "message": "The owner exited."}},
+            {"reason": {"code": "process_exited"}},
             {"component_id": "robot_owner", "kind": "offline"},
         ),
     ],
@@ -377,11 +405,11 @@ def test_simulator_exemption_does_not_hide_other_shared_owner_members(
     simulator = _state(
         "isaac_sim", "offline", owner_id="robot_owner", role="simulator",
         capabilities=["sim_reset"],
-        reason={"code": "owner_unavailable", "message": "through robot_owner: unavailable"},
+        reason={"code": "owner_unavailable"},
     )
     arm = _state(
         "isaac_arm", "offline", owner_id="robot_owner", role="arm",
-        reason={"code": "owner_unavailable", "message": "through robot_owner: unavailable"},
+        reason={"code": "owner_unavailable"},
     )
     owner = _state("robot_owner", owner_lifecycle, **owner_fields)
     model = _model(
@@ -406,25 +434,31 @@ def test_simulator_exemption_does_not_hide_other_shared_owner_members(
 @pytest.mark.parametrize("lifecycle", ["fault", "offline"])
 def test_an_unhealthy_component_names_itself(lifecycle: str) -> None:
     extra = {"fault": _FAULT} if lifecycle == "fault" else {
-        "reason": {"code": "shutdown_by_operator", "message": "shut down by the operator"}}
+        "reason": {"code": "shutdown_by_operator"}}
     readiness = _ready(_model(component_states=[_state("robot", lifecycle, **extra)]))
-    (reason,) = readiness["blocked_reasons"]
-    assert reason["code"] == "component_unhealthy"
-    assert reason["component_id"] == "robot"
+    (reason,) = _typed(readiness["blocked_reasons"])
+    assert reason == ({"code": "component_unhealthy", "component_id": "robot",
+                       "cause": _fault_cause("robot")} if lifecycle == "fault"
+                      else {"code": "component_unhealthy", "component_id": "robot"})
+
+
+def _hold(details: dict[str, Any]) -> dict[str, Any]:
+    """The kernel's ReadRuleHolds row (LinkError form, no text)."""
+
+    return {"code": "rule_holds", "reason": None, "details": details, "producer": "kernel"}
 
 
 def test_a_rule_hold_names_its_rule() -> None:
-    hold = {"code": "rule_holds", "message": "door_open holds", "details": {"rule_id": "door_open"}}
+    hold = _hold({"rule_id": "door_open"})
     readiness = _ready(_model(rule_holds=[hold]))
-    assert readiness["blocked_reasons"] == [
-        {"code": "rule_holds", "message": "door_open holds", "rule_id": "door_open",
-         "scope": "everything"}
+    assert _typed(readiness["blocked_reasons"]) == [
+        {"code": "rule_holds", "rule_id": "door_open", "scope": "everything"}
     ]
 
 
 def test_a_rule_hold_leaves_motion_clear_to_the_kernels_scoped_refusal() -> None:
     # A hold gates only its own scope, so other groups may still Run/Resume.
-    hold = {"code": "rule_holds", "message": "door_open holds", "details": {"rule_id": "door_open"}}
+    hold = _hold({"rule_id": "door_open"})
     readiness = _ready(_model(rule_holds=[hold]), "running", resume=True)
     assert readiness["can_execute"] is False
     assert readiness["can_resume"] is False
@@ -439,14 +473,14 @@ def test_a_rule_hold_leaves_motion_clear_to_the_kernels_scoped_refusal() -> None
         ({"scope": "everything"}, [], True),
         ({"scope": "all_motion"}, ["robot"], True),
         ({"scope": "all_motion"}, [], False),
-        ({"scope": "execution_groups", "component_ids": "other,robot"}, ["robot"], True),
-        ({"scope": "execution_groups", "component_ids": "other"}, ["robot"], False),
+        ({"scope": "execution_groups", "component_ids": ["other", "robot"]}, ["robot"], True),
+        ({"scope": "execution_groups", "component_ids": ["other"]}, ["robot"], False),
     ],
 )
 def test_a_rule_hold_blocks_only_when_its_scope_meets_the_program(
-    details: dict[str, str], motion: list[str], blocks: bool
+    details: dict[str, Any], motion: list[str], blocks: bool
 ) -> None:
-    hold = {"code": "rule_holds", "message": "held", "details": {"rule_id": "door", **details}}
+    hold = _hold({"rule_id": "door", **details})
     model = _model(rule_holds=[hold], program_motion_component_ids=motion)
     for cycle_state, key in (("idle_after_reset", "can_execute"), ("running", "can_resume")):
         readiness = _ready(model, cycle_state, resume=True)
@@ -456,7 +490,7 @@ def test_a_rule_hold_blocks_only_when_its_scope_meets_the_program(
     assert reason["code"] == "rule_holds"
     assert reason["scope"] == details["scope"]
     if details["scope"] == "execution_groups":
-        assert reason["component_ids"] == details["component_ids"].split(",")
+        assert reason["component_ids"] == details["component_ids"]
     else:
         assert "component_ids" not in reason
 
@@ -465,9 +499,7 @@ def test_a_rule_hold_blocks_only_when_its_scope_meets_the_program(
                                           "source": "device", "age_ns": 9, "fresh": False}]])
 def test_a_stale_or_missing_required_input_names_its_signal(samples: list[dict[str, Any]]) -> None:
     readiness = _ready(_model(signal_samples=samples))
-    assert readiness["blocked_reasons"] == [
-        {"code": "input_not_fresh", "message": "door has no fresh value", "signal_id": "door"}
-    ]
+    assert _typed(readiness["blocked_reasons"]) == [{"code": "input_not_fresh", "signal_id": "door"}]
 
 
 @pytest.mark.parametrize("cycle", ["starting", "resetting",
@@ -478,9 +510,9 @@ def test_any_run_blocks_execute(cycle: str) -> None:
     assert readiness["can_execute"] is False
 
 
-@pytest.mark.parametrize("code", ["execution_host_internal_fault", "manager_unavailable"])
+@pytest.mark.parametrize("code", ["execution_host_internal_fault", "manager_command_unavailable"])
 def test_an_execution_block_blocks_execute_and_resume_with_its_code(code: str) -> None:
-    block = {"code": code, "message": "blocked", "details": {}}
+    block = {"code": code, "reason": None, "details": {}, "producer": "kernel"}
     model = _model(execution_blocks=[block])
     assert model.execution_blocks == [block]
     assert _codes(_ready(model)) == [code]
@@ -536,28 +568,51 @@ def test_a_program_bound_to_a_component_outside_the_cell_blocks_execute() -> Non
     readiness = run_readiness(_model(), _cycle(), manual_operation_in_progress=False,
                               program_status=status)
     assert readiness["can_execute"] is False
-    assert readiness["blocked_reasons"] == [{
-        "code": "program_not_executable",
-        "message": "The Program can't run in this Deployment (ur5e_robot / arm)"}]
+    assert _typed(readiness["blocked_reasons"]) == [{"code": "program_not_executable"}]
     executable = {"program_revision": "sha256:" + "a" * 64, "executable": True}
     assert _ready(_model())["can_execute"] is True
     assert run_readiness(_model(), _cycle(), manual_operation_in_progress=False,
                          program_status=executable)["can_execute"] is True
 
 
-def test_latch_summary_counts_every_cause() -> None:
-    def summary(latch: dict[str, Any]) -> str:
-        (reason,) = _ready(_model(cell_latch=latch))["blocked_reasons"]
-        assert reason["code"] == "cell_latched"
-        return reason["message"]
+def test_the_latch_reason_names_its_leading_cause() -> None:
+    def latched(latch: dict[str, Any]) -> dict[str, Any]:
+        (reason,) = _typed(_ready(_model(cell_latch=latch))["blocked_reasons"])
+        return reason
 
     latch = {"latched": True, "causes": [
         {"component_id": "robot", "kind": "fault", "fault": _FAULT},
         {"component_id": "io", "kind": "offline"},
     ]}
-    assert summary(latch) == "2 errors require attention · robot: Robot stopped itself"
-    assert summary({"latched": True, "causes": [
-        {"component_id": "io", "kind": "activity_unknown"}]}) == "io: activity unknown"
+    assert latched(latch) == {"component_id": "robot", "cause": _fault_cause("robot"),
+                              "code": "cell_latched"}
+    assert latched({"latched": True, "causes": [
+        {"component_id": "io", "kind": "activity_unknown"}]}) == {
+        "component_id": "io", "code": "cell_latched"}
+
+
+def test_rest_readiness_renders_each_reasons_message_from_the_catalog() -> None:
+    # REST/MCP and the control stream keep `message`, rendered at
+    # presentation from the typed reason (C19).
+    from manyforge_headless_api.component_model import rendered_readiness
+    from manyforge_headless_api.error_render import TypedError, render_error, typed_error
+
+    cause = _fault_cause("robot")
+    readiness = rendered_readiness({
+        "can_execute": False, "can_resume": False, "motion_clear": False,
+        "blocked_reasons": [
+            {"code": "component_unhealthy", "component_id": "robot", "cause": cause},
+            {"code": "run_in_progress"}]})
+    assert readiness["blocked_reasons"] == [
+        {"code": "component_unhealthy", "component_id": "robot", "cause": cause,
+         "message": render_error(TypedError("component_unhealthy",
+                                            details={"component_id": "robot"},
+                                            cause=typed_error(cause)))},
+        {"code": "run_in_progress", "message": render_error(TypedError("run_in_progress"))}]
+    # The native rule's reasons reach REST rendered.
+    for reason in _ready(_model(component_states=[_state("robot", "prepared")]))["blocked_reasons"]:
+        assert reason["message"] == render_error(TypedError(
+            reason["code"], details={"component_id": reason["component_id"]}))
 
 
 def test_enable_all_targets_prepared_components_in_cell_order() -> None:
@@ -610,10 +665,10 @@ def test_wait_for_action_returns_the_new_last_action() -> None:
 
 _OWNER_STALL = {
     "code": "component_owner_stalled",
-    "message": "robot has not finished an internal task",
     "clearable": False,
     "operator_action": "recover",
     "since_ns": 4,
+    "since_utc_ns": 5,
 }
 
 
@@ -628,8 +683,8 @@ def test_wait_for_action_ends_unknown_on_the_owner_stall_fault() -> None:
     result = wait_for_action(lambda: next(reads), "robot", "prepare", None, poll_seconds=0.0)
     assert result["outcome"] == "unknown"
     assert result["action"] == "prepare"
-    assert result["error"] == {
-        "code": "component_owner_stalled", "message": "robot has not finished an internal task"}
+    # The fault as the action's typed error (ActionError: no text).
+    assert result["error"] == {"code": "component_owner_stalled"}
 
 
 def test_wait_for_action_keeps_waiting_through_any_other_fault() -> None:
@@ -909,7 +964,7 @@ def test_a_group_enable_does_not_enable_a_target_whose_prepare_failed() -> None:
 
 
 def test_a_group_enable_recovers_a_stopped_robot_controller_first_and_skips_its_members_if_that_fails() -> None:
-    estop = {"code": "estop", "message": "E-stop", "vendor_code": "C2", "since_ns": 0}
+    estop = _stop(vendor_code="C2", since_ns=0)
     reply = _reply(component_states=[
         _state("lite6", "prepared", stop=estop),
         _state("lite6_arm", "prepared", owner_id="lite6", role="arm"),
@@ -1153,7 +1208,7 @@ def test_overview_has_one_tile_per_component_from_its_state() -> None:
         _state("robot"),
         _state("gripper", "prepared"),
         _state("io", "fault", fault=_FAULT),
-        _state("plc", "offline", reason={"code": "process_exited", "message": "process exited"}),
+        _state("plc", "offline", reason={"code": "shutdown_by_operator"}),
     ])
     tiles = {row["id"]: row for row in _overview(model)["components"]}
     assert tiles["component:robot"]["status"] == "healthy"
@@ -1161,7 +1216,10 @@ def test_overview_has_one_tile_per_component_from_its_state() -> None:
     assert tiles["component:io"]["status"] == "fault"
     assert tiles["component:io"]["reason_code"] == "fault_protective_stop"
     assert tiles["component:plc"]["status"] == "offline"
-    assert tiles["component:plc"]["reason_code"] == "process_exited"
+    assert tiles["component:plc"]["reason_code"] == "shutdown_by_operator"
+    # Typed state text renders from the catalog at presentation (OD-518 D-C4).
+    assert tiles["component:io"]["detail"] == render_error(typed_error(_FAULT))
+    assert tiles["component:plc"]["detail"] == render_error(typed_error({"code": "shutdown_by_operator"}))
     assert not any(tile_id.startswith("runtime_unit:") for tile_id in tiles)
     assert "component:io" in tiles["execute_control"]["contributor_ids"]
 
@@ -1183,6 +1241,12 @@ def test_run_end_shape_is_the_contract_one() -> None:
         {"end_reason": "stopped", "details": {"stopped_by": "rule", "rule_id": "door"}}
     )
     assert _valid_run_end(
+        {"end_reason": "cell_fault", "details": {"component_id": "robot",
+                                                  "error": {"code": "fault_protective_stop", "details": {},
+                                                            "producer": "robot"}}}
+    )
+    # The error is the typed error whole (LinkError, C19): no free message.
+    assert not _valid_run_end(
         {"end_reason": "cell_fault", "details": {"component_id": "robot",
                                                   "error": {"code": "fault_protective_stop", "message": "protective stop"}}}
     )
@@ -1214,7 +1278,7 @@ def test_activation_targets_skip_simulator_but_keep_ordinary_inactive_components
 
 
 def test_latch_cause_carries_the_stop_unconfirmed_reason_unchanged() -> None:
-    reason = {"code": "stop_unconfirmed", "message": "Last Stop not confirmed"}
+    reason = {"code": "stop_unconfirmed"}
     model = parse_component_model({
         "component_states": [{
             "component_id": "robot", "lifecycle": "enabled", "activity": "unknown",
@@ -1235,17 +1299,21 @@ def test_latch_cause_carries_the_stop_unconfirmed_reason_unchanged() -> None:
 def test_a_stop_since_beyond_2_53_arrives_as_decimal_text() -> None:
     from manyforge_headless_api.component_model import _validate_stop
 
-    _validate_stop({"code": "estop", "message": "E-stop", "since_ns": "9007199254740993",
-                    "since_utc_ns": "1795514400000000000"})
+    _validate_stop(_stop(since_ns="9007199254740993", since_utc_ns="1795514400000000000"))
     for since in ("01", "-1", "1.5", -1, 1.5):
         with pytest.raises(Exception):
-            _validate_stop({"code": "estop", "message": "E-stop", "since_ns": since})
+            _validate_stop(_stop(since_ns=since))
 
 
 def test_recovery_stop_accepts_since_beyond_2_53_as_decimal_text() -> None:
     from manyforge_headless_api.models import RecoveryStop
 
-    assert RecoveryStop(code="estop", message="E-stop", since_ns="9007199254740993").since_ns == (
+    assert RecoveryStop(code="estop", since_ns="9007199254740993").since_ns == (
         "9007199254740993")
     with pytest.raises(Exception):
-        RecoveryStop(code="estop", message="E-stop", since_ns="01")
+        RecoveryStop(code="estop", since_ns="01")
+    # No text of ManyForge's own (OD-518 D-C4): only the marked outside text.
+    with pytest.raises(Exception):
+        RecoveryStop(code="estop", message="E-stop", since_ns=1)
+    stop = RecoveryStop(code="estop", since_ns=1, external_text={"text": "C2", "cut": False})
+    assert stop.external_text is not None and stop.external_text.text == "C2"

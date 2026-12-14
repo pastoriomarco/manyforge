@@ -62,6 +62,9 @@ enum class CloseCause {
 };
 
 [[nodiscard]] std::string_view CloseCauseName(CloseCause cause) noexcept;
+/// The same as the connection-lost code's reason (OD-517 E-5: the link's
+/// typed error, the cause of every request it held).
+[[nodiscard]] link::ErrorReason CloseCauseReason(CloseCause cause) noexcept;
 
 /// The engine's report of its closed link: a component fault (OD-405). Every
 /// request of the link without its result has outcome `unknown` with `code`
@@ -152,12 +155,17 @@ class EngineLinkReceiver {
   void RemoveFrameSlots(std::size_t frames);
   /// Configuration time, any thread: subject `subject` (index chosen by the
   /// producer) with room for `edge_capacity` entries (an "ordered" fact's
-  /// catalog::FactEdgeCapacity; 0 for a "latest" fact). Never shrinks.
+  /// catalog::FactEdgeCapacity; 0 for a "latest" fact): exactly the declared
+  /// form, also for a reused index (taken only once SubjectPending is false;
+  /// a pending subject is redeclared only to grow). Storage never shrinks.
   void DeclareSubject(std::uint32_t subject, std::uint32_t edge_capacity);
   /// Any thread. A refused request's result: EncodeReceiverRefusal (a cold
   /// path; the profile's `frame_too_large_code` only for a producer defect,
   /// OD-499 (50)). Then as Send.
   bool SendRefusal(std::uint64_t request_id, const LinkErrorIn &error);
+  /// The same with a verified typed error copied whole (one built by another
+  /// component: pack it into its own buffer, verify, pass the root).
+  bool SendRefusal(std::uint64_t request_id, const link::LinkError &error);
 
  private:
   struct State;

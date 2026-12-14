@@ -16,7 +16,6 @@ namespace codes = core::error_codes;
 namespace catalog = link::catalog;
 
 constexpr std::uint64_t kMaximumSequence = 9'007'199'254'740'991ULL;
-constexpr std::size_t kMaximumFaultMessageBytes = 1024U;
 
 [[noreturn]] void Reject(const std::string &why) { throw std::invalid_argument(why); }
 
@@ -24,35 +23,41 @@ constexpr std::size_t kMaximumFaultMessageBytes = 1024U;
   return text != nullptr && text->size() != 0U;
 }
 
-/// At most `bytes` bytes of NFC text, cut on a character boundary; the
-/// fallback when the text is not NFC UTF-8.
-[[nodiscard]] std::string FaultMessage(std::string text) {
-  if (text.empty() || !content_identity::is_utf8_nfc(text))
-    return "the Program engine failed with an internal error";
-  if (text.size() > kMaximumFaultMessageBytes) {
-    std::size_t cut = kMaximumFaultMessageBytes;
-    while (cut > 0U && (static_cast<unsigned char>(text[cut]) & 0xC0U) == 0x80U)
-      --cut;
-    text.resize(cut);
-    if (!content_identity::is_utf8_nfc(text))
-      return "the Program engine failed with an internal error";
-  }
-  return text;
-}
-
 [[nodiscard]] std::string_view CodeText(const link::P3RunnerFaultCode code) noexcept {
   return link::EnumNameP3RunnerFaultCode(code);
 }
 
-/// The fault's reference: sha256 of the canonical JSON of
-/// {code, details: {}, message} (liveness v3; the bytes 0.4.1 digested).
-[[nodiscard]] std::string Reference(const link::P3RunnerFaultCode code, const std::string &message) {
-  const CanonicalValue fault(CanonicalValue::Object{
-      {"code", CanonicalValue(std::string(CodeText(code)))},
-      {"message", CanonicalValue(message)},
-      {"details", CanonicalValue(CanonicalValue::Object{})},
-  });
-  return content_identity::sha256_digest(content_identity::canonical_json(fault));
+/// The fault's reference: sha256 of the canonical JSON of the typed fault's
+/// {code, reason, details} (OD-517 E-2; the Manager acks a fault by this
+/// value). `reason` is the reason's enum name, and is left out when the
+/// fault names none.
+[[nodiscard]] std::string Reference(const link::P3RunnerFaultCode code, const TypedError &fault) {
+  CanonicalValue::Object members{{"code", CanonicalValue(std::string(CodeText(code)))},
+                                 {"details", CanonicalValue(PresentedDetails(fault))}};
+  if (const auto reason = fault.reason(); reason.has_value())
+    members.emplace_back("reason", CanonicalValue(std::string(link::EnumNameErrorReason(*reason))));
+  return content_identity::sha256_digest(content_identity::canonical_json(CanonicalValue(std::move(members))));
+}
+
+/// The fault's `cause`: `error` as its one-level cause (code, reason,
+/// producer, external text and reference, OD-547 (3); its own cause dropped,
+/// OD-511 (d)), written into `encoder`'s builder, begun before this call as
+/// flatbuffers' nesting requires.
+void FillCause(link::Encoder &encoder, const TypedError &error, link::ErrorCauseIn &cause,
+               link::ExternalTextIn &text, link::ErrorReferenceIn &reference) {
+  const link::LinkError &kept = error.error();
+  cause.code = kept.code()->string_view();
+  if (const auto reason = kept.reason(); reason.has_value())
+    cause.reason = *reason;
+  cause.producer = kept.producer()->string_view();
+  if (const auto *outside = kept.external_text(); outside != nullptr) {
+    text.built = link::Copy(encoder, *outside);
+    cause.external_text = &text;
+  }
+  if (const auto *given = kept.reference(); given != nullptr) {
+    reference.built = link::Copy(encoder, *given);
+    cause.reference = &reference;
+  }
 }
 
 /// The P3 code of a lost link (S2b D5: typed, nothing to refuse).
@@ -113,15 +118,11 @@ std::optional<std::string> EngineLiveness::Handle(const std::string_view packet)
 }
 
 std::span<const std::uint8_t> EngineLiveness::Mismatch(const std::uint32_t version) {
-  // OD-470 (j), (v): the one refusal P3 answers.
-  const std::string message = "the Program engine reads P3 schema version " +
-                              std::to_string(catalog::kP3FrameSchemaVersion) + ", the Manager sends version " +
-                              std::to_string(version);
-  link::HistErrorDetailsFallbackIn none;
-  link::LinkErrorIn error;
-  error.code = codes::kLinkSchemaVersionMismatch;
-  error.message = message;
-  error.details = {link::HistErrorDetails::fallback, &none};
+  // OD-470 (j), (v): the one refusal P3 answers, its versions typed.
+  link::ErrorDetailsLinkVersionIn details;
+  details.expected = static_cast<std::int64_t>(catalog::kP3FrameSchemaVersion);
+  details.received = static_cast<std::int64_t>(version);
+  link::LinkErrorIn error = TypedError::In(codes::kLinkSchemaVersionMismatch, std::nullopt, details);
   error.producer = kEngineProducer;
   link::ErrorFrameIn frame;
   frame.error = &error;
@@ -181,20 +182,29 @@ std::span<const std::uint8_t> EngineLiveness::Respond(const link::P3Frame &reque
   link::P3FaultDetailsIn details;
   link::P3RunnerFaultIn fault;
   link::P3HeartbeatAckIn ack;
-  ack.schema_version = link::P3StatusSchema::v3;
+  ack.schema_version = link::P3StatusSchema::v4;
   ack.receiver_status_sequence = status.receiver_status_sequence;
   ack.state = status.current ? link::P3PresenceState::current : link::P3PresenceState::unreconciled;
   ack.command_fenced = status.command_fenced;
   if (status.fault.has_value()) {
     fault.code = status.fault->code;
-    fault.message = status.fault->message;
     fault.details = &details;
+    fault.reason = status.fault->error.reason();
     ack.runner_fault = &fault;
     ack.fault_reference = status.fault->reference;
   }
   ack.engine_progress = &progress;
   root.message = {link::P3Message::heartbeat_ack, &ack};
   encoder_.Begin();
+  // The fault's typed error is copied into this message between Begin and its
+  // own table (flatbuffers: no nesting).
+  link::ErrorCauseIn cause;
+  link::ExternalTextIn cause_text;
+  link::ErrorReferenceIn cause_reference;
+  if (status.fault.has_value()) {
+    FillCause(encoder_, status.fault->error, cause, cause_text, cause_reference);
+    fault.cause = &cause;
+  }
   return encoder_.Finish(link::Encode(encoder_, root), link::P3FrameIdentifier());
 }
 
@@ -208,17 +218,13 @@ LivenessStatus EngineLiveness::Status() const {
 }
 
 std::optional<TypedError> EngineLiveness::Refusal() const {
-  // Neither code has a details shape of its own (error_details.fbs): the
-  // fallback arm.
+  // Both codes carry no members (error_details.fbs: the none arm).
   const std::lock_guard lock(mutex_);
-  if (fault_.has_value()) {
-    const std::string_view code = CodeText(fault_->code);
-    return TypedError::Plain(code, "the Program engine is fenced by its fault: " + std::string(code),
-                             kEngineProducer);
-  }
+  if (fault_.has_value())
+    return TypedError::Make(CodeText(fault_->code), ErrorReason::engine_fenced, {.producer = kEngineProducer});
   if (manager_presence_ && !current_)
-    return TypedError::Plain(codes::kProgramRunnerManagerLivenessUnavailable,
-                             "the Program engine awaits the Manager's reconciliation", kEngineProducer);
+    return TypedError::Make(codes::kProgramRunnerManagerLivenessUnavailable, std::nullopt,
+                            {.producer = kEngineProducer});
   return std::nullopt;
 }
 
@@ -228,35 +234,35 @@ void EngineLiveness::Bump() {
 }
 
 template <class Keep>
-std::optional<std::string> EngineLiveness::Latch(const link::P3RunnerFaultCode code, std::string message, Keep keep) {
-  RunnerFault fault{code, FaultMessage(std::move(message)), {}};
-  fault.reference = Reference(fault.code, fault.message);
+std::optional<std::string> EngineLiveness::Latch(const link::P3RunnerFaultCode code, const TypedError &fault,
+                                                 Keep keep) {
+  RunnerFault held{code, fault, Reference(code, fault)};
   const std::lock_guard lock(mutex_);
   if (fault_.has_value() && keep(*fault_))
     return std::nullopt;
-  std::string reference = fault.reference;
-  fault_ = std::move(fault);
+  std::string reference = held.reference;
+  fault_ = std::move(held);
   Bump();
   return reference;
 }
 
-void EngineLiveness::LatchInternalError(std::string message) {
+void EngineLiveness::LatchInternalError(const TypedError &fault) {
   // Latched once; never cleared.
-  static_cast<void>(Latch(link::P3RunnerFaultCode::program_engine_internal_error, std::move(message),
+  static_cast<void>(Latch(link::P3RunnerFaultCode::program_engine_internal_error, fault,
                           [](const RunnerFault &held) {
                             return held.code == link::P3RunnerFaultCode::program_engine_internal_error;
                           }));
 }
 
-void EngineLiveness::LatchLinkFault(const LinkId link, std::string message) {
+void EngineLiveness::LatchLinkFault(const LinkId link, const TypedError &fault) {
   // The first fault that is never cleared stays.
-  static_cast<void>(Latch(LinkFaultCode(link), std::move(message), [](const RunnerFault &held) {
+  static_cast<void>(Latch(LinkFaultCode(link), fault, [](const RunnerFault &held) {
     return held.code != link::P3RunnerFaultCode::program_bbkey_publication_failed;
   }));
 }
 
-std::optional<std::string> EngineLiveness::LatchPublicationFault(std::string message) {
-  return Latch(link::P3RunnerFaultCode::program_bbkey_publication_failed, std::move(message),
+std::optional<std::string> EngineLiveness::LatchPublicationFault(const TypedError &fault) {
+  return Latch(link::P3RunnerFaultCode::program_bbkey_publication_failed, fault,
                [](const RunnerFault &) { return true; });
 }
 

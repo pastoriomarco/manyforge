@@ -24,41 +24,38 @@ constexpr std::uint64_t kMaxSafeIntegral = 9007199254740991ULL;
 constexpr std::string_view kSceneObjectCollisionIdentityDomain =
     "scene-object-collision-content";
 
-[[noreturn]] void Fail(std::string message) {
-  throw LogicalSceneIdentityError(std::move(message));
+[[noreturn]] void Fail(std::string path, const ProblemKind kind) {
+  throw LogicalSceneIdentityError(std::move(path), kind);
 }
 
-void Require(bool condition, std::string_view message) {
+void Require(bool condition, std::string path, const ProblemKind kind) {
   if (!condition) {
-    Fail(std::string(message));
+    Fail(std::move(path), kind);
   }
 }
 
 CanonicalValue String(std::string_view value, std::string_view field) {
-  Require(!value.empty(), std::string(field) + " must not be empty");
+  Require(!value.empty(), std::string(field), ProblemKind::empty);
   try {
     return CanonicalValue(std::string(value));
-  } catch (const CanonicalValueError& error) {
-    Fail(std::string(field) + ": " + error.what());
+  } catch (const CanonicalValueError&) {
+    Fail(std::string(field), ProblemKind::not_canonical);
   }
 }
 
 CanonicalValue Unsigned(std::uint64_t value, std::string_view field,
                         bool nonzero = false) {
-  Require(value <= kMaxSafeIntegral,
-          std::string(field) + " exceeds the RFC-8785 safe-integral range");
-  Require(!nonzero || value != 0U, std::string(field) + " must be nonzero");
+  Require(value <= kMaxSafeIntegral, std::string(field), ProblemKind::out_of_range);
+  Require(!nonzero || value != 0U, std::string(field), ProblemKind::out_of_range);
   return CanonicalValue(static_cast<double>(value));
 }
 
 CanonicalValue Number(double value, std::string_view field,
                       bool positive = false, bool nonnegative = false) {
-  Require(std::isfinite(value), std::string(field) + " must be finite");
-  Require(!std::signbit(value) || value != 0.0,
-          std::string(field) + " must not be negative zero");
-  Require(!positive || value > 0.0, std::string(field) + " must be positive");
-  Require(!nonnegative || value >= 0.0,
-          std::string(field) + " must be nonnegative");
+  Require(std::isfinite(value), std::string(field), ProblemKind::not_finite);
+  Require(!std::signbit(value) || value != 0.0, std::string(field), ProblemKind::not_canonical);
+  Require(!positive || value > 0.0, std::string(field), ProblemKind::out_of_range);
+  Require(!nonnegative || value >= 0.0, std::string(field), ProblemKind::out_of_range);
   return CanonicalValue(value);
 }
 
@@ -76,8 +73,8 @@ CanonicalValue Vector3(const Vector3DTO& value, std::string_view field,
 CanonicalValue Quaternion(const QuaternionDTO& value, std::string_view field) {
   const double norm_squared = value.x * value.x + value.y * value.y +
                               value.z * value.z + value.w * value.w;
-  Require(std::isfinite(norm_squared) && norm_squared > 0.0,
-          std::string(field) + " must be a finite nonzero quaternion");
+  Require(std::isfinite(norm_squared) && norm_squared > 0.0, std::string(field),
+          ProblemKind::invalid_value);
   return CanonicalValue(CanonicalValue::Object{
       {"x", Number(value.x, std::string(field) + ".x")},
       {"y", Number(value.y, std::string(field) + ".y")},
@@ -98,8 +95,7 @@ CanonicalValue Pose(const Pose3DTO& value, std::string_view field) {
 void RequireCanonicalPair(const CollisionPairId& pair, std::string_view field) {
   (void)String(pair.body_a, std::string(field) + ".body_a");
   (void)String(pair.body_b, std::string(field) + ".body_b");
-  Require(pair.body_a <= pair.body_b,
-          std::string(field) + " is not a canonical unordered pair");
+  Require(pair.body_a <= pair.body_b, std::string(field), ProblemKind::not_canonical);
 }
 
 CanonicalValue Pair(const CollisionPairId& pair, std::string_view field) {
@@ -114,8 +110,8 @@ template <typename T, typename Less>
 void RequireStrictlyIncreasing(const std::vector<T>& values, Less less,
                                std::string_view field) {
   for (std::size_t index = 1U; index < values.size(); ++index) {
-    Require(less(values[index - 1U], values[index]),
-            std::string(field) + " must be sorted and unique");
+    Require(less(values[index - 1U], values[index]), std::string(field),
+            ProblemKind::not_canonical);
   }
 }
 
@@ -153,7 +149,7 @@ std::string_view ReleaseEvidence(ContactReleaseEvidenceMode mode) {
     case ContactReleaseEvidenceMode::kBinaryContact:
       return "binary_contact";
   }
-  Fail("release rule has an unknown release-evidence mode");
+  Fail("release_evidence_mode", ProblemKind::invalid_value);
 }
 
 CanonicalValue ContactRuleValue(const CollisionContactRule& rule,
@@ -166,7 +162,7 @@ CanonicalValue ContactRuleValue(const CollisionContactRule& rule,
                std::string(field) + ".max_penetration_m", false, true));
   }
   Require(rule.end_from_fraction >= 0.0 && rule.end_from_fraction <= 1.0,
-          std::string(field) + ".end_from_fraction must be within [0, 1]");
+          std::string(field) + ".end_from_fraction", ProblemKind::out_of_range);
   result.emplace_back("end_from_fraction",
                       Number(rule.end_from_fraction,
                              std::string(field) + ".end_from_fraction"));
@@ -200,13 +196,10 @@ CanonicalValue ReleaseRuleValue(const CollisionReleaseRule& rule,
                                 std::string_view field) {
   if (rule.release_evidence_mode ==
       ContactReleaseEvidenceMode::kBinaryContact) {
-    Require(!rule.enforce_max_start_penetration &&
-                rule.max_start_penetration_m == 0.0 &&
-                rule.release_tolerance_m == 0.0 &&
-                rule.min_release_progress_m == 0.0 &&
+    Require(!rule.enforce_max_start_penetration && rule.max_start_penetration_m == 0.0 &&
+                rule.release_tolerance_m == 0.0 && rule.min_release_progress_m == 0.0 &&
                 !rule.require_strictly_decreasing_penetration,
-            std::string(field) +
-                " binary-contact metric fields must be neutral");
+            std::string(field), ProblemKind::not_allowed);
   }
   return CanonicalValue(CanonicalValue::Object{
       {"release_evidence_mode", CanonicalValue(std::string(ReleaseEvidence(
@@ -285,16 +278,13 @@ CanonicalValue CompletePolicy(const CollisionPolicySnapshot& policy) {
   const ContentDigest computed(manyforge::content_identity::framed_sha256(
       kCollisionPolicyContentIdentityDomain, kCollisionPolicyApiVersion,
       semantics));
-  Require(policy.revision.revision_id != 0U,
-          "collision policy revision_id must be nonzero");
+  Require(policy.revision.revision_id != 0U, "revision.revision_id", ProblemKind::out_of_range);
   (void)Unsigned(policy.revision.revision_id, "collision policy revision_id",
                  true);
-  Require(manyforge::content_identity::is_sha256_digest(
-              policy.revision.content_hash),
-          "collision policy content_hash has invalid spelling");
-  Require(manyforge::content_identity::digest_equal(
-              policy.revision.content_hash, computed.value()),
-          "collision policy content_hash does not match its semantic policy");
+  Require(manyforge::content_identity::is_sha256_digest(policy.revision.content_hash),
+          "revision.content_hash", ProblemKind::not_canonical);
+  Require(manyforge::content_identity::digest_equal(policy.revision.content_hash, computed.value()),
+          "revision.content_hash", ProblemKind::integrity_failed);
 
   const auto& semantic_members = semantics.as_object();
   CanonicalValue::Object object(semantic_members.begin(),
@@ -339,10 +329,8 @@ CanonicalValue Shape(const CollisionShapeDTO& shape, std::string_view field) {
                       true)},
           });
         } else {
-          Require(manyforge::content_identity::is_sha256_digest(
-                      value.content_digest),
-                  std::string(field) +
-                      ".mesh_content_digest has invalid spelling");
+          Require(manyforge::content_identity::is_sha256_digest(value.content_digest),
+                  std::string(field) + ".mesh_content_digest", ProblemKind::not_canonical);
           return CanonicalValue(CanonicalValue::Object{
               {"type", CanonicalValue("mesh")},
               {"mesh_content_digest",
@@ -361,7 +349,7 @@ CanonicalValue Shape(const CollisionShapeDTO& shape, std::string_view field) {
 
 CanonicalValue ShapeSet(const std::vector<CollisionShapeDTO>& shapes,
                         std::string_view field) {
-  Require(!shapes.empty(), std::string(field) + " must not be empty");
+  Require(!shapes.empty(), std::string(field), ProblemKind::empty);
   std::vector<std::pair<std::string, CanonicalValue>> rows;
   rows.reserve(shapes.size());
   for (std::size_t index = 0U; index < shapes.size(); ++index) {
@@ -376,8 +364,8 @@ CanonicalValue ShapeSet(const std::vector<CollisionShapeDTO>& shapes,
   CanonicalValue::Array result;
   result.reserve(rows.size());
   for (std::size_t index = 0U; index < rows.size(); ++index) {
-    Require(index == 0U || rows[index - 1U].first != rows[index].first,
-            std::string(field) + " contains a duplicate shape");
+    Require(index == 0U || rows[index - 1U].first != rows[index].first, std::string(field),
+            ProblemKind::duplicate);
     result.push_back(std::move(rows[index].second));
   }
   return CanonicalValue(std::move(result));
@@ -389,9 +377,8 @@ CanonicalValue Placement(const SceneObjectPlacementDTO& placement,
       [&](const auto& value) -> CanonicalValue {
         using T = std::decay_t<decltype(value)>;
         if constexpr (std::is_same_v<T, CellFixedSceneObjectPlacementDTO>) {
-          Require(
-              value.cell_id == snapshot_cell,
-              std::string(field) + ".cell_id must equal the snapshot cell_id");
+          Require(value.cell_id == snapshot_cell, std::string(field) + ".cell_id",
+                  ProblemKind::mismatch);
           return CanonicalValue(CanonicalValue::Object{
               {"kind", CanonicalValue("cell_fixed")},
               {"cell_id",
@@ -402,9 +389,8 @@ CanonicalValue Placement(const SceneObjectPlacementDTO& placement,
         } else {
           Require(manyforge::content_identity::is_sha256_digest(
                       value.carried_object_attachment_revision.value()),
-                  std::string(field) +
-                      ".carried_object_attachment_revision has invalid "
-                      "spelling");
+                  std::string(field) + ".carried_object_attachment_revision",
+                  ProblemKind::not_canonical);
           return CanonicalValue(CanonicalValue::Object{
               {"kind", CanonicalValue("carried")},
               {"carried_object_attachment_id",
@@ -422,10 +408,8 @@ CanonicalValue Placement(const SceneObjectPlacementDTO& placement,
 
 CanonicalValue ProviderEvidence(const SceneObjectProviderEvidenceDTO& value,
                                 std::string_view field) {
-  Require(
-      manyforge::content_identity::is_sha256_digest(
-          value.provider_manifest_revision.value()),
-      std::string(field) + ".provider_manifest_revision has invalid spelling");
+  Require(manyforge::content_identity::is_sha256_digest(value.provider_manifest_revision.value()),
+          std::string(field) + ".provider_manifest_revision", ProblemKind::not_canonical);
   CanonicalValue::Object object{
       {"provider_instance_id",
        String(value.provider_instance_id.value(),
@@ -456,8 +440,8 @@ CanonicalValue SceneObject(const SceneObjectSnapshotDTO& object,
                  snapshot_cell)},
   };
   // Absent at zero so massless rows keep their identity bytes.
-  Require(std::isfinite(object.mass_kg) && object.mass_kg >= 0.0,
-          std::string(field) + ".mass_kg must be finite and nonnegative");
+  Require(std::isfinite(object.mass_kg) && object.mass_kg >= 0.0, std::string(field) + ".mass_kg",
+          ProblemKind::out_of_range);
   if (object.mass_kg > 0.0) {
     result.emplace_back(
         "mass_kg", Number(object.mass_kg, std::string(field) + ".mass_kg",
@@ -511,9 +495,8 @@ CanonicalValue FrameRef(const SceneFrameRefDTO& frame, std::string_view field) {
 CanonicalValue AttachmentPayload(const CarriedObjectAttachmentDTO& attachment,
                                  std::string_view field) {
   // OD-372: the frame may belong to a component mounted on the holder.
-  Require(std::holds_alternative<ComponentSceneFrameRefDTO>(
-              attachment.carrier_frame_ref),
-          std::string(field) + ".carrier_frame_ref must be a component frame");
+  Require(std::holds_alternative<ComponentSceneFrameRefDTO>(attachment.carrier_frame_ref),
+          std::string(field) + ".carrier_frame_ref", ProblemKind::wrong_type);
   RequireStrictlyIncreasing(
       attachment.touch_body_roles,
       [](const auto& left, const auto& right) {
@@ -564,7 +547,7 @@ CanonicalValue AttachmentPayload(const CarriedObjectAttachmentDTO& attachment,
     // identity.
     if (check.on_grasp_lost && !check.on_grasp_lost->is_default()) {
       const auto& response = *check.on_grasp_lost;
-      Require(response.valid(), label + ".on_grasp_lost is invalid");
+      Require(response.valid(), label + ".on_grasp_lost", ProblemKind::invalid_value);
       check_value.emplace_back(
           "on_grasp_lost",
           CanonicalValue(CanonicalValue::Object{
@@ -594,19 +577,16 @@ CanonicalValue CompleteAttachment(const CarriedObjectAttachmentDTO& attachment,
                                   std::string_view field) {
   Require(manyforge::content_identity::is_sha256_digest(
               attachment.carried_object_attachment_revision.value()),
-          std::string(field) +
-              ".carried_object_attachment_revision has invalid spelling");
+          std::string(field) + ".carried_object_attachment_revision", ProblemKind::not_canonical);
   const CanonicalValue payload = AttachmentPayload(attachment, field);
   const CarriedObjectAttachmentRevision computed(
       manyforge::content_identity::framed_sha256(
           kCarriedObjectAttachmentRevisionIdentityDomain,
           kLogicalSceneApiVersion, payload));
   Require(manyforge::content_identity::digest_equal(
-              attachment.carried_object_attachment_revision.value(),
-              computed.value()),
-          std::string(field) +
-              ".carried_object_attachment_revision does not match its "
-              "semantic attachment");
+              attachment.carried_object_attachment_revision.value(), computed.value()),
+          std::string(field) + ".carried_object_attachment_revision",
+          ProblemKind::integrity_failed);
   const auto& payload_members = payload.as_object();
   CanonicalValue::Object result(payload_members.begin(), payload_members.end());
   result.emplace_back(
@@ -617,8 +597,7 @@ CanonicalValue CompleteAttachment(const CarriedObjectAttachmentDTO& attachment,
 }
 
 CanonicalValue SceneContent(const LogicalSceneSnapshotDTO& snapshot) {
-  Require(logical_scene_detail::LocallyValidSceneContent(snapshot),
-          "logical scene content is invalid");
+  Require(logical_scene_detail::LocallyValidSceneContent(snapshot), "", ProblemKind::invalid_value);
   (void)String(snapshot.cell_id.value(), "cell_id");
   RequireStrictlyIncreasing(
       snapshot.objects,
@@ -666,15 +645,14 @@ CanonicalValue SceneContent(const LogicalSceneSnapshotDTO& snapshot) {
                            return attachment.carried_object_attachment_id < id;
                          });
     Require(found != snapshot.carried_object_attachments.end() &&
-                found->carried_object_attachment_id ==
-                    carried->carried_object_attachment_id &&
+                found->carried_object_attachment_id == carried->carried_object_attachment_id &&
                 found->carried_object_attachment_revision ==
                     carried->carried_object_attachment_revision &&
                 found->scene_resource_id == object.scene_resource_id,
-            "carried object and attachment rows are inconsistent");
+            "carried_object_attachments", ProblemKind::mismatch);
   }
-  Require(carried_count == snapshot.carried_object_attachments.size(),
-          "every carried attachment must have exactly one carried object");
+  Require(carried_count == snapshot.carried_object_attachments.size(), "carried_object_attachments",
+          ProblemKind::cardinality);
 
   return CanonicalValue(CanonicalValue::Object{
       {"carried_object_attachments", CanonicalValue(std::move(attachments))},
@@ -691,8 +669,8 @@ Result TranslateCodecErrors(Function function) {
     return function();
   } catch (const LogicalSceneIdentityError&) {
     throw;
-  } catch (const CanonicalValueError& error) {
-    throw LogicalSceneIdentityError(error.what());
+  } catch (const CanonicalValueError&) {
+    throw LogicalSceneIdentityError("", ProblemKind::not_canonical);
   }
 }
 
@@ -700,7 +678,7 @@ Result TranslateCodecErrors(Function function) {
 
 SceneId MintSceneId(const LogicalSceneBootstrapIdentityInputDTO& input) {
   return TranslateCodecErrors<SceneId>([&] {
-    Require(input.valid(), "logical-scene bootstrap identity input is invalid");
+    Require(input.valid(), "", ProblemKind::invalid_value);
     const CanonicalValue payload(CanonicalValue::Object{
         {"cell_id", String(input.cell_id.value(), "cell_id")},
         {"bootstrap_id", String(input.bootstrap_id.value(), "bootstrap_id")},

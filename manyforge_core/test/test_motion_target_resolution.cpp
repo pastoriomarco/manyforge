@@ -104,9 +104,9 @@ class ReferenceResolver final : public IReferencePoseResolver {
     const auto identity = std::string(reference_identity_value(reference));
     const auto found = poses.find(identity);
     if (found == poses.end()) {
-      return Result<Pose3DTO>::Err(ErrorDTO{kErrorMissingReference,
-                                            "reference unavailable",
-                                            {{"reference_id", identity}}});
+      link::ErrorDetailsStateMismatchT details;
+      details.reference_id = identity;
+      return Result<Pose3DTO>::Err(MakeError(kErrorMissingReference, std::move(details)));
     }
     return Result<Pose3DTO>::Ok(found->second);
   }
@@ -157,8 +157,7 @@ TEST(MotionTargetResolution, RelativeJointRejectsMissingObservedStart) {
 
   ASSERT_FALSE(result.ok());
   EXPECT_EQ(result.error().code, kErrorStartStateMismatch);
-  EXPECT_EQ(result.error().details.at("reason"),
-            "relative_joint_start_state_unavailable");
+  EXPECT_TRUE(HasReason(result.error(), ErrorReason::relative_joint_start_state_unavailable));
 }
 
 TEST(MotionTargetResolution, JointTargetsRejectDuplicateNamesInEveryMode) {
@@ -174,8 +173,7 @@ TEST(MotionTargetResolution, JointTargetsRejectDuplicateNamesInEveryMode) {
     auto result = resolve_motion_target(request, nullptr, resolver);
 
     ASSERT_FALSE(result.ok());
-    EXPECT_EQ(result.error().details.at("reason"),
-              "joint_target_duplicate_joint");
+    EXPECT_TRUE(HasReason(result.error(), ErrorReason::joint_target_duplicate_joint));
   }
 }
 
@@ -236,8 +234,7 @@ TEST(MotionTargetResolution, AbsoluteMotionRejectsSpatialReferences) {
 
   ASSERT_FALSE(result.ok());
   EXPECT_EQ(result.error().code, kErrorInvalidRequest);
-  EXPECT_EQ(result.error().details.at("reason"),
-            "absolute_target_has_reference");
+  EXPECT_TRUE(HasReason(result.error(), ErrorReason::absolute_target_has_reference));
 }
 
 Pose3DTO yaw_quarter_turn_at(double x_m, double y_m, double z_m) {
@@ -258,7 +255,7 @@ TEST(MotionTargetResolution, AbsolutePoseInGoalFrameComposesFrameInBase) {
 
   auto result = resolve_motion_target(request, &context, resolver);
 
-  ASSERT_TRUE(result.ok()) << result.error().message;
+  ASSERT_TRUE(result.ok()) << result.error().code;
   const auto &goal = std::get<PoseGoalDTO>(result.value()).goal;
   EXPECT_NEAR(goal.position_m.x_m, 1.0, 1e-12);
   EXPECT_NEAR(goal.position_m.y_m, 2.1, 1e-12);
@@ -280,7 +277,7 @@ TEST(MotionTargetResolution, AbsoluteCartesianInGoalFrameTransformsEveryWaypoint
 
   auto result = resolve_motion_target(request, &context, resolver);
 
-  ASSERT_TRUE(result.ok()) << result.error().message;
+  ASSERT_TRUE(result.ok()) << result.error().code;
   const auto &resolved = std::get<CartesianPathDTO>(result.value());
   ASSERT_EQ(resolved.waypoints.size(), 2U);
   EXPECT_DOUBLE_EQ(resolved.waypoints[0].position_m.x_m, -0.9);
@@ -298,8 +295,8 @@ TEST(MotionTargetResolution, GoalFrameFailsClosedWithoutStartContextOrOutsideAbs
   auto missing_context = resolve_motion_target(request, nullptr, resolver);
   ASSERT_FALSE(missing_context.ok());
   EXPECT_EQ(missing_context.error().code, kErrorStartStateMismatch);
-  EXPECT_EQ(missing_context.error().details.at("reason"),
-            "goal_frame_reference_context_unavailable");
+  EXPECT_TRUE(
+      HasReason(missing_context.error(), ErrorReason::goal_frame_reference_context_unavailable));
 
   auto context = testing::make_test_program_frame_context(request.binding, {0.0, 0.0});
   auto relative = request;
@@ -307,22 +304,20 @@ TEST(MotionTargetResolution, GoalFrameFailsClosedWithoutStartContextOrOutsideAbs
   relative.target_reference = frame_reference("fixture");
   auto rejected_relative = resolve_motion_target(relative, &context, resolver);
   ASSERT_FALSE(rejected_relative.ok());
-  EXPECT_EQ(rejected_relative.error().details.at("reason"),
-            "goal_frame_requires_absolute_target");
+  EXPECT_TRUE(
+      HasReason(rejected_relative.error(), ErrorReason::goal_frame_requires_absolute_target));
 
   auto joint = request;
   joint.motion = ResolvedJointGoalDTO{{ResourceId("resource_a")}, {"joint_a"}, {0.25}};
   auto rejected_joint = resolve_motion_target(joint, &context, resolver);
   ASSERT_FALSE(rejected_joint.ok());
-  EXPECT_EQ(rejected_joint.error().details.at("reason"),
-            "goal_frame_motion_type_unsupported");
+  EXPECT_TRUE(HasReason(rejected_joint.error(), ErrorReason::goal_frame_motion_type_unsupported));
 
   auto inline_pose = request;
   inline_pose.goal_frame_reference = ReferenceDTO(pose_at(0.0, 0.0, 0.0));
   auto rejected_inline = resolve_motion_target(inline_pose, &context, resolver);
   ASSERT_FALSE(rejected_inline.ok());
-  EXPECT_EQ(rejected_inline.error().details.at("reason"),
-            "goal_frame_inline_pose_unsupported");
+  EXPECT_TRUE(HasReason(rejected_inline.error(), ErrorReason::goal_frame_inline_pose_unsupported));
   EXPECT_EQ(resolver.call_count, 0);
 }
 
@@ -349,8 +344,7 @@ TEST(MotionTargetResolution, NamedTargetsAreAbsoluteOnly) {
   auto result = resolve_motion_target(request, nullptr, resolver);
 
   ASSERT_FALSE(result.ok());
-  EXPECT_EQ(result.error().details.at("reason"),
-            "relative_named_target_unsupported");
+  EXPECT_TRUE(HasReason(result.error(), ErrorReason::relative_named_target_unsupported));
 }
 
 }  // namespace

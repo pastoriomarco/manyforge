@@ -3,6 +3,7 @@
 #include <array>
 
 #include <filesystem>
+#include <manyforge_core/types/typed_error.hpp>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -528,7 +529,7 @@ TEST(ActivationGeneratedTool, OnlyTheToolFamilyTakesParameters) {
 }
 
 TEST(ActivationComponentLane, UnknownModelIsRefused) {
-  EXPECT_THROW((void)Resolve(Component("lite6_v0", "mock")), std::invalid_argument);
+  EXPECT_THROW((void)Resolve(Component("lite6_v0", "mock")), c::ProblemError);
 }
 
 TEST(ActivationComponentLane, ModelFreeComponentRefusesAuthoredLane) {
@@ -549,7 +550,7 @@ TEST(ActivationComponentLane, ModelFreeComponentRefusesAuthoredLane) {
       {"components", Value(Array{device})},
       {"policies", Value(Object{})}});
   EXPECT_THROW((void)detail::parse_activation_deployment_intent(intent, {}),
-               std::invalid_argument);
+               c::ProblemError);
 }
 
 } // namespace

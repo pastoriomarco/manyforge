@@ -1,0 +1,56 @@
+#!/usr/bin/env bash
+# Containerized operator launcher wrapper (OD-542 amendment): runs
+# `python3 -m manyforge_operator` inside the ManyForge image so the host needs
+# only Docker and bash (no host Python 3.11+ / pydantic / rfc8785).
+#
+# Local Docker host: `--network none` with `/var/run/docker.sock`.
+# Remote Docker host (`DOCKER_HOST` set to non-unix URI, e.g. ssh:// or tcp://):
+# `--network host` with `~/.ssh` mounted read-only and `SSH_AUTH_SOCK` forwarded.
+set -euo pipefail
+
+kit="$(cd "$(dirname "$0")/.." && pwd)"
+image="${MANYFORGE_OPERATOR_IMAGE:-${MANYFORGE_IMAGE:-${MANYFORGE_DEV_IMAGE:-ghcr.io/pastoriomarco/manyforge:$(<"$kit/VERSION")}}}"
+image_id=$(docker image inspect -f '{{.Id}}' "$image" 2>/dev/null) || {
+  echo "ManyForge image is unavailable locally: $image" >&2
+  echo "Pull it first with: docker pull $image" >&2
+  exit 69
+}
+
+docker_args=(
+  --rm --init --user "$(id -u):$(id -g)"
+  --read-only --security-opt no-new-privileges
+  --entrypoint /opt/manyforge/venv/bin/python3
+  -e HOME=/tmp -e PYTHONDONTWRITEBYTECODE=1
+  -w /workspace
+)
+if [[ -f "$kit/manyforge_operator/__main__.py" ]]; then
+  docker_args+=(-v "$kit:/workspace:ro")
+fi
+
+# Local vs remote Docker host selection (OD-542 amendment).
+if [[ -n ${DOCKER_HOST:-} && "$DOCKER_HOST" != unix://* ]]; then
+  docker_args+=(--network host -e "DOCKER_HOST=$DOCKER_HOST")
+  if [[ -d "${HOME:-}/.ssh" ]]; then
+    docker_args+=(-v "$HOME/.ssh:/tmp/.ssh:ro")
+  fi
+  if [[ -n ${SSH_AUTH_SOCK:-} && -S "$SSH_AUTH_SOCK" ]]; then
+    docker_args+=(-v "$SSH_AUTH_SOCK:$SSH_AUTH_SOCK" -e "SSH_AUTH_SOCK=$SSH_AUTH_SOCK")
+  fi
+else
+  docker_args+=(--network none)
+  if [[ -S /var/run/docker.sock ]]; then
+    docker_args+=(-v /var/run/docker.sock:/var/run/docker.sock)
+  fi
+fi
+
+# Mount any existing host paths passed via --profile / --state-root / --out / CWD.
+pwd_dir=$(pwd)
+docker_args+=(-v "$pwd_dir:$pwd_dir")
+if [[ -n ${MANYFORGE_OPERATOR_MOUNT_PATHS:-} ]]; then
+  IFS=: read -r -a extra_mounts <<<"$MANYFORGE_OPERATOR_MOUNT_PATHS"
+  for m in "${extra_mounts[@]}"; do
+    [[ -n "$m" && -e "$m" ]] && docker_args+=(-v "$m:$m")
+  done
+fi
+
+exec docker run "${docker_args[@]}" "$image_id" -m manyforge_operator "$@"

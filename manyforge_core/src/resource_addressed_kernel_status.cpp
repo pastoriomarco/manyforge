@@ -128,8 +128,7 @@ OperationReadProjectionDTO ResourceAddressedExecutionKernel::operation_projectio
 Result<OperationReadProjectionDTO> ResourceAddressedExecutionKernel::get_operation_projection(
     const OperationNumber& operation_id) const {
   if (!operation_id.nonzero()) {
-    return reject<OperationReadProjectionDTO>("operation identity is empty", "operation_id_empty",
-                                              ErrorCode::kInvalidRequest);
+    return reject<OperationReadProjectionDTO>(ErrorReason::operation_id_empty, ErrorCode::kInvalidRequest);
   }
   std::lock_guard state_lock(state_mutex_);
   const auto* active_operation = find_active_operation_locked(operation_id);
@@ -148,8 +147,7 @@ Result<OperationReadProjectionDTO> ResourceAddressedExecutionKernel::get_operati
     return Result<OperationReadProjectionDTO>::Ok(
         operation_projection_locked(*historical, false, false));
   }
-  return reject<OperationReadProjectionDTO>("operation is not resident or retained",
-                                            "operation_not_resident", ErrorCode::kMissingReference);
+  return reject<OperationReadProjectionDTO>(ErrorReason::operation_not_resident, ErrorCode::kMissingReference);
 }
 
 std::vector<OperationStateDTO> ResourceAddressedExecutionKernel::get_resident_operations(
@@ -182,11 +180,6 @@ std::optional<RequestKey> ResourceAddressedExecutionKernel::resident_operation_s
 
 namespace {
 
-[[nodiscard]] std::optional<std::string> error_reason(const ErrorDTO& error) {
-  const auto found = error.details.find("reason");
-  return found == error.details.end() ? std::nullopt : std::optional(found->second);
-}
-
 // Every identity the entry carries is within the table's bound, and so is
 // its participant count; otherwise the entry carries no alarm facts.
 [[nodiscard]] bool operation_table_entry_bounded(const OperationStateDTO& state) {
@@ -205,18 +198,12 @@ namespace {
       return false;
     for (const auto& resource : participant.resources)
       if (!bounded(resource.value())) return false;
-    if (participant.terminal_error) {
-      if (!bounded(participant.terminal_error->code)) return false;
-      const auto reason = participant.terminal_error->details.find("reason");
-      if (reason != participant.terminal_error->details.end() && !bounded(reason->second))
-        return false;
-    }
+    if (participant.terminal_error && !bounded(participant.terminal_error->code)) return false;
   }
   return true;
 }
 
-// Memory copy under the Kernel lock: bounded strings only (checked above);
-// the message is copied up to its cap.
+// Memory copy under the Kernel lock: bounded strings only (checked above).
 void copy_operation_table_facts(const OperationStateDTO& state, OperationTableEntryDTO& entry) {
   entry.program_binding_id = state.program_binding_id.value();
   entry.program_run_id = state.program_run_id;
@@ -226,7 +213,7 @@ void copy_operation_table_facts(const OperationStateDTO& state, OperationTableEn
     OperationTableParticipantDTO facts{participant.state, participant.execution_scope.has_value(),
                                        participant.terminal_error.has_value(),
                                        participant.terminal_error
-                                           ? error_reason(*participant.terminal_error)
+                                           ? participant.terminal_error->reason
                                            : std::nullopt,
                                        std::nullopt};
     if (participant.terminal_fact) {
@@ -242,9 +229,7 @@ void copy_operation_table_facts(const OperationStateDTO& state, OperationTableEn
   }
   if (!state.participants.empty() && state.participants.front().terminal_error) {
     const auto& error = *state.participants.front().terminal_error;
-    entry.terminal_error = OperationTableErrorDTO{
-        error.code, error_reason(error), error.message.substr(0U, kOperationTableMaximumMessageBytes),
-        error.message.size() > kOperationTableMaximumMessageBytes};
+    entry.terminal_error = OperationTableErrorDTO{error.code, error.reason};
   }
 }
 
@@ -375,14 +360,6 @@ OperationTableDTO ResourceAddressedExecutionKernel::get_operation_table() const 
       resources.erase(resources.begin() +
                           static_cast<std::ptrdiff_t>(kOperationTableMaximumSubjectResources),
                       resources.end());
-    if (entry.terminal_error && entry.terminal_error->message_truncated) {
-      // Never end inside a UTF-8 sequence.
-      auto& message = entry.terminal_error->message;
-      while (!message.empty() && (static_cast<unsigned char>(message.back()) & 0xC0U) == 0x80U)
-        message.pop_back();
-      if (!message.empty() && (static_cast<unsigned char>(message.back()) & 0x80U) != 0U)
-        message.pop_back();
-    }
   }
   return table;
 }
@@ -484,9 +461,10 @@ MotionRetryEligibilityDTO ResourceAddressedExecutionKernel::operation_retry_elig
                     return row.payload_kind != OperationParticipantPayloadKind::kMotion;
                   }))
     return {};
-  const bool collision =
-      std::any_of(operation.participants.begin(), operation.participants.end(),
-                  [](const auto& row) { return row.runtime_collision_error.has_value(); });
+  const bool collision = std::any_of(
+      operation.participants.begin(), operation.participants.end(), [](const auto& row) {
+        return row.runtime_collision_error.has_value() || row.component_fault_cause.has_value();
+      });
   if (!collision) {
     if (operation.state.stop_event_id)
       return refuse(MotionRetryIneligibilityReason::kNotRetryableState);
@@ -505,6 +483,8 @@ MotionRetryEligibilityDTO ResourceAddressedExecutionKernel::operation_retry_elig
             MotionRetryIneligibilityReason::kNone};
   }
   for (const auto& row : operation.participants) {
+    if (row.component_fault_cause)
+      return refuse(MotionRetryIneligibilityReason::kCollisionNotConclusive);
     if (!row.runtime_collision_error) continue;
     if (!conclusive_runtime_collision(*row.runtime_collision_error))
       return refuse(MotionRetryIneligibilityReason::kCollisionNotConclusive);
@@ -639,8 +619,7 @@ Result<OperationRecoveryProjectionDTO>
 ResourceAddressedExecutionKernel::get_operation_recovery_assessment(
     const OperationNumber& operation_id) const {
   if (!operation_id.nonzero()) {
-    return reject<OperationRecoveryProjectionDTO>("operation identity is empty",
-                                                  "operation_id_empty", ErrorCode::kInvalidRequest);
+    return reject<OperationRecoveryProjectionDTO>(ErrorReason::operation_id_empty, ErrorCode::kInvalidRequest);
   }
   std::vector<IResolvedParticipantExecutionEngine*> engines;
   OperationRevision revision(0U);
@@ -656,9 +635,7 @@ ResourceAddressedExecutionKernel::get_operation_recovery_assessment(
         operation->stop_effect_in_flight ||
         std::any_of(operation->participants.begin(), operation->participants.end(),
                     [](const auto& participant) { return participant.engine == nullptr && !participant.ownership_transferred; })) {
-      return reject<OperationRecoveryProjectionDTO>("operation has no resident recovery owner",
-                                                    "operation_recovery_unavailable",
-                                                    ErrorCode::kInvalidStateTransition);
+      return reject<OperationRecoveryProjectionDTO>(ErrorReason::operation_recovery_unavailable, ErrorCode::kInvalidStateTransition);
     }
     engines.reserve(operation->participants.size());
     revision = operation->state.operation_revision;
@@ -700,9 +677,7 @@ ResourceAddressedExecutionKernel::get_operation_recovery_assessment(
       }
     }
   } catch (...) {
-    return reject<OperationRecoveryProjectionDTO>("participant recovery assessment is unavailable",
-                                                  "operation_recovery_unavailable",
-                                                  ErrorCode::kInternalError);
+    return reject<OperationRecoveryProjectionDTO>(ErrorReason::operation_recovery_unavailable, ErrorCode::kInternalError);
   }
   {
     std::lock_guard state_lock(state_mutex_);
@@ -714,9 +689,7 @@ ResourceAddressedExecutionKernel::get_operation_recovery_assessment(
                     [](const auto& participant, const auto* engine) {
                       return participant.engine == engine;
                     })) {
-      return reject<OperationRecoveryProjectionDTO>(
-          "operation changed while its recovery assessment was read", "operation_recovery_stale",
-          ErrorCode::kStaleGeneration);
+      return reject<OperationRecoveryProjectionDTO>(ErrorReason::operation_recovery_stale, ErrorCode::kStaleGeneration);
     }
     KernelRecoveryAssessmentDTO assessment = assessments.front();
     assessment.retry_eligibility = operation_retry_eligibility_locked(*operation, assessments);
@@ -743,7 +716,10 @@ ResourceAddressedExecutionKernel::get_operation_recovery_assessment(
                     [](const auto& row) { return row.stop.phase == StopPhase::kFailed; }))
       assessment.recovery_class = RecoveryClass::kUnknownFault;
     if (std::any_of(operation->participants.begin(), operation->participants.end(),
-                    [](const auto& row) { return row.runtime_collision_error.has_value(); })) {
+                    [](const auto& row) {
+                      return row.runtime_collision_error.has_value() ||
+                             row.component_fault_cause.has_value();
+                    })) {
       assessment.recovery_class = RecoveryClass::kRuntimeCollision;
       // OD-373 (A): only a collision Stop contained cleanly (the move ended
       // Stopped) is replanned from its stopped state; one that left the move
@@ -767,9 +743,7 @@ ResourceAddressedExecutionKernel::get_operation_recovery_assessment(
           *operation->published_recovery_assessment, assessment);
     if (semantic_change) {
       if (operation->recovery_assessment_revision >= kMaximumKernelJsonInteger)
-        return reject<OperationRecoveryProjectionDTO>("recovery assessment revision is exhausted",
-                                                      "operation_recovery_unavailable",
-                                                      ErrorCode::kInternalError);
+        return reject<OperationRecoveryProjectionDTO>(ErrorReason::operation_recovery_unavailable, ErrorCode::kInternalError);
       operation->recovery_assessment_revision =
           !operation->published_recovery_assessment && assessments.size() == 1U
               ? assessments.front().assessment_revision
@@ -786,9 +760,7 @@ ResourceAddressedExecutionKernel::get_operation_recovery_assessment(
         OperationRecoveryProjectionDTO{revision, stop_event_id, std::move(assessment),
                                        std::move(participants)});
   }
-  return reject<OperationRecoveryProjectionDTO>("operation recovery assessment changed",
-                                                "operation_recovery_stale",
-                                                ErrorCode::kStaleGeneration);
+  return reject<OperationRecoveryProjectionDTO>(ErrorReason::operation_recovery_stale, ErrorCode::kStaleGeneration);
 }
 
 Result<KernelRecoveryActionResultDTO>
@@ -805,9 +777,7 @@ ResourceAddressedExecutionKernel::apply_operation_recovery_action(
     operation_recovery_replay_ledger_.push_back(std::move(entry));
   };
   if (!operation_id.nonzero() || expected_operation_revision.value() == 0U) {
-    return reject<KernelRecoveryActionResultDTO>("operation recovery request is incomplete",
-                                                 "operation_recovery_invalid",
-                                                 ErrorCode::kInvalidRequest);
+    return reject<KernelRecoveryActionResultDTO>(ErrorReason::operation_recovery_invalid, ErrorCode::kInvalidRequest);
   }
   std::lock_guard recovery_lock(operation_recovery_mutex_);
   // Replay precedes observation: accepted retirement removes the resident row.
@@ -820,13 +790,9 @@ ResourceAddressedExecutionKernel::apply_operation_recovery_action(
       if (replay->operation_id != operation_id ||
           replay->operation_revision != expected_operation_revision ||
           !recovery_requests_match(replay->request, request))
-        return reject<KernelRecoveryActionResultDTO>(
-            "operation recovery request identity was reused", "request_id_conflict",
-            ErrorCode::kInvalidRequest);
+        return reject<KernelRecoveryActionResultDTO>(ErrorReason::request_id_conflict, ErrorCode::kInvalidRequest);
       if (replay->outcome_unresolved)
-        return reject<KernelRecoveryActionResultDTO>(
-            "participant recovery outcome remains unresolved",
-            "operation_recovery_outcome_unresolved", ErrorCode::kInvariantViolation);
+        return reject<KernelRecoveryActionResultDTO>(ErrorReason::operation_recovery_outcome_unresolved, ErrorCode::kInvariantViolation);
       return Result<KernelRecoveryActionResultDTO>::Ok(replay->result);
     }
   }
@@ -856,14 +822,10 @@ ResourceAddressedExecutionKernel::apply_operation_recovery_action(
       if (replay->operation_id != operation_id ||
           replay->operation_revision != expected_operation_revision ||
           !recovery_requests_match(replay->request, request)) {
-        return reject<KernelRecoveryActionResultDTO>(
-            "operation recovery request identity was reused", "request_id_conflict",
-            ErrorCode::kInvalidRequest);
+        return reject<KernelRecoveryActionResultDTO>(ErrorReason::request_id_conflict, ErrorCode::kInvalidRequest);
       }
       if (replay->outcome_unresolved) {
-        return reject<KernelRecoveryActionResultDTO>(
-            "participant recovery outcome remains unresolved",
-            "operation_recovery_outcome_unresolved", ErrorCode::kInvariantViolation);
+        return reject<KernelRecoveryActionResultDTO>(ErrorReason::operation_recovery_outcome_unresolved, ErrorCode::kInvariantViolation);
       }
       return Result<KernelRecoveryActionResultDTO>::Ok(replay->result);
     }
@@ -872,17 +834,13 @@ ResourceAddressedExecutionKernel::apply_operation_recovery_action(
                     operation_recovery_replay_ledger_.end(), [&](const auto& row) {
                       return row.operation_id == operation_id && row.outcome_unresolved;
                     }))
-      return reject<KernelRecoveryActionResultDTO>(
-          "operation recovery publication remains unresolved",
-          "operation_recovery_outcome_unresolved", ErrorCode::kInvariantViolation);
+      return reject<KernelRecoveryActionResultDTO>(ErrorReason::operation_recovery_outcome_unresolved, ErrorCode::kInvariantViolation);
     auto* operation = find_active_operation_locked(operation_id);
     if (operation == nullptr ||
         operation->state.operation_revision != expected_operation_revision ||
         operation->participants.size() != 1U || operation->participants.front().engine == nullptr ||
         operation->stop_effect_in_flight) {
-      return reject<KernelRecoveryActionResultDTO>(
-          "operation recovery fence is stale or unsupported", "operation_recovery_stale",
-          ErrorCode::kStaleGeneration);
+      return reject<KernelRecoveryActionResultDTO>(ErrorReason::operation_recovery_stale, ErrorCode::kStaleGeneration);
     }
     if (operation->has_pending_io_rule_response() || operation->takeover_advance_in_flight ||
         !operation->pending_motion_takeover.empty() ||
@@ -894,9 +852,7 @@ ResourceAddressedExecutionKernel::apply_operation_recovery_action(
         std::any_of(
             operation->participants.begin(), operation->participants.end(),
             [](const auto& participant) { return participant.preparation_borrow_in_flight(); }))
-      return reject<KernelRecoveryActionResultDTO>("operation work is still in flight",
-                                                   "operation_recovery_busy",
-                                                   ErrorCode::kInvalidStateTransition);
+      return reject<KernelRecoveryActionResultDTO>(ErrorReason::operation_recovery_busy, ErrorCode::kInvalidStateTransition);
     if (motion_producing_recovery(request.action)) {
       if (auto refusal = cell_latch_refusal_locked())
         return Result<KernelRecoveryActionResultDTO>::Err(std::move(*refusal));
@@ -908,9 +864,7 @@ ResourceAddressedExecutionKernel::apply_operation_recovery_action(
       }
     }
     if (!operation->stop_allows_retirement()) {
-      return reject<KernelRecoveryActionResultDTO>(
-          "operation recovery awaits the contained end of its Stop",
-          "operation_recovery_busy", ErrorCode::kInvalidStateTransition);
+      return reject<KernelRecoveryActionResultDTO>(ErrorReason::operation_recovery_busy, ErrorCode::kInvalidStateTransition);
     }
     if (request.fresh_motion_attempt) {
       fresh_node_indices = fresh_motion_node_indices_locked(*operation);
@@ -922,9 +876,7 @@ ResourceAddressedExecutionKernel::apply_operation_recovery_action(
           std::find(assessment.allowed_actions.begin(), assessment.allowed_actions.end(),
                     request.action) == assessment.allowed_actions.end() ||
           !fresh_node_indices)
-        return reject<KernelRecoveryActionResultDTO>(
-            "fresh motion recovery is stale or not eligible", "operation_recovery_invalid",
-            ErrorCode::kInvalidStateTransition);
+        return reject<KernelRecoveryActionResultDTO>(ErrorReason::operation_recovery_invalid, ErrorCode::kInvalidStateTransition);
       continuation_capture = *program_cycle_claim_run_->capture;
     }
     // The published addressed revision may include owner-only Stop facts.
@@ -932,9 +884,7 @@ ResourceAddressedExecutionKernel::apply_operation_recovery_action(
     // never fall through to the local owner as if it named that assessment.
     if (operation->published_recovery_assessment &&
         !recovery_request_names_assessment(request, *operation->published_recovery_assessment))
-      return reject<KernelRecoveryActionResultDTO>("operation recovery assessment is stale",
-                                                   "operation_recovery_stale",
-                                                   ErrorCode::kStaleGeneration);
+      return reject<KernelRecoveryActionResultDTO>(ErrorReason::operation_recovery_stale, ErrorCode::kStaleGeneration);
     // Translate only an exact addressed request to the local identity.
     if (operation->published_recovery_assessment &&
         recovery_request_names_assessment(request, *operation->published_recovery_assessment) &&
@@ -1001,24 +951,22 @@ ResourceAddressedExecutionKernel::apply_operation_recovery_action(
   // Copy the semantic destination before recovery clears the subordinate.
   // This observer never grants rest: the operation's contained Stop is
   // checked both above and at publication below. Stop can overtake this read.
+  // The capture's own error is the refusal's cause (C18).
   const auto capture_rejected = [](ErrorDTO error) {
-    error.details["continuation_error_code"] = error.code;
-    error.code = "operation_recovery_invalid";
-    return Result<KernelRecoveryActionResultDTO>::Err(std::move(error));
+    auto rejected = MakeError("operation_recovery_invalid");
+    rejected.reason = error.reason;
+    SetCause(rejected, std::move(error));
+    return Result<KernelRecoveryActionResultDTO>::Err(std::move(rejected));
   };
   try {
     if (continuation) {
       if (!prepared_engine)
-        return capture_rejected(error("motion_continuation_unavailable",
-                                      "motion continuation has no prepared owner",
-                                      "motion_continuation_unavailable"));
+        return capture_rejected(MakeError("motion_continuation_unavailable", ErrorReason::motion_continuation_unavailable));
       auto snapshot = prepared_engine->ObservePreparedMotion(preparation_id);
       if (!snapshot.ok()) return capture_rejected(snapshot.error());
       const auto& observed = snapshot.value();
       if (observed.execution_id != preparation_id)
-        return capture_rejected(error("motion_continuation_identity_mismatch",
-                                      "motion continuation changed preparation identity",
-                                      "motion_continuation_identity_mismatch"));
+        return capture_rejected(MakeError("motion_continuation_identity_mismatch", ErrorReason::motion_continuation_identity_mismatch));
       const auto& source = observed.last_dispatched_participant;
       if (!source &&
           (observed.state == ResolvedPreparedMotionExecutionStateDTO::kCancelledPreDispatch ||
@@ -1027,17 +975,13 @@ ResourceAddressedExecutionKernel::apply_operation_recovery_action(
         // A dispatched attempt retains its actual prior dispatch below.
         continuation.reset();
       } else if (!source) {
-        return capture_rejected(error("motion_continuation_dispatch_unsettled",
-                                      "motion dispatch outcome is not settled",
-                                      "motion_continuation_dispatch_unsettled"));
+        return capture_rejected(MakeError("motion_continuation_dispatch_unsettled", ErrorReason::motion_continuation_dispatch_unsettled));
       } else {
         if (source->prepared_contract_digest != continuation->prepared_contract_digest ||
             source->operation_id != operation_id ||
             source->participant_id != continuation->participant_id ||
             !std::holds_alternative<PreparedMotionExecutionDTO>(source->payload))
-          return capture_rejected(error("motion_continuation_identity_mismatch",
-                                        "motion continuation differs from the retired participant",
-                                        "motion_continuation_identity_mismatch"));
+          return capture_rejected(MakeError("motion_continuation_identity_mismatch", ErrorReason::motion_continuation_identity_mismatch));
         const auto& motion = std::get<PreparedMotionExecutionDTO>(source->payload);
         continuation->base_frame = motion.plan_request.base_frame;
         continuation->tcp_frame = motion.plan_request.tcp_frame;
@@ -1050,27 +994,21 @@ ResourceAddressedExecutionKernel::apply_operation_recovery_action(
       }
     }
   } catch (...) {
-    return capture_rejected(error("motion_continuation_capture_failed",
-                                  "motion continuation could not be captured before recovery",
-                                  "motion_continuation_capture_failed"));
+    return capture_rejected(MakeError("motion_continuation_capture_failed", ErrorReason::motion_continuation_capture_failed));
   }
   if (request.fresh_motion_attempt) {
     std::vector<KernelRecoveryAssessmentDTO> current;
     try {
       current.push_back(engine->get_recovery_assessment());
     } catch (...) {
-      return reject<KernelRecoveryActionResultDTO>("participant recovery assessment is unavailable",
-                                                   "operation_recovery_unavailable",
-                                                   ErrorCode::kInternalError);
+      return reject<KernelRecoveryActionResultDTO>(ErrorReason::operation_recovery_unavailable, ErrorCode::kInternalError);
     }
     std::lock_guard state_lock(state_mutex_);
     const auto* operation = find_active_operation_locked(operation_id);
     if (!operation || !operation_retry_eligibility_locked(*operation, current, true).eligible ||
         !fresh_motion_node_indices_locked(*operation) ||
         !recovery_request_names_assessment(participant_request, current.front()))
-      return reject<KernelRecoveryActionResultDTO>(
-          "fresh recovery eligibility changed before its effect", "operation_recovery_stale",
-          ErrorCode::kStaleGeneration);
+      return reject<KernelRecoveryActionResultDTO>(ErrorReason::operation_recovery_stale, ErrorCode::kStaleGeneration);
   }
   {
     std::lock_guard state_lock(state_mutex_);
@@ -1085,8 +1023,7 @@ ResourceAddressedExecutionKernel::apply_operation_recovery_action(
           program_cycle_claim_run_->claim_generation != continuation_capture->claim_generation ||
           program_cycle_claim_run_->program_run_id != continuation_capture->program_run_id)))
       return Result<KernelRecoveryActionResultDTO>::Err(
-          error("operation_recovery_stale", "recovery was overtaken before its effect",
-                "operation_recovery_stale"));
+          MakeError("operation_recovery_stale", ErrorReason::operation_recovery_stale));
   }
 
   KernelRecoveryActionResultDTO result;
@@ -1105,13 +1042,9 @@ ResourceAddressedExecutionKernel::apply_operation_recovery_action(
             request.action,
             false,
             {},
-            ErrorDTO{"operation_recovery_outcome_unresolved",
-                     "participant recovery outcome is unknown",
-                     {{"reason", "operation_recovery_outcome_unresolved"}}}},
+            MakeError("operation_recovery_outcome_unresolved", ErrorReason::operation_recovery_outcome_unresolved)},
         true});
-    return reject<KernelRecoveryActionResultDTO>("participant recovery outcome is unknown",
-                                                 "operation_recovery_outcome_unresolved",
-                                                 ErrorCode::kInvariantViolation);
+    return reject<KernelRecoveryActionResultDTO>(ErrorReason::operation_recovery_outcome_unresolved, ErrorCode::kInvariantViolation);
   }
   std::unique_lock retirement_submission(submission_mutex_, std::defer_lock);
   if (result.accepted) retirement_submission.lock();
@@ -1134,9 +1067,7 @@ ResourceAddressedExecutionKernel::apply_operation_recovery_action(
         result.action != request.action) {
       retain_current_recovery(OperationRecoveryReplayEntry{
           operation_id, expected_operation_revision, request, result, true});
-      return reject<KernelRecoveryActionResultDTO>(
-          "operation or participant recovery result changed during the effect",
-          "operation_recovery_outcome_unresolved", ErrorCode::kInvariantViolation);
+      return reject<KernelRecoveryActionResultDTO>(ErrorReason::operation_recovery_outcome_unresolved, ErrorCode::kInvariantViolation);
     }
     if (!result.accepted) {
       retain_current_recovery(
@@ -1152,9 +1083,7 @@ ResourceAddressedExecutionKernel::apply_operation_recovery_action(
          continuation_index >= program_cycle_claim_run_->motion_continuations.size())) {
       retain_current_recovery(OperationRecoveryReplayEntry{
           operation_id, expected_operation_revision, request, result, true});
-      return reject<KernelRecoveryActionResultDTO>(
-          "Program capture changed during motion retirement",
-          "operation_recovery_outcome_unresolved", ErrorCode::kInvariantViolation);
+      return reject<KernelRecoveryActionResultDTO>(ErrorReason::operation_recovery_outcome_unresolved, ErrorCode::kInvariantViolation);
     }
     auto owner_rows =
         retained_owner_rows(operation->participants, resource_slots_->coherent_snapshot());
@@ -1236,10 +1165,7 @@ Result<void> ResourceAddressedExecutionKernel::retire_preempted_motion_operation
     if (!closed.ok()) {
       // A newer Stop or another exact cleanup can win between the read and
       // closure. Its ownership remains authoritative; never bypass it.
-      const auto reason = closed.error().details.find("reason");
-      if (reason != closed.error().details.end() &&
-          reason->second == "operation_recovery_stale")
-        continue;
+      if (HasReason(closed.error(), ErrorReason::operation_recovery_stale)) continue;
       return Result<void>::Err(closed.error());
     }
   }
@@ -1297,9 +1223,7 @@ Result<KernelRecoveryActionResultDTO> ResourceAddressedExecutionKernel::close_op
     const KernelRecoveryActionRequestDTO& request) {
   if (!operation_id.nonzero() || expected_operation_revision.value() == 0U ||
       request.principal_id.empty())
-    return reject<KernelRecoveryActionResultDTO>("operation closure request is invalid",
-                                                 "operation_recovery_invalid",
-                                                 ErrorCode::kInvalidRequest);
+    return reject<KernelRecoveryActionResultDTO>(ErrorReason::operation_recovery_invalid, ErrorCode::kInvalidRequest);
   std::lock_guard recovery_lock(operation_recovery_mutex_);
   const auto retain = [&](OperationRecoveryReplayEntry entry) {
     std::erase_if(operation_recovery_replay_ledger_,
@@ -1313,27 +1237,19 @@ Result<KernelRecoveryActionResultDTO> ResourceAddressedExecutionKernel::close_op
       if (entry.operation_id != operation_id ||
           entry.operation_revision != expected_operation_revision ||
           !recovery_requests_match(entry.request, request))
-        return reject<KernelRecoveryActionResultDTO>(
-            "operation recovery request identity was reused", "request_id_conflict",
-            ErrorCode::kInvalidRequest);
+        return reject<KernelRecoveryActionResultDTO>(ErrorReason::request_id_conflict, ErrorCode::kInvalidRequest);
       if (entry.outcome_unresolved)
-        return reject<KernelRecoveryActionResultDTO>("operation closure remains unresolved",
-                                                     "operation_recovery_outcome_unresolved",
-                                                     ErrorCode::kInvariantViolation);
+        return reject<KernelRecoveryActionResultDTO>(ErrorReason::operation_recovery_outcome_unresolved, ErrorCode::kInvariantViolation);
       return Result<KernelRecoveryActionResultDTO>::Ok(entry.result);
     }
     if (std::any_of(operation_recovery_replay_ledger_.begin(),
                     operation_recovery_replay_ledger_.end(), [&](const auto& row) {
                       return row.operation_id == operation_id && row.outcome_unresolved;
                     }))
-      return reject<KernelRecoveryActionResultDTO>("operation closure remains unresolved",
-                                                   "operation_recovery_outcome_unresolved",
-                                                   ErrorCode::kInvariantViolation);
+      return reject<KernelRecoveryActionResultDTO>(ErrorReason::operation_recovery_outcome_unresolved, ErrorCode::kInvariantViolation);
   }
   if (request.fresh_motion_attempt)
-    return reject<KernelRecoveryActionResultDTO>("closure cannot authorize a fresh motion attempt",
-                                                 "operation_recovery_invalid",
-                                                 ErrorCode::kInvalidRequest);
+    return reject<KernelRecoveryActionResultDTO>(ErrorReason::operation_recovery_invalid, ErrorCode::kInvalidRequest);
   auto projection = get_operation_recovery_assessment(operation_id);
   if (!projection.ok()) return Result<KernelRecoveryActionResultDTO>::Err(projection.error());
   const auto assessment = projection.value().assessment;
@@ -1354,9 +1270,7 @@ Result<KernelRecoveryActionResultDTO> ResourceAddressedExecutionKernel::close_op
         !operation->published_recovery_assessment ||
         !recovery_request_names_assessment(request, *operation->published_recovery_assessment) ||
         !operation_close_eligible_locked(*operation, operation->recovery_assessment_inputs, true))
-      return reject<KernelRecoveryActionResultDTO>("operation closure is stale or not eligible",
-                                                   "operation_recovery_stale",
-                                                   ErrorCode::kStaleGeneration);
+      return reject<KernelRecoveryActionResultDTO>(ErrorReason::operation_recovery_stale, ErrorCode::kStaleGeneration);
     for (std::size_t index = 0; index < operation->participants.size(); ++index) {
       const auto& row = operation->participants[index];
       if (row.ownership_transferred || (row.preparation_id == 0U && row.subordinate_id == 0U))
@@ -1376,11 +1290,10 @@ Result<KernelRecoveryActionResultDTO> ResourceAddressedExecutionKernel::close_op
     }
   });
   KernelRecoveryActionResultDTO result{request.request_key, request.action, true, {}, std::nullopt};
-  const auto unresolved = [&](std::string message) {
+  const auto unresolved = [&] {
     std::lock_guard state_lock(state_mutex_);
     retain({operation_id, expected_operation_revision, request, result, true});
-    return reject<KernelRecoveryActionResultDTO>(std::move(message),
-                                                 "operation_recovery_outcome_unresolved",
+    return reject<KernelRecoveryActionResultDTO>(ErrorReason::operation_recovery_outcome_unresolved,
                                                  ErrorCode::kInvariantViolation);
   };
   std::size_t consumed = 0U;
@@ -1388,9 +1301,9 @@ Result<KernelRecoveryActionResultDTO> ResourceAddressedExecutionKernel::close_op
     for (auto& target : targets) {
       const auto local = target.engine->apply_recovery_action(target.request);
       if (local.request_key != request.request_key || local.action != request.action)
-        return unresolved("participant closure identity changed");
+        return unresolved();
       if (!local.accepted) {
-        if (consumed != 0U) return unresolved("participant closure disagreed after cleanup began");
+        if (consumed != 0U) return unresolved();
         result.accepted = false;
         result.resulting_assessment = assessment;
         result.error = local.error;
@@ -1401,7 +1314,7 @@ Result<KernelRecoveryActionResultDTO> ResourceAddressedExecutionKernel::close_op
       ++consumed;
     }
   } catch (...) {
-    return unresolved("participant closure cleanup outcome is unknown");
+    return unresolved();
   }
   // Local cleanup can emit participant callbacks. Acquire ordinary commit
   // serialization only after those calls return, in the existing lock order.
@@ -1415,9 +1328,7 @@ Result<KernelRecoveryActionResultDTO> ResourceAddressedExecutionKernel::close_op
         operation->state.stop_event_id != projection.value().stop_event_id ||
         !operation_close_eligible_locked(*operation, closure_assessments, true)) {
       retain({operation_id, expected_operation_revision, request, result, true});
-      return reject<KernelRecoveryActionResultDTO>("operation changed during closure cleanup",
-                                                   "operation_recovery_outcome_unresolved",
-                                                   ErrorCode::kInvariantViolation);
+      return reject<KernelRecoveryActionResultDTO>(ErrorReason::operation_recovery_outcome_unresolved, ErrorCode::kInvariantViolation);
     }
     result.resulting_assessment.assessment_revision = assessment.assessment_revision;
     result.resulting_assessment.reason_code = "operation_closed";

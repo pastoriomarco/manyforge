@@ -14,7 +14,8 @@
 //   once, then its snapshot and P2's deltas applied in order by the
 //   Manager's own P2 state (manager_program_state_internal.hpp
 //   ProgramStatus, the one applier of p2.fbs deltas); each publication point
-//   given to Python as today's frame {event_class, program_cycle,
+//   given to Python as today's frame {event_class, program_cycle (without
+//   kManagerOnlyCycleMembers),
 //   schema_version, server_sequence}.
 // Cold path (P1Request path "cold"; M2 here feeds the display): conversions
 // allocate. Every wait releases the GIL; Python conversions run with it held.
@@ -65,13 +66,20 @@ std::chrono::milliseconds Milliseconds(const double seconds) {
 /// gives it for a malformed M1 request (manager_run_relay_internal.hpp
 /// `Malformed`), here before it is sent.
 GatewayError RequestRefused(const doc::DocumentRefusal &refusal) {
-  if (refusal.error == doc::DocumentError::kOversized)
-    return GatewayError("program_runner_request_body_oversized",
-                        "the Program runner request exceeds its byte bound", {},
-                        std::string(frames::kRunnerProducer));
-  return GatewayError("program_engine_request_invalid",
-                      "the Program engine refused a malformed request: " + refusal.where, {},
-                      std::string(frames::kRunnerProducer));
+  if (refusal.error == doc::DocumentError::kOversized) {
+    auto error = core::MakeError("program_runner_request_body_oversized",
+                                 link::ErrorReason::request_over_bound);
+    error.producer = std::string(frames::kRunnerProducer);
+    return GatewayError(std::move(error));
+  }
+  auto error =
+      core::ProblemError(refusal.where.empty() ? "p1_request" : refusal.where,
+                         core::ProblemKind::mismatch)
+          .AsError<link::ErrorDetailsProgramArtifactT>(
+              "program_engine_request_invalid",
+              link::ErrorReason::request_shape_invalid);
+  error.producer = std::string(frames::kRunnerProducer);
+  return GatewayError(std::move(error));
 }
 
 /// `request` as the M1 request frame of `command` (P1Request{request}).
@@ -129,26 +137,33 @@ Reply DecodeExchange(const ProgramRunnerLink::Exchange &answer) {
   const link::P1Reply *greeting = detail::VerifiedP1Reply(answer.hello);
   const link::Hello *hello = greeting != nullptr ? greeting->message_as_hello() : nullptr;
   if (hello == nullptr || hello->role() != link::Role::manager)
-    throw frames::ResponseInvalid("the Manager's first M1 frame is not its hello");
+    throw frames::ResponseInvalid(link::ErrorReason::first_frame_not_hello,
+                                  "m1.hello");
   if (hello->schema_version() != cat::kP1ReplySchemaVersion)
     throw frames::Mismatch("M1", cat::kP1ReplySchemaVersion, hello->schema_version());
   const link::P1Reply *root = detail::VerifiedP1Reply(answer.reply);
   if (root == nullptr)
-    throw frames::ResponseInvalid("the M1 reply is no P1Reply frame");
+    throw frames::ResponseInvalid(link::ErrorReason::reply_not_p1reply,
+                                  "m1.reply");
   if (const link::ErrorFrame *error = root->message_as_error())
     throw frames::FromLinkError(*error->error());
   const link::P1ReplyFrame *frame = root->message_as_reply();
   if (frame == nullptr)
-    throw frames::ResponseInvalid("the M1 reply is neither a reply nor an error frame");
+    throw frames::ResponseInvalid(
+        link::ErrorReason::reply_neither_reply_nor_error, "m1.reply");
   if (frame->ok()) {
     static const auto &answers = sj::EnumAt(sj::EnumIndex("P1Answer"));
     const auto type = static_cast<std::size_t>(frame->value_type());
     if (frame->value() == nullptr || type == 0U || type >= answers.count)
-      throw frames::ResponseInvalid("an accepted M1 reply carries no value");
+      throw frames::ResponseInvalid(
+          link::ErrorReason::accepted_reply_without_value, "m1.reply.value",
+          core::ProblemKind::missing);
     return {true, frames::View(frame->value(), answers.values[type].table)};
   }
   if (frame->error() == nullptr)
-    throw frames::ResponseInvalid("a refused M1 reply carries no error");
+    throw frames::ResponseInvalid(
+        link::ErrorReason::refused_reply_without_error, "m1.reply.error",
+        core::ProblemKind::missing);
   return {false, frames::View(frame->error(), frames::LinkErrorTable())};
 }
 
@@ -178,7 +193,11 @@ class StatusSubscription {
       return py::none();
     py::dict value;
     value["event_class"] = frame->event_class;
-    value["program_cycle"] = python::ToPython(*frames::Member(frame->snapshot, "program_cycle"));
+    // The `program_cycle` view: without the Manager's own members.
+    py::dict cycle = python::ToPython(*frames::Member(frame->snapshot, "program_cycle"));
+    for (const std::string_view member : detail::kManagerOnlyCycleMembers)
+      cycle.attr("pop")(py::str(member.data(), member.size()), py::none());
+    value["program_cycle"] = std::move(cycle);
     value["schema_version"] = python::ToPython(*frames::Member(frame->snapshot, "schema_version"));
     value["server_sequence"] = std::to_string(frame->sequence);
     return value;
@@ -203,12 +222,14 @@ class StatusSubscription {
         return std::nullopt;
       const link::P2Frame *frame = detail::VerifiedP2Frame(*message);
       if (frame == nullptr)
-        throw frames::ResponseInvalid("an M2 message is no P2Frame");
+        throw frames::ResponseInvalid(link::ErrorReason::message_not_p2frame,
+                                      "m2.message");
       if (!greeted_) {
         // C22: the version is checked once, at the first frame.
         const link::Hello *hello = frame->message_as_hello();
         if (hello == nullptr || hello->role() != link::Role::manager)
-          throw frames::ResponseInvalid("the Manager's first M2 frame is not its hello");
+          throw frames::ResponseInvalid(
+              link::ErrorReason::first_frame_not_hello, "m2.hello");
         if (hello->schema_version() != cat::kP2FrameSchemaVersion)
           throw frames::Mismatch("M2", cat::kP2FrameSchemaVersion, hello->schema_version());
         status_.Opened(hello->application_start_id()->str());
@@ -218,7 +239,9 @@ class StatusSubscription {
       if (const link::ErrorFrame *error = frame->message_as_error())
         throw frames::FromLinkError(*error->error());
       if (!status_.Apply(*frame))
-        throw frames::ResponseInvalid("an M2 frame is out of sequence or names no node of the run");
+        throw frames::ResponseInvalid(
+            link::ErrorReason::message_out_of_sequence, "m2.frame",
+            core::ProblemKind::stale);
       const link::P2Delta *delta = frame->message_as_delta();
       const std::string snapshot = status_.Snapshot();
       const link::P2Frame *held = detail::VerifiedP2Frame(snapshot);

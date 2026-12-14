@@ -2,6 +2,7 @@
 
 #include <manyforge_core/types/catalog.hpp>
 #include <manyforge_core/types/strong_id.hpp>
+#include <manyforge_core/types/typed_error.hpp>
 
 #include <cstddef>
 #include <memory>
@@ -30,9 +31,9 @@ inline constexpr std::size_t kMaxClosedSchemaArrayItems = kMaxArtifactNodeCount;
 inline constexpr std::size_t kMaxClosedSchemaStringCodePoints = kMaxArtifactScalarBytes;
 inline constexpr std::size_t kMaxNormalizedAggregateScalarBytes = kMaxArtifactEncodedBytes;
 
-class ClosedSchemaError : public std::invalid_argument {
+class ClosedSchemaError : public core::ProblemError {
  public:
-  using std::invalid_argument::invalid_argument;
+  using core::ProblemError::ProblemError;
 };
 
 enum class ClosedSchemaPurpose { kArtifactDocument, kValue };

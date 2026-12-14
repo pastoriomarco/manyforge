@@ -18,9 +18,7 @@ class IReferencePoseResolver {
   virtual Result<ProgramFrameResolutionContextDTO> capture_program_frame_resolution_context(
       ProgramFrameResolutionCaptureDTO) const {
     return Result<ProgramFrameResolutionContextDTO>::Err(
-        ErrorDTO{std::string(to_string(ErrorCode::kMissingReference)),
-                 "program reference context capture is unavailable",
-                 {{"reason", "program_reference_context_capture_unavailable"}}});
+        MakeError(ErrorCode::kMissingReference, ErrorReason::program_reference_context_capture_unavailable));
   }
 
   virtual Result<Pose3DTO> resolve_reference_pose(
@@ -29,9 +27,7 @@ class IReferencePoseResolver {
   virtual Result<ResolvedSceneFramePoseDTO> resolve_scene_frame(
       const SceneFrameRefDTO&, const SceneFrameResolutionContextDTO&) const {
     return Result<ResolvedSceneFramePoseDTO>::Err(
-        ErrorDTO{std::string(to_string(ErrorCode::kMissingReference)),
-                 "scene-frame resolution is unavailable",
-                 {{"reason", "scene_frame_resolver_not_installed"}}});
+        MakeError(ErrorCode::kMissingReference, ErrorReason::scene_frame_resolver_not_installed));
   }
 };
 

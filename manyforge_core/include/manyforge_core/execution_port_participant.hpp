@@ -287,7 +287,7 @@ class ExecutionPortParticipant final : public IExecutionBackend {
   [[nodiscard]] ExecutionHandle RejectedHandle(const PreparedOperationParticipantDTO& participant,
                                                const ControllerGoalId& goal_id,
                                                ErrorDTO error) const;
-  [[nodiscard]] std::optional<std::string_view> BindingFieldError(
+  [[nodiscard]] std::optional<ErrorReason> BindingFieldError(
       const PreparedOperationParticipantDTO& participant) const;
   /// Measured authority: waits (outside the participant lock) until the
   /// current port holds a fresh complete sample or the state timeout passes.

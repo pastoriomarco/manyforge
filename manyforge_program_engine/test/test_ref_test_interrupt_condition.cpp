@@ -55,8 +55,7 @@ namespace {
                                                 const std::string &error_code = {}) {
   CanonicalValue::Object result{{"outcome", Text(outcome)}, {"ended_by", ended_by}, {"caused_by", CanonicalValue{}}};
   if (!error_code.empty())
-    result.emplace_back("terminal_error",
-                        Obj({{"code", Text(error_code)}, {"message", Text("")}, {"details", Obj({})}}));
+    result.emplace_back("terminal_error", Obj({{"code", Text(error_code)}, {"details", Obj({})}, {"producer", Text("kernel")}}));
   return result;
 }
 

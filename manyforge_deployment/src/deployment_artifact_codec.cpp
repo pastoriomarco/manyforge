@@ -14,6 +14,7 @@
 #include "content_identity_internal.hpp"
 #include "deployment_catalog_codec_internal.hpp"
 #include "manyforge_deployment/content_identity.hpp"
+#include <manyforge_core/types/typed_error.hpp>
 
 namespace manyforge::deployment {
 namespace {
@@ -484,6 +485,11 @@ translate_errors(Operation &&operation) -> decltype(operation()) {
   } catch (const DeploymentArtifactCodecError &) {
     throw;
   } catch (const std::invalid_argument &error) {
+    throw DeploymentArtifactCodecError(std::string("deployment envelope: ") +
+                                       error.what());
+  } catch (const core::TypedError &error) {
+    // The inner graph decoders' refusals (OLD CellGraphCodecError /
+    // RetainedBundleError) keep this boundary's class, as before.
     throw DeploymentArtifactCodecError(std::string("deployment envelope: ") +
                                        error.what());
   }

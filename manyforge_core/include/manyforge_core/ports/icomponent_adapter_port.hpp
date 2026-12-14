@@ -58,8 +58,7 @@ class IComponentAdapter {
       ActionResult result;
       result.action = action;
       result.outcome = ActionOutcome::kFailed;
-      result.error = ActionError{"stale_generation", "Configuration changed; confirm again",
-                                 std::nullopt, std::nullopt};
+      result.error = ActionError{"stale_generation", std::nullopt, std::nullopt, std::nullopt, std::nullopt};
       return result;
     }
     return Run(action, stop);

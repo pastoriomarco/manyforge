@@ -60,8 +60,7 @@
   "active_operation_count": null,
   "halt": null,
   "reason_code": null,
-  "message": "",
-  "details": null,
+  "error": null,
   "origin": null,
   "operation_failures": []
 }

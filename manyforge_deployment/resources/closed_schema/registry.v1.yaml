@@ -70,7 +70,7 @@ value_schemas:
     relative_path: value/manyforge.value_schema.runtime.empty.v1.yaml
     qualification: qualified
   - schema_id: manyforge.value_schema.runtime.io_provider_execution.v1
-    schema_revision: sha256:829e709117459cc5378ec20ceda9e3ea7ac6d1e8dda1d1798f9a1373ef9acc39
+    schema_revision: sha256:3ba1ea1c7f54b833c784ab86d568847b4754f0fb3f1ba35a3766b6bb62b2efb0
     relative_path: value/manyforge.value_schema.runtime.io_provider_execution.v1.yaml
     qualification: qualified
   - schema_id: manyforge.value_schema.runtime.pose_source.v2
@@ -78,6 +78,6 @@ value_schemas:
     relative_path: value/manyforge.value_schema.runtime.pose_source.v2.yaml
     qualification: qualified
   - schema_id: manyforge.value_schema.runtime.ros2_control_execution.v1
-    schema_revision: sha256:8f039f42fbeca1c48efb9d8afd0465a999bea30dcd24de50f2376c5c492c2958
+    schema_revision: sha256:d71073e0bdcb1a772156f3904fe7ed83ddd11f178597f876461f242085f92d28
     relative_path: value/manyforge.value_schema.runtime.ros2_control_execution.v1.yaml
     qualification: qualified

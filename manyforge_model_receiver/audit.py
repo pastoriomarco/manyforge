@@ -20,8 +20,36 @@ import rfc8785
 RECEIPT_SCHEMA: Final = "manyforge.program_model_attempt_commit.v1"
 
 
+# The members of a typed error's cause (ErrorCause, C18; OD-511 (d)): one
+# level, no details, no cause of its own.
+CAUSE_MEMBERS: Final = frozenset({"code", "reason", "producer", "external_text", "reference"})
+
+
+def cause_of(error: object) -> dict[str, Any] | None:
+    """A peer's typed ``error`` as the cause of ours: its ErrorCause members,
+    or None when it is not a typed error (no code or producer)."""
+
+    if (
+        not isinstance(error, Mapping)
+        or not isinstance(error.get("code"), str)
+        or not isinstance(error.get("producer"), str)
+    ):
+        return None
+    return {
+        name: value
+        for name, value in error.items()
+        if name in CAUSE_MEMBERS and value is not None
+    }
+
+
 class ModelAttemptAuditCommitError(RuntimeError):
-    """The Manager's History refused or did not take an attempt record."""
+    """The Manager's History refused or did not take an attempt record.
+
+    ``cause``: the History owner's typed refusal (C18), when it is one."""
+
+    def __init__(self, message: str, cause: Mapping[str, Any] | None = None) -> None:
+        super().__init__(message)
+        self.cause = None if cause is None else dict(cause)
 
 
 def _native_commit() -> Callable[[str, str], str]:
@@ -55,8 +83,10 @@ class ManagerModelAttemptAuditSink:
         envelope = json.loads(self._commit(self._root, text))
         if envelope.get("ok") is not True:
             error = envelope.get("error") or {}
+            reason = error.get("reason")
             raise ModelAttemptAuditCommitError(
-                f"{error.get('code', 'historian_owner_unavailable')}: {error.get('message', '')}"
+                error.get("code", "historian_owner_unavailable") + (f": {reason}" if reason else ""),
+                cause_of(error),
             )
         receipt = envelope.get("value")
         if (

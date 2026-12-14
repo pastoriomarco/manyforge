@@ -111,7 +111,7 @@ def _withheld_call(
         os.close(release_write)
 
 
-_HELD = {"code": "gil_held", "details": {}, "message": "the GIL was held", "producer": "test"}
+_HELD = {"code": "gil_held", "details": {}, "producer": "test"}
 
 
 def test_host_call_releases_the_gil(run_root: Path) -> None:

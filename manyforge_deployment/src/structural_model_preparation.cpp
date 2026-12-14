@@ -1,4 +1,5 @@
 #include "manyforge_deployment/structural_model_preparation.hpp"
+#include <manyforge_core/types/typed_error.hpp>
 
 #include <algorithm>
 #include <cmath>
@@ -25,15 +26,29 @@ namespace {
 using Object = CanonicalValue::Object;
 using Array = CanonicalValue::Array;
 
-[[noreturn]] void fail(std::string message) {
-  throw StructuralModelPreparationError(std::move(message));
+[[noreturn]] void fail(std::string_view path,
+                       const core::ProblemKind kind) {
+  throw core::ProblemError(std::string(path), kind);
+}
+
+/// The path of member `name` under `label` (the receipt root is the empty
+/// label; the boundary adds `preparation_receipt`).
+[[nodiscard]] std::string join(std::string_view label, std::string_view name) {
+  if (label.empty()) {
+    return std::string(name);
+  }
+  return std::string(label) + "." + std::string(name);
+}
+
+[[nodiscard]] std::string at(std::string_view label, std::size_t index) {
+  return std::string(label) + "[" + std::to_string(index) + "]";
 }
 
 [[nodiscard]] const Object &require_object(const CanonicalValue &value,
                                            std::string_view label) {
   const auto *object = std::get_if<Object>(&value.storage());
   if (object == nullptr) {
-    fail(std::string(label) + " must be an object");
+    fail(label, core::ProblemKind::wrong_type);
   }
   return *object;
 }
@@ -42,7 +57,7 @@ using Array = CanonicalValue::Array;
                                          std::string_view label) {
   const auto *array = std::get_if<Array>(&value.storage());
   if (array == nullptr) {
-    fail(std::string(label) + " must be an array");
+    fail(label, core::ProblemKind::wrong_type);
   }
   return *array;
 }
@@ -54,7 +69,7 @@ using Array = CanonicalValue::Array;
       std::find_if(object.begin(), object.end(),
                    [name](const auto &member) { return member.first == name; });
   if (found == object.end()) {
-    fail(std::string(label) + " is missing " + std::string(name));
+    fail(join(label, name), core::ProblemKind::missing);
   }
   return found->second;
 }
@@ -62,8 +77,11 @@ using Array = CanonicalValue::Array;
 void require_shape(const Object &object,
                    std::initializer_list<std::string_view> expected,
                    std::string_view label) {
-  if (object.size() != expected.size()) {
-    fail(std::string(label) + " has an open or incomplete shape");
+  for (const auto &member : object) {
+    if (std::find(expected.begin(), expected.end(), member.first) ==
+        expected.end()) {
+      fail(join(label, member.first), core::ProblemKind::unknown_member);
+    }
   }
   for (const auto name : expected) {
     (void)require_member(object, name, label);
@@ -74,7 +92,7 @@ void require_shape(const Object &object,
                                                 std::string_view label) {
   const auto *text = std::get_if<std::string>(&value.storage());
   if (text == nullptr) {
-    fail(std::string(label) + " must be a string");
+    fail(label, core::ProblemKind::wrong_type);
   }
   return *text;
 }
@@ -83,11 +101,13 @@ void require_shape(const Object &object,
 require_nonnegative_integer(const CanonicalValue &value, std::uint64_t maximum,
                             std::string_view label) {
   const auto *number = std::get_if<double>(&value.storage());
-  if (number == nullptr || !std::isfinite(*number) || *number < 0.0 ||
+  if (number == nullptr) {
+    fail(label, core::ProblemKind::wrong_type);
+  }
+  if (!std::isfinite(*number) || *number < 0.0 ||
       std::floor(*number) != *number ||
       *number > static_cast<double>(maximum)) {
-    fail(std::string(label) +
-         " must be one bounded non-negative I-JSON integer");
+    fail(label, core::ProblemKind::out_of_range);
   }
   return static_cast<std::uint64_t>(*number);
 }
@@ -107,14 +127,14 @@ void require_safe_segment(std::string_view segment, std::string_view label) {
   if (segment.empty() || segment.size() > 128U ||
       !alphanumeric(segment.front()) ||
       !std::all_of(segment.begin(), segment.end(), portable_character)) {
-    fail(std::string(label) + " contains an unsafe path segment");
+    fail(label, core::ProblemKind::invalid_identifier);
   }
 }
 
 void require_safe_relative_path(std::string_view path, std::string_view label) {
   if (path.empty() || path.size() > 2048U || path.front() == '/' ||
       path.back() == '/' || path.find('\\') != std::string_view::npos) {
-    fail(std::string(label) + " is not one safe relative path");
+    fail(label, core::ProblemKind::invalid_identifier);
   }
   std::size_t offset = 0U;
   while (offset < path.size()) {
@@ -134,7 +154,9 @@ void require_package_prefix(std::string_view prefix) {
   constexpr std::string_view kScheme = "package://";
   if (!prefix.starts_with(kScheme) || !prefix.ends_with('/') ||
       prefix.size() > 2048U) {
-    fail("accepted_package_uri_prefix is not one bounded package prefix");
+    fail("accepted_package_uri_prefix", prefix.size() > 2048U
+                                             ? core::ProblemKind::too_large
+                                             : core::ProblemKind::invalid_identifier);
   }
   require_safe_relative_path(
       prefix.substr(kScheme.size(), prefix.size() - kScheme.size() - 1U),
@@ -148,17 +170,19 @@ void require_exact_raw_identity(const CanonicalValue &candidate,
   require_shape(object, {"byte_size", "content_digest"}, label);
   const auto size = require_nonnegative_integer(
       require_member(object, "byte_size", label),
-      static_cast<std::uint64_t>(kMaxArtifactSafeInteger), label);
+      static_cast<std::uint64_t>(kMaxArtifactSafeInteger),
+      join(label, "byte_size"));
   const auto &digest =
-      require_string(require_member(object, "content_digest", label), label);
+      require_string(require_member(object, "content_digest", label),
+                     join(label, "content_digest"));
   if (size != static_cast<std::uint64_t>(bytes.size()) ||
       !is_sha256_digest(digest) || sha256_digest(bytes) != digest) {
-    fail(std::string(label) + " does not identify the exact supplied bytes");
+    fail(label, core::ProblemKind::invalid_value);
   }
 }
 
 [[nodiscard]] std::string_view
-expected_resource_kind(ModelSourceArtifactKind kind) {
+expected_resource_kind(ModelSourceArtifactKind kind, std::string_view label) {
   switch (kind) {
   case ModelSourceArtifactKind::kStlMesh:
   case ModelSourceArtifactKind::kColladaMesh:
@@ -170,7 +194,7 @@ expected_resource_kind(ModelSourceArtifactKind kind) {
   case ModelSourceArtifactKind::kSrdfXmlEntrypoint:
     break;
   }
-  fail("an XML entrypoint cannot be a resource rewrite");
+  fail(label, core::ProblemKind::invalid_value);
 }
 
 struct ReceiptArtifact final {
@@ -195,8 +219,9 @@ void add_source_reference(
   }
   if (found->second.kind != kind ||
       found->second.count == std::numeric_limits<std::uint64_t>::max()) {
-    fail("verified source contains an ambiguous or overflowing resource "
-         "occurrence");
+    // The original URDF references this logical URI as both a mesh and a
+    // texture (or more often than counted).
+    fail("original_source.urdf", core::ProblemKind::ambiguous_reference);
   }
   ++found->second.count;
 }
@@ -240,26 +265,28 @@ source_reference_occurrences(
   return occurrences;
 }
 
-[[nodiscard]] ReceiptArtifact parse_artifact(const CanonicalValue &candidate) {
-  const auto &object = require_object(candidate, "prepared_source.artifact");
+[[nodiscard]] ReceiptArtifact parse_artifact(const CanonicalValue &candidate,
+                                             std::string_view label) {
+  const auto &object = require_object(candidate, label);
   require_shape(object,
                 {"logical_uri", "media_type", "byte_size", "content_digest"},
-                "prepared_source.artifact");
+                label);
   const auto &logical_uri = require_string(
-      require_member(object, "logical_uri", "prepared_source.artifact"),
-      "prepared_source.artifact.logical_uri");
+      require_member(object, "logical_uri", label), join(label, "logical_uri"));
   const auto &media_type = require_string(
-      require_member(object, "media_type", "prepared_source.artifact"),
-      "prepared_source.artifact.media_type");
+      require_member(object, "media_type", label), join(label, "media_type"));
   const auto byte_size = require_nonnegative_integer(
-      require_member(object, "byte_size", "prepared_source.artifact"),
+      require_member(object, "byte_size", label),
       static_cast<std::uint64_t>(kMaxArtifactSafeInteger),
-      "prepared_source.artifact.byte_size");
-  const auto &digest = require_string(
-      require_member(object, "content_digest", "prepared_source.artifact"),
-      "prepared_source.artifact.content_digest");
-  if (byte_size == 0U || !is_sha256_digest(digest)) {
-    fail("prepared_source.artifact has an invalid size or digest");
+      join(label, "byte_size"));
+  const auto &digest =
+      require_string(require_member(object, "content_digest", label),
+                     join(label, "content_digest"));
+  if (byte_size == 0U) {
+    fail(join(label, "byte_size"), core::ProblemKind::out_of_range);
+  }
+  if (!is_sha256_digest(digest)) {
+    fail(join(label, "content_digest"), core::ProblemKind::invalid_value);
   }
   return {logical_uri, media_type, byte_size, core::ContentDigest(digest)};
 }
@@ -275,7 +302,7 @@ void verify_prepared_artifacts(
       require_member(prepared_source, "urdf_logical_uri", "prepared_source"),
       "prepared_source.urdf_logical_uri");
   if (urdf_uri != asset.expanded_source.urdf_logical_uri) {
-    fail("prepared_source selects a different URDF entrypoint");
+    fail("prepared_source.urdf_logical_uri", core::ProblemKind::mismatch);
   }
   const auto &srdf_candidate =
       require_member(prepared_source, "srdf_logical_uri", "prepared_source");
@@ -283,11 +310,11 @@ void verify_prepared_artifacts(
     const auto &srdf_uri =
         require_string(srdf_candidate, "prepared_source.srdf_logical_uri");
     if (srdf_uri != *asset.expanded_source.srdf_logical_uri) {
-      fail("prepared_source selects a different SRDF entrypoint");
+      fail("prepared_source.srdf_logical_uri", core::ProblemKind::mismatch);
     }
   } else if (!std::holds_alternative<std::nullptr_t>(
                  srdf_candidate.storage())) {
-    fail("prepared_source must record absent SRDF as null");
+    fail("prepared_source.srdf_logical_uri", core::ProblemKind::not_allowed);
   }
 
   const auto &artifact_candidates = require_array(
@@ -297,7 +324,7 @@ void verify_prepared_artifacts(
   const auto &verified = verified_model_asset.verified_artifacts();
   if (artifact_candidates.size() != plan.size() ||
       verified.size() != plan.size()) {
-    fail("prepared_source does not have the exact verified closure size");
+    fail("prepared_source.artifacts", core::ProblemKind::cardinality);
   }
 
   std::map<std::string, const ModelSourceRetrievalPlanRow *, std::less<>>
@@ -312,16 +339,17 @@ void verify_prepared_artifacts(
   }
 
   std::string previous;
-  for (const auto &candidate : artifact_candidates) {
-    const auto artifact = parse_artifact(candidate);
+  for (std::size_t index = 0U; index < artifact_candidates.size(); ++index) {
+    const auto row_path = at("prepared_source.artifacts", index);
+    const auto artifact = parse_artifact(artifact_candidates[index], row_path);
     if (!previous.empty() && artifact.logical_uri <= previous) {
-      fail("prepared_source.artifacts is not canonical-sorted");
+      fail(row_path, core::ProblemKind::not_canonical);
     }
     previous = artifact.logical_uri;
     const auto expected = plan_by_uri.find(artifact.logical_uri);
     const auto proof = verified_by_uri.find(artifact.logical_uri);
     if (expected == plan_by_uri.end() || proof == verified_by_uri.end()) {
-      fail("prepared_source contains an artifact outside the verified plan");
+      fail(join(row_path, "logical_uri"), core::ProblemKind::unknown_reference);
     }
     const auto &plan_row = *expected->second;
     const auto &verified_row = *proof->second;
@@ -332,8 +360,7 @@ void verify_prepared_artifacts(
         verified_row.byte_size != plan_row.byte_size ||
         verified_row.content_digest != plan_row.content_digest ||
         verified_row.resolved_store_key != plan_row.expected_store_key) {
-      fail("prepared_source artifact differs from its independently "
-           "verified retrieval-plan row");
+      fail(row_path, core::ProblemKind::stale);
     }
   }
 }
@@ -353,72 +380,78 @@ void verify_resource_rewrites(
     }
   }
   if (rewrites.size() != dependencies.size()) {
-    fail("resource_rewrites does not cover the exact dependency closure");
+    fail("resource_rewrites", core::ProblemKind::cardinality);
   }
   const auto occurrences = source_reference_occurrences(verified_model_asset);
   if (occurrences.size() != dependencies.size()) {
-    fail("verified source occurrence table differs from its dependency "
-         "closure");
+    // The original URDF's resource references differ from the verified
+    // source's dependency closure.
+    fail("original_source.urdf", core::ProblemKind::stale);
   }
 
   std::set<std::string, std::less<>> covered;
   std::string previous;
-  for (const auto &rewrite_candidate : rewrites) {
-    const auto &rewrite = require_object(rewrite_candidate, "resource_rewrite");
+  for (std::size_t index = 0U; index < rewrites.size(); ++index) {
+    const auto label = at("resource_rewrites", index);
+    const auto &rewrite = require_object(rewrites[index], label);
     require_shape(rewrite,
                   {"asset_uri", "byte_size", "content_digest", "kind",
                    "media_type", "occurrence_count", "original_package_uri",
                    "relative_path"},
-                  "resource_rewrite");
+                  label);
     const auto &asset_uri =
-        require_string(require_member(rewrite, "asset_uri", "resource_rewrite"),
-                       "resource_rewrite.asset_uri");
+        require_string(require_member(rewrite, "asset_uri", label),
+                       join(label, "asset_uri"));
     if (!previous.empty() && asset_uri <= previous) {
-      fail("resource_rewrites is not canonical-sorted");
+      fail(label, core::ProblemKind::not_canonical);
     }
     previous = asset_uri;
     const auto expected = dependencies.find(asset_uri);
-    if (expected == dependencies.end() || !covered.emplace(asset_uri).second) {
-      fail("resource_rewrite invents or duplicates a source dependency");
+    if (expected == dependencies.end()) {
+      fail(join(label, "asset_uri"), core::ProblemKind::unknown_reference);
+    }
+    if (!covered.emplace(asset_uri).second) {
+      fail(join(label, "asset_uri"), core::ProblemKind::duplicate);
     }
     const auto &row = *expected->second;
     const auto source_occurrence = occurrences.find(asset_uri);
     if (source_occurrence == occurrences.end()) {
-      fail("resource_rewrite has no verified source occurrence");
+      fail(join(label, "asset_uri"), core::ProblemKind::unknown_reference);
     }
     const auto byte_size = require_nonnegative_integer(
-        require_member(rewrite, "byte_size", "resource_rewrite"),
+        require_member(rewrite, "byte_size", label),
         static_cast<std::uint64_t>(kMaxArtifactSafeInteger),
-        "resource_rewrite.byte_size");
+        join(label, "byte_size"));
     const auto &digest = require_string(
-        require_member(rewrite, "content_digest", "resource_rewrite"),
-        "resource_rewrite.content_digest");
+        require_member(rewrite, "content_digest", label),
+        join(label, "content_digest"));
     const auto &kind =
-        require_string(require_member(rewrite, "kind", "resource_rewrite"),
-                       "resource_rewrite.kind");
+        require_string(require_member(rewrite, "kind", label),
+                       join(label, "kind"));
     const auto &media_type = require_string(
-        require_member(rewrite, "media_type", "resource_rewrite"),
-        "resource_rewrite.media_type");
+        require_member(rewrite, "media_type", label),
+        join(label, "media_type"));
     const auto occurrence_count = require_nonnegative_integer(
-        require_member(rewrite, "occurrence_count", "resource_rewrite"),
-        kMaxModelSourceXmlElementCount, "resource_rewrite.occurrence_count");
+        require_member(rewrite, "occurrence_count", label),
+        kMaxModelSourceXmlElementCount, join(label, "occurrence_count"));
     const auto &original_uri = require_string(
-        require_member(rewrite, "original_package_uri", "resource_rewrite"),
-        "resource_rewrite.original_package_uri");
+        require_member(rewrite, "original_package_uri", label),
+        join(label, "original_package_uri"));
     const auto &relative_path = require_string(
-        require_member(rewrite, "relative_path", "resource_rewrite"),
-        "resource_rewrite.relative_path");
-    require_safe_relative_path(relative_path, "resource_rewrite.relative_path");
+        require_member(rewrite, "relative_path", label),
+        join(label, "relative_path"));
+    require_safe_relative_path(relative_path, join(label, "relative_path"));
     if (occurrence_count != source_occurrence->second.count ||
         kind != source_occurrence->second.kind || byte_size != row.byte_size ||
         digest != row.content_digest.value() || media_type != row.media_type ||
-        kind != expected_resource_kind(row.artifact_kind) ||
+        kind != expected_resource_kind(row.artifact_kind,
+                                       join(label, "kind")) ||
         original_uri != std::string(package_prefix) + relative_path) {
-      fail("resource_rewrite differs from its exact verified source row");
+      fail(label, core::ProblemKind::stale);
     }
   }
   if (covered.size() != dependencies.size()) {
-    fail("resource_rewrites omits a verified source dependency");
+    fail("resource_rewrites", core::ProblemKind::missing);
   }
 }
 
@@ -430,9 +463,9 @@ void verify_removed_top_level_counts(const CanonicalValue &candidate) {
   for (const auto name : {"gazebo", "ros2_control", "transmission"}) {
     const auto count = require_nonnegative_integer(
         require_member(counts, name, "removed_top_level_elements"),
-        kMaxModelSourceXmlElementCount, "removed_top_level_elements count");
+        kMaxModelSourceXmlElementCount, join("removed_top_level_elements", name));
     if (count > kMaxModelSourceXmlElementCount - aggregate) {
-      fail("removed_top_level_elements exceeds the XML element bound");
+      fail(join("removed_top_level_elements", name), core::ProblemKind::too_large);
     }
     aggregate += count;
   }
@@ -443,7 +476,8 @@ void verify_removed_nested_counts(const CanonicalValue &candidate) {
   require_shape(counts, {"collision.surface"}, "removed_nested_elements");
   static_cast<void>(require_nonnegative_integer(
       require_member(counts, "collision.surface", "removed_nested_elements"),
-      kMaxModelSourceXmlElementCount, "removed_nested_elements count"));
+      kMaxModelSourceXmlElementCount,
+      "removed_nested_elements.collision.surface"));
 }
 
 void verify_removed_duplicate_srdf_counts(const CanonicalValue &candidate) {
@@ -454,7 +488,8 @@ void verify_removed_duplicate_srdf_counts(const CanonicalValue &candidate) {
   static_cast<void>(require_nonnegative_integer(
       require_member(counts, "disable_collisions",
                      "removed_duplicate_srdf_elements"),
-      kMaxModelSourceXmlElementCount, "removed_duplicate_srdf_elements count"));
+      kMaxModelSourceXmlElementCount,
+      "removed_duplicate_srdf_elements.disable_collisions"));
 }
 
 } // namespace
@@ -468,65 +503,71 @@ verify_build_qualified_structural_model_preparation(
   try {
     const auto parsed = parse_strict_json_model_yaml(canonical_receipt_bytes);
     const auto &root = parsed.root();
-    const auto &object = require_object(root, "preparation receipt");
+    const auto &object = require_object(root, "");
     require_shape(object,
                   {"accepted_package_uri_prefix", "api_version", "build_digest",
                    "configuration_digest", "generator_id", "generator_version",
                    "model_asset_id", "original_source", "prepared_source",
                    "removed_duplicate_srdf_elements", "removed_nested_elements",
                    "removed_top_level_elements", "resource_rewrites"},
-                  "preparation receipt");
+                  "");
     if (canonical_json(root) != canonical_receipt_bytes) {
-      fail("preparation receipt is not exact RFC 8785 JSON");
+      fail("", core::ProblemKind::not_canonical);
     }
 
     const auto &api_version = require_string(
-        require_member(object, "api_version", "preparation receipt"),
-        "preparation receipt api_version");
+        require_member(object, "api_version", ""),
+        "api_version");
     const auto &generator_id = require_string(
-        require_member(object, "generator_id", "preparation receipt"),
-        "preparation receipt generator_id");
+        require_member(object, "generator_id", ""),
+        "generator_id");
     const auto &generator_version = require_string(
-        require_member(object, "generator_version", "preparation receipt"),
-        "preparation receipt generator_version");
+        require_member(object, "generator_version", ""),
+        "generator_version");
     const auto &build_digest = require_string(
-        require_member(object, "build_digest", "preparation receipt"),
-        "preparation receipt build_digest");
+        require_member(object, "build_digest", ""),
+        "build_digest");
     const auto &configuration_digest = require_string(
-        require_member(object, "configuration_digest", "preparation receipt"),
-        "preparation receipt configuration_digest");
-    if (api_version != kStructuralModelPreparationApiVersion ||
-        generator_id != kStructuralModelPreparationGeneratorId ||
-        generator_version != kStructuralModelPreparationGeneratorVersion ||
-        build_digest !=
-            detail::kStructuralModelPreparationGeneratorBuildDigest ||
-        !is_sha256_digest(configuration_digest)) {
-      fail("preparation receipt does not select the exact build-owned "
-           "generator");
+        require_member(object, "configuration_digest", ""),
+        "configuration_digest");
+    if (api_version != kStructuralModelPreparationApiVersion) {
+      fail("api_version", core::ProblemKind::invalid_value);
+    }
+    if (generator_id != kStructuralModelPreparationGeneratorId) {
+      fail("generator_id", core::ProblemKind::invalid_value);
+    }
+    if (generator_version != kStructuralModelPreparationGeneratorVersion) {
+      fail("generator_version", core::ProblemKind::invalid_value);
+    }
+    if (build_digest !=
+        detail::kStructuralModelPreparationGeneratorBuildDigest) {
+      fail("build_digest", core::ProblemKind::invalid_value);
+    }
+    if (!is_sha256_digest(configuration_digest)) {
+      fail("configuration_digest", core::ProblemKind::invalid_value);
     }
     const detail::ContentIdentitySpec identity_spec{
         std::string(kStructuralModelPreparationConfigurationIdentityDomain),
         std::string(kStructuralModelPreparationApiVersion),
         "configuration_digest", detail::ContentIdentityRootShape::kDocument};
     if (!detail::verify_content_identity(root, identity_spec)) {
-      fail("preparation receipt configuration digest does not match its "
-           "complete canonical preimage");
+      fail("configuration_digest", core::ProblemKind::stale);
     }
 
     const auto &model_asset_id = require_string(
-        require_member(object, "model_asset_id", "preparation receipt"),
-        "preparation receipt model_asset_id");
+        require_member(object, "model_asset_id", ""),
+        "model_asset_id");
     if (model_asset_id != verified_model_asset.value().model_asset_id.value()) {
-      fail("preparation receipt selects a different ModelAsset");
+      fail("model_asset_id", core::ProblemKind::mismatch);
     }
     const auto &package_prefix =
         require_string(require_member(object, "accepted_package_uri_prefix",
-                                      "preparation receipt"),
-                       "preparation receipt accepted_package_uri_prefix");
+                                      ""),
+                       "accepted_package_uri_prefix");
     require_package_prefix(package_prefix);
 
     const auto &original_source = require_object(
-        require_member(object, "original_source", "preparation receipt"),
+        require_member(object, "original_source", ""),
         "original_source");
     require_shape(original_source, {"srdf", "urdf"}, "original_source");
     require_exact_raw_identity(
@@ -537,29 +578,28 @@ verify_build_qualified_structural_model_preparation(
     if (original_srdf_bytes.has_value() !=
         verified_model_asset.value()
             .expanded_source.srdf_logical_uri.has_value()) {
-      fail("original SRDF presence differs from the verified prepared "
-           "source");
+      fail("original_source.srdf", core::ProblemKind::stale);
     }
     if (original_srdf_bytes.has_value()) {
       require_exact_raw_identity(srdf, *original_srdf_bytes,
                                  "original_source.srdf");
     } else if (!std::holds_alternative<std::nullptr_t>(srdf.storage())) {
-      fail("original_source must record absent SRDF as null");
+      fail("original_source.srdf", core::ProblemKind::not_allowed);
     }
 
     const auto &prepared_source = require_object(
-        require_member(object, "prepared_source", "preparation receipt"),
+        require_member(object, "prepared_source", ""),
         "prepared_source");
     verify_prepared_artifacts(prepared_source, verified_model_asset);
     verify_resource_rewrites(
-        require_member(object, "resource_rewrites", "preparation receipt"),
+        require_member(object, "resource_rewrites", ""),
         package_prefix, verified_model_asset);
     verify_removed_top_level_counts(require_member(
-        object, "removed_top_level_elements", "preparation receipt"));
+        object, "removed_top_level_elements", ""));
     verify_removed_nested_counts(require_member(
-        object, "removed_nested_elements", "preparation receipt"));
+        object, "removed_nested_elements", ""));
     verify_removed_duplicate_srdf_counts(require_member(
-        object, "removed_duplicate_srdf_elements", "preparation receipt"));
+        object, "removed_duplicate_srdf_elements", ""));
 
     return BuildQualifiedStructuralModelPreparation(
         core::RetainedGeneratorRecordDTO{
@@ -569,11 +609,11 @@ verify_build_qualified_structural_model_preparation(
             core::ContentDigest(configuration_digest),
         },
         verified_model_asset, std::string(canonical_receipt_bytes));
-  } catch (const StructuralModelPreparationError &) {
-    throw;
+  } catch (const core::ProblemError &error) {
+    throw error.Within("preparation_receipt");
   } catch (const std::invalid_argument &error) {
-    fail(std::string("invalid structural-model preparation receipt: ") +
-         error.what());
+    throw core::ProblemError("preparation_receipt", core::ProblemKind::syntax,
+                             error.what());
   }
 }
 

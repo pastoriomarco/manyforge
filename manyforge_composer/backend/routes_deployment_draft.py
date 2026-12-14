@@ -23,6 +23,7 @@ from manyforge_behavior.model_source_capture import (
 )
 from manyforge_behavior.model_source_capture import SceneMeshPathError
 from manyforge_headless_api.client import HeadlessClientError
+from manyforge_headless_api.error_render import render_error, typed_error
 from manyforge_headless_api.held_run_authoring import (
     held_run_draft_edit_allowed,
     manual_operation_settled,
@@ -1633,29 +1634,28 @@ def _error_text(error: Exception) -> tuple[str, str] | None:
 def manager_apply_failure(failure: dict[str, Any], terminal: str) -> ApplyStepFailed:
     """The innermost typed cause of a Manager Apply failure.
 
-    The Manager retains its phase code with the cause's code and details; a
-    host composition refusal carries its own typed cause (`cause_code`,
-    `cause`, `component_id`) in those details. The deepest typed code wins,
-    with its message and the component it names.
+    The Manager retains its typed error (``failure.error``: the phase code
+    with the typed cause it failed on, C18). The deepest typed code wins for
+    the Apply result, with its text rendered from the catalog and the
+    component its details name; the failure also keeps the Manager's error
+    whole for the row's end.
     """
 
-    details = failure.get("cause_details")
-    details = details if isinstance(details, dict) else {}
+    error = failure["error"]
     before_effect = (
-        terminal == "failed" and failure.get("effect_boundary") == "before_effect"
+        terminal == "failed" and failure["effect_boundary"] == "before_effect"
     )
-    if details.get("cause_code"):
-        return ApplyStepFailed(
-            str(details["cause_code"]),
-            str(details.get("cause") or failure.get("message") or ""),
-            str(details["component_id"]) if details.get("component_id") else None,
-            before_effect=before_effect,
-        )
+    innermost = error["cause"] if isinstance(error.get("cause"), dict) else error
+    component_id = (innermost.get("details") or {}).get("component_id") or (
+        error.get("details") or {}
+    ).get("component_id")
     return ApplyStepFailed(
-        str(failure.get("cause_code") or failure.get("code") or f"manager_apply_{terminal}"),
-        str(failure.get("message") or f"Manager Apply ended {terminal}"),
-        str(details["component_id"]) if details.get("component_id") else None,
+        str(innermost["code"]),
+        render_error(typed_error(innermost)),
+        str(component_id) if component_id else None,
         before_effect=before_effect,
+        # The Manager's typed error whole, cause included (C18, C19).
+        error=error,
     )
 
 
@@ -1798,9 +1798,8 @@ class HeadlessApplyPorts:
             row = current
         end = row["end"]
         if end.get("outcome") != "succeeded":
-            code = end.get("code")
             raise ApplyStepFailed(
-                code if isinstance(code, str) and code else "program_cycle_reset_failed",
+                end["error"]["code"],
                 "The Program Reset before the Apply ended "
                 f"{end.get('outcome')}",
             )
@@ -1847,9 +1846,9 @@ class HeadlessApplyPorts:
             if terminal in ("failed", "unknown_effect"):
                 if terminal == "unknown_effect":
                     apply_effect_unknown()
-                # A terminal status carries the Manager's retained `failure`.
-                error = status.get("failure") if isinstance(status.get("failure"), dict) else {}
-                raise manager_apply_failure(error, terminal)
+                # A terminal failure carries the Manager's retained `failure`
+                # (Headless validates it, ManagerApplyStatus).
+                raise manager_apply_failure(status["failure"], terminal)
             time.sleep(self._POLL_SECONDS)
 
     def wait_for_scene_clear(self, result: dict[str, Any]) -> None:
@@ -1903,11 +1902,11 @@ class HeadlessApplyPorts:
                 reason = clear.get("reason")
                 details = reason.get("details") if isinstance(reason, dict) else None
                 if clear.get("state") == "unknown" and isinstance(details, dict):
-                    cause = details.get("cause_code")
-                    if isinstance(cause, str) and cause:
+                    cause = details.get("cause")
+                    if isinstance(cause, dict):
                         logging.getLogger(__name__).warning(
-                            "Scene clear after Apply %s/%s outcome unknown: cause_code=%s cause_details=%s",
-                            *identity, cause, details.get("cause_details"),
+                            "Scene clear after Apply %s/%s outcome unknown: cause=%s",
+                            *identity, cause,
                         )
                 if clear.get("state") in ("failed", "partial", "unknown"):
                     raise ApplyStepFailed(reason["code"], reason["message"])

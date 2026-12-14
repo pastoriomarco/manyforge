@@ -10,8 +10,9 @@
 //   its `subscribe {after_cursor}`, takes the host's `hello` (the schema
 //   version checked once, there; C22), then hands out every verified frame
 //   as its JSON view (schema_json, the link schemas' one converter). A host
-//   `error` frame ends the link with its own code, message, `truncated` and
-//   `history_event_id` (C18, C21; the "full" refusal among them). Three
+//   `error` frame ends the link with its own typed error whole (code, reason,
+//   details, producer, cause, external text; C18, C21; the "full" refusal
+//   among them). Three
 //   seconds without any frame is a dead link; it reconnects with a backoff
 //   from 0.1 s doubling to 2 s (back to 0.1 s after every delivered message),
 //   resuming strictly after the last delivered cursor.
@@ -256,9 +257,9 @@ class ExecutionEvents {
 
   /// Every frame from now on (after the host's `hello`), in order, as its
   /// JSON view ({"type": "snapshot" | "event" | "state" | "progress" |
-  /// "heartbeat", ...}), plus {"type": "disconnected", "code", "message"} at
-  /// each link loss (with "truncated" and "history_event_id" when the host's
-  /// error frame carries them); a new snapshot follows, then the messages
+  /// "heartbeat", ...}), plus {"type": "disconnected"} at each link loss with
+  /// the typed error's own members (code, reason, details, producer,
+  /// external_text, cause); a new snapshot follows, then the messages
   /// after the last one taken.
   [[nodiscard]] std::shared_ptr<EventSubscription> Subscribe();
 
@@ -279,19 +280,12 @@ class ExecutionEvents {
   }
 
  private:
+  /// The host's own typed error when its `error` frame ended the link; this
+  /// core's code and reason otherwise (C18, C19). Shared and immutable, so a
+  /// failure copies cheaply and the object-API type stays out of this
+  /// header's users.
   struct LinkFailure {
-    LinkFailure(std::string failure_code, std::string failure_message,
-                bool cut = false, std::string kept_in = {})
-        : code(std::move(failure_code)),
-          message(std::move(failure_message)),
-          truncated(cut),
-          history_event_id(std::move(kept_in)) {}
-    std::string code;
-    std::string message;
-    /// A host error frame's: its message was cut (C19), and the History
-    /// record keeping it whole (OD-501 (3); empty: none).
-    bool truncated;
-    std::string history_event_id;
+    std::shared_ptr<const link::LinkErrorT> error;
   };
   /// One delivered frame: its JSON view and the stream cursor it carries.
   struct Received {

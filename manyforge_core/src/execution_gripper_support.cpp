@@ -7,11 +7,7 @@ namespace {
 // Gripper commands are executed by the separate gripper participant
 // (GripperParticipantEngine). The motion participant implements the shared
 // engine interface but owns no gripper.
-ErrorDTO gripper_not_configured_error() {
-  return ErrorDTO{"gripper_not_configured",
-                  "No gripper command backend is configured",
-                  {{"error_class", kErrorUnsupportedCapability}}};
-}
+ErrorDTO gripper_not_configured_error() { return MakeError("gripper_not_configured"); }
 
 }  // namespace
 

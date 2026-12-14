@@ -24,6 +24,7 @@
 #include <chrono>
 #include <cstring>
 #include <filesystem>
+#include <memory>
 #include <optional>
 #include <string>
 #include <thread>
@@ -117,13 +118,10 @@ class TemporaryRoot final {
   return *root->message_as_reply();
 }
 
-/// A text member of a fallback error's details (error_details.fbs).
-[[nodiscard]] std::string DetailText(const link::LinkError &error, const std::string_view name) {
-  if (const auto *fallback = error.details_as_fallback())
-    if (const auto *members = fallback->rest_members())
-      if (const auto *member = members->LookupByKey(std::string(name).c_str()))
-        return member->value()->str();
-  return {};
+/// The error's reason: the operation a `program_runner_unavailable` names.
+[[nodiscard]] std::optional<link::ErrorReason>
+ReasonOf(const link::LinkError &error) {
+  return error.reason();
 }
 
 // --- The fake engine ---------------------------------------------------------------
@@ -218,11 +216,17 @@ class FakeEngine final {
     return ::poll(&ready, 1, static_cast<int>(bound.count())) > 0;
   }
 
-  /// Refuses the request `id` names (ok false, `code`, `message`).
-  void Refuse(const link::P1RequestId &id, const std::string_view code, const std::uint64_t status_sequence,
-              std::string message = "refused") {
+  /// Refuses the request `id` names (ok false, its code, and the peer's own
+  /// `external_text` when that is what makes the answer large).
+  void Refuse(const link::P1RequestId &id, const std::string_view code,
+              const std::uint64_t status_sequence,
+              std::string external_text = {}) {
     FlatBufferBuilder fbb;
-    const LinkError refusal = TextError(code, std::move(message), "program_runner");
+    auto refusal = ErrorOf(code, std::nullopt, "program_runner");
+    if (!external_text.empty()) {
+      refusal.external_text = std::make_unique<link::ExternalTextT>();
+      refusal.external_text->text = std::move(external_text);
+    }
     const auto error = link::CreateLinkError(fbb, &refusal);
     const auto request_id = link::CreateP1RequestId(fbb, id.slot(), id.generation());
     link::P1ReplyFrameBuilder frame(fbb);
@@ -329,7 +333,10 @@ TEST(ManagerRunRelay, TheStatusReadsAreAnsweredFromTheStatus) {
   const auto &refused = ReplyOf(unknown.reply);
   EXPECT_FALSE(refused.ok());
   EXPECT_EQ(refused.error()->code()->str(), "program_run_not_found");
-  EXPECT_EQ(refused.error()->message()->str(), "Program run 3 is not known");
+  ASSERT_TRUE(refused.error()->reason().has_value());
+  EXPECT_EQ(*refused.error()->reason(), link::ErrorReason::run_unknown);
+  ASSERT_NE(refused.error()->details_as_program_run(), nullptr);
+  EXPECT_EQ(refused.error()->details_as_program_run()->program_run_id(), 3U);
   EXPECT_EQ(refused.error()->producer()->str(), "program_runner");
 
   const auto malformed = link.Call(HeadlessHello(), Request(link::P1Command::read_run, 0U));
@@ -403,12 +410,12 @@ TEST(ManagerRunRelay, AnAbsentEngineIsUnavailableWithItsCause) {
   EXPECT_FALSE(reply.ok());
   EXPECT_EQ(reply.error()->code()->str(), "program_runner_unavailable");
   EXPECT_EQ(reply.error()->producer()->str(), "program_runner");
-  EXPECT_EQ(DetailText(*reply.error(), "transport_error"), "connect_failed");
-  // Wire equivalence: the error's JSON is 0.4.1's (error_details.fbs, the
-  // fallback arm's text member).
+  EXPECT_EQ(ReasonOf(*reply.error()), link::ErrorReason::connect_failed);
+  // The whole typed error, JSON-canonical: code, its (empty) arm, producer and
+  // reason, and no rendered text.
   EXPECT_EQ(link::schema_json::CanonicalJsonOf(reply.error(), "LinkError"),
-            R"({"code":"program_runner_unavailable","details":{"transport_error":"connect_failed"},)"
-            R"("message":"independent Program runner is unavailable","producer":"program_runner"})");
+            R"({"code":"program_runner_unavailable","details":{},)"
+            R"("producer":"program_runner","reason":"connect_failed"})");
   const auto readiness = relay.status().RunCycle();
   ASSERT_TRUE(std::holds_alternative<RunCycleUnknown>(readiness));
   EXPECT_EQ(std::get<RunCycleUnknown>(readiness).code, "program_control_state_synchronizing");
@@ -434,7 +441,7 @@ TEST(ManagerRunRelay, TheEnginesEndAnswersTheWaitingRequest) {
   const auto &reply = ReplyOf(answer.reply);
   EXPECT_FALSE(reply.ok());
   EXPECT_EQ(reply.error()->code()->str(), "program_runner_unavailable");
-  EXPECT_EQ(DetailText(*reply.error(), "transport_error"), "closed_without_reply");
+  EXPECT_EQ(ReasonOf(*reply.error()), link::ErrorReason::closed_without_reply);
   const auto later = link.Call(HeadlessHello(), Request(link::P1Command::cycle_status));
   EXPECT_EQ(ReplyOf(later.reply).error()->code()->str(), "program_runner_unavailable");
   const auto readiness = relay.status().RunCycle();
@@ -501,11 +508,11 @@ TEST(ManagerRunRelay, OneRequestPastTheSlotsIsRefusedBusy) {
   const auto &refused = ReplyOf(busy.reply);
   EXPECT_EQ(refused.error()->code()->str(), "execution_control_ingress_busy");
   EXPECT_EQ(refused.error()->producer()->str(), "program_runner");
-  // Its own details shape, empty: 0.4.1's JSON.
-  EXPECT_EQ(refused.error()->details_type(), link::HistErrorDetails::execution_control_ingress_busy);
+  // The code's execution_control arm names the busy relay and its slots.
+  EXPECT_EQ(refused.error()->details_type(), link::ErrorDetails::execution_control);
   EXPECT_EQ(link::schema_json::CanonicalJsonOf(refused.error(), "LinkError"),
-            R"({"code":"execution_control_ingress_busy","details":{},)"
-            R"("message":"the Program runner's command intake is at its limit","producer":"program_runner"})");
+            R"({"code":"execution_control_ingress_busy","details":{"busy":true,"maximum_admitted":64},)"
+            R"("producer":"program_runner"})");
   EXPECT_FALSE(engine.RequestPending(50ms));
   for (const auto &bytes : held)
     engine.Refuse(*VerifiedP1Request(bytes)->message_as_request()->request_id(), "refused", 1U);
@@ -619,7 +626,7 @@ TEST(ManagerRunRelay, AClientThatDoesNotReadHoldsOnlyItsSlot) {
   EXPECT_EQ(ReplyOf(relayed_answer.reply).error()->code()->str(), "second");
   // The silent client reads at last: its answer is whole.
   const std::string reply = silent.ReadAnswer();
-  EXPECT_EQ(ReplyOf(reply).error()->message()->str(), large);
+  EXPECT_EQ(ReplyOf(reply).error()->external_text()->text()->str(), large);
   relay.Close();
 }
 

@@ -26,6 +26,7 @@
 #include <vector>
 
 #include <manyforge_core/time/fake_clock.hpp>
+#include <manyforge_core/time/manual_scheduler.hpp>
 #include <manyforge_xarm_control/xarm_owner_adapter.hpp>
 
 #include "xarm_fakes.hpp"
@@ -64,10 +65,7 @@ struct World final {
           status->Set(next);
           if (on_wait) on_wait();
         },
-        &clock,
-        [this](const std::string &id, const std::vector<core::IoSignalUpdateDTO> &updates,
-               std::int64_t) { sunk.emplace_back(id, updates.size()); },
-        std::chrono::seconds(10), std::chrono::milliseconds(200), std::chrono::seconds(10), {}});
+        &clock, std::chrono::seconds(10), std::chrono::milliseconds(200), std::chrono::seconds(10), {}});
     owner->AddMember({"arm", "lite6_robot", arm, {}, {}});
     owner->AddMember({"controller_io", "lite6_robot_controller_io", controller_io, controller_io, {}});
     owner->AddMember({"tool_io", "lite6_robot_tool_io", tool_io, tool_io, {}});
@@ -77,12 +75,19 @@ struct World final {
   }
   [[nodiscard]] std::shared_ptr<XArmIoComponent> Io(const std::string &id, const XArmIoBank bank,
                                                     std::vector<XArmIoSignal> signals) {
+    XArmIoComponentConfig config{id, bank, std::move(signals), XArmIoSettings{}};
+    // Each member's device tick hands its updates to the host (OD-498 (h)).
+    config.scheduler = scheduler;
+    config.updates = [this](const std::string &member,
+                            const std::vector<core::IoSignalUpdateDTO> &updates,
+                            std::int64_t) { sunk.emplace_back(member, updates.size()); };
     return std::make_shared<XArmIoComponent>(
-        XArmIoComponentConfig{id, bank, std::move(signals), XArmIoSettings{}}, driver,
+        std::move(config), driver,
         [this](const std::int64_t now_ns) { return owner->Usable(now_ns); }, clock);
   }
 
   core::FakeClock clock;
+  std::shared_ptr<core::ManualScheduler> scheduler = std::make_shared<core::ManualScheduler>();
   std::shared_ptr<FakeStatus> status = std::make_shared<FakeStatus>();
   std::shared_ptr<FakeDriver> driver = std::make_shared<FakeDriver>();
   std::shared_ptr<FakeLane> lane = std::make_shared<FakeLane>();
@@ -146,7 +151,7 @@ TEST(XArmOwnerAdapter, PrepareWaitsForTheReportWithinTheLifecycleCommandTime) {
         ++pauses;
         world.clock.advance(duration.count());
       },
-      &world.clock, {}, std::chrono::seconds(10), std::chrono::milliseconds(200),
+      &world.clock, std::chrono::seconds(10), std::chrono::milliseconds(200),
       std::chrono::seconds(2), {}});
   const auto failed = silent->Run(ComponentAction::kPrepare, {});
   EXPECT_EQ(failed.outcome, ActionOutcome::kFailed);
@@ -182,7 +187,7 @@ TEST(XArmOwnerAdapter, PrepareAwaitsAStartingLaunchsFirstReportAndRestartsOnlyAn
             world.status->Set(next);
           }
         },
-        &world.clock, {}, std::chrono::seconds(10), std::chrono::milliseconds(200),
+        &world.clock, std::chrono::seconds(10), std::chrono::milliseconds(200),
         std::chrono::seconds(10), [&] { return starting; }});
     EXPECT_EQ(owner->Run(ComponentAction::kPrepare, {}).outcome, ActionOutcome::kSucceeded);
     EXPECT_EQ(restarts, starting ? 0 : 1) << "starting=" << starting;
@@ -206,7 +211,7 @@ TEST(XArmOwnerAdapter, PrepareEndsOnceTheControllerManagerAnswers) {
         world.status->Set(next);
         if (++pauses == 3) world.lane->state.lifecycle = ComponentLifecycle::kPrepared;
       },
-      &world.clock, {}, std::chrono::seconds(10), std::chrono::milliseconds(200),
+      &world.clock, std::chrono::seconds(10), std::chrono::milliseconds(200),
       std::chrono::seconds(10), {}});
   EXPECT_EQ(owner->Run(ComponentAction::kPrepare, {}).outcome, ActionOutcome::kSucceeded);
   EXPECT_EQ(pauses, 3);
@@ -222,14 +227,11 @@ TEST(XArmOwnerAdapter, PrepareEndsOnceTheControllerManagerAnswers) {
 TEST(XArmOwnerAdapter, AnEstopStillPressedOrNoAnswerOrAServoErrorFailsTyped) {
   World world;
   world.driver->clean_error = {XArmServiceCallOutcome::kUnknown,
-                               "xarm_service_returned_nonzero", 1};
+                               XArmServiceCallReason::xarm_service_returned_nonzero, 1};
   world.driver->err_warn = {FakeDriver::ok, 2, 0};
   auto failed = world.Run(ComponentAction::kRecover);
   EXPECT_EQ(failed.outcome, ActionOutcome::kFailed);
   EXPECT_EQ(failed.error->code, "robot_error_not_cleared");
-  EXPECT_EQ(failed.error->message,
-            "Couldn't clear the robot error. If the e-stop is pressed, release it, then "
-            "Recover the robot controller and Enable the arm.");
   EXPECT_EQ(failed.error->vendor_code, "C2");
   // Three reads, 150 ms apart.
   EXPECT_EQ(world.driver->Calls(), (Ids{"clean_error", "get_err_warn_code", "get_err_warn_code",
@@ -237,12 +239,22 @@ TEST(XArmOwnerAdapter, AnEstopStillPressedOrNoAnswerOrAServoErrorFailsTyped) {
   EXPECT_EQ(world.waited, std::chrono::milliseconds(300));
 
   World unanswered;
-  unanswered.driver->clean_error = {XArmServiceCallOutcome::kUnknown, "xarm_service_timeout", {}};
+  unanswered.driver->clean_error = {XArmServiceCallOutcome::kUnknown,
+                                    XArmServiceCallReason::xarm_service_timeout, {}};
   failed = unanswered.Run(ComponentAction::kRecover);
   EXPECT_EQ(failed.outcome, ActionOutcome::kUnknown);
   EXPECT_EQ(failed.error->code, "robot_controller_unresponsive");
   EXPECT_EQ(unanswered.owner->State(unanswered.clock.now()).lifecycle,
             ComponentLifecycle::kNotPrepared);
+
+  // A clear the controller refused carries its return as the vendor code.
+  World refused;
+  refused.driver->clean_error = {XArmServiceCallOutcome::kUnknown,
+                                 XArmServiceCallReason::xarm_service_returned_nonzero, 9};
+  failed = refused.Run(ComponentAction::kRecover);
+  EXPECT_EQ(failed.outcome, ActionOutcome::kFailed);
+  EXPECT_EQ(failed.error->code, "robot_controller_call_failed");
+  EXPECT_EQ(failed.error->vendor_code, "ret=9");
 
   World servo;
   servo.status->Set(report(servo.clock.now(), 12));
@@ -286,7 +298,7 @@ TEST(XArmOwnerAdapter, RecoverEndsOnceTheReportShowsTheErrorGone) {
           if (duration.count() > 0 && ++pauses >= 2)
             world.status->Set(report(world.clock.now()));
         },
-        &world.clock, {}, std::chrono::seconds(10), std::chrono::milliseconds(200),
+        &world.clock, std::chrono::seconds(10), std::chrono::milliseconds(200),
         std::chrono::seconds(10), {}});
     EXPECT_EQ(owner->Run(action, {}).outcome, ActionOutcome::kSucceeded);
     EXPECT_EQ(pauses, 2);
@@ -339,7 +351,7 @@ TEST(XArmOwnerAdapter, RecoverEndsOnlyOnceTheOwnersStateShowsNoFault) {
         recovers.status->Set(next);
         if (duration.count() > 0 && ++pauses == 3) owner->OnGpioModuleStatus({0, 0, {}});
       },
-      &recovers.clock, {}, std::chrono::seconds(10), std::chrono::milliseconds(200),
+      &recovers.clock, std::chrono::seconds(10), std::chrono::milliseconds(200),
       std::chrono::seconds(10), {}});
   owner->OnGpioModuleStatus({6, 0, {}});
   EXPECT_EQ(owner->Run(ComponentAction::kRecover, {}).outcome, ActionOutcome::kSucceeded);
@@ -464,7 +476,8 @@ TEST(XArmOwnerAdapter, TheClearReadsBackUntilTheErrorIsGoneAndClearsAWarning) {
   // A clean_warn without an answer is unknown, never resent.
   World unanswered;
   unanswered.driver->err_warn = {FakeDriver::ok, 0, 7};
-  unanswered.driver->clean_warn = {XArmServiceCallOutcome::kUnknown, "xarm_service_timeout", {}};
+  unanswered.driver->clean_warn = {XArmServiceCallOutcome::kUnknown,
+                                   XArmServiceCallReason::xarm_service_timeout, {}};
   const auto failed = unanswered.Run(ComponentAction::kRecover);
   EXPECT_EQ(failed.outcome, ActionOutcome::kUnknown);
   EXPECT_EQ(failed.error->code, "robot_controller_unresponsive");
@@ -489,7 +502,7 @@ TEST(XArmOwnerAdapter, RecoverReconnectsALostDriverLikePrepare) {
   auto owner = std::make_shared<XArmOwnerAdapter>(XArmOwnerAdapterPorts{
       silent.status, silent.driver, silent.lane, silent.restart, [] { return true; },
       [&silent](const std::chrono::nanoseconds duration) { silent.clock.advance(duration.count()); },
-      &silent.clock, {}, std::chrono::seconds(10), std::chrono::milliseconds(200),
+      &silent.clock, std::chrono::seconds(10), std::chrono::milliseconds(200),
       std::chrono::seconds(2), {}});
   const auto started = silent.clock.now();
   const auto failed = owner->Run(ComponentAction::kRecover, {});
@@ -608,7 +621,7 @@ TEST(XArmOwnerAdapter, PowerOffIsOfflineNotAFault) {
   world.clock.advance(kXArmStatusFreshnessNs * 4);
   const auto state = world.owner->State(world.clock.now());
   EXPECT_EQ(state.lifecycle, ComponentLifecycle::kOffline);
-  EXPECT_FALSE(state.fault.has_value());
+  EXPECT_FALSE(state.fault != nullptr);
   EXPECT_EQ(state.reason->code, "shutdown_by_operator");
   EXPECT_FALSE(world.owner->Usable(world.clock.now()));
 
@@ -643,6 +656,7 @@ TEST(XArmOwnerAdapter, ARebootThatNeverComesBackFailsAndStaysRebooting) {
 TEST(XArmOwnerAdapter, TheStreamGoesToEachIoMemberAndItsStaleFaultOnlyWhileTheOwnerIsUsable) {
   World world;
   world.owner->OnIoStates({0b1, 0b10, 0, 0b1, world.clock.now()});
+  world.scheduler->advance_to(world.clock.now());
   EXPECT_EQ(world.sunk, (std::vector<std::pair<std::string, std::size_t>>{
                             {"lite6_robot_controller_io", 2U}, {"lite6_robot_tool_io", 1U}}));
   ASSERT_EQ(world.tool_io->Run(ComponentAction::kEnable, {}).outcome, ActionOutcome::kSucceeded);

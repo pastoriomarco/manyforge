@@ -6,6 +6,7 @@ import stat
 from dataclasses import replace
 from pathlib import Path
 import shlex
+from types import SimpleNamespace
 
 import pytest
 
@@ -305,6 +306,29 @@ def test_g_container_uses_existing_workbench_and_exact_inputs_without_host_ros(t
     assert environment["ROS_STATIC_PEERS"] == ";".join(launcher.config.static_peers)
     assert "source " not in launcher._container_shell("start")
     assert launcher.config.remote.ros_setup_script not in command
+
+
+def test_split_site_scope_reaches_runtime_without_synthesizing_a_manual_override(tmp_path):
+    config = replace(_container_config(tmp_path), site_settings="/site/manyforge.json", static_peers=())
+    launcher = IsaacLauncher(config)
+    environment = launcher._container_environment()
+    assert environment["MANYFORGE_DEV_SITE_SETTINGS"] == "/site/manyforge.json"
+    assert environment["MANYFORGE_DEV_ISAAC_HOST"] == config.simulator_host
+    assert "ROS_AUTOMATIC_DISCOVERY_RANGE" not in environment
+    assert "ROS_STATIC_PEERS" not in environment
+
+
+def test_split_start_preserves_typed_discovery_refusal(tmp_path, monkeypatch):
+    launcher = IsaacLauncher(_container_config(tmp_path))
+    monkeypatch.setattr("manyforge_operator.isaac.subprocess.run", lambda *args, **kwargs: SimpleNamespace(
+        returncode=69, stdout=b"", stderr=(
+            b"2026-12-10T12:01:00Z site_settings_ros_discovery_invalid: "
+            b"split-launch Isaac host 'isaac-host' is missing from allowed_peers\n"
+        ),
+    ))
+    with pytest.raises(LauncherError, match="isaac-host") as error:
+        launcher._ssh("start")
+    assert error.value.code == "site_settings_ros_discovery_invalid"
 
 
 def test_container_ready_reads_owner_facts_and_keeps_exact_birth_identity(tmp_path):

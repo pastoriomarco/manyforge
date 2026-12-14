@@ -10,6 +10,7 @@
 #include <manyforge_core/ports/imanager_kernel_apply_fence_port.hpp>
 #include <manyforge_core/ports/ikernel_cell_admission_port.hpp>
 #include <manyforge_core/ports/iplanner_scene_projection.hpp>
+#include <manyforge_component_manager/manager_problem.hpp>
 #include <manyforge_core/types/active_bundle_publication.hpp>
 #include <manyforge_core/types/application_identity.hpp>
 #include <memory>
@@ -27,32 +28,37 @@ class IVerifiedRetainedProductArtifactSource;
 
 namespace manyforge::component_manager {
 
-class RetainedExecutionHostUnitAdapterError final : public std::runtime_error {
+/// A launch, exchange or observation failure of this adapter: its typed
+/// problem (path, kind), the reason where the code has one, and the operating
+/// system's text where that text entered. The adapter's own boundary names
+/// the code it has always reported (ManagerCauseOf).
+class RetainedExecutionHostUnitAdapterError final : public ManagerProblemError {
 public:
-  using std::runtime_error::runtime_error;
+  using ManagerProblemError::ManagerProblemError;
 };
 
 /// Error code of the typed busy answer: a call met the execution host while it
 /// is being launched, while its projection bindings are being prepared, while
 /// its component processes are being read or while a projection is being
-/// rebuilt (B13, OD-122 (16); contract 1.3; OD-270). Details: `phase`
-/// (`launching`, `preparing`, `inspecting` or `rebuilding`) and
-/// `runtime_unit_id`; on a native projection call also `effect: none` (it was
-/// refused before it was sent). The caller retries by its own action.
+/// rebuilt (B13, OD-122 (16); contract 1.3; OD-270). Details (`peer_transport`,
+/// OD-528): `operation` (`launching`, `preparing`, `inspecting`, `rebuilding`
+/// or `stopping`) and `runtime_unit_id`; on a native projection call also
+/// `effect: none` (it was refused before it was sent).
+/// The caller retries by its own action.
 inline constexpr std::string_view kRuntimeUnitLaunchInProgressCode =
     "runtime_unit_launch_in_progress";
 
 /// Error code of an exchange with the execution host (none has a time limit,
 /// OD-270, OD-290 (a)) that ended because the execution host exited. HostExit() is set when it is answered; the Manager
-/// then ends the application. Details: `exchange`; `effect: none` when the
-/// exit was seen before the request was sent.
+/// then ends the application. Details: `operation` (the exchange);
+/// `effect: none` when the exit was seen before the request was sent.
 inline constexpr std::string_view kExecutionHostExitedCode =
     "execution_host_exited";
 
 /// Error code of an exchange with the execution host that ended because the
 /// application is stopping (AbandonExchanges, OD-270). Its outcome is
 /// unknown; one that was refused before it was sent carries `effect: none`.
-/// Details: `exchange`.
+/// Details: `operation` (the exchange).
 inline constexpr std::string_view kApplicationStoppingCode =
     "application_stopping";
 
@@ -60,7 +66,7 @@ inline constexpr std::string_view kApplicationStoppingCode =
 /// the same channel (OD-290 (a)): the execution host has not answered an
 /// earlier request yet, so this one was refused before it was sent
 /// (`effect: none`). Nothing is halted and the host does not count as
-/// faulted. Details: `exchange` (the outstanding exchange kind),
+/// faulted. Details: `operation` (the outstanding exchange kind),
 /// `waited_ms` and `effect`.
 inline constexpr std::string_view kExecutionHostLateCode =
     "execution_host_late";

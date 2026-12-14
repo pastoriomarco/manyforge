@@ -20,9 +20,11 @@
 #include <poll.h>
 #include <sys/eventfd.h>
 #include <sys/socket.h>
+#include <sys/uio.h>
 #include <unistd.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cerrno>
 #include <chrono>
@@ -106,6 +108,30 @@ SendFrameBytes(const int fd, const std::string_view bytes,
   return detail::SendWaiting(
       fd, bytes.size(),
       [&] { return ::send(fd, bytes.data(), bytes.size(), MSG_NOSIGNAL | MSG_DONTWAIT); },
+      send_deadline, stop);
+}
+
+/// As SendFrameBytes, for one frame held in `parts` (concatenated in order,
+/// one packet: one ::sendmsg with an iovec per part), so a frame assembled
+/// from bytes held elsewhere is sent without being copied into one buffer.
+template <std::size_t N>
+[[nodiscard]] bool SendFrameParts(const int fd, const std::array<std::string_view, N> &parts,
+                                  const std::size_t max_bytes,
+                                  const std::chrono::milliseconds send_deadline,
+                                  const std::stop_token stop) noexcept {
+  std::array<iovec, N> pieces{};
+  std::size_t size = 0U;
+  for (std::size_t index = 0U; index < N; ++index) {
+    pieces[index] = iovec{const_cast<char *>(parts[index].data()), parts[index].size()};
+    size += parts[index].size();
+  }
+  if (size == 0U || size > max_bytes)
+    return false;
+  msghdr message{};
+  message.msg_iov = pieces.data();
+  message.msg_iovlen = N;
+  return detail::SendWaiting(
+      fd, size, [&] { return ::sendmsg(fd, &message, MSG_NOSIGNAL | MSG_DONTWAIT); },
       send_deadline, stop);
 }
 

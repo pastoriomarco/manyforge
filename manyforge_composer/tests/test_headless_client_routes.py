@@ -217,8 +217,7 @@ def _program_run_status(*, state: str = "running") -> dict[str, Any]:
         "node_statuses": {"root": "running"},
         "active_operation_count": 1,
         "reason_code": None,
-        "message": "",
-        "details": None,
+        "error": None,
         "origin": None,
         "halt": None,
     }
@@ -1990,7 +1989,7 @@ def test_program_revert_without_scenario_activation_input_has_no_effect(
         after = composer.get("/api/program/workspace").json()
 
     assert ended["kind"] == "program_revert"
-    assert (ended["end"]["outcome"], ended["end"]["code"]) == (
+    assert (ended["end"]["outcome"], ended["end"]["error"]["code"]) == (
         "refused", "activation_input_incomplete")
     assert ended["step"] == "previewing"
     assert after["draft"] == before["draft"]
@@ -2550,7 +2549,8 @@ def test_an_equal_active_catalog_reuses_the_build_qualified_catalog(
     assert built == []
 
     changed = copy.deepcopy(node_environment)
-    changed["catalog"]["catalog_id"] = "other_catalog"
+    # A stale stored digest still validates (a diagnostic) but is not the local content.
+    changed["catalog"]["catalog_digest"] = "sha256:" + "0" * 64
     with pytest.raises(node_environment_client.ActiveNodeEnvironmentProjectionError) as other:
         node_environment_client.verify_active_node_environment(state, changed)
     assert "does not match the build-qualified catalog" in str(other.value)

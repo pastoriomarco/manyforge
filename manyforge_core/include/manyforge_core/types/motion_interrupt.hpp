@@ -3,7 +3,6 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
-#include <iomanip>
 #include <manyforge_core/types/action_span.hpp>
 #include <manyforge_core/types/collision.hpp>
 #include <manyforge_core/types/coordinate_state.hpp>
@@ -15,7 +14,6 @@
 #include <map>
 #include <optional>
 #include <set>
-#include <sstream>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -210,31 +208,11 @@ inline bool motion_interrupt_stop_profile_id_valid(std::string_view profile_id) 
   });
 }
 
-inline std::string motion_interrupt_max_deceleration_time_label() {
-  std::ostringstream out;
-  out << std::setprecision(15) << kMaxControlledStopDecelerationTimeS;
-  std::string label = out.str();
-  const bool has_exponent =
-      label.find('e') != std::string::npos || label.find('E') != std::string::npos;
-  const auto dot = label.find('.');
-  if (dot == std::string::npos && !has_exponent) {
-    label += ".0";
-  } else if (dot != std::string::npos) {
-    while (label.size() > dot + 2 && label.back() == '0') {
-      label.pop_back();
-    }
-  }
-  return label;
-}
-
-inline std::string motion_interrupt_deceleration_time_max_error() {
-  return "deceleration_time_s must be <= " + motion_interrupt_max_deceleration_time_label();
-}
-
 /// Validate the mode-specific REQUIRED fields of a stop profile at the
 /// config-parse / load boundary, so a malformed profile fails to load rather
 /// than only failing the moment an operator presses Stop. Returns an empty
-/// string when valid, else a human-readable reason. `kSoftOnPath` requires a
+/// string when valid, else the profile field at fault (its member name, a
+/// path for ProblemError; the catalog renders the text, OD-518). `kSoftOnPath` requires a
 /// finite positive `deceleration_time_s` and a non-empty per-joint
 /// deceleration map whose entries are named and finite-positive. (Coverage of
 /// every bound robot joint is checked by the load gate / planner, which hold
@@ -268,31 +246,29 @@ inline std::string motion_interrupt_deceleration_time_max_error() {
 inline std::string motion_interrupt_stop_profile_field_error(
     const MotionInterruptStopProfileDTO& profile) {
   if (!motion_interrupt_stop_profile_id_valid(profile.profile_id)) {
-    return "profile_id must be a 1-128 byte portable token";
+    return "profile_id";
   }
   if (profile.max_stop_time_s.has_value() &&
       (!std::isfinite(*profile.max_stop_time_s) || *profile.max_stop_time_s <= 0.0 ||
        *profile.max_stop_time_s > 9.0e9)) {
-    return "stop_profile.max_stop_time_s must be finite and > 0";
+    return "max_stop_time_s";
   }
   if (profile.stop_mode == MotionInterruptStopMode::kSoftOnPath ||
       profile.stop_mode == MotionInterruptStopMode::kSpringBackHold ||
       profile.stop_mode == MotionInterruptStopMode::kSpringBackFast) {
     if (profile.stop_mode == MotionInterruptStopMode::kSoftOnPath && !profile.deceleration_time_s) {
-      return "soft_on_path requires a finite positive deceleration_time_s";
+      return "deceleration_time_s";
     }
     if (profile.deceleration_time_s &&
         (!std::isfinite(*profile.deceleration_time_s) || *profile.deceleration_time_s <= 0.0)) {
-      return "soft_on_path/spring_back_hold requires a finite positive "
-             "deceleration_time_s";
+      return "deceleration_time_s";
     }
     if (profile.deceleration_time_s &&
         *profile.deceleration_time_s > kMaxControlledStopDecelerationTimeS) {
-      return motion_interrupt_deceleration_time_max_error();
+      return "deceleration_time_s";
     }
     if (profile.per_joint_max_deceleration.empty()) {
-      return "soft_on_path/spring_back_hold requires a non-empty "
-             "per_joint_max_deceleration";
+      return "per_joint_max_deceleration";
     }
     for (const auto& [joint, limit] : profile.per_joint_max_deceleration) {
       const double value = std::visit(
@@ -305,20 +281,18 @@ inline std::string motion_interrupt_stop_profile_field_error(
           },
           limit);
       if (joint.empty() || !std::isfinite(value) || value <= 0.0) {
-        return "soft_on_path/spring_back_hold "
-               "per_joint_max_deceleration entries must have non-empty "
-               "joint names and finite positive values";
+        return "per_joint_max_deceleration";
       }
     }
   }
   if (profile.stop_mode == MotionInterruptStopMode::kHardDeceleration &&
       (!profile.per_joint_max_deceleration.empty() || profile.deceleration_time_s.has_value())) {
-    return "hard_deceleration forbids deceleration_time_s and "
-           "per_joint_max_deceleration";
+    return profile.deceleration_time_s.has_value() ? "deceleration_time_s"
+                                                   : "per_joint_max_deceleration";
   }
   if (profile.stop_mode == MotionInterruptStopMode::kHardDeceleration &&
       (profile.jerk_limits_enabled == true || !profile.per_joint_max_jerk.empty()))
-    return "hard_deceleration forbids jerk shaping";
+    return profile.jerk_limits_enabled == true ? "jerk_limits_enabled" : "per_joint_max_jerk";
   for (const auto& [joint, jerk] : profile.per_joint_max_jerk) {
     const double value = std::visit(
         [](const auto& typed) {
@@ -332,19 +306,18 @@ inline std::string motion_interrupt_stop_profile_field_error(
     if (acceleration == profile.per_joint_max_deceleration.end() ||
         coordinate_kind(jerk) != coordinate_kind(acceleration->second) || !std::isfinite(value) ||
         value <= 0.0) {
-      return "per_joint_max_jerk must contain positive limits with matching joint units";
+      return "per_joint_max_jerk";
     }
   }
   if (profile.stop_mode == MotionInterruptStopMode::kHardDeceleration &&
       profile.allow_natural_completion_on_short_path) {
-    return "natural completion is legal only for soft_on_path or spring_back_hold";
+    return "allow_natural_completion_on_short_path";
   }
   if (!motion_interrupt_stop_fallbacks_valid(profile.stop_mode, profile.fallback_stop_modes))
-    return "fallback_stop_modes must be a strict ordered subsequence below the primary, excluding "
-           "hard";
+    return "fallback_stop_modes";
   if (profile.per_joint_settle_velocity_threshold.has_value()) {
     if (profile.per_joint_settle_velocity_threshold->empty()) {
-      return "per_joint_settle_velocity_threshold must be omitted or non-empty";
+      return "per_joint_settle_velocity_threshold";
     }
     for (const auto& [joint, threshold] : *profile.per_joint_settle_velocity_threshold) {
       const double value = std::visit(
@@ -357,8 +330,7 @@ inline std::string motion_interrupt_stop_profile_field_error(
           },
           threshold);
       if (joint.empty() || !std::isfinite(value) || value <= 0.0) {
-        return "per_joint_settle_velocity_threshold entries must have non-empty "
-               "joint names and finite positive values";
+        return "per_joint_settle_velocity_threshold";
       }
     }
   }

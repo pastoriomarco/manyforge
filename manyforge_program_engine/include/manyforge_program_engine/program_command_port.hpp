@@ -146,10 +146,13 @@ class ProgramCommandPort final : public CommandReplies, public LoopSource {
   void Read();
   void Handle();
   void Dispatch(const P1ReplyTag &tag, const void *request);
-  /// The connection ends (cause logged unless closed here).
-  void Drop(engine_link::CloseCause cause, std::string_view detail) noexcept;
+  /// The connection ends (cause logged and latched unless closed here);
+  /// `peer` is the Manager's error frame, the link error's cause, and
+  /// `external_text` the operating system's own text.
+  void Drop(engine_link::CloseCause cause, const TypedError *peer = nullptr,
+            std::string_view external_text = {}) noexcept;
   /// An error frame, then the close (kViolation).
-  void SendErrorFrame(std::string_view code, const std::string &message) noexcept;
+  void SendErrorFrame(const TypedError &error) noexcept;
 
   void ReplyHealth(const P1ReplyTag &tag);
   void ReplyDiagnosticHealth(const P1ReplyTag &tag);

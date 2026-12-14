@@ -7,6 +7,7 @@
 #include <manyforge_link_schema/link_catalog.generated.hpp>
 #include <manyforge_link_schema/p1_generated.h>
 #include <manyforge_link_schema/p1_reply_encode.generated.hpp>
+#include <manyforge_link_schema/schema_json.hpp>
 #include <manyforge_private_stream/engine_link.hpp>
 #include <manyforge_private_stream/packet_framing.hpp>
 #include <manyforge_private_stream/private_stream_server.hpp>
@@ -47,11 +48,28 @@ constexpr double kMaximumSafeInteger = 9007199254740991.0;
 /// OD-470 (bj) 132: the pending buffer holds a reply of the bound (the
 /// encoder's, catalog::kP1ReplyAnswerBytes) with its length whole.
 static_assert(catalog::kP1ReplyAnswerBytes <= std::numeric_limits<std::uint32_t>::max());  // PendingSends
-/// The texts of today's refusals (engine_surface.cpp:26-31, 653-654).
-constexpr std::string_view kMalformedMessage = "the Program engine refused a malformed request";
-constexpr std::string_view kPathMismatch = "Program-run path and body must match";
-constexpr std::string_view kIdentityMismatch = "Program-run identity in path and body must match";
-constexpr std::string_view kResponseInvalid = "Program runner returned an invalid response";
+/// A malformed request's refusal: the code's own arm with its typed problem
+/// (OD-516 (3.1)), a member p1.fbs has no value for.
+[[nodiscard]] TypedError Malformed(const std::string_view path, const link::ProblemKind kind) {
+  const link::ValidationProblemIn problem{path, kind, {}};
+  link::ErrorDetailsProgramArtifactIn details;
+  details.problem = &problem;
+  return TypedError::Encode(codes::kProgramEngineRequestInvalid, ErrorReason::request_shape_invalid, details);
+}
+/// A command p1.fbs has and this port does not decode.
+[[nodiscard]] TypedError CommandUnknown(const std::string_view command) {
+  link::ErrorDetailsProgramArtifactIn details;
+  details.command = command;
+  return TypedError::Encode(codes::kProgramEngineRequestInvalid, ErrorReason::command_unknown, details);
+}
+/// The engine's own answer is not in the schema's form (OD-516 (3.2)).
+[[nodiscard]] TypedError ResponseInvalid() {
+  return TypedError::Make(codes::kProgramRunnerResponseInvalid);
+}
+/// The engine's own refusal of a request frame, with its reason (OD-516 (3.3)).
+[[nodiscard]] TypedError RequestInvalid(const ErrorReason reason) {
+  return TypedError::Make(codes::kProgramEngineRequestInvalid, reason, {.producer = kEngineProducer});
+}
 
 [[nodiscard]] const CanonicalValue *Find(const CanonicalValue &value, const std::string_view name) {
   return value.is_object() ? value.find_object_member(name) : nullptr;
@@ -70,20 +88,7 @@ constexpr std::string_view kResponseInvalid = "Program runner returned an invali
     return std::nullopt;
   return value;
 }
-/// The engine's own refusal: a code without a details shape of its own
-/// (error_details.fbs), no producer (the reply names the engine,
-/// ReplyRefusal).
-[[nodiscard]] TypedError Error(const std::string_view code, const std::string &message) {
-  return TypedError::Plain(code, message);
-}
-[[nodiscard]] std::string MalformedText(const std::string_view reason) {
-  std::string message(kMalformedMessage);
-  message.append(": ").append(reason);
-  return message;
-}
-[[nodiscard]] TypedError Malformed(const std::string_view reason) {
-  return Error(codes::kProgramEngineRequestInvalid, MalformedText(reason));
-}
+
 [[nodiscard]] std::uint64_t Count(const std::uint64_t value) {
   return std::min<std::uint64_t>(value, static_cast<std::uint64_t>(kMaximumSafeInteger));
 }
@@ -166,6 +171,43 @@ using li::Build;
 /// The input views' storage of one answer: its first block the cold
 /// encoder's first buffer (it grows as an answer needs; cold path).
 constexpr std::size_t kInputBlockBytes = link::Encoder::kColdInitialBytes;
+
+namespace sj = link::schema_json;
+
+/// A row's typed error (its canonical LinkError JSON) as the message's
+/// `LinkError` member, written into `encoder`'s builder now (the message is
+/// begun before its views, as history_records.cpp:248).
+[[nodiscard]] const link::LinkErrorIn *ErrorOf(li::Build &b, link::Encoder &encoder,
+                                               const CanonicalValue *json) {
+  auto *out = b.arena.Make<link::LinkErrorIn>(1U);
+  if (json == nullptr || !json->is_object()) {
+    b.unmapped = true;
+    return out;
+  }
+  try {
+    out->built = flatbuffers::Offset<link::LinkError>(
+        sj::FromCanonicalValue(encoder.builder(), sj::TableIndex("LinkError"), *json).o);
+  } catch (const sj::SchemaJsonError &) {
+    b.unmapped = true;
+  }
+  return out;
+}
+/// A row's typed error as an `ErrorCause` member (one level, OD-511 (d)).
+[[nodiscard]] const link::ErrorCauseIn *CauseOf(li::Build &b, link::Encoder &encoder,
+                                                const CanonicalValue *json) {
+  auto *out = b.arena.Make<link::ErrorCauseIn>(1U);
+  if (json == nullptr || !json->is_object()) {
+    b.unmapped = true;
+    return out;
+  }
+  try {
+    out->built = flatbuffers::Offset<link::ErrorCause>(
+        sj::FromCanonicalValue(encoder.builder(), sj::TableIndex("ErrorCause"), *json).o);
+  } catch (const sj::SchemaJsonError &) {
+    b.unmapped = true;
+  }
+  return out;
+}
 
 /// A `schema_version` the schema has one value for: today's text, or unmapped.
 void Schema(Build &b, const li::Object *object, const std::string_view expected) {
@@ -329,7 +371,8 @@ template <class In, class Fill>
 
 /// read_persistent_values: CycleOwner::CurrentValues `persistent_values`
 /// (its edits PersistentRegister::Audit's).
-[[nodiscard]] const link::P1PersistentValuesIn *PersistentValuesOf(Build &b, const li::Object *view) {
+[[nodiscard]] const link::P1PersistentValuesIn *PersistentValuesOf(Build &b, link::Encoder &encoder,
+                                                                 const li::Object *view) {
   auto *in = b.arena.Make<link::P1PersistentValuesIn>(1U);
   Schema(b, view, "manyforge.persistent_key_values.v3");
   in->schema_version = link::P1PersistentValuesSchema::v3;
@@ -352,14 +395,16 @@ template <class In, class Fill>
           out.sequence = Signed(b, sequence);
       });
   in->edits = RowsOf<link::P1PersistentEditIn>(
-      b, li::Find(view, "edits"), [&b](const li::Object *row, link::P1PersistentEditIn &out) {
+      b, li::Find(view, "edits"), [&b, &encoder](const li::Object *row, link::P1PersistentEditIn &out) {
         out.action = b.Enum<link::P1PersistentEditAction>(b.Text(li::Find(row, "action")),
                                                           link::EnumNamesP1PersistentEditAction());
         out.application_start_id = b.Text(li::Find(row, "application_start_id"));
-        out.detail = b.Nullable(li::Find(row, "detail"));
+        if (const CanonicalValue *error = li::Find(row, "error"); error != nullptr && !error->is_null())
+          out.error = ErrorOf(b, encoder, error);
         out.key = b.Nullable(li::Find(row, "key"));
         out.node_attempt_id = b.NullableCount(li::Find(row, "node_attempt_id"));
         out.node_instance_id = b.Nullable(li::Find(row, "node_instance_id"));
+        out.previous_value = ProgramValueOf(b, li::Find(row, "previous_value"));  // OD-521 D-E10
         out.program_run_id = b.NullableCount(li::Find(row, "program_run_id"));
         out.project_path = b.Text(li::Find(row, "project_path"));
         out.reason = b.NullableEnum<link::P1PersistentDropReason>(li::Find(row, "reason"),
@@ -367,6 +412,15 @@ template <class In, class Fill>
         out.request_key = b.Nullable(li::Find(row, "request_key"));
         out.sequence = Signed(b, li::Find(row, "sequence"));
         out.source_label = b.Text(li::Find(row, "source_label"));
+        if (const CanonicalValue *stored = li::Find(row, "stored_detail");
+            stored != nullptr && !stored->is_null()) {
+          // A 0.4.2 edit's old text, kept as marked outside text (OD-517 E-3).
+          const li::Object *detail = li::ObjectOf(stored);
+          auto *text = b.arena.Make<link::ExternalTextIn>(1U);
+          text->text = b.Text(li::Find(detail, "text"));
+          text->cut = b.Flag(li::Find(detail, "cut"));
+          out.stored_detail = text;
+        }
       });
   return in;
 }
@@ -433,7 +487,6 @@ template <class In, class Fill>
     b.unmapped = true;
   auto *out = b.arena.Make<link::P1CapacityExcessIn>(1U);
   out->code = b.Text(li::Find(excess, "code"));
-  out->message = b.Text(li::Find(excess, "message"));
   out->problem = b.Enum<link::P1CapacityExcessProblem>(b.Text(li::Find(excess, "problem")),
                                                        link::EnumNamesP1CapacityExcessProblem());
   out->values = RowsOf<link::P1CapacityExcessValueIn>(
@@ -447,18 +500,21 @@ template <class In, class Fill>
   return in;
 }
 
-/// A carried-object detach's refusals (scene_preparation.cpp:395).
-[[nodiscard]] link::Seq<link::P1SceneClearRefusalIn> RefusalsOf(Build &b, const CanonicalValue *value) {
-  return RowsOf<link::P1SceneClearRefusalIn>(b, value, [&b](const li::Object *row, link::P1SceneClearRefusalIn &out) {
-    out.resource_id = b.Text(li::Find(row, "resource_id"));
-    out.code = b.Text(li::Find(row, "code"));
-    out.message = b.Text(li::Find(row, "message"));
-  });
+/// A carried-object detach's refusals (scene_preparation.cpp:395): the owner's
+/// typed error, copied whole.
+[[nodiscard]] link::Seq<link::P1SceneClearRefusalIn> RefusalsOf(Build &b, link::Encoder &encoder,
+                                                               const CanonicalValue *value) {
+  return RowsOf<link::P1SceneClearRefusalIn>(
+      b, value, [&b, &encoder](const li::Object *row, link::P1SceneClearRefusalIn &out) {
+        out.resource_id = b.Text(li::Find(row, "resource_id"));
+        out.error = ErrorOf(b, encoder, li::Find(row, "error"));
+      });
 }
 
 /// An empty-scene clear's outcome by its `state` (scene_preparation.cpp
 /// 376-751).
-[[nodiscard]] link::UnionIn<link::P1SceneClearOutcome> ClearOutcomeOf(Build &b, const li::Object *clear) {
+[[nodiscard]] link::UnionIn<link::P1SceneClearOutcome> ClearOutcomeOf(Build &b, link::Encoder &encoder,
+                                                                    const li::Object *clear) {
   using link::P1SceneClearOutcome;
   const std::string_view state = b.Text(li::Find(clear, "state"));
   const CanonicalValue *remaining = li::Find(clear, "last_observed_remaining");
@@ -466,34 +522,33 @@ template <class In, class Fill>
   if (state == "succeeded" || state == "partial") {
     auto *in = b.arena.Make<link::P1SceneClearDoneIn>(1U);
     in->last_observed_remaining = b.Texts(remaining);
-    in->refused = RefusalsOf(b, refused);
+    in->refused = RefusalsOf(b, encoder, refused);
     return {state == "succeeded" ? P1SceneClearOutcome::succeeded : P1SceneClearOutcome::partial, in};
   }
   if (state == "failed") {
     auto *in = b.arena.Make<link::P1SceneClearFailedIn>(1U);
-    in->reason = b.Text(li::Find(clear, "reason"));
-    in->message = b.Text(li::Find(clear, "message"));
+    in->reason = b.Enum<link::P1SceneClearReason>(b.Text(li::Find(clear, "reason")),
+                                                   link::EnumNamesP1SceneClearReason());
     if (const CanonicalValue *id = li::Find(clear, "resource_id"))
       in->resource_id = b.Text(id);
     if (const CanonicalValue *owner = li::Find(clear, "owner_refused"))
       in->owner_refused = b.Flag(owner);
     in->last_observed_remaining = b.Texts(remaining);
     if (refused != nullptr)
-      in->refused = RefusalsOf(b, refused);
+      in->refused = RefusalsOf(b, encoder, refused);
+    if (const CanonicalValue *cause = li::Find(clear, "cause"); cause != nullptr && !cause->is_null())
+      in->cause = CauseOf(b, encoder, cause);
     return {P1SceneClearOutcome::failed, in};
   }
   if (state == "unknown") {
     auto *in = b.arena.Make<link::P1SceneClearUnknownIn>(1U);
     in->resource_id = b.Text(li::Find(clear, "resource_id"));
-    in->reason = b.Text(li::Find(clear, "reason"));
-    in->message = b.Text(li::Find(clear, "message"));
-    in->cause_code = b.Text(li::Find(clear, "cause_code"));
-    if (const li::Object *details = li::ObjectOf(li::Find(clear, "cause_details")))
-      in->cause_details = b.Members(*details);
-    else
-      b.unmapped = true;
+    in->reason = b.Enum<link::P1SceneClearReason>(b.Text(li::Find(clear, "reason")),
+                                                   link::EnumNamesP1SceneClearReason());
+    // The Manager's refusal, typed: the row's ErrorCause (C18).
+    in->cause = CauseOf(b, encoder, li::Find(clear, "cause"));
     in->last_observed_remaining = b.Texts(remaining);
-    in->refused = RefusalsOf(b, refused);
+    in->refused = RefusalsOf(b, encoder, refused);
     return {P1SceneClearOutcome::unknown, in};
   }
   if (state == "superseded") {
@@ -508,7 +563,8 @@ template <class In, class Fill>
 /// prepare_applied_scene's result (ScenePreparation::Finish,
 /// scene_preparation.cpp:569-580, 770-781): the first reply's without
 /// `scene_revision` (CycleOwner::End), a replay's row keeps it.
-[[nodiscard]] const link::P1ScenePreparationIn *ScenePreparationOf(Build &b, const li::Object *result) {
+[[nodiscard]] const link::P1ScenePreparationIn *ScenePreparationOf(Build &b, link::Encoder &encoder,
+                                                                  const li::Object *result) {
   auto *in = b.arena.Make<link::P1ScenePreparationIn>(1U);
   Schema(b, result, "manyforge.program_scene_preparation.v1");
   in->schema_version = link::P1ScenePreparationSchema::v1;
@@ -537,7 +593,7 @@ template <class In, class Fill>
     in->prepared_scene = {link::P1PreparedScene::program_scene, scene};
   } else if (kind == "manyforge.empty_scene_clear.v1") {
     auto *clear = b.arena.Make<link::P1EmptySceneClearIn>(1U);
-    clear->outcome = ClearOutcomeOf(b, prepared);
+    clear->outcome = ClearOutcomeOf(b, encoder, prepared);
     in->prepared_scene = {link::P1PreparedScene::empty_scene_clear, clear};
   } else {
     b.unmapped = true;
@@ -564,14 +620,14 @@ template <class In, class Fill>
   if (!row.step.empty())
     in->step = b.Enum<link::P1ScenePreparationStep>(row.step, link::EnumNamesP1ScenePreparationStep());
   if (row.result.has_value())
-    in->result = ScenePreparationOf(b, &*row.result);
+    in->result = ScenePreparationOf(b, encoder, &*row.result);
   if (row.finished_at.has_value()) {
     auto *end = b.arena.Make<link::P1ScenePreparationEndIn>(1U);
     end->finished_at_ns = static_cast<std::int64_t>(*row.finished_at);
     end->outcome = row.refusal.has_value() ? link::P1ScenePreparationEndOutcome::refused
                                            : link::P1ScenePreparationEndOutcome::succeeded;
     if (row.refusal.has_value())
-      end->error = li::CycleError(b, encoder, *row.refusal);
+      end->error = li::ErrorCopy(b, encoder, *row.refusal);
     in->end = end;
   }
   return in;
@@ -585,10 +641,17 @@ template <class In, class Fill>
 // (content_identity::CanonicalValueError, `program_runner_response_invalid`).
 // ---------------------------------------------------------------------------
 
-/// A member p1.fbs has no value for.
+/// A member p1.fbs has no value for: its typed problem (OD-516 (3.1)).
 class Unreadable final : public std::runtime_error {
  public:
-  using std::runtime_error::runtime_error;
+  Unreadable(std::string path, const link::ProblemKind kind)
+      : std::runtime_error(path), path_(std::move(path)), kind_(kind) {}
+  [[nodiscard]] const std::string &path() const noexcept { return path_; }
+  [[nodiscard]] link::ProblemKind kind() const noexcept { return kind_; }
+
+ private:
+  std::string path_;
+  link::ProblemKind kind_;
 };
 
 using Texts = flatbuffers::Vector<flatbuffers::Offset<flatbuffers::String>>;
@@ -632,9 +695,8 @@ template <class I>
       out.emplace_back(real);
   return CanonicalValue(std::move(out));
 }
-[[nodiscard]] Unreadable UnknownUnion(const std::string_view field, const unsigned type,
-                                      const std::string_view name) {
-  return Unreadable(std::string(field) + ": union type " + std::to_string(type) + " not in " + std::string(name));
+[[nodiscard]] Unreadable UnknownUnion(const std::string_view field, const unsigned, const std::string_view) {
+  return Unreadable(std::string(field), link::ProblemKind::unsupported);
 }
 
 /// common.fbs Value: any JSON value.
@@ -802,8 +864,7 @@ template <class I>
     case link::P1ManualOutcome::failed:
       return ManualOutcome::kFailed;
   }
-  throw Unreadable("outcome: enum value " + std::to_string(static_cast<unsigned>(outcome)) +
-                   " not in P1ManualOutcome");
+  throw Unreadable("outcome", link::ProblemKind::unsupported);
 }
 
 // --- OperationIntent (OD-470 (bl) 137): the typed intent, table by table, with
@@ -828,10 +889,9 @@ template <class I>
   return out;
 }
 template <class E>
-[[nodiscard]] E Known(const E value, const std::string_view field, const std::string_view name) {
+[[nodiscard]] E Known(const E value, const std::string_view field, const std::string_view) {
   if (static_cast<unsigned>(value) > static_cast<unsigned>(E::MAX))
-    throw Unreadable(std::string(field) + ": enum value " + std::to_string(static_cast<unsigned>(value)) +
-                     " not in " + std::string(name));
+    throw Unreadable(std::string(field), link::ProblemKind::unsupported);
   return value;
 }
 template <class E>
@@ -1150,8 +1210,6 @@ template <class Types, class Values>
 struct Scope {
   std::uint64_t path{};
   std::uint64_t body{};
-  /// The text of `program_run_path_invalid`.
-  std::string_view mismatch;
 };
 
 }  // namespace
@@ -1243,7 +1301,7 @@ std::variant<OperatorCommand, TypedError> DecodeOperatorCommand(const P1Command 
       case P1Command::start_motion: {
         const auto &r = *static_cast<const link::P1SelectionReleaseRequest *>(table);
         const auto &b = *r.body();
-        scope = Scope{r.program_run_id(), b.program_run_id(), kPathMismatch};
+        scope = Scope{r.program_run_id(), b.program_run_id()};
         out.request = SelectionReleaseRequest{Text(b.request_key()),     Text(b.source_label()),
                                               OptionalText(b.reason()),  TextList(b.group_ids()),
                                               b.expected_hold_revision(), std::nullopt};
@@ -1252,11 +1310,11 @@ std::variant<OperatorCommand, TypedError> DecodeOperatorCommand(const P1Command 
       case P1Command::resume_halt: {
         const auto &r = *static_cast<const link::P1ResumeHaltRequest *>(table);
         const auto &b = *r.body();
-        scope = Scope{r.program_run_id(), b.program_run_id(), kIdentityMismatch};
+        scope = Scope{r.program_run_id(), b.program_run_id()};
         // OD-498 (d): the reason's one bound is the schema's (p1.fbs
         // P1ResumeHaltBody.reason, the audit's P2AuditHaltResumed.reason).
         if (b.reason() != nullptr && b.reason()->size() > catalog::kTextBytes)
-          return Error(codes::kProgramSelectionInvalid, "reason must be bounded text");
+          return TypedError::Make(codes::kProgramSelectionInvalid, ErrorReason::reason_text_invalid);
         out.request = ResumeHaltRequest{Text(b.request_key()), Text(b.source_label()), b.expected_run_revision(),
                                         OptionalText(b.reason())};
         break;
@@ -1264,7 +1322,7 @@ std::variant<OperatorCommand, TypedError> DecodeOperatorCommand(const P1Command 
       case P1Command::prepare_manual_handover: {
         const auto &r = *static_cast<const link::P1ManualHandoverRequest *>(table);
         const auto &b = *r.body();
-        scope = Scope{r.program_run_id(), b.program_run_id(), kPathMismatch};
+        scope = Scope{r.program_run_id(), b.program_run_id()};
         out.request = ManualHandoverRequest{Text(b.request_key()), Text(b.source_label()),
                                             b.expected_run_revision(), OptionalText(b.reason()),
                                             Typed(*b.operation())};
@@ -1273,7 +1331,7 @@ std::variant<OperatorCommand, TypedError> DecodeOperatorCommand(const P1Command 
       case P1Command::write_runtime_blackboard: {
         const auto &r = *static_cast<const link::P1BlackboardWriteRequest *>(table);
         const auto &b = *r.body();
-        scope = Scope{r.program_run_id(), b.program_run_id(), kPathMismatch};
+        scope = Scope{r.program_run_id(), b.program_run_id()};
         out.request = BlackboardWriteRequest{Text(b.request_key()), Text(b.source_label()),
                                              b.expected_run_revision(), Text(b.key()),
                                              ProgramValueJson(b.value_type(), b.value(), "value")};
@@ -1282,7 +1340,7 @@ std::variant<OperatorCommand, TypedError> DecodeOperatorCommand(const P1Command 
       case P1Command::stage_manual_result: {
         const auto &r = *static_cast<const link::P1ManualResultRequest *>(table);
         const auto &b = *r.body();
-        scope = Scope{r.program_run_id(), b.program_run_id(), kPathMismatch};
+        scope = Scope{r.program_run_id(), b.program_run_id()};
         std::optional<link::params::ProgramValue> output;
         if (b.output() != nullptr)
           output = TypedProgramValue(b.output_type(), b.output(), "output");
@@ -1295,11 +1353,9 @@ std::variant<OperatorCommand, TypedError> DecodeOperatorCommand(const P1Command 
       case P1Command::preview_node_correction: {
         const auto &r = *static_cast<const link::P1NodePreviewRequest *>(table);
         const auto &b = *r.body();
-        scope = Scope{r.program_run_id(), b.program_run_id(), kIdentityMismatch};
+        scope = Scope{r.program_run_id(), b.program_run_id()};
         if (b.schema_version() != link::P1NodePreviewRequestSchema::v2)
-          throw Unreadable("schema_version: enum value " +
-                           std::to_string(static_cast<unsigned>(b.schema_version())) +
-                           " not in P1NodePreviewRequestSchema");
+          throw Unreadable("schema_version", link::ProblemKind::unsupported);
         NodePreviewRequest preview{Text(b.request_key()),        b.program_run_id(),
                                    Text(b.program_revision()),   Text(b.program_binding_id()),
                                    Text(b.node_instance_id()),   b.node_attempt_id(),
@@ -1332,23 +1388,28 @@ std::variant<OperatorCommand, TypedError> DecodeOperatorCommand(const P1Command 
         break;
       }
       default:
-        return Malformed("`" + std::string(link::EnumNameP1Command(command)) + "` is not a command");
+        return CommandUnknown(link::EnumNameP1Command(command));
     }
   } catch (const Unreadable &invalid) {
-    // OD-470 (s): a member the engine cannot read is a malformed request.
-    return Malformed(invalid.what());
+    // OD-470 (s): a member the engine cannot read is a malformed request, its
+    // path and kind typed.
+    return Malformed(invalid.path(), invalid.kind());
   } catch (const content_identity::CanonicalValueError &) {
-    return Error(codes::kProgramRunnerResponseInvalid, std::string(kResponseInvalid));
+    return ResponseInvalid();
   }
   if (scope.has_value()) {
     const auto path = SafeInteger(scope->path);
     if (!path.has_value())
-      return Malformed("the request is not {program_run_id, body}");
+      return Malformed("request", link::ProblemKind::wrong_type);
     const auto named = SafeInteger(scope->body);
     if (!named.has_value())
-      return Malformed("the body names no program_run_id");
-    if (*named != *path)
-      return Error(codes::kProgramRunPathInvalid, std::string(scope->mismatch));
+      return Malformed("program_run_id", link::ProblemKind::missing);
+    if (*named != *path) {
+      const link::ValidationProblemIn problem{"program_run_id", link::ProblemKind::mismatch, {}};
+      link::ErrorDetailsValidationProblemIn details;
+      details.problem = &problem;
+      return TypedError::Encode(codes::kProgramRunPathInvalid, details);
+    }
     out.program_run_id = *path;
   }
   const std::string key = std::visit(
@@ -1390,7 +1451,7 @@ ProgramCommandPort::~ProgramCommandPort() {
   loop_.RemoveSource(*this);
 }
 
-void ProgramCommandPort::Close() noexcept { Drop(Cause::kClosedHere, {}); }
+void ProgramCommandPort::Close() noexcept { Drop(Cause::kClosedHere); }
 
 void ProgramCommandPort::OnReadable(EventLoop &) {
   for (;;) {
@@ -1429,7 +1490,7 @@ void ProgramCommandPort::Open(const int connection) {
   packet_size_ = private_stream::PacketSize(capacity);
   loop_.AddSource(source_);
   if (capacity == 0U) {
-    Drop(Cause::kPeerClosed, "the connection's send buffer cannot be read");
+    Drop(Cause::kPeerClosed);
     return;
   }
   // The engine's Hello first (OD-470 (j)).
@@ -1459,18 +1520,18 @@ void ProgramCommandPort::Read() {
         continue;
       if (failure == EAGAIN || failure == EWOULDBLOCK)
         return;  // The rest of the message at a later round.
-      Drop(failure == ECONNRESET ? Cause::kPeerClosed : Cause::kReceiveFailed, std::strerror(failure));
+      Drop(failure == ECONNRESET ? Cause::kPeerClosed : Cause::kReceiveFailed, nullptr, std::strerror(failure));
       return;
     }
     if (size == 0) {
-      Drop(Cause::kPeerClosed, "the Manager closed the connection");
+      Drop(Cause::kPeerClosed);
       return;
     }
     if (first != private_stream::kMorePacket && first != private_stream::kLastPacket) {
       // A packet without a valid marker (packet_framing.hpp): the Manager
       // broke the framing; dequeue it and end the connection.
       static_cast<void>(::recv(connection_, &first, sizeof(first), MSG_TRUNC | MSG_DONTWAIT));
-      Drop(Cause::kReceiveFailed, "a packet without a valid framing marker");
+      Drop(Cause::kReceiveFailed);
       return;
     }
     const bool continued = first == private_stream::kMorePacket;
@@ -1479,7 +1540,7 @@ void ProgramCommandPort::Read() {
       over_ = true;
       // A one-byte read with MSG_TRUNC dequeues the whole packet.
       if (::recv(connection_, &first, sizeof(first), MSG_TRUNC | MSG_DONTWAIT) < 0) {
-        Drop(Cause::kReceiveFailed, std::strerror(errno));
+        Drop(Cause::kReceiveFailed, nullptr, std::strerror(errno));
         return;
       }
     } else {
@@ -1490,7 +1551,7 @@ void ProgramCommandPort::Read() {
       packet.msg_iov = pieces;
       packet.msg_iovlen = 2;
       if (::recvmsg(connection_, &packet, MSG_DONTWAIT) != size) {
-        Drop(Cause::kReceiveFailed, "a packet was not read whole");
+        Drop(Cause::kReceiveFailed);
         return;
       }
     }
@@ -1507,8 +1568,8 @@ void ProgramCommandPort::Handle() {
     over_ = false;
     // Today's refusal of a request over the bound (program_link.cpp:327-331);
     // the request cannot be named, so it ends the connection.
-    SendErrorFrame(codes::kProgramRunnerRequestBodyOversized,
-                   "Program-runner request body exceeds its byte bound");
+    SendErrorFrame(TypedError::Make(codes::kProgramRunnerRequestBodyOversized, std::nullopt,
+                                    {.producer = kEngineProducer}));
     return;
   }
   const auto *data = reinterpret_cast<const std::uint8_t *>(message_.data());
@@ -1517,44 +1578,47 @@ void ProgramCommandPort::Handle() {
   options.max_tables = catalog::kP1RequestVerifierMaxTables;
   flatbuffers::Verifier verifier(data, message_.size(), options);
   if (!link::VerifyP1RequestBuffer(verifier)) {
-    SendErrorFrame(codes::kProgramEngineRequestInvalid, MalformedText("the frame does not verify"));
+    SendErrorFrame(RequestInvalid(ErrorReason::frame_not_verified));
     return;
   }
   const link::P1Request *root = link::GetP1Request(data);
   if (const link::ErrorFrame *peer = root->message_as_error()) {
-    Drop(Cause::kPeerError, peer->error()->code()->str());
+    // The Manager's own typed error (C18): the link's error, kept as cause.
+    const TypedError refused = TypedError::Of(message_, *peer->error());
+    Drop(Cause::kPeerError, &refused);
     return;
   }
   if (!greeted_) {
     const link::Hello *hello = root->message_as_hello();
     if (hello == nullptr || hello->role() != link::Role::manager) {
-      SendErrorFrame(codes::kProgramEngineRequestInvalid,
-                     MalformedText("the first frame is not the Manager's hello"));
+      SendErrorFrame(RequestInvalid(ErrorReason::first_frame_not_hello));
       return;
     }
     if (hello->schema_version() != catalog::kP1RequestSchemaVersion) {
-      SendErrorFrame(codes::kLinkSchemaVersionMismatch,
-                     "the Program engine reads P1 schema version " +
-                         std::to_string(catalog::kP1RequestSchemaVersion) + ", the Manager sends version " +
-                         std::to_string(hello->schema_version()));
+      link::ErrorDetailsLinkVersionIn details;
+      details.expected = static_cast<std::int64_t>(catalog::kP1RequestSchemaVersion);
+      details.received = static_cast<std::int64_t>(hello->schema_version());
+      SendErrorFrame(TypedError::Encode(codes::kLinkSchemaVersionMismatch, details, {.producer = kEngineProducer}));
       return;
     }
     greeted_ = true;
     return;
   }
   const link::P1RequestFrame *frame = root->message_as_request();
-  if (frame == nullptr || frame->request_id() == nullptr) {
+  if (frame == nullptr) {
     // A reply could not name it (p1.fbs P1RequestFrame.request_id).
-    SendErrorFrame(codes::kProgramEngineRequestInvalid,
-                   MalformedText(frame == nullptr ? "a frame after the hello is not a request"
-                                                  : "the request names no request_id"));
+    SendErrorFrame(RequestInvalid(ErrorReason::frame_after_hello));
+    return;
+  }
+  if (frame->request_id() == nullptr) {
+    SendErrorFrame(RequestInvalid(ErrorReason::request_shape_invalid));
     return;
   }
   const P1ReplyTag tag{frame->request_id()->slot(), frame->request_type(),
                        frame->request_id()->generation()};
   if (static_cast<std::size_t>(tag.slot) >= kP1Slots) {
     // p1.fbs P1RequestId.slot: < 64, the Manager's fixed relay workers.
-    ReplyRefusal(tag, Malformed("the request_id names no relay slot"));
+    ReplyRefusal(tag, Malformed("request_id.slot", link::ProblemKind::out_of_range));
     return;
   }
   Dispatch(tag, frame->request());
@@ -1563,10 +1627,10 @@ void ProgramCommandPort::Handle() {
 void ProgramCommandPort::Dispatch(const P1ReplyTag &tag, const void *request) {
   using K = Route::Kind;
   const Route route = RouteOf(tag.command);
-  const std::string name = link::EnumNameP1Command(tag.command);
+  const std::string_view name = link::EnumNameP1Command(tag.command);
   switch (route.kind) {
     case K::kUnknown:
-      ReplyRefusal(tag, Malformed("unknown command `" + name + "`"));
+      ReplyRefusal(tag, CommandUnknown(name));
       return;
     case K::kHealth:
       ReplyHealth(tag);
@@ -1575,7 +1639,7 @@ void ProgramCommandPort::Dispatch(const P1ReplyTag &tag, const void *request) {
       ReplyDiagnosticHealth(tag);
       return;
     case K::kManager:
-      ReplyRefusal(tag, Malformed("`" + name + "` is answered by the Manager"));
+      ReplyRefusal(tag, Malformed("command", link::ProblemKind::not_allowed));
       return;
     case K::kBlackboard:
     case K::kStoredValues:
@@ -1593,14 +1657,16 @@ void ProgramCommandPort::Dispatch(const P1ReplyTag &tag, const void *request) {
       if (route.kind == K::kBlackboard) {
         const auto run = SafeInteger(static_cast<const link::P1RunRead *>(request)->program_run_id());
         if (!run.has_value()) {
-          ReplyRefusal(tag, Malformed("invalid `" + name + "` request members"));
+          ReplyRefusal(tag, Malformed("program_run_id", link::ProblemKind::wrong_type));
           return;
         }
         const CanonicalValue *view = Find(values, "runtime_blackboard");
         const auto named = view != nullptr ? SafeInteger(Find(*view, "program_run_id")) : std::nullopt;
         if (named != run) {
-          ReplyRefusal(tag, Error(codes::kProgramRunNotFound,
-                                  "Program run " + std::to_string(*run) + " holds no values now"));
+          link::ErrorDetailsProgramRunIn details;
+          details.program_run_id = *run;
+          ReplyRefusal(tag, TypedError::Encode(codes::kProgramRunNotFound, ErrorReason::run_holds_no_values,
+                                               details));
           return;
         }
         const auto *blackboard = BlackboardOf(b, li::ObjectOf(view));
@@ -1611,18 +1677,16 @@ void ProgramCommandPort::Dispatch(const P1ReplyTag &tag, const void *request) {
       if (view == nullptr || view->is_null()) {
         const CanonicalValue *configured = Find(values, "persistent_register_configured");
         if (configured != nullptr && configured->is_bool() && !configured->as_bool()) {
-          ReplyRefusal(tag, Error(codes::kPersistentKeyRegisterUnavailable,
-                                  "persistent key register is unavailable"));
+          ReplyRefusal(tag, TypedError::Make(codes::kPersistentKeyRegisterUnavailable));
           return;
         }
-        ReplyRefusal(tag, Error(codes::kPersistentKeyActivationUnavailable,
-                                "the Applied Program's stored values are not known yet"));
+        ReplyRefusal(tag, TypedError::Make(codes::kPersistentKeyActivationUnavailable));
         return;
       }
-      const auto *persistent = PersistentValuesOf(b, li::ObjectOf(view));
+      const auto *persistent = PersistentValuesOf(b, encoder_, li::ObjectOf(view));
       ReplyAnswer(tag, P1Answer::persistent_values, *persistent, b.unmapped);
     } catch (const std::exception &) {
-      ReplyRefusal(tag, Error(codes::kProgramRunnerResponseInvalid, std::string(kResponseInvalid)));
+      ReplyRefusal(tag, ResponseInvalid());
     }
     return;
   }
@@ -1639,7 +1703,7 @@ void ProgramCommandPort::Dispatch(const P1ReplyTag &tag, const void *request) {
     return;
   }
   if (route.keyed && !posted.request_key.has_value()) {
-    ReplyRefusal(tag, Error(codes::kRequestKeyRequired, "the forwarded request carries no request key"));
+    ReplyRefusal(tag, TypedError::Make(codes::kRequestKeyRequired));
     return;
   }
   requests_[tag.slot] = tag;
@@ -1704,7 +1768,7 @@ void ProgramCommandPort::Answered(const std::uint64_t reply_id, CanonicalValue v
       return;
     }
     case P1Command::prepare_applied_scene: {
-      const auto *in = ScenePreparationOf(b, answer);
+      const auto *in = ScenePreparationOf(b, encoder_, answer);
       ReplyAnswer(tag, P1Answer::scene_preparation, *in, b.unmapped);
       return;
     }
@@ -1714,7 +1778,7 @@ void ProgramCommandPort::Answered(const std::uint64_t reply_id, CanonicalValue v
       return;
     }
     default:
-      ReplyRefusal(tag, Error(codes::kProgramRunnerResponseInvalid, std::string(kResponseInvalid)));
+      ReplyRefusal(tag, ResponseInvalid());
       return;
   }
 }
@@ -1780,7 +1844,7 @@ void ProgramCommandPort::ReplyAnswer(const P1ReplyTag &tag, const P1Answer arm, 
     }
   }
   // Not encodable: today's answer (engine_surface.cpp:665-679).
-  ReplyRefusal(tag, Error(codes::kProgramRunnerResponseInvalid, std::string(kResponseInvalid)));
+  ReplyRefusal(tag, ResponseInvalid());
 }
 
 void ProgramCommandPort::ReplyPreview(const P1ReplyTag &tag, const NodePreviewReply &reply) {
@@ -1809,10 +1873,24 @@ void ProgramCommandPort::ReplyPreview(const P1ReplyTag &tag, const NodePreviewRe
   if (const CanonicalValue *target = li::Find(preview, "target"); target != nullptr && !target->is_null())
     in.target = TargetOf(b, li::ObjectOf(target));
   link::P1PreviewUnavailableIn unavailable;
-  if (const CanonicalValue *reason = li::Find(preview, "unavailable_reason"); reason != nullptr && !reason->is_null()) {
-    const li::Object *object = li::ObjectOf(reason);
-    unavailable.code = b.Text(li::Find(object, "code"));
-    unavailable.message = b.Text(li::Find(object, "message"));
+  if (const CanonicalValue *reason = li::Find(preview, "unavailable_reason");
+      reason != nullptr && !reason->is_null()) {
+    // run_starter.cpp:3258: `unavailable_reason.error`, the typed error. The
+    // engine made it, and `producer` is required on the wire: an empty one is
+    // the engine's, as ReplyRefusal names one (OD-520).
+    const CanonicalValue *error = li::Find(li::ObjectOf(reason), "error");
+    CanonicalValue named;
+    if (li::ObjectOf(error) != nullptr && li::TextOr(li::ObjectOf(error), "producer").empty()) {
+      Object members;
+      members.reserve(error->as_object().size() + 1U);
+      for (const auto &[name, value] : error->as_object())
+        if (name != "producer")
+          members.emplace_back(name, value);
+      members.emplace_back("producer", CanonicalValue(std::string(kEngineProducer)));
+      named = CanonicalValue(std::move(members));
+      error = &named;
+    }
+    unavailable.error = ErrorOf(b, encoder_, error);
     in.unavailable_reason = &unavailable;
   }
   if (reply.operation.has_value())
@@ -1822,35 +1900,28 @@ void ProgramCommandPort::ReplyPreview(const P1ReplyTag &tag, const NodePreviewRe
 
 void ProgramCommandPort::ReplyRefusal(const P1ReplyTag &tag, const TypedError &refusal) {
   // engine_surface.cpp:411-424: the producer is the refuser's, else the
-  // engine's. The typed error is written as it is (its code's own details
-  // shape, decision 8), its details copied from the TypedError's own buffer
-  // (the generated Copy). Cold path (p1.fbs).
+  // engine's. The typed error is copied whole (its code's own arm, its cause
+  // and outside text). Cold path (p1.fbs).
   encoder_.Begin();
   flatbuffers::Offset<void> offset;
   if (!refusal.empty()) {
-    const link::LinkError &error = refusal.error();
-    link::LinkErrorIn in;
-    in.code = refusal.code();
-    in.message = refusal.message();
-    in.producer = refusal.producer().empty() ? kEngineProducer : refusal.producer();
-    if (const auto truncated = error.truncated(); truncated.has_value())
-      in.truncated = *truncated;
-    // OD-501 (3): the History record that keeps the whole text.
-    if (const auto *kept = error.history_event_id(); kept != nullptr)
-      in.history_event_id = kept->string_view();
-    in.details.type = error.details_type();
-    in.details.built = link::CopyHistErrorDetails(encoder_, error.details_type(), error.details());
-    offset = link::Encode(encoder_, in).Union();
+    if (refusal.producer().empty()) {
+      const TypedError named = TypedError::CopyOf(refusal.error(), kEngineProducer);
+      if (!named.empty())
+        offset = link::Copy(encoder_, named.error()).Union();
+    } else {
+      offset = link::Copy(encoder_, refusal.error()).Union();
+    }
   }
   if (offset.IsNull() || encoder_.failed()) {
     // Not encodable (beyond the reply bound): today's answer.
     encoder_.Begin();
-    const engine_link::PlainError invalid(codes::kProgramRunnerResponseInvalid, kResponseInvalid, kEngineProducer);
-    offset = link::Encode(encoder_, invalid.in()).Union();
+    const engine_link::LinkErrorIn invalid =
+        engine_link::CodeError(codes::kProgramRunnerResponseInvalid, std::nullopt, kEngineProducer);
+    offset = link::Encode(encoder_, invalid).Union();
   }
   SendReply(tag, false, P1Answer::NONE, offset);
 }
-
 void ProgramCommandPort::SendReply(const P1ReplyTag &tag, const bool ok, const P1Answer arm,
                                    const flatbuffers::Offset<void> payload) {
   auto &fbb = encoder_.builder();
@@ -1864,25 +1935,24 @@ void ProgramCommandPort::SendReply(const P1ReplyTag &tag, const bool ok, const P
   Send(encoder_.Finish(root, link::P1ReplyIdentifier()));
 }
 
-void ProgramCommandPort::SendErrorFrame(const std::string_view code, const std::string &message) noexcept {
-  // A code without a details shape of its own (program_engine_request_invalid,
-  // program_runner_request_body_oversized, link_schema_version_mismatch).
-  const engine_link::PlainError error(code, message, kEngineProducer);
+void ProgramCommandPort::SendErrorFrame(const TypedError &error) noexcept {
+  // The refusal as the engine's error frame, its typed error copied whole.
   link::ErrorFrameIn frame;
-  frame.error = &error.in();
+  link::LinkErrorIn in;
   link::P1ReplyIn root;
-  root.message = {link::P1ReplyMessage::error, &frame};
   encoder_.Begin();
-  const std::string detail = std::string(code) + ": " + message;
+  in.built = link::Copy(encoder_, error.error());
+  frame.error = &in;
+  root.message = {link::P1ReplyMessage::error, &frame};
   Send(encoder_.Finish(link::Encode(encoder_, root), link::P1ReplyIdentifier()));
-  Drop(Cause::kViolation, detail);
+  Drop(Cause::kViolation);
 }
 
 void ProgramCommandPort::Send(const std::span<const std::uint8_t> bytes) noexcept {
   if (connection_ < 0)
     return;
   if (bytes.empty()) {
-    Drop(Cause::kViolation, "a P1 message could not be encoded");
+    Drop(Cause::kViolation);
     return;
   }
   // OD-470 (bj) 132: behind the kept replies (E5).
@@ -1908,15 +1978,16 @@ void ProgramCommandPort::Sent(const PendingSends::Outcome outcome, const bool wa
     case PendingSends::Outcome::kNoRoom:
       // No room left: the Manager stopped reading (components never stall,
       // OD-470 (w)).
-      Drop(Cause::kPeerStoppedReading, "the Manager stopped reading its replies");
+      Drop(Cause::kPeerStoppedReading);
       return;
     case PendingSends::Outcome::kFailed:
-      Drop(Cause::kPeerClosed, std::strerror(pending_.error()));  // The Manager is gone.
+      Drop(Cause::kPeerClosed, nullptr, std::strerror(pending_.error()));  // The Manager is gone.
       return;
   }
 }
 
-void ProgramCommandPort::Drop(const Cause cause, const std::string_view detail) noexcept {
+void ProgramCommandPort::Drop(const Cause cause, const TypedError *peer,
+                              const std::string_view external_text) noexcept {
   if (connection_ < 0)
     return;
   loop_.RemoveSource(source_);
@@ -1930,12 +2001,19 @@ void ProgramCommandPort::Drop(const Cause cause, const std::string_view detail) 
   pending_.Close();
   if (cause == Cause::kClosedHere)
     return;
-  std::string message = "the Manager's Program command connection closed (" +
-                        std::string(engine_link::CloseCauseName(cause)) + "): " + std::string(detail);
-  log_.Warning(codes::kManagerConnectionLost, message);
+  // OD-517 E-5: the link's connection-lost error, the close cause its reason,
+  // the Manager's error frame (when it sent one) the cause, and only the
+  // operating system's text the outside text.
+  ErrorParts parts;
+  parts.producer = kEngineProducer;
+  parts.external_text = external_text;
+  if (peer != nullptr)
+    parts.cause = &peer->error();
+  const TypedError lost = TypedError::Make(codes::kManagerConnectionLost, engine_link::CloseCauseReason(cause), parts);
+  log_.Warning(codes::kManagerConnectionLost, ErrorJson(lost));
   // OD-470 (bd) (wave 4): a lost P1 connection is the Manager link's fault,
   // as L2's (decision 99).
-  latch_.LatchLinkFault(LinkId::kManager, std::move(message));
+  latch_.LatchLinkFault(LinkId::kManager, lost);
 }
 
 }  // namespace manyforge::program_engine

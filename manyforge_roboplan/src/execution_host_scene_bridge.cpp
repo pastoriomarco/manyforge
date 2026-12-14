@@ -2,6 +2,7 @@
 #include "execution_host_commands.hpp"
 #include "execution_host_posix.hpp"
 #include "execution_host_responses.hpp"
+#include <manyforge_core/types/typed_error.hpp>
 #include <manyforge_scene/logical_scene_value_codec.hpp>
 #include <manyforge_scene/scene_transaction_codec.hpp>
 #include <manyforge_scene/scene_candidate_preview.hpp>
@@ -76,8 +77,9 @@ ManagerSceneAuthorityProxy::PreviewResolvedSceneCandidate(
     const core::ResolvedSceneCandidatePreviewRequestDTO &request,
     const core::CollisionWorldLeaseInventory &predecessor) const {
   if (!projection_ || !predecessor.logical_scene) {
-    return core::Result<core::SceneCandidatePreviewDTO>::Err(
-        {"live_scene_snapshot_unavailable", "Candidate planning projection is unavailable", {}});
+    return core::Result<core::SceneCandidatePreviewDTO>::Err(core::MakeError(
+        "live_scene_snapshot_unavailable",
+        core::ErrorReason::scene_candidate_native_projection_unavailable));
   }
   return scene::BuildResolvedSceneCandidatePreview(
       request, predecessor.projection_binding.projection_revision,
@@ -194,10 +196,8 @@ ManagerSceneAuthorityProxy::PreviewResolvedSceneCandidate(
             {"command", CanonicalValue("scene_owner_read")},
         }),
         stop_token);
-    if (!Boolean(response, "ok")) {
-      const auto error = DecodeManagerError(Member(response, "error"));
-      Fail("Manager scene read failed: " + error.code + ": " + error.message);
-    }
+    if (!Boolean(response, "ok"))
+      throw core::TypedError(DecodeManagerError(Member(response, "error")));
     RequireExactObjectSize(response, 4U, "Manager scene owner response");
     auto snapshot = std::make_shared<const core::LogicalSceneSnapshotDTO>(
         scene::DecodeLogicalSceneSnapshot(content_identity::canonical_json(
@@ -243,7 +243,7 @@ ManagerPlanningSceneSynchronizer::SynchronizeBeforePlanning(
     return before_planning;
   if (!core::ProjectionIsSameOrForwardInLineage(before_planning.value(), between_nodes.value())) {
     return Failure("planning_scene_projection_not_converged",
-                   "before-planning projection does not include the between-nodes scene latch");
+                   core::ErrorReason::before_planning_scene_latch_failed, nullptr);
   }
   return before_planning;
 }
@@ -251,9 +251,9 @@ ManagerPlanningSceneSynchronizer::SynchronizeBeforePlanning(
 core::Result<core::ProjectionRevisionDTO>
 ManagerPlanningSceneSynchronizer::Latch(const std::span<const core::SceneResourceId> between_nodes_resources) {
     const bool scoped = !between_nodes_resources.empty();
-    const auto between_nodes_failure = [](std::string message, std::string reason) {
-      return core::Result<core::ProjectionRevisionDTO>::Err(
-          core::ErrorDTO{"pose_source_apply_failed", std::move(message), {{"reason", std::move(reason)}}});
+    const auto between_nodes_failure = [this](const core::ErrorReason reason,
+                                              const std::exception *caught) {
+      return Failure("pose_source_apply_failed", reason, caught);
     };
     try {
         const auto identity = RuntimeIdentityValue();
@@ -270,11 +270,12 @@ ManagerPlanningSceneSynchronizer::Latch(const std::span<const core::SceneResourc
         }
         const auto response = ExchangeManagerCommand(manager_run_root_, CanonicalValue(std::move(request)));
         if (!Boolean(response, "ok")) {
-          auto error = DecodeManagerError(Member(response, "error"));
-          if (scoped) {
-            return between_nodes_failure("between-nodes latch was refused (" + error.code + "): " + error.message,
-                                         error.code);
-          }
+          auto refused = DecodeManagerError(Member(response, "error"));
+          if (!scoped)
+            return core::Result<core::ProjectionRevisionDTO>::Err(std::move(refused));
+          auto error = core::MakeError("pose_source_apply_failed", core::ErrorReason::latch_refused,
+                                       link::ErrorDetailsApplyT{});
+          core::SetCause(error, std::move(refused));
           return core::Result<core::ProjectionRevisionDTO>::Err(std::move(error));
         }
         RequireExactObjectSize(response, 10U,
@@ -316,35 +317,38 @@ ManagerPlanningSceneSynchronizer::Latch(const std::span<const core::SceneResourc
                 converged->projection_binding.projection_revision, projection)) {
           return core::Result<core::ProjectionRevisionDTO>::Ok(projection);
         }
-        if (scoped) {
-          return between_nodes_failure("local native projection did not converge to the Manager latch",
-                                       "scene_runtime_latch_failed");
-        }
-        return Failure(
-            "planning_scene_projection_not_converged",
-            "local native projection did not converge to the Manager latch");
+        if (scoped) return between_nodes_failure(core::ErrorReason::scene_runtime_latch_failed, nullptr);
+        return Failure("planning_scene_projection_not_converged",
+                       core::ErrorReason::before_planning_scene_latch_failed, nullptr);
     } catch (const std::exception &error) {
-      if (scoped) {
-        return between_nodes_failure("between-nodes pose-source apply failed: " + std::string(error.what()),
-                                     "scene_runtime_latch_failed");
-      }
-      return Failure("planning_scene_synchronization_failed", error.what());
-    } catch (...) {
-      if (scoped) {
-        return between_nodes_failure("between-nodes pose-source apply failed",
-                                     "scene_runtime_latch_failed");
-      }
+      if (scoped) return between_nodes_failure(core::ErrorReason::scene_runtime_latch_failed, &error);
       return Failure("planning_scene_synchronization_failed",
-                     "unknown Manager planning-scene synchronization failure");
+                     core::ErrorReason::before_planning_scene_latch_failed, &error);
+    } catch (...) {
+      if (scoped) return between_nodes_failure(core::ErrorReason::scene_runtime_latch_failed, nullptr);
+      return Failure("planning_scene_synchronization_failed",
+                     core::ErrorReason::before_planning_scene_latch_failed, nullptr);
     }
 }
 
 [[nodiscard]] core::Result<core::ProjectionRevisionDTO>
-  ManagerPlanningSceneSynchronizer::Failure(std::string code, std::string message) const {
-    return core::Result<core::ProjectionRevisionDTO>::Err(
-        core::ErrorDTO{std::move(code),
-                       std::move(message),
-                       {{"reason", "before_planning_scene_latch_failed"}}});
+  ManagerPlanningSceneSynchronizer::Failure(std::string code, const core::ErrorReason reason,
+                                            const std::exception *caught) const {
+    auto error = core::MakeError(code, reason);
+    if (caught != nullptr) {
+      if (const auto *problem = dynamic_cast<const core::ProblemError *>(caught);
+          problem != nullptr) {
+        if (auto *details = core::DetailsOf<link::ErrorDetailsValidationProblemT>(error))
+          details->problem = std::make_unique<link::ValidationProblemT>(problem->problem());
+        else
+          core::SetCause(error, problem->AsError(code, reason, "kernel"));
+      } else if (dynamic_cast<const core::TypedError *>(caught) != nullptr) {
+        core::SetCause(error, core::CauseOf(*caught, code, "kernel"));
+      } else {
+        core::SetExternalText(error, caught->what());
+      }
+    }
+    return core::Result<core::ProjectionRevisionDTO>::Err(std::move(error));
   }
 
 [[nodiscard]] CanonicalValue ManagerPlanningSceneSynchronizer::RuntimeIdentityValue() const {

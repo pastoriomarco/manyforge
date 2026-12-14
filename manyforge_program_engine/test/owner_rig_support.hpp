@@ -604,8 +604,7 @@ struct OwnerRig {
          {"resident", CanonicalValue(true)}});
     engine.Settle();
     Result(submit, {{"outcome", Text("failed")},
-                    {"terminal_error", Obj({{"code", Text("planning_failed")}, {"message", Text("no path")},
-                                            {"details", Obj({})}})}});
+                    {"terminal_error", Obj({{"code", Text("planning_failed")}, {"details", Obj({})}})}});
     for (const auto *stop : Sent("stop_program_selection"))
       if (answered.insert(stop->request_id).second)
         engine.Answer(stop->request_id);

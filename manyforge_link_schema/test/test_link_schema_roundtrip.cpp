@@ -15,6 +15,7 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <map>
 #include <span>
 #include <string>
@@ -62,17 +63,57 @@ const jv::EnumValueDesc &SampleArm(const jv::FieldDesc &f, bool full) {
   return u.values[full ? u.count - 1U : 1U];
 }
 
-/// The value of union field `f` named `json`, or nullptr.
+/// The first name of a union value's `json` (an arm shared by several codes
+/// lists them space-separated, OD-520).
+std::string_view FirstName(std::string_view json) { return json.substr(0, json.find(' ')); }
+
+/// Whether a union value's space-separated `json` lists `name`.
+bool Lists(std::string_view json, std::string_view name) {
+  for (std::size_t at = 0; at <= json.size();) {
+    const std::size_t end = std::min(json.find(' ', at), json.size());
+    if (json.substr(at, end - at) == name) return true;
+    at = end + 1U;
+  }
+  return false;
+}
+
+/// The value of union field `f` that lists `json`, or nullptr.
 const jv::EnumValueDesc *ArmNamed(const jv::FieldDesc &f, std::string_view json) {
   const auto &u = C().enums[f.ref];
   for (std::size_t i = 1; i < u.count; ++i)
-    if (json == u.values[i].json) return &u.values[i];
+    if (Lists(u.values[i].json, json)) return &u.values[i];
   return nullptr;
+}
+
+/// The enum of the field of `t` whose JSON member is `json`, or nullptr when
+/// that member is no enum field (a string, or a view-only member).
+const jv::EnumDesc *SiblingEnum(const jv::TableDesc &t, std::string_view json) {
+  for (std::size_t i = 0; i < t.count; ++i)
+    if (std::string_view(t.fields[i].json) == json && t.fields[i].kind == jv::FieldKind::kEnum && !IsVector(t.fields[i]))
+      return &C().enums[t.fields[i].ref];
+  return nullptr;
+}
+
+/// The first name union value `v` lists that the sibling enum `e` has (any
+/// first name when there is no such enum), or empty.
+std::string NameFor(const jv::EnumValueDesc &v, const jv::EnumDesc *e) {
+  const std::string_view json(v.json);
+  if (e == nullptr) return std::string(FirstName(json));
+  for (std::size_t at = 0; at < json.size();) {
+    const std::size_t end = std::min(json.find(' ', at), json.size());
+    const auto name = json.substr(at, end - at);
+    for (std::size_t k = 0; k < e->count; ++k)
+      if (std::string_view(e->values[k].json) == name) return std::string(name);
+    at = end + 1U;
+  }
+  return {};
 }
 
 /// The value name each json_discriminator of table `t` names: one every union
 /// field sharing that discriminator has (e.g. a journal record's `intent` and
-/// `result` by `record_kind`), the last such when full, else the first.
+/// `result` by `record_kind`), the last such when full, else the first. When
+/// the discriminator is an enum field (a component fault's `code`), the name
+/// is one of that enum's values.
 std::map<std::string, std::string> DiscriminatorChoices(const jv::TableDesc &t, bool full) {
   std::map<std::string, std::string> chosen;
   for (std::size_t i = 0; i < t.count; ++i) {
@@ -80,17 +121,20 @@ std::map<std::string, std::string> DiscriminatorChoices(const jv::TableDesc &t, 
     if (f.kind != jv::FieldKind::kUnion || f.discriminator[0] == '\0' || IsVector(f) ||
         chosen.contains(f.discriminator))
       continue;
+    const auto *sibling = SiblingEnum(t, f.discriminator);
     const auto &u = C().enums[f.ref];
     for (std::size_t k = 1; k < u.count; ++k) {
       const auto &v = u.values[full ? u.count - k : k];
+      const auto name = NameFor(v, sibling);
+      if (name.empty()) continue;
       bool shared = true;
       for (std::size_t j = 0; j < t.count; ++j) {
         const auto &g = t.fields[j];
         if (g.kind == jv::FieldKind::kUnion && !IsVector(g) && std::string_view(g.discriminator) == f.discriminator)
-          shared &= ArmNamed(g, v.json) != nullptr;
+          shared &= ArmNamed(g, name) != nullptr;
       }
       if (!shared) continue;
-      chosen.emplace(f.discriminator, v.json);
+      chosen.emplace(f.discriminator, name);
       break;
     }
   }
@@ -165,15 +209,6 @@ CanonicalValue Sample(int table, bool full, int depth) {
     // A json_spread field has no member of its own (its JSON lives in sibling
     // rows); covered by LinkSchemaRoundTrip.CatalogDefaultsSpread.
     if (f.spread[0] != '\0') continue;
-    // json_rest: its entries are the object's members no field names.
-    if ((f.flags & jv::kRest) != 0U) {
-      if (full && !deep) {
-        const jv::FieldDesc value = C().tables[f.ref].fields[1];
-        out.emplace_back("zz_rest_a", ElementSample(value, true, depth + 1));
-        out.emplace_back("zz_rest_b", ElementSample(value, false, depth + 1));
-      }
-      continue;
-    }
     if (f.presence == jv::Presence::kOmittable && (!full || deep)) continue;
     if (f.presence == jv::Presence::kNullable && (!full || deep)) {
       out.emplace_back(f.json, CanonicalValue(nullptr));
@@ -224,8 +259,9 @@ CanonicalValue Sample(int table, bool full, int depth) {
     bool present = false;
     for (const auto &m : out) present |= m.first == f.json;
     if (!present) continue;
-    const auto *arm = arm_of(f);
-    const CanonicalValue name(std::string((arm != nullptr ? *arm : SampleArm(f, full)).json));
+    const auto choice = choices.find(f.discriminator);
+    const CanonicalValue name(choice != choices.end() ? choice->second
+                                                      : std::string(FirstName(SampleArm(f, full).json)));
     bool set = false;
     for (auto &m : out)
       if (m.first == f.discriminator) {
@@ -279,6 +315,31 @@ TEST(LinkSchemaRoundTrip, EveryTableFullAndMinimal) {
 }
 
 // --- whole messages ----------------------------------------------------------------
+
+/// The one error with every member (OD-516 (3.3)-(3.5), OD-547): a reason, a
+/// typed cause one level deep by reference, external text marked cut with
+/// its History record, and the reference to the record that holds the error
+/// whole.
+Object FullError() {
+  const auto reference = [](double epoch, double sequence) {
+    return CanonicalValue(Object{{"sequence", CanonicalValue(sequence)},
+                                 {"writer_epoch", CanonicalValue(epoch)}});
+  };
+  const Object cause{{"code", CanonicalValue("c")}, {"producer", CanonicalValue("kernel")},
+                     {"external_text", CanonicalValue(Object{{"cut", CanonicalValue(false)},
+                                                             {"text", CanonicalValue("errno 11")}})},
+                     {"reference", reference(5.0, 9.0)}};
+  return {{"cause", CanonicalValue(cause)},
+          {"code", CanonicalValue("execution_owner_unavailable")},
+          {"details", CanonicalValue(Object{})},
+          {"external_text", CanonicalValue(Object{{"cut", CanonicalValue(true)},
+                                                  {"history_event_id", CanonicalValue("17")},
+                                                  {"text", CanonicalValue("t")}})},
+          {"producer", CanonicalValue("p")},
+          {"reason", CanonicalValue("limit_expired")},
+          {"reference", reference(7.0, 17.0)}};
+}
+
 
 const jv::EnumDesc &Union(std::string_view name) { return C().enums[jv::EnumIndex(name)]; }
 
@@ -367,8 +428,7 @@ void Frames(std::string_view prefix, std::vector<std::string> &failures, std::si
     }
   }
   // A refusal and the hello and error frames.
-  const Object error{{"code", CanonicalValue("c")}, {"details", CanonicalValue(Object{{"k", CanonicalValue("v")}})},
-                     {"message", CanonicalValue("m")}, {"producer", CanonicalValue("p")}};
+  const Object error = FullError();
   ExpectMessage(root, {{"api_version", api}, {"type", CanonicalValue("result")},
                        {"request_id", CanonicalValue(2.0)}, {"ok", CanonicalValue(false)},
                        {"error", CanonicalValue(error)}},
@@ -396,6 +456,51 @@ void Frames(std::string_view prefix, std::vector<std::string> &failures, std::si
 /// read from and written back into its parameter rows' `default` members, and
 /// a schema type's into its properties (node_catalog.yaml `parallel`,
 /// `pick_motion_options`).
+/// OD-516 (3.3): an error details arm is shared by every code with its
+/// members; its `json` lists them. Each code picks that arm when read, and
+/// an unlisted code the `none` arm (json "").
+TEST(LinkSchemaRoundTrip, EveryErrorDetailsArmByEachOfItsCodes) {
+  const auto &arms = Union("ErrorDetails");
+  const int error = jv::TableIndex("LinkError");
+  std::size_t codes = 0;
+  bool none = false;
+  std::vector<std::string> failures;
+  const auto read_arm = [&](const std::string &code, const Object &details) {
+    const Object json{{"code", CanonicalValue(code)}, {"details", CanonicalValue(details)},
+                      {"producer", CanonicalValue("p")}};
+    const auto buffer = Build(error, CanonicalValue(json));
+    const auto *table = flatbuffers::GetRoot<flatbuffers::Table>(buffer.data());
+    const auto back = jv::ToJson(table, error);
+    if (ci::canonical_json(back) != ci::canonical_json(CanonicalValue(json)))
+      failures.push_back(code + ": " + ci::canonical_json(back));
+    return flatbuffers::GetRoot<manyforge::link::LinkError>(buffer.data())->details_type();
+  };
+  for (std::size_t i = 1; i < arms.count; ++i) {
+    const auto &v = arms.values[i];
+    const std::string names = v.json;
+    if (names.empty()) {
+      none = true;
+      continue;
+    }
+    for (std::size_t start = 0; start < names.size();) {
+      const auto end = std::min(names.find(' ', start), names.size());
+      const auto code = names.substr(start, end - start);
+      start = end + 1;
+      ++codes;
+      try {
+        if (static_cast<std::int64_t>(read_arm(code, Members(v.table, true))) != v.value)
+          failures.push_back(code + ": not read as arm " + v.name);
+      } catch (const std::exception &e) {
+        failures.push_back(code + ": " + e.what());
+      }
+    }
+  }
+  EXPECT_TRUE(none);
+  EXPECT_GT(codes, 0U);
+  EXPECT_EQ(read_arm("example_code_without_members", Object{}), manyforge::link::ErrorDetails::none);
+  for (const auto &f : failures) ADD_FAILURE() << f;
+}
+
 TEST(LinkSchemaRoundTrip, CatalogDefaultsSpread) {
   const auto entry = ci::parse_canonical_json(
       R"({"category":"control_flow","children":{"max":4096,"min":1},"description":"d",)"
@@ -474,16 +579,15 @@ TEST(LinkSchemaRoundTrip, EveryExecutionCommandAndReply) {
       ExpectMessage("ExecutionReply", message, {}, failures, std::string("reply ") + v.name);
     }
   }
-  // Refusals: ErrorResponse, the producer-less ErrorValue, a cell-admission
-  // refusal that keeps `command` (response v5).
-  const Object details{{"k", CanonicalValue("v")}};
-  Object error{{"code", CanonicalValue("c")}, {"details", CanonicalValue(details)},
-               {"message", CanonicalValue("m")}};
+  // Refusals: the plain error, the full one, a cell-admission refusal that
+  // keeps `command` (response v5).
+  const Object plain{{"code", CanonicalValue("c")}, {"details", CanonicalValue(Object{})},
+                     {"producer", CanonicalValue("kernel")}};
   ExpectMessage("ExecutionReply",
                 {{"api_version", CanonicalValue("manyforge.execution_command_response.v7")},
-                 {"schema_version", kSchemaVersion}, {"ok", CanonicalValue(false)}, {"error", CanonicalValue(error)}},
-                {}, failures, "refusal without producer");
-  error.emplace_back("producer", CanonicalValue("kernel"));
+                 {"schema_version", kSchemaVersion}, {"ok", CanonicalValue(false)}, {"error", CanonicalValue(plain)}},
+                {}, failures, "plain refusal");
+  const Object error = FullError();
   ExpectMessage("ExecutionReply",
                 {{"api_version", CanonicalValue("manyforge.execution_command_response.v7")},
                  {"schema_version", kSchemaVersion}, {"ok", CanonicalValue(false)}, {"error", CanonicalValue(error)}},

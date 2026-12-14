@@ -12,16 +12,13 @@
 namespace manyforge::core {
 namespace {
 
-[[nodiscard]] Result<MotionControlledStopContractParametersDTO> invalid(std::string reason,
-                                                                        std::string message) {
-  return Result<MotionControlledStopContractParametersDTO>::Err(ErrorDTO{
-      std::string(kErrorInvalidRequest), std::move(message), {{"reason", std::move(reason)}}});
+[[nodiscard]] Result<MotionControlledStopContractParametersDTO> invalid(const ErrorReason reason) {
+  return Result<MotionControlledStopContractParametersDTO>::Err(
+      MakeError(kErrorInvalidRequest, reason));
 }
 
-[[nodiscard]] Result<MotionInterruptStopProfileDTO> invalid_profile(std::string reason,
-                                                                    std::string message) {
-  return Result<MotionInterruptStopProfileDTO>::Err(ErrorDTO{
-      std::string(kErrorInvalidRequest), std::move(message), {{"reason", std::move(reason)}}});
+[[nodiscard]] Result<MotionInterruptStopProfileDTO> invalid_profile(const ErrorReason reason) {
+  return Result<MotionInterruptStopProfileDTO>::Err(MakeError(kErrorInvalidRequest, reason));
 }
 
 [[nodiscard]] const JsonValueDTO* member(const JsonObjectDTO& object, std::string_view name) {
@@ -141,12 +138,11 @@ struct ResolvedResource final {
 Result<MotionInterruptStopProfileDTO> resolve_motion_interrupt_stop_jerk_limits(
     const MotionInterruptStopProfileDTO& source) {
   if (const auto error = motion_interrupt_stop_profile_field_error(source); !error.empty())
-    return invalid_profile("motion_interrupt_stop_profile_invalid", error);
+    return invalid_profile(ErrorReason::motion_interrupt_stop_profile_invalid);
   auto profile = source;
   if (!profile.jerk_limits_enabled.has_value() &&
       profile.stop_mode != MotionInterruptStopMode::kHardDeceleration)
-    return invalid_profile("motion_controlled_stop_jerk_activation_required",
-                           "Review and save an explicit controlled-Stop jerk choice");
+    return invalid_profile(ErrorReason::motion_controlled_stop_jerk_activation_required);
   if (profile.stop_mode == MotionInterruptStopMode::kHardDeceleration)
     profile.jerk_limits_enabled = false;
   // As main: an unset controlled-Stop deceleration time takes the
@@ -167,34 +163,28 @@ map_motion_interrupt_stop_profile_to_contract_parameters(
     std::span<const RuntimeResourceBindingDTO> resources,
     std::span<const HardStopResourceLimitDTO> retained_default_limits) {
   if (!motion_interrupt_stop_profile_id_valid(source.profile_id))
-    return invalid("motion_interrupt_stop_profile_id_invalid",
-                   "profile_id must be a 1-128 byte portable token");
+    return invalid(ErrorReason::motion_interrupt_stop_profile_id_invalid);
   const auto frozen = resolve_motion_interrupt_stop_jerk_limits(source);
   if (!frozen.ok()) return Result<MotionControlledStopContractParametersDTO>::Err(frozen.error());
   const auto& profile = frozen.value();
   if (!motion_interrupt_stop_profile_id_valid(profile.profile_id)) {
-    return invalid("motion_interrupt_stop_profile_id_invalid",
-                   "profile_id must be a 1-128 byte portable token");
+    return invalid(ErrorReason::motion_interrupt_stop_profile_id_invalid);
   }
   if (const auto error = motion_interrupt_stop_profile_field_error(profile); !error.empty()) {
-    return invalid("motion_interrupt_stop_profile_invalid", error);
+    return invalid(ErrorReason::motion_interrupt_stop_profile_invalid);
   }
   if (!profile.require_backend_confirmation) {
-    return invalid("motion_interrupt_backend_confirmation_required",
-                   "production stop profiles require backend confirmation");
+    return invalid(ErrorReason::motion_interrupt_backend_confirmation_required);
   }
   if (profile.diagnostics.size() > kMaxInterruptStructuredValueEntries ||
       interrupt_structured_value_error(profile.diagnostics).has_value()) {
-    return invalid("motion_interrupt_stop_profile_diagnostics_invalid",
-                   "stop-profile diagnostics violate the closed bounds");
+    return invalid(ErrorReason::motion_interrupt_stop_profile_diagnostics_invalid);
   }
   if (resources.empty() || resources.size() > kMaxMotionControlledStopResourceLimits) {
-    return invalid("motion_interrupt_stop_profile_resource_scope_invalid",
-                   "affected resources must contain 1-256 exact rows");
+    return invalid(ErrorReason::motion_interrupt_stop_profile_resource_scope_invalid);
   }
   if (retained_default_limits.size() != resources.size()) {
-    return invalid("motion_interrupt_stop_default_coverage_mismatch",
-                   "retained settle thresholds must cover the exact scope");
+    return invalid(ErrorReason::motion_interrupt_stop_default_coverage_mismatch);
   }
 
   std::map<std::string, const RuntimeResourceBindingDTO*, std::less<>> resource_by_source_joint;
@@ -205,16 +195,14 @@ map_motion_interrupt_stop_profile_to_contract_parameters(
         !resource.source_joint_name.has_value() ||
         !source_joint_name_valid(*resource.source_joint_name) ||
         !resource_by_source_joint.emplace(*resource.source_joint_name, &resource).second) {
-      return invalid("motion_interrupt_stop_resource_binding_invalid",
-                     "each affected resource needs one unique source joint");
+      return invalid(ErrorReason::motion_interrupt_stop_resource_binding_invalid);
     }
   }
   for (const auto& retained : retained_default_limits) {
     if (retained.resource_id.empty() || !finite_positive(retained.settle_velocity_threshold) ||
         !default_by_resource.emplace(retained.resource_id, retained.settle_velocity_threshold)
              .second) {
-      return invalid("motion_interrupt_stop_default_limit_invalid",
-                     "retained settle-threshold rows are invalid or duplicate");
+      return invalid(ErrorReason::motion_interrupt_stop_default_limit_invalid);
     }
   }
 
@@ -224,8 +212,7 @@ map_motion_interrupt_stop_profile_to_contract_parameters(
     const auto default_it = default_by_resource.find(resource.resource_id);
     if (default_it == default_by_resource.end() ||
         coordinate_kind(default_it->second) != resource.coordinate_kind) {
-      return invalid("motion_interrupt_stop_default_coverage_mismatch",
-                     "retained settle thresholds do not match exact resources");
+      return invalid(ErrorReason::motion_interrupt_stop_default_coverage_mismatch);
     }
     CoordinateVelocityDTO threshold = default_it->second;
     const auto override_it =
@@ -237,8 +224,7 @@ map_motion_interrupt_stop_profile_to_contract_parameters(
       if (!finite_positive(override_it->second) ||
           coordinate_kind(override_it->second) != resource.coordinate_kind ||
           magnitude(override_it->second) > magnitude(threshold)) {
-        return invalid("motion_interrupt_stop_settle_override_invalid",
-                       "settle override must match units and tighten the default");
+        return invalid(ErrorReason::motion_interrupt_stop_settle_override_invalid);
       }
       threshold = override_it->second;
     }
@@ -251,8 +237,7 @@ map_motion_interrupt_stop_profile_to_contract_parameters(
                      return !source_joint_name_valid(row.first) ||
                             !resource_by_source_joint.contains(row.first);
                    }))) {
-    return invalid("motion_interrupt_stop_settle_override_unknown_joint",
-                   "settle override references an unaffected source joint");
+    return invalid(ErrorReason::motion_interrupt_stop_settle_override_unknown_joint);
   }
 
   std::sort(resolved.begin(), resolved.end(), [](const auto& lhs, const auto& rhs) {
@@ -270,8 +255,7 @@ map_motion_interrupt_stop_profile_to_contract_parameters(
   }
 
   if (profile.per_joint_max_deceleration.size() != resources.size()) {
-    return invalid("motion_interrupt_stop_deceleration_coverage_mismatch",
-                   "per-joint acceleration limits must exactly cover scope");
+    return invalid(ErrorReason::motion_interrupt_stop_deceleration_coverage_mismatch);
   }
   std::map<ResourceId, CoordinateAccelerationDTO> acceleration_by_resource;
   for (const auto& [source_joint, acceleration] : profile.per_joint_max_deceleration) {
@@ -279,14 +263,12 @@ map_motion_interrupt_stop_profile_to_contract_parameters(
     if (!source_joint_name_valid(source_joint) || resource_it == resource_by_source_joint.end() ||
         !finite_positive(acceleration) ||
         coordinate_kind(acceleration) != resource_it->second->coordinate_kind) {
-      return invalid("motion_interrupt_stop_deceleration_limit_invalid",
-                     "acceleration limits must match exact source-joint units");
+      return invalid(ErrorReason::motion_interrupt_stop_deceleration_limit_invalid);
     }
     acceleration_by_resource.emplace(resource_it->second->resource_id, acceleration);
   }
   if (acceleration_by_resource.size() != resources.size()) {
-    return invalid("motion_interrupt_stop_deceleration_coverage_mismatch",
-                   "per-joint acceleration limits must exactly cover scope");
+    return invalid(ErrorReason::motion_interrupt_stop_deceleration_coverage_mismatch);
   }
 
   std::vector<ControlledStopResourceLimitDTO> limits;
@@ -328,12 +310,10 @@ Result<MotionInterruptStopProfileDTO> map_motion_controlled_stop_contract_parame
     const JsonObjectDTO& parameters, std::span<const RuntimeResourceBindingDTO> resources,
     std::string_view profile_id) {
   if (!motion_interrupt_stop_profile_id_valid(profile_id)) {
-    return invalid_profile("motion_controlled_stop_profile_id_invalid",
-                           "controlled Stop profile identity is invalid");
+    return invalid_profile(ErrorReason::motion_controlled_stop_profile_id_invalid);
   }
   if (resources.empty() || resources.size() > kMaxMotionControlledStopResourceLimits) {
-    return invalid_profile("motion_controlled_stop_resource_scope_invalid",
-                           "controlled Stop needs one exact resource scope");
+    return invalid_profile(ErrorReason::motion_controlled_stop_resource_scope_invalid);
   }
 
   std::map<ResourceId, const RuntimeResourceBindingDTO*> by_resource;
@@ -341,16 +321,14 @@ Result<MotionInterruptStopProfileDTO> map_motion_controlled_stop_contract_parame
     if (resource.resource_id.empty() || !resource.source_joint_name.has_value() ||
         !source_joint_name_valid(*resource.source_joint_name) ||
         !by_resource.emplace(resource.resource_id, &resource).second) {
-      return invalid_profile("motion_controlled_stop_resource_binding_invalid",
-                             "controlled Stop resources are not exact joints");
+      return invalid_profile(ErrorReason::motion_controlled_stop_resource_binding_invalid);
     }
   }
 
   const auto* mode = text(member(parameters, "stop_mode"));
   const auto* limits = array(member(parameters, "per_resource_limits"));
   if (mode == nullptr || limits == nullptr || limits->size() != resources.size()) {
-    return invalid_profile("motion_controlled_stop_parameters_invalid",
-                           "controlled Stop parameters do not cover the scope");
+    return invalid_profile(ErrorReason::motion_controlled_stop_parameters_invalid);
   }
 
   MotionInterruptStopProfileDTO profile;
@@ -366,27 +344,23 @@ Result<MotionInterruptStopProfileDTO> map_motion_controlled_stop_contract_parame
     profile.stop_mode = MotionInterruptStopMode::kHardDeceleration;
     profile.jerk_limits_enabled = false;
   } else {
-    return invalid_profile("motion_controlled_stop_mode_invalid",
-                           "controlled Stop mode is not supported");
+    return invalid_profile(ErrorReason::motion_controlled_stop_mode_invalid);
   }
 
   if (profile.stop_mode != MotionInterruptStopMode::kHardDeceleration) {
     const auto* enabled = boolean(member(parameters, "jerk_limits_enabled"));
     if (enabled == nullptr)
-      return invalid_profile("motion_controlled_stop_jerk_activation_required",
-                             "Review and save an explicit controlled-Stop jerk choice");
+      return invalid_profile(ErrorReason::motion_controlled_stop_jerk_activation_required);
     profile.jerk_limits_enabled = *enabled;
     const auto* duration = number(member(parameters, "deceleration_time_s"));
     if (duration == nullptr || !std::isfinite(*duration) || *duration <= 0.0) {
-      return invalid_profile("motion_controlled_stop_duration_invalid",
-                             "controlled Stop duration is invalid");
+      return invalid_profile(ErrorReason::motion_controlled_stop_duration_invalid);
     }
     profile.deceleration_time_s = *duration;
     if (const auto* encoded_max = member(parameters, "max_stop_time_s")) {
       const auto* max_stop = number(encoded_max);
       if (max_stop == nullptr || !std::isfinite(*max_stop) || *max_stop <= 0.0) {
-        return invalid_profile("motion_controlled_stop_max_stop_time_invalid",
-                               "controlled Stop maximum Stop time is invalid");
+        return invalid_profile(ErrorReason::motion_controlled_stop_max_stop_time_invalid);
       }
       profile.max_stop_time_s = *max_stop;
     }
@@ -394,8 +368,7 @@ Result<MotionInterruptStopProfileDTO> map_motion_controlled_stop_contract_parame
   if (profile.stop_mode != MotionInterruptStopMode::kHardDeceleration) {
     const auto* natural = boolean(member(parameters, "allow_natural_completion_on_short_path"));
     if (natural == nullptr) {
-      return invalid_profile("motion_controlled_stop_natural_completion_invalid",
-                             "Controlled Stop natural-completion policy is absent");
+      return invalid_profile(ErrorReason::motion_controlled_stop_natural_completion_invalid);
     }
     profile.allow_natural_completion_on_short_path = *natural;
   }
@@ -403,8 +376,7 @@ Result<MotionInterruptStopProfileDTO> map_motion_controlled_stop_contract_parame
   if (fallbacks != nullptr) {
     const auto* modes = std::get_if<JsonValueDTO::Array>(&fallbacks->value);
     if (modes == nullptr || modes->size() > 2U)
-      return invalid_profile("motion_controlled_stop_substitution_invalid",
-                             "invalid fallback list");
+      return invalid_profile(ErrorReason::motion_controlled_stop_substitution_invalid);
     for (const auto& entry : *modes) {
       const auto* mode = text(&entry);
       if (mode != nullptr && *mode == "spring_back_hold")
@@ -412,8 +384,7 @@ Result<MotionInterruptStopProfileDTO> map_motion_controlled_stop_contract_parame
       else if (mode != nullptr && *mode == "spring_back_fast")
         profile.fallback_stop_modes.push_back(MotionInterruptStopMode::kSpringBackFast);
       else
-        return invalid_profile("motion_controlled_stop_substitution_invalid",
-                               "invalid fallback mode");
+        return invalid_profile(ErrorReason::motion_controlled_stop_substitution_invalid);
     }
   }
 
@@ -423,22 +394,19 @@ Result<MotionInterruptStopProfileDTO> map_motion_controlled_stop_contract_parame
     const auto* row = std::get_if<JsonObjectDTO>(&encoded.value);
     const auto* resource_id = row == nullptr ? nullptr : text(member(*row, "resource_id"));
     if (resource_id == nullptr) {
-      return invalid_profile("motion_controlled_stop_resource_limit_invalid",
-                             "controlled Stop has an invalid resource row");
+      return invalid_profile(ErrorReason::motion_controlled_stop_resource_limit_invalid);
     }
     const ResourceId identity(*resource_id);
     const auto expected = by_resource.find(identity);
     if (expected == by_resource.end() || !seen.insert(identity).second) {
-      return invalid_profile("motion_controlled_stop_resource_limit_invalid",
-                             "controlled Stop resource rows differ from scope");
+      return invalid_profile(ErrorReason::motion_controlled_stop_resource_limit_invalid);
     }
     const auto* settle = object(member(*row, "settle_velocity_threshold"));
     const auto decoded_settle = settle == nullptr
                                     ? std::optional<CoordinateVelocityDTO>{}
                                     : velocity(*settle, expected->second->coordinate_kind);
     if (!decoded_settle.has_value()) {
-      return invalid_profile("motion_controlled_stop_settle_limit_invalid",
-                             "controlled Stop settle threshold is invalid");
+      return invalid_profile(ErrorReason::motion_controlled_stop_settle_limit_invalid);
     }
     settle_thresholds.emplace(*expected->second->source_joint_name, *decoded_settle);
     if (profile.stop_mode != MotionInterruptStopMode::kHardDeceleration) {
@@ -447,8 +415,7 @@ Result<MotionInterruptStopProfileDTO> map_motion_controlled_stop_contract_parame
           deceleration == nullptr ? std::optional<CoordinateAccelerationDTO>{}
                                   : acceleration(*deceleration, expected->second->coordinate_kind);
       if (!decoded_deceleration.has_value()) {
-        return invalid_profile("motion_controlled_stop_deceleration_invalid",
-                               "controlled Stop deceleration limit is invalid");
+        return invalid_profile(ErrorReason::motion_controlled_stop_deceleration_invalid);
       }
       profile.per_joint_max_deceleration.emplace(*expected->second->source_joint_name,
                                                  *decoded_deceleration);
@@ -457,15 +424,14 @@ Result<MotionInterruptStopProfileDTO> map_motion_controlled_stop_contract_parame
         const auto decoded = value == nullptr ? std::optional<CoordinateJerkDTO>{}
                                               : jerk(*value, expected->second->coordinate_kind);
         if (!decoded)
-          return invalid_profile("motion_controlled_stop_jerk_limit_invalid",
-                                 "Jerk must be positive and match the exact resource units");
+          return invalid_profile(ErrorReason::motion_controlled_stop_jerk_limit_invalid);
         profile.per_joint_max_jerk.emplace(*expected->second->source_joint_name, *decoded);
       }
     }
   }
   profile.per_joint_settle_velocity_threshold = std::move(settle_thresholds);
   if (const auto error = motion_interrupt_stop_profile_field_error(profile); !error.empty()) {
-    return invalid_profile("motion_controlled_stop_profile_invalid", error);
+    return invalid_profile(ErrorReason::motion_controlled_stop_profile_invalid);
   }
   return Result<MotionInterruptStopProfileDTO>::Ok(std::move(profile));
 }
@@ -474,11 +440,10 @@ Result<MotionInterruptStopProfileDTO> project_motion_interrupt_stop_profile_to_c
     const MotionInterruptStopProfileDTO& profile,
     std::span<const RuntimeResourceBindingDTO> resources) {
   if (const auto error = motion_interrupt_stop_profile_field_error(profile); !error.empty()) {
-    return invalid_profile("motion_interrupt_stop_profile_invalid", error);
+    return invalid_profile(ErrorReason::motion_interrupt_stop_profile_invalid);
   }
   if (resources.empty() || resources.size() > kMaxMotionControlledStopResourceLimits) {
-    return invalid_profile("motion_controlled_stop_resource_scope_invalid",
-                           "controlled Stop needs one exact resource scope");
+    return invalid_profile(ErrorReason::motion_controlled_stop_resource_scope_invalid);
   }
 
   std::map<std::string, std::string> compiled_by_source;
@@ -490,8 +455,7 @@ Result<MotionInterruptStopProfileDTO> project_motion_interrupt_stop_profile_to_c
         !compiled_by_source.emplace(*resource.source_joint_name, resource.compiled_resource_name)
              .second ||
         !compiled_names.emplace(resource.compiled_resource_name).second) {
-      return invalid_profile("motion_controlled_stop_joint_projection_invalid",
-                             "controlled Stop source and compiled joints are not one-to-one");
+      return invalid_profile(ErrorReason::motion_controlled_stop_joint_projection_invalid);
     }
   }
 
@@ -501,18 +465,14 @@ Result<MotionInterruptStopProfileDTO> project_motion_interrupt_stop_profile_to_c
   for (const auto& [source_joint, limit] : profile.per_joint_max_deceleration) {
     const auto compiled = compiled_by_source.find(source_joint);
     if (compiled == compiled_by_source.end()) {
-      return invalid_profile("motion_controlled_stop_joint_projection_mismatch",
-                             "controlled Stop acceleration scope differs from its retained "
-                             "joint projection");
+      return invalid_profile(ErrorReason::motion_controlled_stop_joint_projection_mismatch);
     }
     projected.per_joint_max_deceleration.emplace(compiled->second, limit);
   }
   for (const auto& [source_joint, limit] : profile.per_joint_max_jerk) {
     const auto compiled = compiled_by_source.find(source_joint);
     if (compiled == compiled_by_source.end())
-      return invalid_profile(
-          "motion_controlled_stop_joint_projection_mismatch",
-          "Controlled Stop jerk scope differs from the retained joint projection");
+      return invalid_profile(ErrorReason::motion_controlled_stop_joint_projection_mismatch);
     projected.per_joint_max_jerk.emplace(compiled->second, limit);
   }
 
@@ -521,9 +481,7 @@ Result<MotionInterruptStopProfileDTO> project_motion_interrupt_stop_profile_to_c
     for (const auto& [source_joint, threshold] : *profile.per_joint_settle_velocity_threshold) {
       const auto compiled = compiled_by_source.find(source_joint);
       if (compiled == compiled_by_source.end()) {
-        return invalid_profile("motion_controlled_stop_joint_projection_mismatch",
-                               "controlled Stop settle scope differs from its retained joint "
-                               "projection");
+        return invalid_profile(ErrorReason::motion_controlled_stop_joint_projection_mismatch);
       }
       thresholds.emplace(compiled->second, threshold);
     }
@@ -531,7 +489,7 @@ Result<MotionInterruptStopProfileDTO> project_motion_interrupt_stop_profile_to_c
   }
 
   if (const auto error = motion_interrupt_stop_profile_field_error(projected); !error.empty()) {
-    return invalid_profile("motion_controlled_stop_projection_invalid", error);
+    return invalid_profile(ErrorReason::motion_controlled_stop_projection_invalid);
   }
   return Result<MotionInterruptStopProfileDTO>::Ok(std::move(projected));
 }

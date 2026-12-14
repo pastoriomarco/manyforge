@@ -19,6 +19,7 @@
 #include <vector>
 
 #include "catalog_artifact_store_internal.hpp"
+#include <manyforge_core/types/typed_error.hpp>
 
 namespace manyforge::deployment {
 namespace {
@@ -84,13 +85,11 @@ void add_digest(std::string_view digest, Names &names) {
 [[nodiscard]] std::string read_file(const std::filesystem::path &path) {
   std::ifstream input(path, std::ios::binary);
   if (!input)
-    throw std::runtime_error("cannot open live activation content " +
-                             path.string());
+    throw core::ProblemError(path.string(), core::ProblemKind::unavailable);
   std::string bytes{std::istreambuf_iterator<char>(input),
                     std::istreambuf_iterator<char>()};
   if (input.bad())
-    throw std::runtime_error("cannot read live activation content " +
-                             path.string());
+    throw core::ProblemError(path.string(), core::ProblemKind::unavailable);
   return bytes;
 }
 
@@ -109,8 +108,8 @@ list_directory(const std::filesystem::path &directory) {
        !error && entry != end; entry.increment(error))
     result.push_back(entry->path());
   if (error && error != std::errc::no_such_file_or_directory)
-    throw std::filesystem::filesystem_error("cannot list activation content",
-                                            directory, error);
+    throw core::ProblemError(directory.string(), core::ProblemKind::unavailable,
+                             error.message());
   return result;
 }
 
@@ -162,8 +161,8 @@ committed_entries(const std::filesystem::path &root, const Namespace &space) {
   const int descriptor =
       ::open(path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0644);
   if (descriptor < 0)
-    throw std::runtime_error("cannot open activation content lock " +
-                             path.string() + ": " + std::strerror(errno));
+    throw core::ProblemError(path.string(), core::ProblemKind::unavailable,
+                             std::strerror(errno));
   while (::flock(descriptor, operation) != 0) {
     const int saved = errno;
     if (saved == EINTR)
@@ -171,8 +170,8 @@ committed_entries(const std::filesystem::path &root, const Namespace &space) {
     ::close(descriptor);
     if (saved == EWOULDBLOCK)
       return -1;
-    throw std::runtime_error("cannot lock activation content " +
-                             path.string() + ": " + std::strerror(saved));
+    throw core::ProblemError(path.string(), core::ProblemKind::unavailable,
+                             std::strerror(saved));
   }
   return descriptor;
 }

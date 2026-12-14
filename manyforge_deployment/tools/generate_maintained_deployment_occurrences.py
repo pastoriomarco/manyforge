@@ -34,7 +34,7 @@ ROS2_CONTROL_RUNTIME_CONFIGURATION_SCHEMA_ID: Final = (
     "manyforge.value_schema.runtime.ros2_control_execution.v1"
 )
 ROS2_CONTROL_RUNTIME_CONFIGURATION_SCHEMA_REVISION: Final = (
-    "sha256:8f039f42fbeca1c48efb9d8afd0465a999bea30dcd24de50f2376c5c492c2958"
+    "sha256:d71073e0bdcb1a772156f3904fe7ed83ddd11f178597f876461f242085f92d28"
 )
 EMPTY_PROVIDER_CONTRACT_SCHEMA_ID: Final = (
     "manyforge.value_schema.provider_contract.empty.v1"

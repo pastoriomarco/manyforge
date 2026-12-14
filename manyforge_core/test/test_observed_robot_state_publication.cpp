@@ -196,7 +196,7 @@ TEST(ObservedRobotStatePublicationTest, PinnedReadersCannotObserveReusedStorage)
   const auto exhausted =
       publication.publish(ObservedRobotStateSourceKind::kJointState, joints, four, {}, 4, 4);
   EXPECT_FALSE(exhausted.published);
-  EXPECT_STREQ(exhausted.reason, "publication_slots_exhausted");
+  EXPECT_EQ(exhausted.reason, ErrorReason::publication_slots_exhausted);
   EXPECT_EQ(first.positions_rad()[0], 1.0);
   EXPECT_EQ(second.positions_rad()[0], 2.0);
   EXPECT_EQ(third.positions_rad()[0], 3.0);
@@ -236,7 +236,7 @@ TEST(ObservedRobotStatePublicationTest, RejectsReceiptRegressionWithoutReplacing
   const auto older = publication.publish(ObservedRobotStateSourceKind::kJointState, joints,
                                          older_positions, {}, 11, 99);
   EXPECT_FALSE(older.published);
-  EXPECT_STREQ(older.reason, "received_timestamp_regressed");
+  EXPECT_EQ(older.reason, ErrorReason::received_timestamp_regressed);
 
   auto selected = publication.acquire(100);
   ASSERT_TRUE(selected);

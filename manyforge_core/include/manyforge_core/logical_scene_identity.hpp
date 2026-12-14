@@ -1,14 +1,16 @@
 #pragma once
 
-#include <stdexcept>
-
 #include <manyforge_core/types/logical_scene_snapshot.hpp>
+#include <manyforge_core/types/typed_error.hpp>
+#include <stdexcept>
 
 namespace manyforge::core::logical_scene_identity {
 
-class LogicalSceneIdentityError : public std::invalid_argument {
+/// A logical-scene identity input that is not valid: its typed problem (the
+/// field path and the kind); a std::invalid_argument through ProblemError.
+class LogicalSceneIdentityError : public ProblemError {
  public:
-  using std::invalid_argument::invalid_argument;
+  using ProblemError::ProblemError;
 };
 
 /// Mints the deterministic lineage identity from one accepted bootstrap input.

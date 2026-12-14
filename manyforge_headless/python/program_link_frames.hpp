@@ -18,6 +18,7 @@
 #include <utility>
 
 #include "manyforge_headless/gateway_core.hpp"
+#include <manyforge_core/types/typed_error.hpp>
 
 namespace manyforge::headless::gateway::frames {
 
@@ -30,19 +31,28 @@ inline std::string Text(const std::span<const std::uint8_t> bytes) {
   return {reinterpret_cast<const char *>(bytes.data()), bytes.size()};
 }
 
-/// A frame of the Manager that its link schema does not allow.
-inline GatewayError ResponseInvalid(const std::string_view reason) {
-  return GatewayError("program_runner_response_invalid",
-                      "Program runner returned an invalid response: " + std::string(reason), {},
-                      std::string(kRunnerProducer));
+/// A frame of the Manager that its link schema does not allow: the code's
+/// typed problem names the member, the reason the check.
+inline GatewayError ResponseInvalid(const link::ErrorReason reason,
+                                    const std::string_view path,
+                                    const core::ProblemKind kind =
+                                        core::ProblemKind::mismatch) {
+  auto error = core::ProblemError(std::string(path), kind)
+                   .AsError("program_runner_response_invalid", reason);
+  error.producer = std::string(kRunnerProducer);
+  return GatewayError(std::move(error));
 }
 
 /// The Manager's Hello names another schema version than Headless reads.
 inline GatewayError Mismatch(const std::string_view link_name, const std::uint32_t expected,
                              const std::uint32_t received) {
-  return GatewayError("link_schema_version_mismatch",
-                      "Headless reads " + std::string(link_name) + " schema version " + std::to_string(expected) +
-                          ", the Manager sends version " + std::to_string(received));
+  link::ErrorDetailsLinkVersionT details;
+  details.link = std::string(link_name);
+  details.expected_version = static_cast<std::uint64_t>(expected);
+  details.received_version = static_cast<std::uint64_t>(received);
+  auto error = core::MakeError("link_schema_version_mismatch", std::move(details));
+  error.producer = std::string(kRunnerProducer);
+  return GatewayError(std::move(error));
 }
 
 inline int LinkErrorTable() {
@@ -55,7 +65,10 @@ inline CanonicalValue View(const void *table, const int index) {
   try {
     return sj::ToCanonicalValue(static_cast<const flatbuffers::Table *>(table), index);
   } catch (const sj::SchemaJsonError &error) {
-    throw ResponseInvalid(error.what());
+    throw ResponseInvalid(link::ErrorReason::response_schema_invalid, "response",
+                          error.code() == sj::SchemaJsonCode::kCapacityExceeded
+                              ? core::ProblemKind::too_large
+                              : core::ProblemKind::mismatch);
   }
 }
 
@@ -64,14 +77,12 @@ inline const CanonicalValue *Member(const CanonicalValue &object, const std::str
   return object.is_object() ? sj::FindMember(object.as_object(), name) : nullptr;
 }
 
-/// A peer's typed error (an error frame's LinkError) as the gateway's error,
-/// code, message, details and producer kept (C18, C19).
+/// A peer's typed error (an error frame's LinkError) whole, its own code,
+/// reason, details, producer, cause and text kept (C18, C19).
 inline GatewayError FromLinkError(const link::LinkError &error) {
-  const CanonicalValue view = View(&error, LinkErrorTable());
-  const CanonicalValue *details = Member(view, "details");
-  return GatewayError(error.code()->str(), error.message()->str(),
-                      details != nullptr && details->is_object() ? details->as_object() : CanonicalValue::Object{},
-                      error.producer()->str());
+  link::LinkErrorT owned;
+  error.UnPackTo(&owned);
+  return GatewayError(std::move(owned));
 }
 
 }  // namespace manyforge::headless::gateway::frames

@@ -278,7 +278,10 @@ def test_model_asset_qualification_rejects_exact_referent_mismatches():
     reference = _model_asset_reference(document)
     store_key = core.ContentAddressedStoreKey("sha256/model-asset-python")
 
-    with pytest.raises(core.ModelAssetCodecError, match="different store key"):
+    # A typed problem since OD-518: the producers raise no per-codec class
+    # (ModelAssetCodecError is no longer registered, OD-556), so the refusal
+    # is ValueError with the problem's JSON.
+    with pytest.raises(ValueError, match=r'\{"path":"model_asset","problem":"invalid_value"\}'):
         core.resolve_and_qualify_model_asset(
             reference,
             core.ContentAddressedStoreKey("sha256/other"),
@@ -286,12 +289,14 @@ def test_model_asset_qualification_rejects_exact_referent_mismatches():
         )
 
     wrong_id = _model_asset_reference(document, asset_id="other_asset")
-    with pytest.raises(core.ModelAssetCodecError):
+    with pytest.raises(
+        ValueError, match=r'\{"path":"model_asset.record_id","problem":"mismatch"\}'
+    ):
         core.resolve_and_qualify_model_asset(
             wrong_id, store_key, document
         )
 
-    with pytest.raises(core.ModelAssetCodecError):
+    with pytest.raises(ValueError, match=r'\{"path":"model_asset","problem":"invalid_value"\}'):
         core.resolve_and_qualify_model_asset(
             reference, store_key, document + " "
         )

@@ -2,6 +2,7 @@
 
 #include <manyforge_core/execution_event_change_signal.hpp>
 #include <manyforge_core/types/error_code.hpp>
+#include <manyforge_core/types/typed_error.hpp>
 #include <rclcpp/rclcpp.hpp>
 
 #include <algorithm>
@@ -60,26 +61,25 @@ public:
     std::lock_guard lock(mutex_);
     // The subscription's matched count is a second view of the same count.
     const auto count = std::max(publisher_count_, matched_count_);
-    if (count > 1U) {
-      return core::ErrorDTO{
-          "duplicate_component_instance",
-          "The selected ROS topic has more than one publisher.",
-          {{"reason", "duplicate_component_instance"}, {"topic", topic_},
-           {"endpoint_count", std::to_string(count)}}};
-    }
+    if (count > 1U)
+      return Error("duplicate_component_instance", count);
     if (publisher_count_ == 1U)
       return std::nullopt;
-    core::ErrorDTO error{"component_instance_graph_unsettled",
-                         "The selected ROS publisher role is not established.",
-                         {{"reason", "component_instance_graph_unsettled"},
-                          {"topic", topic_},
-                          {"endpoint_count", std::to_string(publisher_count_)}}};
+    auto error = Error("component_instance_graph_unsettled", publisher_count_);
+    // The ROS graph query's own text (rclcpp), cut and marked.
     if (read_failure_)
-      error.details.emplace("cause", *read_failure_);
+      core::SetExternalText(error, *read_failure_);
     return error;
   }
 
 private:
+  [[nodiscard]] core::ErrorDTO Error(const std::string_view code, const std::size_t count) const {
+    link::ErrorDetailsComponentStreamT details;
+    details.topic = topic_;
+    details.endpoint_count = static_cast<std::int64_t>(count);
+    return core::MakeError(code, std::move(details));
+  }
+
   [[nodiscard]] bool DuplicateLocked() const noexcept {
     return std::max(publisher_count_, matched_count_) > 1U;
   }

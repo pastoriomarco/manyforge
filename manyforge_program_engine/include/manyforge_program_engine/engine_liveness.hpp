@@ -71,12 +71,12 @@ struct LivenessIdentity {
   std::string runtime_epoch;
 };
 
-/// The latched runner fault (p3.fbs P3RunnerFault): its code, its message
-/// (NFC, at most 1024 bytes) and its reference (sha256 of the canonical JSON
-/// `{code, details: {}, message}`, liveness v3's identity value).
+/// The latched runner fault (p3.fbs P3RunnerFault): its code, its typed error
+/// (reason and details; the fault's cause) and its reference (sha256 of the
+/// canonical JSON `{code, reason, details}`, OD-517 E-2's identity value).
 struct RunnerFault {
   link::P3RunnerFaultCode code{link::P3RunnerFaultCode::program_engine_internal_error};
-  std::string message;
+  TypedError error;
   std::string reference;
 };
 
@@ -104,19 +104,19 @@ class EngineLiveness final : public CommandFence, public PublicationFaultLatch {
   [[nodiscard]] std::optional<TypedError> Refusal() const override;
 
   /// The engine's internal error: latched, never cleared, replaces a
-  /// publication fault. The message is cut to 1024 bytes of NFC text (the
-  /// caller logs it whole).
-  void LatchInternalError(std::string message);
+  /// publication fault.
+  void LatchInternalError(const TypedError &fault);
   /// A value-publication fault (OD-267), latched while no fault is: its
-  /// reference, or nullopt when another fault is held.
-  [[nodiscard]] std::optional<std::string> LatchPublicationFault(std::string message) override;
+  /// reference, or nullopt when another fault is held. The fault's error is
+  /// kept whole.
+  [[nodiscard]] std::optional<std::string> LatchPublicationFault(const TypedError &fault) override;
   /// Clears exactly the latched publication fault with this reference.
   bool ClearPublicationFault(std::string_view reference) override;
   /// A lost engine link (OD-470 (bd)): latched as the internal error is
   /// (replaces a publication fault, never cleared), unless a fault that is
   /// never cleared is already held. Its code is the lost link's p3.fbs
-  /// P3RunnerFaultCode connection-lost code.
-  void LatchLinkFault(LinkId link, std::string message) override;
+  /// P3RunnerFaultCode connection-lost code; the link's error is the cause.
+  void LatchLinkFault(LinkId link, const TypedError &fault) override;
 
   /// The status a heartbeat acknowledgement carries now.
   [[nodiscard]] LivenessStatus Status() const;
@@ -130,7 +130,7 @@ class EngineLiveness final : public CommandFence, public PublicationFaultLatch {
   /// Latches the fault unless `keep` says the held one stays: its
   /// reference, or nullopt.
   template <class Keep>
-  std::optional<std::string> Latch(link::P3RunnerFaultCode code, std::string message, Keep keep);
+  std::optional<std::string> Latch(link::P3RunnerFaultCode code, const TypedError &fault, Keep keep);
   void Bump();
 
   const LivenessIdentity identity_;

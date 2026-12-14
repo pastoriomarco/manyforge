@@ -33,18 +33,16 @@ struct ChangeAfterUnlock final {
   }
 };
 
-ErrorDTO invalid(const std::string& reason) {
-  return {"invalid_request", "I/O signal request is invalid", {{"reason", reason}}};
+ErrorDTO invalid(const ErrorReason reason) {
+  return MakeError(ErrorCode::kInvalidRequest, reason);
 }
 
-ErrorDTO stale(const std::string& reason) {
-  return {"stale_generation", "I/O signal identity is no longer current", {{"reason", reason}}};
+ErrorDTO stale(const ErrorReason reason) {
+  return MakeError(ErrorCode::kStaleGeneration, reason);
 }
 
 ErrorDTO exhausted() {
-  return {"invariant_violation",
-          "I/O signal sequence space is exhausted",
-          {{"reason", "io_sequence_exhausted"}}};
+  return MakeError(ErrorCode::kInvariantViolation, ErrorReason::io_sequence_exhausted);
 }
 
 /// A known rule state as a node condition reads it (OD-515 (A1)): constant
@@ -62,18 +60,9 @@ bool text_valid(const std::string& text, std::size_t maximum) {
   return !text.empty() && text.size() <= maximum && text.find('\0') == std::string::npos;
 }
 
-bool error_valid(const ErrorDTO& error, std::size_t maximum) {
-  auto remaining = maximum;
-  const auto consume = [&](const std::string& text) {
-    if (text.size() > remaining) return false;
-    remaining -= text.size();
-    return true;
-  };
-  if (error.code.empty() || !consume(error.code) || !consume(error.message)) return false;
-  for (const auto& [key, value] : error.details)
-    if (!consume(key) || !consume(value)) return false;
-  return true;
-}
+/// A sample's or source's typed error names its code; the rest of it is
+/// bounded by its typed shape (C19: external_text is cut where it enters).
+bool error_valid(const ErrorDTO& error) noexcept { return !error.code.empty(); }
 
 }  // namespace
 
@@ -593,45 +582,45 @@ struct IoSignalSubsystem::State final {
 
   Result<void> Validate(const IoSourceAcquisitionDTO& acquisition) const {
     const auto found = sources.find(acquisition.source_id);
-    if (found == sources.end()) return Result<void>::Err(invalid("io_source_unknown"));
+    if (found == sources.end()) return Result<void>::Err(invalid(ErrorReason::io_source_unknown));
     const auto& source = found->second;
     if (source.blackboard_source || source.core_held)
-      return Result<void>::Err(invalid("io_source_kind_mismatch"));
+      return Result<void>::Err(invalid(ErrorReason::io_source_kind_mismatch));
     if (!source.incarnation || *source.incarnation != acquisition.incarnation)
-      return Result<void>::Err(stale("io_source_incarnation_stale"));
+      return Result<void>::Err(stale(ErrorReason::io_source_incarnation_stale));
     if (acquisition.source_sequence == 0U ||
         acquisition.source_sequence <= source.last_source_sequence)
-      return Result<void>::Err(stale("io_source_sequence_stale"));
+      return Result<void>::Err(stale(ErrorReason::io_source_sequence_stale));
     if (acquisition.updates.empty() || acquisition.updates.size() > limits.maximum_signals)
-      return Result<void>::Err(invalid("io_acquisition_bounds_invalid"));
+      return Result<void>::Err(invalid(ErrorReason::io_acquisition_bounds_invalid));
     for (std::size_t index = 0; index < acquisition.updates.size(); ++index) {
       const auto& update = acquisition.updates[index];
       const auto signal = signals.find(update.signal_id);
-      if (signal == signals.end()) return Result<void>::Err(invalid("io_signal_unknown"));
+      if (signal == signals.end()) return Result<void>::Err(invalid(ErrorReason::io_signal_unknown));
       if (update.source != IoSignalSampleSource::kDevice &&
           update.source != IoSignalSampleSource::kManyforgeWrite &&
           update.source != IoSignalSampleSource::kOutside)
-        return Result<void>::Err(invalid("io_sample_shape_invalid"));
+        return Result<void>::Err(invalid(ErrorReason::io_sample_shape_invalid));
       if (signal->second.descriptor.source_id != acquisition.source_id)
-        return Result<void>::Err(invalid("io_signal_source_mismatch"));
+        return Result<void>::Err(invalid(ErrorReason::io_signal_source_mismatch));
       for (std::size_t prior = 0; prior < index; ++prior)
         if (acquisition.updates[prior].signal_id == update.signal_id)
-          return Result<void>::Err(invalid("io_acquisition_duplicate_signal"));
+          return Result<void>::Err(invalid(ErrorReason::io_acquisition_duplicate_signal));
       if ((update.validity != IoSampleValidity::kValid &&
            update.validity != IoSampleValidity::kInvalid &&
            update.validity != IoSampleValidity::kUnavailable) ||
           (update.validity == IoSampleValidity::kValid) != update.value.has_value() ||
           (update.validity == IoSampleValidity::kValid && update.error) ||
-          (update.error && !error_valid(*update.error, limits.maximum_error_bytes)))
-        return Result<void>::Err(invalid("io_sample_shape_invalid"));
+          (update.error && !error_valid(*update.error)))
+        return Result<void>::Err(invalid(ErrorReason::io_sample_shape_invalid));
     }
     const auto now = clock.now();
     if (now < 0 || acquisition.trusted_received_at_ns < 0 ||
         acquisition.trusted_received_at_ns > now)
-      return Result<void>::Err(invalid("io_receiver_timestamp_invalid"));
+      return Result<void>::Err(invalid(ErrorReason::io_receiver_timestamp_invalid));
     if (source.last_received_at_ns &&
         acquisition.trusted_received_at_ns < *source.last_received_at_ns)
-      return Result<void>::Err(stale("io_receiver_timestamp_regressed"));
+      return Result<void>::Err(stale(ErrorReason::io_receiver_timestamp_regressed));
     const bool gap = source.last_source_sequence != 0U &&
                      acquisition.source_sequence - source.last_source_sequence != 1U;
     if (!CanRecord(source, gap ? 2U : 1U) || (gap && source.loss_generation == UINT64_MAX))
@@ -645,15 +634,15 @@ struct IoSignalSubsystem::State final {
                           std::optional<IoIngressLossBarrierDTO> barrier = std::nullopt,
                           bool retiring_blackboard = false) {
     const auto found = sources.find(id);
-    if (found == sources.end()) return Result<void>::Err(invalid("io_source_unknown"));
+    if (found == sources.end()) return Result<void>::Err(invalid(ErrorReason::io_source_unknown));
     auto& source = found->second;
-    if (source.core_held) return Result<void>::Err(invalid("io_source_kind_mismatch"));
+    if (source.core_held) return Result<void>::Err(invalid(ErrorReason::io_source_kind_mismatch));
     if (!source.incarnation || *source.incarnation != incarnation)
-      return Result<void>::Err(stale("io_source_incarnation_stale"));
+      return Result<void>::Err(stale(ErrorReason::io_source_incarnation_stale));
     if (expected_source_sequence && *expected_source_sequence != source.last_source_sequence)
-      return Result<void>::Err(stale("io_source_availability_sequence_stale"));
-    if (error && !error_valid(*error, limits.maximum_error_bytes))
-      return Result<void>::Err(invalid("io_source_error_invalid"));
+      return Result<void>::Err(stale(ErrorReason::io_source_availability_sequence_stale));
+    if (error && !error_valid(*error))
+      return Result<void>::Err(invalid(ErrorReason::io_source_error_invalid));
     if (barrier && (barrier->first_received_at_ns < 0 ||
                     barrier->last_received_at_ns < barrier->first_received_at_ns ||
                     barrier->last_received_at_ns > clock.now() ||
@@ -661,7 +650,7 @@ struct IoSignalSubsystem::State final {
                      !barrier->sequence_exhausted && !barrier->disconnected) ||
                     (barrier->middleware_reported_lost_messages &&
                      (!barrier->middleware_message_lost || barrier->coalesced))))
-      return Result<void>::Err(invalid("io_ingress_loss_invalid"));
+      return Result<void>::Err(invalid(ErrorReason::io_ingress_loss_invalid));
     if (!CanRecord(source, 1U) || source.loss_generation == UINT64_MAX)
       return Result<void>::Err(exhausted());
     auto retired_scope =
@@ -691,10 +680,10 @@ struct IoSignalSubsystem::State final {
         (scope.program_run_id && !scope.program_run_id->nonzero()) || !text(binding.source_id) ||
         !text(binding.incarnation) ||
         binding.keys.size() > limits.maximum_signals - signals.size())
-      return Result<void>::Err(invalid("program_bb_binding_invalid"));
+      return Result<void>::Err(invalid(ErrorReason::program_bb_binding_invalid));
     for (const auto& key : binding.keys)
       if (!text_valid(key.name, limits.maximum_identity_bytes))
-        return Result<void>::Err(invalid("program_bb_key_invalid"));
+        return Result<void>::Err(invalid(ErrorReason::program_bb_key_invalid));
     // Reuse the one typed shape/type/byte-capacity validator. This temporary
     // unknown baseline is validation only and is never installed as actual data.
     IoProgramBlackboardPublicationDTO shape{scope, IoBlackboardPublicationKind::kBaseline, 1U, {}, 0};
@@ -759,15 +748,15 @@ Result<std::unique_ptr<IoSignalSubsystem>> IoSignalSubsystem::Create(IoSignalCat
   using Reply = Result<std::unique_ptr<IoSignalSubsystem>>;
   if (limits.maximum_sources == 0U || limits.maximum_signals == 0U ||
       limits.records_per_source == 0U || limits.maximum_watches == 0U ||
-      limits.maximum_identity_bytes == 0U || limits.maximum_error_bytes == 0U ||
+      limits.maximum_identity_bytes == 0U ||
       catalog.generation == 0U ||
       catalog.signals.size() > limits.maximum_signals ||
       catalog.authoritative_synthetic_sources.size() > limits.maximum_sources)
-    return Reply::Err(invalid("io_catalog_bounds_invalid"));
+    return Reply::Err(invalid(ErrorReason::io_catalog_bounds_invalid));
   std::set<InterruptSourceId> synthetic_sources;
   for (const auto& source : catalog.authoritative_synthetic_sources) {
     if (!synthetic_sources.insert(source).second)
-      return Reply::Err(invalid("io_synthetic_source_capability_invalid"));
+      return Reply::Err(invalid(ErrorReason::io_synthetic_source_capability_invalid));
   }
   std::map<IoSignalId, bool> identities;
   std::map<InterruptSourceId, bool> sources;
@@ -776,26 +765,24 @@ Result<std::unique_ptr<IoSignalSubsystem>> IoSignalSubsystem::Create(IoSignalCat
     // `changed_outside` signal counts against the bounds like any signal.
     if (signal.direction == IoSignalDirection::kInput &&
         (signal.controller_owned || signal.readback))
-      return Reply::Err(invalid("io_signal_descriptor_invalid"));
+      return Reply::Err(invalid(ErrorReason::io_signal_descriptor_invalid));
     if (HoldsChangedOutside(signal) &&
         (!identities.emplace(ChangedOutsideSignalId(signal.signal_id), true).second ||
          !sources.emplace(ChangedOutsideSourceId(signal.signal_id), true).second))
-      return Reply::Err(invalid("io_signal_identity_invalid"));
+      return Reply::Err(invalid(ErrorReason::io_signal_identity_invalid));
   }
   if (identities.size() + catalog.signals.size() > limits.maximum_signals)
-    return Reply::Err(invalid("io_catalog_bounds_invalid"));
+    return Reply::Err(invalid(ErrorReason::io_catalog_bounds_invalid));
   for (const auto& signal : catalog.signals) {
     if (!text_valid(signal.signal_id.controllable_component_id.value(), limits.maximum_identity_bytes) ||
         !text_valid(signal.signal_id.name, limits.maximum_identity_bytes) ||
         !text_valid(signal.source_id.value(), limits.maximum_identity_bytes) ||
         !identities.emplace(signal.signal_id, true).second)
-      return Reply::Err(invalid("io_signal_identity_invalid"));
+      return Reply::Err(invalid(ErrorReason::io_signal_identity_invalid));
     sources.emplace(signal.source_id, true);
     const bool synthetic = synthetic_sources.contains(signal.source_id);
     if (signal.value_type != IoSignalValueType::kBoolean)
-      return Reply::Err({"unsupported_capability",
-                         "I/O signal contract is not implemented",
-                         {{"reason", "io_signal_contract_unsupported"}}});
+      return Reply::Err(MakeError("unsupported_capability", ErrorReason::io_signal_contract_unsupported));
     // Reuse the sealed descriptor validator: every input declares its actual
     // liveness mode. Change-only receipt evidence has no age deadline; only
     // installed synthetic capability can authorize in-process validity.
@@ -809,22 +796,22 @@ Result<std::unique_ptr<IoSignalSubsystem>> IoSignalSubsystem::Create(IoSignalCat
          signal.update_mode != IoSignalUpdateMode::kChangeOnly) ||
         (signal.transition_capability != IoTransitionCapability::kSampledOnly &&
          signal.transition_capability != IoTransitionCapability::kCaptured))
-      return Reply::Err(invalid("io_signal_descriptor_invalid"));
+      return Reply::Err(invalid(ErrorReason::io_signal_descriptor_invalid));
     if (signal.direction == IoSignalDirection::kInput) {
-      if (signal.output_resource) return Reply::Err(invalid("io_input_has_output_contract"));
+      if (signal.output_resource) return Reply::Err(invalid(ErrorReason::io_input_has_output_contract));
     } else if (!signal.output_resource ||
                !text_valid(signal.output_resource->value(), limits.maximum_identity_bytes)) {
-      return Reply::Err(invalid("io_output_contract_invalid"));
+      return Reply::Err(invalid(ErrorReason::io_output_contract_invalid));
     }
   }
   for (const auto& source : synthetic_sources)
     if (!sources.contains(source))
-      return Reply::Err(invalid("io_synthetic_source_capability_unknown"));
+      return Reply::Err(invalid(ErrorReason::io_synthetic_source_capability_unknown));
   if (sources.size() > limits.maximum_sources)
-    return Reply::Err(invalid("io_source_bound_exceeded"));
+    return Reply::Err(invalid(ErrorReason::io_source_bound_exceeded));
   for (const auto& [id, depth] : limits.records_per_source_overrides) {
     if (depth == 0U || !sources.contains(id))
-      return Reply::Err(invalid("io_source_record_bound_invalid"));
+      return Reply::Err(invalid(ErrorReason::io_source_record_bound_invalid));
   }
   return Reply::Ok(std::unique_ptr<IoSignalSubsystem>(
       new IoSignalSubsystem(std::make_unique<State>(std::move(catalog), limits, clock))));
@@ -842,11 +829,11 @@ Result<void> IoSignalSubsystem::InstallProgramBlackboardSource(
   auto found = state_->sources.find(binding.source_id);
   if (found != state_->sources.end()) {
     auto& source = found->second;
-    if (!source.blackboard_source) return Result<void>::Err(invalid("program_bb_source_collision"));
+    if (!source.blackboard_source) return Result<void>::Err(invalid(ErrorReason::program_bb_source_collision));
     if (source.blackboard_binding == binding) return Result<void>::Ok();
     if (source.incarnation != expected_current_incarnation ||
         source.incarnation == binding.incarnation)
-      return Result<void>::Err(stale("program_bb_install_predecessor_stale"));
+      return Result<void>::Err(stale(ErrorReason::program_bb_install_predecessor_stale));
     if (!state_->CanRecord(source, source.blackboard_binding ? 2U : 1U) ||
         (source.blackboard_binding && source.loss_generation == UINT64_MAX))
       return Result<void>::Err(exhausted());
@@ -858,14 +845,14 @@ Result<void> IoSignalSubsystem::InstallProgramBlackboardSource(
     }
   } else {
     if (expected_current_incarnation)
-      return Result<void>::Err(stale("program_bb_install_predecessor_stale"));
+      return Result<void>::Err(stale(ErrorReason::program_bb_install_predecessor_stale));
     if (state_->sources.size() == state_->limits.maximum_sources)
-      return Result<void>::Err(invalid("program_bb_source_bound_exceeded"));
+      return Result<void>::Err(invalid(ErrorReason::program_bb_source_bound_exceeded));
     // One existing source slot owns this Program's blackboard occurrence;
     // replacement reuses it rather than accumulating retired source owners.
     if (std::any_of(state_->sources.begin(), state_->sources.end(),
                     [](const auto& entry) { return entry.second.blackboard_source; }))
-      return Result<void>::Err(invalid("program_bb_source_collision"));
+      return Result<void>::Err(invalid(ErrorReason::program_bb_source_collision));
     found = state_->sources.try_emplace(binding.source_id).first;
     // BB history has one fixed bounded window, independent of physical source
     // ingress configuration. Eviction removes proof; it never implies supersession.
@@ -894,10 +881,10 @@ Result<IoProgramBlackboardAcknowledgementDTO> IoSignalSubsystem::PublishProgramB
   const auto valid = state_->ValidateBlackboardBinding(binding);
   if (!valid.ok()) return Reply::Err(valid.error());
   if (publication.kind != IoBlackboardPublicationKind::kBaseline)
-    return Reply::Err(invalid("program_bb_baseline_required"));
+    return Reply::Err(invalid(ErrorReason::program_bb_baseline_required));
   const auto now = state_->clock.now();
   if (now < 0 || publication.trusted_received_at_ns < 0 || publication.trusted_received_at_ns > now)
-    return Reply::Err(invalid("io_receiver_timestamp_invalid"));
+    return Reply::Err(invalid(ErrorReason::io_receiver_timestamp_invalid));
   const auto snapshot = detail::ValidateAndBuildProgramBlackboardSnapshot(binding, {}, publication);
   if (!snapshot.ok()) return Reply::Err(snapshot.error());
   auto found = state_->sources.find(binding.source_id);
@@ -906,15 +893,15 @@ Result<IoProgramBlackboardAcknowledgementDTO> IoSignalSubsystem::PublishProgramB
   State::Source candidate;
   if (found != state_->sources.end()) {
     const auto& old = found->second;
-    if (!old.blackboard_source) return Reply::Err(invalid("program_bb_source_collision"));
+    if (!old.blackboard_source) return Reply::Err(invalid(ErrorReason::program_bb_source_collision));
     if (old.incarnation != expected_current_incarnation)
-      return Reply::Err(stale("program_bb_install_predecessor_stale"));
+      return Reply::Err(stale(ErrorReason::program_bb_install_predecessor_stale));
     if (old.blackboard_binding == binding && old.blackboard_snapshot)
-      return Reply::Err(stale("program_bb_sequence_stale"));
+      return Reply::Err(stale(ErrorReason::program_bb_sequence_stale));
     if (old.blackboard_snapshot && old.incarnation == binding.incarnation)
-      return Reply::Err(stale("program_bb_install_predecessor_stale"));
+      return Reply::Err(stale(ErrorReason::program_bb_install_predecessor_stale));
     if (old.last_received_at_ns && publication.trusted_received_at_ns < *old.last_received_at_ns)
-      return Reply::Err(stale("io_receiver_timestamp_regressed"));
+      return Reply::Err(stale(ErrorReason::io_receiver_timestamp_regressed));
     if (!state_->CanRecord(old, 1U)) return Reply::Err(exhausted());
     if (old.blackboard_binding) {
       const auto& prior = *old.blackboard_binding;
@@ -925,7 +912,7 @@ Result<IoProgramBlackboardAcknowledgementDTO> IoSignalSubsystem::PublishProgramB
           prior.keys == binding.keys && prior.maximum_value_bytes == binding.maximum_value_bytes;
       // This is only the qualified same-owner Run/Reset handoff. Actual owner,
       // Program or publication changes must first use explicit teardown.
-      if (!continuing) return Reply::Err(stale("program_bb_handoff_context_stale"));
+      if (!continuing) return Reply::Err(stale(ErrorReason::program_bb_handoff_context_stale));
       // A fully qualified new epoch can restore current source knowledge.
       // Existing registrations retain their immutable loss and cannot become
       // qualified again; the latched owner needs its fresh observer/recovery.
@@ -935,12 +922,12 @@ Result<IoProgramBlackboardAcknowledgementDTO> IoSignalSubsystem::PublishProgramB
     candidate = old;  // Bounded existing history; snapshots remain shared.
   } else {
     if (expected_current_incarnation)
-      return Reply::Err(stale("program_bb_install_predecessor_stale"));
+      return Reply::Err(stale(ErrorReason::program_bb_install_predecessor_stale));
     if (state_->sources.size() == state_->limits.maximum_sources)
-      return Reply::Err(invalid("program_bb_source_bound_exceeded"));
+      return Reply::Err(invalid(ErrorReason::program_bb_source_bound_exceeded));
     if (std::any_of(state_->sources.begin(), state_->sources.end(),
                    [](const auto& row) { return row.second.blackboard_source; }))
-      return Reply::Err(invalid("program_bb_source_collision"));
+      return Reply::Err(invalid(ErrorReason::program_bb_source_collision));
     candidate.record_capacity = 64U;
   }
   candidate.blackboard_source = true;
@@ -994,16 +981,16 @@ Result<IoProgramBlackboardAcknowledgementDTO> IoSignalSubsystem::PublishProgramB
   auto found = std::find_if(state_->sources.begin(), state_->sources.end(), [](const auto& entry) {
     return entry.second.blackboard_binding.has_value();
   });
-  if (found == state_->sources.end()) return Reply::Err(stale("program_bb_source_not_installed"));
+  if (found == state_->sources.end()) return Reply::Err(stale(ErrorReason::program_bb_source_not_installed));
   auto& source = found->second;
   const auto& binding = *source.blackboard_binding;
-  if (publication.scope != binding.scope) return Reply::Err(stale("program_bb_scope_stale"));
+  if (publication.scope != binding.scope) return Reply::Err(stale(ErrorReason::program_bb_scope_stale));
   const auto now = state_->clock.now();
   if (now < 0 || publication.trusted_received_at_ns < 0 || publication.trusted_received_at_ns > now)
-    return Reply::Err(invalid("io_receiver_timestamp_invalid"));
+    return Reply::Err(invalid(ErrorReason::io_receiver_timestamp_invalid));
   if (source.last_received_at_ns &&
       publication.trusted_received_at_ns < *source.last_received_at_ns)
-    return Reply::Err(stale("io_receiver_timestamp_regressed"));
+    return Reply::Err(stale(ErrorReason::io_receiver_timestamp_regressed));
   // Frames come in link order from this exact installed sender (model §8.1,
   // C22): no sequence is compared. The sender's own loss declaration loses
   // the source and answers with the typed loss proof.
@@ -1011,9 +998,9 @@ Result<IoProgramBlackboardAcknowledgementDTO> IoSignalSubsystem::PublishProgramB
     const auto lost = state_->LoseSource(found->first, *source.incarnation,
                                          IoSourceLossReason::kSenderDeclaredLost, std::nullopt);
     if (!lost.ok()) return Reply::Err(lost.error());
-    return Reply::Err(stale("program_bb_source_lost"));
+    return Reply::Err(stale(ErrorReason::program_bb_source_lost));
   }
-  if (source.blackboard_continuity_lost) return Reply::Err(stale("program_bb_source_unavailable"));
+  if (source.blackboard_continuity_lost) return Reply::Err(stale(ErrorReason::program_bb_source_unavailable));
   if (!state_->CanRecord(source, 1U)) return Reply::Err(exhausted());
   const auto snapshot = detail::ValidateAndBuildProgramBlackboardSnapshot(
       binding, source.blackboard_snapshot, publication);
@@ -1041,7 +1028,7 @@ Result<void> IoSignalSubsystem::RetireProgramBlackboardSource(
   std::lock_guard lock(state_->mutex);
   const auto found = state_->sources.find(binding.source_id);
   if (found == state_->sources.end() || found->second.blackboard_binding != binding)
-    return Result<void>::Err(stale("program_bb_scope_stale"));
+    return Result<void>::Err(stale(ErrorReason::program_bb_scope_stale));
   auto& source = found->second;
   // Exact owner retirement invalidates knowledge even if its history append
   // cannot be retained. Set these first, before any allocating diagnostics.
@@ -1087,15 +1074,15 @@ Result<void> IoSignalSubsystem::InstallSource(
   ChangeAfterUnlock after;  // posts after the lock below is released
   std::lock_guard lock(state_->mutex);
   const auto found = state_->sources.find(id);
-  if (found == state_->sources.end()) return Result<void>::Err(invalid("io_source_unknown"));
+  if (found == state_->sources.end()) return Result<void>::Err(invalid(ErrorReason::io_source_unknown));
   if (!text_valid(incarnation.value(), state_->limits.maximum_identity_bytes))
-    return Result<void>::Err(invalid("io_source_incarnation_invalid"));
+    return Result<void>::Err(invalid(ErrorReason::io_source_incarnation_invalid));
   auto& source = found->second;
   if (source.blackboard_source || source.core_held)
-    return Result<void>::Err(invalid("io_source_kind_mismatch"));
+    return Result<void>::Err(invalid(ErrorReason::io_source_kind_mismatch));
   if (source.incarnation == incarnation) return Result<void>::Ok();
   if (source.incarnation != expected_current_incarnation)
-    return Result<void>::Err(stale("io_source_install_predecessor_stale"));
+    return Result<void>::Err(stale(ErrorReason::io_source_install_predecessor_stale));
   if (!state_->CanRecord(source, 1U) || source.loss_generation == UINT64_MAX)
     return Result<void>::Err(exhausted());
   const bool replacing = source.incarnation.has_value();
@@ -1144,7 +1131,7 @@ Result<IoSignalIngressConfigurationDTO> IoSignalSubsystem::IngressConfiguration(
   for (const auto& [id, source] : state_->sources) {
     if (source.blackboard_source || source.core_held) continue;
     if (!source.incarnation)
-      return Result<IoSignalIngressConfigurationDTO>::Err(invalid("io_source_not_installed"));
+      return Result<IoSignalIngressConfigurationDTO>::Err(invalid(ErrorReason::io_source_not_installed));
     configuration.sources.push_back({id, *source.incarnation, source.last_source_sequence,
                                      source.last_received_at_ns, source.record_capacity});
   }
@@ -1169,9 +1156,9 @@ Result<std::vector<IoSignalObservationDTO>> IoSignalSubsystem::ReadSignals(
   using Reply = Result<std::vector<IoSignalObservationDTO>>;
   std::lock_guard lock(state_->mutex);
   if (signals.size() > state_->limits.maximum_signals)
-    return Reply::Err(invalid("io_snapshot_bounds_invalid"));
+    return Reply::Err(invalid(ErrorReason::io_snapshot_bounds_invalid));
   for (const auto& id : signals)
-    if (!state_->signals.contains(id)) return Reply::Err(invalid("io_signal_unknown"));
+    if (!state_->signals.contains(id)) return Reply::Err(invalid(ErrorReason::io_signal_unknown));
   std::vector<IoSignalObservationDTO> observations;
   observations.reserve(signals.size());
   const auto now = state_->clock.now();
@@ -1206,13 +1193,13 @@ Result<IoSignalRecordPageDTO> IoSignalSubsystem::ReadRecords(const IoSourceCurso
                                                              std::size_t maximum_records) const {
   using Reply = Result<IoSignalRecordPageDTO>;
   std::lock_guard lock(state_->mutex);
-  if (!state_->CursorCurrent(after)) return Reply::Err(stale("io_cursor_generation_stale"));
+  if (!state_->CursorCurrent(after)) return Reply::Err(stale(ErrorReason::io_cursor_generation_stale));
   const auto found = state_->sources.find(after.source_id);
-  if (found == state_->sources.end()) return Reply::Err(invalid("io_source_unknown"));
+  if (found == state_->sources.end()) return Reply::Err(invalid(ErrorReason::io_source_unknown));
   const auto& source = found->second;
   if (maximum_records == 0U || maximum_records > source.record_capacity ||
       after.record_sequence > source.record_sequence)
-    return Reply::Err(invalid("io_cursor_range_invalid"));
+    return Reply::Err(invalid(ErrorReason::io_cursor_range_invalid));
   IoSignalRecordPageDTO result{{}, after, state_->Cursor(after.source_id, source), false};
   result.retention_gap = !source.records.empty() &&
                          after.record_sequence < source.records.front().cursor.record_sequence - 1U;
@@ -1238,17 +1225,15 @@ Result<IoRuleRegistrationDTO> IoSignalSubsystem::ArmRule(const IoRuleArmRequestD
       request.required_sources.size() > state_->limits.maximum_sources ||
       !text_valid(request.policy_id.value(), state_->limits.maximum_identity_bytes) ||
       !state_->RuleScopeValid(request.scope))
-    return Reply::Err(invalid("io_rule_request_invalid"));
+    return Reply::Err(invalid(ErrorReason::io_rule_request_invalid));
   if (request.activation_mode != MotionInterruptActivationMode::kRequireInactiveAtArm &&
       request.activation_mode != MotionInterruptActivationMode::kFreshEdgeAfterArm &&
       request.activation_mode != MotionInterruptActivationMode::kTripIfAlreadyActive)
-    return Reply::Err({"unsupported_capability",
-                       "I/O rule activation mode is not implemented",
-                       {{"reason", "io_rule_activation_unsupported"}}});
+    return Reply::Err(MakeError("unsupported_capability", ErrorReason::io_rule_activation_unsupported));
   if (!std::is_sorted(request.required_sources.begin(), request.required_sources.end()) ||
       std::adjacent_find(request.required_sources.begin(), request.required_sources.end()) !=
           request.required_sources.end())
-    return Reply::Err(invalid("io_rule_required_sources_invalid"));
+    return Reply::Err(invalid(ErrorReason::io_rule_required_sources_invalid));
 
   // Allocate bounded evaluation/snapshot buffers at arm, outside acquisition.
   std::vector<IoConditionValueDTO> values(request.condition->inputs().size(),
@@ -1287,9 +1272,7 @@ Result<IoRuleRegistrationDTO> IoSignalSubsystem::ArmRule(const IoRuleArmRequestD
           [](const auto& row, const auto& id) { return row.rule_id < id; });
       if (slot == state_->rule_states.end() || slot->rule_id != rule->rule_id ||
           !slot->received || slot->state == IoGlobalRuleState::kUnknown)
-        return Reply::Err({kErrorMotionInterruptArmFailed,
-                           "Rule state is unavailable",
-                           {{"reason", "io_rule_baseline_unavailable"}}});
+        return Reply::Err(MakeError(kErrorMotionInterruptArmFailed, ErrorReason::io_rule_baseline_unavailable));
       rule_state_inputs[index] = State::RuleStateInput{
           static_cast<std::size_t>(slot - state_->rule_states.begin()), rule_state_loss++};
       borrowed_values[index++] = &rule_state_value(slot->state);
@@ -1303,20 +1286,16 @@ Result<IoRuleRegistrationDTO> IoSignalSubsystem::ArmRule(const IoRuleArmRequestD
           [](const auto& entry) { return entry.second.blackboard_binding.has_value(); });
       if (source == state_->sources.end() || !source->second.available ||
           !source->second.blackboard_snapshot)
-        return Reply::Err({kErrorMotionInterruptArmFailed,
-                           "Blackboard baseline is unavailable",
-                           {{"reason", "io_rule_baseline_unavailable"}}});
+        return Reply::Err(MakeError(kErrorMotionInterruptArmFailed, ErrorReason::io_rule_baseline_unavailable));
       const auto& snapshot = *source->second.blackboard_snapshot;
       const auto value =
           std::lower_bound(snapshot.values.begin(), snapshot.values.end(), key,
                            [](const auto& row, const auto& name) { return row.name < name; });
       if (value == snapshot.values.end() || value->name != key ||
           value->value_kind != input.value_kind)
-        return Reply::Err(invalid("io_rule_blackboard_key_mismatch"));
+        return Reply::Err(invalid(ErrorReason::io_rule_blackboard_key_mismatch));
       if (!value->value)
-        return Reply::Err({kErrorMotionInterruptArmFailed,
-                           "Blackboard key is unavailable",
-                           {{"reason", "io_rule_baseline_unavailable"}}});
+        return Reply::Err(MakeError(kErrorMotionInterruptArmFailed, ErrorReason::io_rule_baseline_unavailable));
       blackboard_inputs[index] =
           State::BlackboardInput{source->first, *source->second.incarnation,
                                  static_cast<std::size_t>(value - snapshot.values.begin())};
@@ -1325,11 +1304,9 @@ Result<IoRuleRegistrationDTO> IoSignalSubsystem::ArmRule(const IoRuleArmRequestD
       continue;
     }
     const auto found = state_->signals.find(*id);
-    if (found == state_->signals.end()) return Reply::Err(invalid("io_signal_unknown"));
+    if (found == state_->signals.end()) return Reply::Err(invalid(ErrorReason::io_signal_unknown));
     if (state_->Availability(found->second, now) != IoSignalAvailability::kFresh)
-      return Reply::Err({kErrorMotionInterruptArmFailed,
-                         "I/O rule requires a fresh known baseline",
-                         {{"reason", "io_rule_baseline_unavailable"}}});
+      return Reply::Err(MakeError(kErrorMotionInterruptArmFailed, ErrorReason::io_rule_baseline_unavailable));
     values[index] = *found->second.latest->publication.value;
     borrowed_values[index] = &values[index];
     ++index;
@@ -1339,19 +1316,15 @@ Result<IoRuleRegistrationDTO> IoSignalSubsystem::ArmRule(const IoRuleArmRequestD
   referenced_sources.erase(std::unique(referenced_sources.begin(), referenced_sources.end()),
                            referenced_sources.end());
   if (referenced_sources != required_sources)
-    return Reply::Err(invalid("io_rule_required_sources_mismatch"));
+    return Reply::Err(invalid(ErrorReason::io_rule_required_sources_mismatch));
   if (state_->watches.size() == state_->limits.maximum_watches)
-    return Reply::Err({"execution_rejected",
-                       "I/O registration bound reached",
-                       {{"reason", "io_watch_bound_exceeded"}}});
+    return Reply::Err(MakeError("execution_rejected", ErrorReason::io_watch_bound_exceeded));
   if (state_->last_watch_id == UINT64_MAX) return Reply::Err(exhausted());
   const auto baseline = EvaluateIoCondition(*request.condition, borrowed_values, workspace);
   if (!baseline.ok()) return Reply::Err(baseline.error());
   if (request.activation_mode == MotionInterruptActivationMode::kRequireInactiveAtArm &&
       baseline.value())
-    return Reply::Err({kErrorMotionInterruptSourceActiveAtArm,
-                       "I/O rule is active at arm",
-                       {{"reason", "io_rule_active_at_arm"}}});
+    return Reply::Err(MakeError(kErrorMotionInterruptSourceActiveAtArm, ErrorReason::io_rule_active_at_arm));
   IoRuleRegistrationDTO registration{state_->generation,
                                      ++state_->last_watch_id, request.policy_id, request.scope};
   State::Rule rule{registration,
@@ -1395,11 +1368,11 @@ Result<IoRuleConditionSnapshotDTO> IoSignalSubsystem::ReadRuleConditionSnapshot(
     const IoRuleRegistrationDTO& registration) const {
   using Reply = Result<IoRuleConditionSnapshotDTO>;
   std::lock_guard lock(state_->mutex);
-  if (!state_->RuleTokenCurrent(registration)) return Reply::Err(stale("io_rule_generation_stale"));
+  if (!state_->RuleTokenCurrent(registration)) return Reply::Err(stale(ErrorReason::io_rule_generation_stale));
   const auto found = state_->watches.find(registration.registration_id);
-  if (found == state_->watches.end()) return Reply::Err(stale("io_rule_registration_retired"));
+  if (found == state_->watches.end()) return Reply::Err(stale(ErrorReason::io_rule_registration_retired));
   const auto* rule = std::get_if<State::Rule>(&found->second);
-  if (!rule || rule->registration != registration) return Reply::Err(stale("io_rule_scope_stale"));
+  if (!rule || rule->registration != registration) return Reply::Err(stale(ErrorReason::io_rule_scope_stale));
   return Reply::Ok({rule->current_value, rule->current_evaluated_at_ns});
 }
 
@@ -1407,12 +1380,12 @@ Result<IoRuleEvidenceDTO> IoSignalSubsystem::ReadRuleEvidence(
     const IoRuleRegistrationDTO& registration) const {
   using Reply = Result<IoRuleEvidenceDTO>;
   std::lock_guard lock(state_->mutex);
-  if (!state_->RuleTokenCurrent(registration)) return Reply::Err(stale("io_rule_generation_stale"));
+  if (!state_->RuleTokenCurrent(registration)) return Reply::Err(stale(ErrorReason::io_rule_generation_stale));
   const auto found = state_->watches.find(registration.registration_id);
   if (found == state_->watches.end())
     return Reply::Ok({IoRuleRegistrationState::kRetired, std::nullopt, {}, std::nullopt});
   const auto* rule = std::get_if<State::Rule>(&found->second);
-  if (!rule || rule->registration != registration) return Reply::Err(stale("io_rule_scope_stale"));
+  if (!rule || rule->registration != registration) return Reply::Err(stale(ErrorReason::io_rule_scope_stale));
   IoRuleEvidenceDTO evidence{IoRuleRegistrationState::kArmed,
                              rule->tripped ? std::optional(rule->trip) : std::nullopt,
                              {},
@@ -1425,12 +1398,12 @@ Result<IoRuleEvidenceDTO> IoSignalSubsystem::ReadRuleEvidence(
 Result<IoRuleEvidenceDTO> IoSignalSubsystem::RetireRule(const IoRuleRegistrationDTO& registration) {
   using Reply = Result<IoRuleEvidenceDTO>;
   std::lock_guard lock(state_->mutex);
-  if (!state_->RuleTokenCurrent(registration)) return Reply::Err(stale("io_rule_generation_stale"));
+  if (!state_->RuleTokenCurrent(registration)) return Reply::Err(stale(ErrorReason::io_rule_generation_stale));
   const auto found = state_->watches.find(registration.registration_id);
   if (found == state_->watches.end())
     return Reply::Ok({IoRuleRegistrationState::kRetired, std::nullopt, {}, std::nullopt});
   auto* rule = std::get_if<State::Rule>(&found->second);
-  if (!rule || rule->registration != registration) return Reply::Err(stale("io_rule_scope_stale"));
+  if (!rule || rule->registration != registration) return Reply::Err(stale(ErrorReason::io_rule_scope_stale));
   // Capture only evidence acquired while this registration was eligible.
   // Teardown must not manufacture a later age failure after ordinary completion.
   IoRuleEvidenceDTO evidence{IoRuleRegistrationState::kRetired,
@@ -1455,7 +1428,7 @@ Result<void> IoSignalSubsystem::ReserveRuleStates(std::span<const InterruptPolic
       std::any_of(rules.begin(), rules.end(), [&](const auto& id) {
         return !text_valid(id.value(), state_->limits.maximum_identity_bytes);
       }))
-    return Result<void>::Err(invalid("io_rule_state_context_invalid"));
+    return Result<void>::Err(MakeError("io_rule_state_context_invalid"));
   // Allocated before the lock; Apply time, never on evaluation.
   std::vector<State::RuleStateSlot> slots;
   slots.reserve(rules.size());
@@ -1469,7 +1442,7 @@ Result<void> IoSignalSubsystem::ReserveRuleStates(std::span<const InterruptPolic
     return Result<void>::Ok();
   // One rule table per catalog generation: a second, different one is a
   // caller defect.
-  if (!current.empty()) return Result<void>::Err(invalid("io_rule_state_context_invalid"));
+  if (!current.empty()) return Result<void>::Err(MakeError("io_rule_state_context_invalid"));
   state_->rule_states = std::move(slots);
   return Result<void>::Ok();
 }
@@ -1481,7 +1454,7 @@ Result<void> IoSignalSubsystem::UpdateRuleStates(std::span<IoRuleStateSlotDTO> s
   for (const auto& state : states)
     if (state.rule_index >= slots.size() ||
         (state.state == IoGlobalRuleState::kUnknown) != state.unavailable_reason.has_value())
-      return Result<void>::Err(invalid("io_rule_state_row_invalid"));
+      return Result<void>::Err(MakeError("io_rule_state_row_invalid"));
   for (auto& state : states) {
     auto& slot = slots[state.rule_index];
     if (slot.received && state.state_sequence <= slot.state_sequence) continue;
@@ -1529,9 +1502,9 @@ Result<void> IoSignalSubsystem::ClearOutsideChange(const IoSignalId& output) {
   ChangeAfterUnlock after;  // posts after the lock below is released
   std::lock_guard lock(state_->mutex);
   const auto found = state_->signals.find(output);
-  if (found == state_->signals.end()) return Result<void>::Err(invalid("io_signal_unknown"));
+  if (found == state_->signals.end()) return Result<void>::Err(invalid(ErrorReason::io_signal_unknown));
   if (!found->second.changed_outside)
-    return Result<void>::Err(invalid("io_signal_changed_outside_unavailable"));
+    return Result<void>::Err(invalid(ErrorReason::io_signal_changed_outside_unavailable));
   state_->SetChangedOutside(output, false, state_->clock.now());
   state_->NotifySampleChanges(after);
   return Result<void>::Ok();
@@ -1577,7 +1550,7 @@ Result<IoSignalObservationDTO> IoSignalSubsystem::ReadSignal(const IoSignalId& s
   std::lock_guard lock(state_->mutex);
   const auto found = state_->signals.find(signal);
   if (found == state_->signals.end())
-    return Result<IoSignalObservationDTO>::Err(invalid("io_signal_unknown"));
+    return Result<IoSignalObservationDTO>::Err(invalid(ErrorReason::io_signal_unknown));
   return Result<IoSignalObservationDTO>::Ok(
       state_->Observation(found->second, state_->clock.now()));
 }
@@ -1587,12 +1560,10 @@ Result<IoWatchRegistrationDTO> IoSignalSubsystem::RegisterLevelWatch(
   using Reply = Result<IoWatchRegistrationDTO>;
   std::lock_guard lock(state_->mutex);
   const auto found = state_->signals.find(request.signal_id);
-  if (found == state_->signals.end()) return Reply::Err(invalid("io_signal_unknown"));
-  if (!state_->ScopeValid(request.scope)) return Reply::Err(invalid("io_watch_scope_invalid"));
+  if (found == state_->signals.end()) return Reply::Err(invalid(ErrorReason::io_signal_unknown));
+  if (!state_->ScopeValid(request.scope)) return Reply::Err(invalid(ErrorReason::io_watch_scope_invalid));
   if (state_->watches.size() == state_->limits.maximum_watches)
-    return Reply::Err({"execution_rejected",
-                       "I/O watch registration bound reached",
-                       {{"reason", "io_watch_bound_exceeded"}}});
+    return Reply::Err(MakeError("execution_rejected", ErrorReason::io_watch_bound_exceeded));
   if (state_->last_watch_id == UINT64_MAX) return Reply::Err(exhausted());
   IoWatchRegistrationDTO registration{state_->generation,
                                       ++state_->last_watch_id, request.scope};
@@ -1613,13 +1584,13 @@ Result<IoWatchResultDTO> IoSignalSubsystem::ReadWatch(
     const IoWatchRegistrationDTO& registration) const {
   using Reply = Result<IoWatchResultDTO>;
   std::lock_guard lock(state_->mutex);
-  if (!state_->TokenCurrent(registration)) return Reply::Err(stale("io_watch_generation_stale"));
+  if (!state_->TokenCurrent(registration)) return Reply::Err(stale(ErrorReason::io_watch_generation_stale));
   const auto found = state_->watches.find(registration.registration_id);
   if (found == state_->watches.end())
     return Reply::Ok({IoWatchState::kReleased, std::nullopt, std::nullopt});
   const auto* stored = std::get_if<State::Watch>(&found->second);
   if (!stored || stored->registration != registration)
-    return Reply::Err(stale("io_watch_scope_stale"));
+    return Reply::Err(stale(ErrorReason::io_watch_scope_stale));
   const auto& watch = *stored;
   return Reply::Ok({watch.matched ? IoWatchState::kMatched : IoWatchState::kPending,
                     state_->Observation(state_->signals.at(watch.signal_id), state_->clock.now()),
@@ -1629,19 +1600,19 @@ Result<IoWatchResultDTO> IoSignalSubsystem::ReadWatch(
 Result<void> IoSignalSubsystem::ReleaseWatch(const IoWatchRegistrationDTO& registration) {
   std::lock_guard lock(state_->mutex);
   if (!state_->TokenCurrent(registration))
-    return Result<void>::Err(stale("io_watch_generation_stale"));
+    return Result<void>::Err(stale(ErrorReason::io_watch_generation_stale));
   const auto found = state_->watches.find(registration.registration_id);
   if (found == state_->watches.end()) return Result<void>::Ok();
   const auto* stored = std::get_if<State::Watch>(&found->second);
   if (!stored || stored->registration != registration)
-    return Result<void>::Err(stale("io_watch_scope_stale"));
+    return Result<void>::Err(stale(ErrorReason::io_watch_scope_stale));
   state_->watches.erase(found);
   return Result<void>::Ok();
 }
 
 Result<void> IoSignalSubsystem::ReleaseNodeWatches(const IoWatchScopeDTO& scope) {
   std::lock_guard lock(state_->mutex);
-  if (!state_->ScopeValid(scope)) return Result<void>::Err(invalid("io_watch_scope_invalid"));
+  if (!state_->ScopeValid(scope)) return Result<void>::Err(invalid(ErrorReason::io_watch_scope_invalid));
   std::erase_if(state_->watches, [&](const auto& entry) {
     const auto* watch = std::get_if<State::Watch>(&entry.second);
     return watch && watch->registration.scope == scope;
@@ -1652,7 +1623,7 @@ Result<void> IoSignalSubsystem::ReleaseNodeWatches(const IoWatchScopeDTO& scope)
 Result<void> IoSignalSubsystem::ReleaseRunWatches(const ProgramRunNumber& run_id) {
   std::lock_guard lock(state_->mutex);
   if (!run_id.nonzero())
-    return Result<void>::Err(invalid("io_watch_scope_invalid"));
+    return Result<void>::Err(invalid(ErrorReason::io_watch_scope_invalid));
   std::erase_if(state_->watches, [&](const auto& entry) {
     const auto* watch = std::get_if<State::Watch>(&entry.second);
     return watch && watch->registration.scope.program_run_id == run_id;

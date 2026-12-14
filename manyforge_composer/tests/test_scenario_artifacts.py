@@ -488,7 +488,7 @@ def _preparation_reply(request: dict) -> dict:
             "kind": "activation_preparation", "request_key": request["request_key"],
             "captured_input_digest": request["captured_input_digest"],
             "step": "preparing", "accepted_at_ns": "1",
-            "end": {"outcome": "succeeded", "code": None, "details": None,
+            "end": {"outcome": "succeeded", "error": None,
                     "finished_at_ns": "2"},
         },
     }
@@ -1112,6 +1112,10 @@ def test_scenario_load_uses_one_claim_for_workspace_commit_and_activation(
                 "Activation preparation failed",
                 status_code=409,
                 details={"preparer_detail": "invalid candidate geometry"},
+                # The preparer's typed refusal, kept whole as the cause (C18).
+                cause={"code": "invalid_request", "reason": "invalid_request",
+                       "details": {"path": "/deployment/components/0"},
+                       "producer": "deployment"},
             )
         acquired_generation = (
             None
@@ -1181,10 +1185,17 @@ def test_scenario_load_uses_one_claim_for_workspace_commit_and_activation(
         # The preparation runs after the Load was accepted (OD-214): its
         # definite refusal ends the row ``refused``, with no effect.
         assert response.status_code == 200, response.text
+        # The end is the typed error whole, the preparer's typed cause included.
         assert response_row["end"] == {
             "outcome": "refused",
-            "code": "activation_preparation_failed",
-            "details": {"preparer_detail": "invalid candidate geometry"},
+            "error": {
+                "code": "activation_preparation_failed",
+                "details": {"preparer_detail": "invalid candidate geometry"},
+                "producer": "headless_api",
+                "cause": {"code": "invalid_request", "reason": "invalid_request",
+                          "details": {"path": "/deployment/components/0"},
+                          "producer": "deployment"},
+            },
             "finished_at_ns": response_row["end"]["finished_at_ns"],
         }
         assert admission.events == []
@@ -1196,7 +1207,7 @@ def test_scenario_load_uses_one_claim_for_workspace_commit_and_activation(
     assert response_row["end"]["outcome"] == "succeeded"
     # A succeeded Apply-level row keeps the ApplyResult's component rows
     # (OD-214 contract §3.1); this Scenario has no components.
-    assert response_row["end"]["details"] == {"components": []}
+    assert response_row["components"] == []
     assert response_row["kind"] == "scenario_load"
     # Load = Close, then Apply of the file: two orchestrated Applies.
     assert admission.events == ["validate", "commit", "submit", "wake"] * 2
@@ -1318,7 +1329,7 @@ def test_scenario_load_settles_only_proven_preacceptance_rejection(
     # here it is the Close's, so the file's Apply never starts.
     assert response.status_code == 200, response.text
     assert response_row["end"]["outcome"] == "failed"
-    assert response_row["end"]["code"] == failure_code
+    assert response_row["end"]["error"]["code"] == failure_code
     if settled:
         # The row carries the code only; its text comes from the catalogue.
         assert "message" not in response_row["end"]
@@ -1517,7 +1528,7 @@ def test_scenario_load_partial_contained_install_keeps_the_claim(
     # ends ``failed`` with the containment's code.
     assert response.status_code == 200, response.text
     assert response_row["end"]["outcome"] == "failed"
-    assert response_row["end"]["code"] == "composer_workspace_failed_closed"
+    assert response_row["end"]["error"]["code"] == "composer_workspace_failed_closed"
     assert state.authoring_workspace.failed_closed is not None
     assert submitted == []
     # Never settled as proven no effect: the claim is retained, admission blocked.
@@ -1862,7 +1873,7 @@ class _RunnerKernelCell:
         return {"schema_version": "manyforge.program_command_reply.v1", "command": {
             "kind": "reset", "request_key": body["request_key"], "step": "releasing",
             "accepted_at_ns": "1",
-            "end": {"outcome": "succeeded", "code": None, "details": None,
+            "end": {"outcome": "succeeded", "error": None,
                     "finished_at_ns": "2"}}}
 
     # Kernel authoring admission
@@ -2109,11 +2120,18 @@ def test_load_failed_before_any_effect_restores_the_previous_drafts(
 
     before = drafts()
     assert before[2]["document_id"] == "loaded-project"
+    # The Manager's retained failure (ApplyFailure): its typed error with the
+    # Kernel's refusal as typed cause (C18), the owner's text marked.
+    cause = {"code": "kernel_apply_fence_request_failed", "reason": None, "details": {},
+             "producer": "kernel", "external_text": {
+                 "text": "the execution owner has no reconciled active configuration",
+                 "cut": False}}
     cell.apply_failure = {
-        "code": "apply_fence_evidence_failed", "effect_boundary": boundary,
-        "message": "Managed Kernel Apply-fence owner: no reconciled active configuration",
-        "cause_details": {"cause_code": "kernel_apply_fence_request_failed",
-                          "cause": "the execution owner has no reconciled active configuration"},
+        "error": {"code": "apply_fence_evidence_failed", "reason": None, "details": {},
+                  "producer": "manager", "cause": cause},
+        "effect_boundary": boundary,
+        "effect_disposition": "known" if boundary == "before_effect" else "unknown",
+        "phase": "accepted",
     }
     failed, failed_row = client.command("/api/scenario/load", {"path": target, "discard_unsaved": True})
     assert failed.status_code == 200, failed.text
@@ -2122,7 +2140,11 @@ def test_load_failed_before_any_effect_restores_the_previous_drafts(
     assert failed_row["end"]["outcome"] == (
         "failed" if boundary == "before_effect" else "unknown"
     )
-    assert failed_row["end"]["code"] == "kernel_apply_fence_request_failed"
+    # The Manager's error whole: its phase code, its producer and the Kernel's
+    # typed cause with the owner's marked text.
+    assert failed_row["end"]["error"]["code"] == "apply_fence_evidence_failed"
+    assert failed_row["end"]["error"]["producer"] == "manager"
+    assert failed_row["end"]["error"]["cause"] == cause
     if boundary == "before_effect":
         assert drafts() == before
         assert state.authoring_workspace.snapshot().as_dict()["project"][
@@ -3035,6 +3057,7 @@ def test_preparation_admission_refusal_is_marked_only_before_the_claim(
         assert refused.value.detail == {
             "code": code,
             "message": "admission changed",
+            "producer": "headless_api",
             "effect": "none",
         }
     assert Headless.manager_calls == 0

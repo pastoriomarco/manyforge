@@ -107,7 +107,7 @@ protected:
         node, sink, clock,
         {kSource, kIncarnation, "/test/mapped_inputs", std::move(signals)}, qos,
         generation);
-    ASSERT_TRUE(created.ok()) << created.error().message;
+    ASSERT_TRUE(created.ok()) << created.error().code;
     provider = std::move(created.value());
   }
   std::shared_ptr<core::FakeClock> clock = std::make_shared<core::FakeClock>();

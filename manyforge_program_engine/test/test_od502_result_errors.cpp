@@ -1,5 +1,5 @@
 // OD-502 (67)(a): SubmitResult and GripperCommandResult carry the bounded
-// ExecutionError (`terminal_error`, `error`) instead of ErrorBody; the
+// LinkError (`terminal_error`, `error`) instead of ErrorBody; the
 // always-empty `triggers` is gone; StopPose's joint rows are bounded by the
 // retained robot model's joints (runtime:target_joints). Cause: the results'
 // ErrorBody details were an unbounded dynamic map, so no result latch had a
@@ -19,7 +19,7 @@ namespace cat = link::catalog;
 // The two results are bounded now (generated maxima, OD-502 (67)).
 static_assert(!cat::kSubmitResultMaxWireBytesUnbounded);
 static_assert(!cat::kGripperCommandResultMaxWireBytesUnbounded);
-static_assert(cat::kGripperCommandResultMaxWireBytes > cat::kExecutionErrorMaxWireBytes);
+static_assert(cat::kGripperCommandResultMaxWireBytes > cat::kLinkErrorMaxWireBytes);
 
 TEST(OD502Item67, StopPoseRowsAreBoundedByTheTargetJoints) {
   cat::RuntimeCapacities six{};
@@ -61,7 +61,7 @@ TEST(OD502Item67, StopPoseRowsAreBoundedByTheTargetJoints) {
         Obj({{"retry_eligibility", Obj({{"eligible", Flag(false)}, {"cause", Text("planning_no_effect")}})}})}});
 }
 
-TEST(OD502Item67, ASubmitResultsTypedExecutionErrorIsTheNodesFailure) {
+TEST(OD502Item67, ASubmitResultsTypedLinkErrorIsTheNodesFailure) {
   Rig rig({OutcomeKey()});
   auto action = rig.Make("motion.move_to_pose", MoveParameters());
   auto context = rig.Context();
@@ -69,22 +69,27 @@ TEST(OD502Item67, ASubmitResultsTypedExecutionErrorIsTheNodesFailure) {
   const RequestRef submit = context.LastRef();
   static_cast<void>(JudgeAct(*action, context,
                              CompleteFactOf(submit, "operation_assessment", NotRetryable())));
-  // The planning_failed arm of ExecutionErrorDetails (typed, no map).
+  // planning_failed's arm (planning_failure: typed, no map) and the
+  // planner's own text as external text.
   const LeafStep failed = JudgeAct(
       *action, context,
       CompleteResultOf(context, submit,
                        {{"outcome", Text("failed")},
                         {"terminal_error", Obj({{"code", Text("planning_failed")},
-                                                {"message", Text("no path")},
                                                 {"details", Obj({{"capability", Text("planning.ik.single_shot")}})},
+                                                {"external_text", Obj({{"text", Text("no path")}, {"cut", Flag(false)}})},
                                                 {"producer", Text("kernel")}})}}));
   ASSERT_TRUE(failed.failed());
   EXPECT_EQ(failed.failure()->code(), "planning_failed");
-  EXPECT_EQ(failed.failure()->message(), "no path");
+  ASSERT_NE(failed.failure()->error().details_as_planning_failure(), nullptr);
+  EXPECT_EQ(failed.failure()->error().details_as_planning_failure()->capability()->string_view(),
+            "planning.ik.single_shot");
+  ASSERT_NE(failed.failure()->external_text(), nullptr);
+  EXPECT_EQ(failed.failure()->external_text()->text()->string_view(), "no path");
   EXPECT_EQ(failed.failure()->producer(), "kernel");
 }
 
-TEST(OD502Item67, AnExecutionErrorWithoutProducerIsTheOwnersAsBefore) {
+TEST(OD502Item67, ALinkErrorWithoutProducerIsTheOwnersAsBefore) {
   Rig rig({OutcomeKey()});
   auto action = rig.Make("motion.move_to_pose", MoveParameters());
   auto context = rig.Context();
@@ -92,21 +97,19 @@ TEST(OD502Item67, AnExecutionErrorWithoutProducerIsTheOwnersAsBefore) {
   const RequestRef submit = context.LastRef();
   static_cast<void>(JudgeAct(*action, context,
                              CompleteFactOf(submit, "operation_assessment", NotRetryable())));
-  // A code without its own arm: the fallback arm's members are kept.
+  // A code without its own arm (arm none).
   const LeafStep failed = JudgeAct(
       *action, context,
       CompleteResultOf(context, submit,
                        {{"outcome", Text("failed")},
                         {"terminal_error", Obj({{"code", Text("trajectory_aborted")},
-                                                {"message", Text("controller aborted")},
-                                                {"details", Obj({{"cause_code", Text("goal_tolerance")}})}})}}));
+                                                {"details", Obj({})}})}}));
   ASSERT_TRUE(failed.failed());
   EXPECT_EQ(failed.failure()->code(), "trajectory_aborted");
-  EXPECT_EQ(failed.failure()->message(), "controller aborted");
   EXPECT_EQ(failed.failure()->producer(), "owner");
 }
 
-TEST(OD502Item67, AGripperCommandResultsExecutionErrorIsTheNodesFailure) {
+TEST(OD502Item67, AGripperCommandResultsLinkErrorIsTheNodesFailure) {
   Rig rig;
   rig.binding.gripper.pneumatic = true;
   rig.binding.gripper.named_positions = LinearAliases(0.0, 1.0);
@@ -122,12 +125,10 @@ TEST(OD502Item67, AGripperCommandResultsExecutionErrorIsTheNodesFailure) {
                         {"position", Text("open")},
                         {"valves_written", Num(1.0)},
                         {"error", Obj({{"code", Text("io_device_write_unknown")},
-                                       {"message", Text("the valve write was not confirmed")},
                                        {"details", Obj({})},
                                        {"producer", Text("io")}})}}));
   ASSERT_TRUE(failed.failed());
   EXPECT_EQ(failed.failure()->code(), "io_device_write_unknown");
-  EXPECT_EQ(failed.failure()->message(), "the valve write was not confirmed");
   EXPECT_EQ(failed.failure()->producer(), "io");
 }
 

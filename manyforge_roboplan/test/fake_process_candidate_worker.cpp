@@ -321,8 +321,8 @@ int run() {
       if (!(remaining > 0.0 && remaining <= 2.0)) fail("diagnostic deadline restarted");
       send_frame(descriptor, MessageType::kPlanResult,
           worker_protocol::encode_trajectory_result(
-              core::Result<core::TrajectoryDTO>::Err(core::ErrorDTO{
-                  "planning_failed", "injected diagnostic failure", {{"reason", "test_failure"}}}),
+              core::Result<core::TrajectoryDTO>::Err(core::MakeError(
+                  "planning_failed", core::ErrorReason::validation_failed)),
               request.diagnostic_qualified_target));
       continue;
     }
@@ -370,10 +370,9 @@ int run() {
           fail("fake worker failure gate was not released");
         send_frame(descriptor, MessageType::kPlanResult,
                    worker_protocol::encode_trajectory_result(
-                       core::Result<core::TrajectoryDTO>::Err(core::ErrorDTO{
+                       core::Result<core::TrajectoryDTO>::Err(core::MakeError(
                            "planning_failed",
-                           "injected gated native planner failure",
-                           {{"reason", "test_planner_failure"}}})));
+                           core::ErrorReason::replacement_preparation_exception))));
         continue;
       }
       for (;;) {

@@ -98,7 +98,7 @@ def test_preparation_needs_the_current_idle_admission() -> None:
     service, preparer = _service(allowed=False)
     row = _prepared(service)
     assert row["step"] == "awaiting_admission"
-    assert (row["end"]["outcome"], row["end"]["code"]) == ("refused", "authoring_not_ready")
+    assert (row["end"]["outcome"], row["end"]["error"]["code"]) == ("refused", "authoring_not_ready")
     assert preparer.prepared == []
     assert service.cell_admission.reads > 1  # type: ignore[union-attr]
     try:

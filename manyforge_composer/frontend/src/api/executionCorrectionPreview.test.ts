@@ -53,6 +53,17 @@ describe('correction preview direct identity', () => {
     const retired = response();
     retired.schema_version = 'manyforge.program_node_correction_preview.v1';
     expect(() => parseProgramNodeCorrectionPreview(retired, request)).toThrow();
+    const unavailable = response() as Record<string, unknown>;
+    unavailable.target = null;
+    unavailable.preview_check = null;
+    unavailable.preview = null;
+    const error = { code: 'goal_frame_motion_preview_unsupported', details: {}, producer: 'program_engine' };
+    unavailable.unavailable_reason = { error };
+    expect(parseProgramNodeCorrectionPreview(unavailable, request).unavailableReason).toEqual(error);
+    unavailable.unavailable_reason = { code: error.code, message: 'retired form' };
+    expect(() => parseProgramNodeCorrectionPreview(unavailable, request)).toThrow();
+    unavailable.unavailable_reason = { error: { code: error.code, message: 'no' } };
+    expect(() => parseProgramNodeCorrectionPreview(unavailable, request)).toThrow();
     const stale = response();
     stale.preview.preview_receipt.graph_revision = `sha256:${'b'.repeat(64)}`;
     expect(() => parseProgramNodeCorrectionPreview(stale, request)).toThrow();

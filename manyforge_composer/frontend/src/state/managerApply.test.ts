@@ -32,16 +32,7 @@ function status(
       },
     } : null,
     error: null,
-    failure: failed ? {
-      code: 'runtime_initialization_failed',
-      message: 'replacement initialization failed',
-      phase,
-      effectDisposition: state === 'failed' ? 'known' : 'unknown',
-      causeCode: 'typed_cause_code',
-      causeDetails: {},
-      producer: 'component_manager',
-      effectBoundary: 'unknown',
-    } : null,
+    failure: failed ? { error: { code: 'runtime_initialization_failed', reason: null, details: {}, producer: 'component_manager', cause: { code: 'typed_cause_code', reason: null, producer: 'component_manager' } }, phase, effectDisposition: state === 'failed' ? 'known' : 'unknown', effectBoundary: 'unknown' } : null,
     lastProgress: {
       phase,
       recordDigest: `sha256:${'5'.repeat(64)}`,

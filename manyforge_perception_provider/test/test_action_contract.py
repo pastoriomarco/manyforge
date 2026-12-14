@@ -214,7 +214,8 @@ class TestActionContract(unittest.TestCase):
         handle, _ = self.accept('no-capture')
         terminal = self.wait(handle.get_result_async())
         self.assertEqual(terminal.status, GoalStatus.STATUS_ABORTED)
-        self.assertEqual(terminal.result.reason, 'no_fresh_capture')
+        self.assertEqual(terminal.result.reason,
+                         EstimateInstances.Result.REASON_NO_FRESH_CAPTURE)
         next_handle, _ = self.accept('after-timeout')
         _, native = self.capture()
         self.empty(native)
@@ -252,7 +253,8 @@ class TestActionContract(unittest.TestCase):
         self.empty(native, frame='wrong_frame')
         terminal = self.wait(current.get_result_async())
         self.assertEqual(terminal.status, GoalStatus.STATUS_ABORTED)
-        self.assertEqual(terminal.result.reason, 'invalid_native_detection')
+        self.assertEqual(terminal.result.reason,
+                         EstimateInstances.Result.REASON_INVALID_NATIVE_DETECTION)
 
     def test_integer_required_numbers_construct_real_wrapper(self):
         response = self.load_provider('/integer_fixture', {'prior_center_px': 4})

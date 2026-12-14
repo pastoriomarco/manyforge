@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <manyforge_content_identity/content_identity.hpp>
 #include <manyforge_core/kernel_cell_admission_owner.hpp>
+#include <manyforge_core/types/typed_error.hpp>
 #include <stdexcept>
 #include <tuple>
 #include <utility>
@@ -25,20 +26,36 @@ namespace manyforge::core {
 namespace {
 
 template <typename Value>
-[[nodiscard]] Result<Value> Reject(std::string code, std::string reason) {
-  return Result<Value>::Err(
-      ErrorDTO{std::move(code), "cell-admission request rejected", {{"reason", reason}}});
+[[nodiscard]] Result<Value> Reject(std::string_view code, ErrorReason reason) {
+  return Result<Value>::Err(MakeError(code, reason));
 }
 
 template <typename Value>
-[[nodiscard]] Result<Value> AuthoringNotReady(AdmissionGeneration generation, std::string reason) {
-  return Result<Value>::Err(
-      ErrorDTO{"authoring_not_ready",
-               "cell-authoring admission is not ready",
-               {{"admission_generation", std::to_string(generation.value())},
-                {"retryable", "true"},
-                {"required_action", "inspect_owner_status_and_restore_authoring_readiness"},
-                {"reason", std::move(reason)}}});
+[[nodiscard]] Result<Value> AuthoringNotReady(AdmissionGeneration generation, ErrorReason reason) {
+  link::ErrorDetailsAuthoringAdmissionT details;
+  link::HistInt64ValueT admission_generation;
+  admission_generation.value = static_cast<std::int64_t>(generation.value());
+  details.admission_generation.Set(std::move(admission_generation));
+  details.retryable = true;
+  details.required_action = link::ErrorDetailsAuthoringAdmissionRequiredAction::
+      inspect_owner_status_and_restore_authoring_readiness;
+  return Result<Value>::Err(MakeError("authoring_not_ready", reason, std::move(details)));
+}
+
+[[nodiscard]] link::ErrorDetailsAuthoringAdmissionObservedProgramCycleState CycleStateMember(
+    ProgramCycleStateDTO state) noexcept {
+  using Member = link::ErrorDetailsAuthoringAdmissionObservedProgramCycleState;
+  switch (state) {
+    case ProgramCycleStateDTO::kIdleAfterReset: return Member::idle_after_reset;
+    case ProgramCycleStateDTO::kStarting: return Member::starting;
+    case ProgramCycleStateDTO::kRunning: return Member::running;
+    case ProgramCycleStateDTO::kStopping: return Member::stopping;
+    case ProgramCycleStateDTO::kTerminalAwaitingReset: return Member::terminal_awaiting_reset;
+    case ProgramCycleStateDTO::kInterventionOrRecovery: return Member::intervention_or_recovery;
+    case ProgramCycleStateDTO::kResetting: return Member::resetting;
+    case ProgramCycleStateDTO::kRecoveryRequired: return Member::recovery_required;
+  }
+  return Member::recovery_required;
 }
 
 [[nodiscard]] bool SameRequest(const CellAdmissionClaimIntentDTO& left,
@@ -94,11 +111,11 @@ KernelCellAdmissionOwner::KernelCellAdmissionOwner(
       required_health_loss_observer_(std::move(required_health_loss_observer)),
       manager_liveness_required_set_(std::move(manager_liveness_required_set)) {
   if (capacity_ == 0U || capacity_ > kMaximumCellAdmissionClaims) {
-    throw std::invalid_argument("Kernel cell-admission owner configuration is invalid");
+    throw ProblemError("capacity", ProblemKind::out_of_range);
   }
   if (manager_liveness_required_set_.has_value()) {
     if (!ValidateManagerLivenessRequiredSet(*manager_liveness_required_set_).ok()) {
-      throw std::invalid_argument("Kernel Manager-liveness required set is invalid");
+      throw ProblemError("manager_liveness_required_set", ProblemKind::invalid_value);
     }
     manager_liveness_rows_.reserve(manager_liveness_required_set_->required_receivers.size());
     for (const auto& receiver : manager_liveness_required_set_->required_receivers) {
@@ -122,18 +139,12 @@ KernelCellAdmissionOwner::AcquireProgramBlackboardAdmission() const {
   if (!manager_liveness_required_set_ ||
       manager_liveness_current_unfenced_count_ != manager_liveness_rows_.size() ||
       !readiness_.program_cycle_status || readiness_.program_runner_loss)
-    return Result<ProgramBlackboardAdmissionGuard>::Err(
-        {"stale_generation",
-         "Program blackboard requires current Runner health and cycle",
-         {{"reason", "program_bb_owner_not_current"}}});
+    return Result<ProgramBlackboardAdmissionGuard>::Err(MakeError("stale_generation", ErrorReason::program_bb_owner_not_current));
   // Healthy Manager and Runner, but the Manager closed cycle readiness for a
   // transition (it does so before every Run end and Reset step). Distinct
   // reason: a BB frame is retryable not-ready in this window, not a fault.
   if (!readiness_.program_cycle_status_current)
-    return Result<ProgramBlackboardAdmissionGuard>::Err(
-        {"stale_generation",
-         "Program blackboard requires current Runner health and cycle",
-         {{"reason", "program_bb_cycle_status_closed"}}});
+    return Result<ProgramBlackboardAdmissionGuard>::Err(MakeError("stale_generation", ErrorReason::program_bb_cycle_status_closed));
   return Result<ProgramBlackboardAdmissionGuard>::Ok(
       ProgramBlackboardAdmissionGuard(std::move(lock), *readiness_.program_cycle_status,
                                       manager_liveness_required_set_->active_bundle_id));
@@ -144,9 +155,7 @@ KernelCellAdmissionOwner::AcquireManagedProductAdmission() const {
   std::unique_lock lock(mutex_);
   if (!manager_liveness_required_set_ ||
       manager_liveness_current_unfenced_count_ != manager_liveness_rows_.size())
-    return Result<ManagedProductAdmissionGuard>::Err(
-        {"stale_generation", "Global interrupt rules require the current managed product owner",
-         {{"reason", "global_interrupt_owner_not_current"}}});
+    return Result<ManagedProductAdmissionGuard>::Err(MakeError("stale_generation", ErrorReason::global_interrupt_owner_not_current));
   return Result<ManagedProductAdmissionGuard>::Ok(
       ManagedProductAdmissionGuard(std::move(lock), manager_liveness_required_set_->active_bundle_id));
 }
@@ -184,16 +193,16 @@ Result<void> KernelCellAdmissionOwner::CheckManualCellAdmissionReadiness(
   if (!parent) {
     return AdmissionLocked().authoring_allowed
                ? Result<void>::Ok()
-               : AuthoringNotReady<void>(generation_, "positive_admission_required");
+               : AuthoringNotReady<void>(generation_, ErrorReason::positive_admission_required);
   }
   const auto held = std::find_if(entries_.begin(), entries_.end(), [&](const auto& entry) {
     return entry.claim.claim_generation == *parent && !entry.release &&
            entry.claim.intent.claim_kind == CellAdmissionClaimKindDTO::kProgramCycle;
   });
   if (held == entries_.end() || !ManualParentReadyLocked(&*held))
-    return AuthoringNotReady<void>(generation_, "manual_handover_parent_not_current");
+    return AuthoringNotReady<void>(generation_, ErrorReason::manual_handover_parent_not_current);
   if (held_claim_count_ != 1U)
-    return AuthoringNotReady<void>(generation_, "manual_handover_claim_conflict");
+    return AuthoringNotReady<void>(generation_, ErrorReason::manual_handover_claim_conflict);
   return Result<void>::Ok();
 }
 
@@ -226,7 +235,7 @@ Result<std::optional<ProgramRunNumber>> KernelCellAdmissionOwner::ProgramResetRu
   if (FindReplayLocked(intent)) return RunResult::Ok(std::optional<ProgramRunNumber>{});
   if (!readiness_.program_cycle_status_current || !readiness_.program_cycle_status)
     return AuthoringNotReady<std::optional<ProgramRunNumber>>(generation_,
-                                                              "program_reset_status_not_current");
+                                                              ErrorReason::program_reset_status_not_current);
   return RunResult::Ok(MatchingProgramResetLocked(intent, program_cycle_status)
                            ? program_cycle_status.program_run_id
                            : std::optional<ProgramRunNumber>{});
@@ -243,16 +252,16 @@ Result<void> KernelCellAdmissionOwner::ValidateProgramResetPositionAuthorization
     return row.claim.claim_generation == generation && !row.release;
   });
   if (entry == entries_.end())
-    return AuthoringNotReady<void>(generation_, "program_reset_claim_not_exact");
+    return AuthoringNotReady<void>(generation_, ErrorReason::program_reset_claim_not_exact);
   if (!readiness_.program_cycle_status_current || !readiness_.program_cycle_status)
-    return AuthoringNotReady<void>(generation_, "program_reset_status_not_current");
+    return AuthoringNotReady<void>(generation_, ErrorReason::program_reset_status_not_current);
   const auto kind = authorization.reset_claim_generation ? CellAdmissionClaimKindDTO::kProgramReset
                                                        : CellAdmissionClaimKindDTO::kProgramCycle;
   if (entry->claim.intent.claim_kind != kind ||
       entry->claim.intent.owner_role != ApplicationRole::kProgramRunner ||
       (authorization.reset_claim_generation && held_claim_count_ != 1U) ||
       HasUnsettledChildrenLocked(generation))
-    return AuthoringNotReady<void>(generation_, "program_reset_claim_not_exact");
+    return AuthoringNotReady<void>(generation_, ErrorReason::program_reset_claim_not_exact);
   const auto current = CurrentResetLocked(entry->claim.intent, authorization.program_cycle_status);
   if (!current.ok()) return Result<void>::Err(current.error());
   const auto& status = current.value();
@@ -265,15 +274,15 @@ Result<void> KernelCellAdmissionOwner::ValidateProgramResetPositionAuthorization
       accepted.request_key != authorization.request_key ||
       accepted.request_payload_digest != authorization.request_payload_digest ||
       accepted.reset_claim_generation != authorization.reset_claim_generation)
-    return AuthoringNotReady<void>(generation_, "program_reset_status_mismatch");
+    return AuthoringNotReady<void>(generation_, ErrorReason::program_reset_status_mismatch);
   if (!authorization.reset_claim_generation) {
     if (entry->claim.intent.owner_transaction_id !=
         CellAdmissionOwnerTransactionId(*authorization.program_run_id))
-      return AuthoringNotReady<void>(generation_, "program_reset_claim_not_exact");
+      return AuthoringNotReady<void>(generation_, ErrorReason::program_reset_claim_not_exact);
   } else {
     const auto identity = ProgramResetClaimRequestKey(status);
     if (!identity.ok() || entry->claim.intent.request_key != identity.value())
-      return AuthoringNotReady<void>(generation_, "program_reset_claim_not_exact");
+      return AuthoringNotReady<void>(generation_, ErrorReason::program_reset_claim_not_exact);
   }
   return Result<void>::Ok();
 }
@@ -288,7 +297,7 @@ Result<ProgramCycleStatusDTO> KernelCellAdmissionOwner::CurrentResetLocked(
       !readiness_.program_cycle_status || !manager_liveness_required_set_ ||
       manager_liveness_current_unfenced_count_ != manager_liveness_rows_.size() ||
       route_recovery_pending_) {
-    return AuthoringNotReady<ProgramCycleStatusDTO>(generation_, "program_reset_status_not_current");
+    return AuthoringNotReady<ProgramCycleStatusDTO>(generation_, ErrorReason::program_reset_status_not_current);
   }
   const auto current = Result<ProgramCycleStatusDTO>::Ok(carried);
   const auto& cycle = current.value();
@@ -301,7 +310,7 @@ Result<ProgramCycleStatusDTO> KernelCellAdmissionOwner::CurrentResetLocked(
        observed.state != ProgramCycleStateDTO::kRecoveryRequired &&
        !(observed.state == ProgramCycleStateDTO::kTerminalAwaitingReset &&
          cycle.program_run_id && !cycle.cycle_claim_generation))) {
-    return AuthoringNotReady<ProgramCycleStatusDTO>(generation_, "program_reset_status_mismatch");
+    return AuthoringNotReady<ProgramCycleStatusDTO>(generation_, ErrorReason::program_reset_status_mismatch);
   }
   if (observed.accepted_reset) {
     auto previous = *observed.accepted_reset;
@@ -309,7 +318,7 @@ Result<ProgramCycleStatusDTO> KernelCellAdmissionOwner::CurrentResetLocked(
     previous.reset_claim_generation.reset();
     accepted.reset_claim_generation.reset();
     if (previous != accepted) {
-      return AuthoringNotReady<ProgramCycleStatusDTO>(generation_, "program_reset_accepted_identity_mismatch");
+      return AuthoringNotReady<ProgramCycleStatusDTO>(generation_, ErrorReason::program_reset_accepted_identity_mismatch);
     }
   }
   return current;
@@ -332,9 +341,7 @@ bool KernelCellAdmissionOwner::MatchingProgramResetLocked(
 
 Result<void> KernelCellAdmissionOwner::AdvanceGenerationLocked() {
   if (generation_.value() >= 9'007'199'254'740'991ULL) {
-    return Result<void>::Err(ErrorDTO{"authoring_not_ready",
-                                      "cell-authoring admission is not ready",
-                                      {{"reason", "admission_generation_exhausted"}}});
+    return Result<void>::Err(MakeError("authoring_not_ready", ErrorReason::admission_generation_exhausted));
   }
   NextGenerationLocked();
   return Result<void>::Ok();
@@ -375,7 +382,7 @@ Result<void> KernelCellAdmissionOwner::ValidateProgramRunnerContactLossSource(
   if (!valid.ok()) return valid;
   std::lock_guard lock(mutex_);
   if (!manager_liveness_required_set_) {
-    return Reject<void>("invalid_request", "program_runner_contact_loss_invalid");
+    return Reject<void>("invalid_request", ErrorReason::program_runner_contact_loss_invalid);
   }
   return Result<void>::Ok();
 }
@@ -392,7 +399,7 @@ Result<AuthoringAdmissionDTO> KernelCellAdmissionOwner::UpdateCellAdmissionReadi
       snapshot.unsettled_effect_count > kMaximumCellAdmissionScopeEntries ||
       !snapshot.program_cycle_status.has_value() ||
       !ValidateProgramCycleStatus(*snapshot.program_cycle_status).ok()) {
-    return Reject<AuthoringAdmissionDTO>("invalid_request", "readiness_snapshot_invalid");
+    return Reject<AuthoringAdmissionDTO>("invalid_request", ErrorReason::readiness_snapshot_invalid);
   }
   // F8 and O20 (S1.7 (b)): a readiness change advances the generation.
   std::lock_guard transition_lock(liveness_transition_mutex_);
@@ -400,12 +407,12 @@ Result<AuthoringAdmissionDTO> KernelCellAdmissionOwner::UpdateCellAdmissionReadi
   if (snapshot.program_runner_loss &&
       (!ValidateProgramRunnerContactLoss(*snapshot.program_runner_loss).ok() ||
        snapshot.program_cycle_status_current || !manager_liveness_required_set_)) {
-    return Reject<AuthoringAdmissionDTO>("invalid_request", "program_runner_contact_loss_invalid");
+    return Reject<AuthoringAdmissionDTO>("invalid_request", ErrorReason::program_runner_contact_loss_invalid);
   }
   if (readiness_ != snapshot) {
     if (generation_.value() >= 9'007'199'254'740'991ULL) {
       return AuthoringNotReady<AuthoringAdmissionDTO>(generation_,
-                                                      "admission_generation_exhausted");
+                                                      ErrorReason::admission_generation_exhausted);
     }
     readiness_ = snapshot;
     NextGenerationLocked();
@@ -421,12 +428,12 @@ Result<void> KernelCellAdmissionOwner::Publish(
     const ManagerLivenessObservationDTO& observation,
     std::shared_ptr<IIoSignalService>* actual_retired_service) {
   if (!ValidateManagerLivenessObservation(observation).ok()) {
-    return Reject<void>("invalid_request", "manager_liveness_observation_invalid");
+    return Reject<void>("invalid_request", ErrorReason::manager_liveness_observation_invalid);
   }
   std::lock_guard transition_lock(liveness_transition_mutex_);
   std::unique_lock lock(mutex_);
   if (!manager_liveness_required_set_.has_value()) {
-    return Reject<void>("invalid_request", "manager_liveness_set_not_configured");
+    return Reject<void>("invalid_request", ErrorReason::manager_liveness_set_not_configured);
   }
   const auto& status = observation.status;
   const auto found = std::lower_bound(manager_liveness_rows_.begin(), manager_liveness_rows_.end(),
@@ -436,13 +443,13 @@ Result<void> KernelCellAdmissionOwner::Publish(
                                       });
   if (found == manager_liveness_rows_.end() ||
       found->receiver.runtime_unit_id != status.receiver_runtime_unit_id) {
-    return Reject<void>("invalid_request", "manager_liveness_receiver_foreign");
+    return Reject<void>("invalid_request", ErrorReason::manager_liveness_receiver_foreign);
   }
   const bool retry_pending_fence = status.receiver_status_sequence == found->status_sequence &&
                                    found->generation_advance_pending && status.command_fenced;
   if (status.receiver_status_sequence < found->status_sequence ||
       (status.receiver_status_sequence == found->status_sequence && !retry_pending_fence)) {
-    return Reject<void>("invalid_request", "manager_liveness_status_not_strict");
+    return Reject<void>("invalid_request", ErrorReason::manager_liveness_status_not_strict);
   }
   const bool next_current =
       status.state == ManagerLivenessStateDTO::kCurrent && !status.command_fenced;
@@ -477,7 +484,7 @@ Result<void> KernelCellAdmissionOwner::Publish(
   if (!transition_required) return invalidated;
   if (generation_.value() >= kMaximumManagerLivenessCounter) {
     if (!invalidated.ok()) return invalidated;
-    return Reject<void>("authoring_not_ready", "admission_generation_exhausted");
+    return Reject<void>("authoring_not_ready", ErrorReason::admission_generation_exhausted);
   }
   NextGenerationLocked();
   const auto current = std::lower_bound(
@@ -507,7 +514,7 @@ Result<AuthoringAdmissionDTO> KernelCellAdmissionOwner::ReplaceManagerLivenessRe
     std::shared_ptr<IIoSignalService>* actual_retired_service) {
   if (!ValidateManagerLivenessRequiredSet(required_set).ok()) {
     return Reject<AuthoringAdmissionDTO>("invalid_request",
-                                         "manager_liveness_required_set_invalid");
+                                         ErrorReason::manager_liveness_required_set_invalid);
   }
   auto next_set = required_set;
   std::vector<ManagerLivenessRow> next_rows;
@@ -585,7 +592,7 @@ Result<CellAdmissionClaimDTO> KernelCellAdmissionOwner::AcquireManualCellAdmissi
     const CellAdmissionClaimIntentDTO& intent,
     const CellAdmissionInterventionValidator& validate_offer) {
   if (intent.claim_kind != CellAdmissionClaimKindDTO::kManualOperation || !validate_offer) {
-    return Reject<CellAdmissionClaimDTO>("invalid_request", "manual_offer_validator_required");
+    return Reject<CellAdmissionClaimDTO>("invalid_request", ErrorReason::manual_offer_validator_required);
   }
   return AcquireClaim(intent, validate_offer);
 }
@@ -598,7 +605,7 @@ Result<CellAdmissionClaimDTO> KernelCellAdmissionOwner::AcquireConfigurationAppl
       !intent.scope.configurations.empty() || intent.program_cycle_evidence ||
       intent.intervention_evidence || intent.program_node_evidence || !validate) {
     return Reject<CellAdmissionClaimDTO>("invalid_request",
-                                         "configuration_apply_validator_required");
+                                         ErrorReason::configuration_apply_validator_required);
   }
   return AcquireClaim(intent, {}, validate);
 }
@@ -622,10 +629,10 @@ Result<CellAdmissionClaimDTO> KernelCellAdmissionOwner::AcquireClaim(
   timing.record->owner_wait += detail::AdmissionTiming::Clock::now() - wait_start;
   if (const auto* replay = FindReplayLocked(intent); replay != nullptr) {
     if (replay->claim.intent != intent) {
-      return Reject<CellAdmissionClaimDTO>("request_id_conflict", "request_reuse_conflict");
+      return Reject<CellAdmissionClaimDTO>("request_id_conflict", ErrorReason::request_reuse_conflict);
     }
     if (replay->release.has_value()) {
-      return Reject<CellAdmissionClaimDTO>("request_result_expired", "request_result_compacted");
+      return Reject<CellAdmissionClaimDTO>("request_result_expired", ErrorReason::request_result_compacted);
     }
     return Result<CellAdmissionClaimDTO>::Ok(replay->claim);
   }
@@ -640,9 +647,9 @@ Result<CellAdmissionClaimDTO> KernelCellAdmissionOwner::AcquireClaim(
   if (compacted != membership_.end()) {
     if (compacted->owner_role != intent.owner_role ||
         compacted->semantic_intent_digest != intent_digest.value()) {
-      return Reject<CellAdmissionClaimDTO>("request_id_conflict", "request_reuse_conflict");
+      return Reject<CellAdmissionClaimDTO>("request_id_conflict", ErrorReason::request_reuse_conflict);
     }
-    return Reject<CellAdmissionClaimDTO>("request_result_expired", "request_result_compacted");
+    return Reject<CellAdmissionClaimDTO>("request_result_expired", ErrorReason::request_result_compacted);
   }
   // The intent's expected admission generation is claim evidence only and is
   // never compared: every admission fact below is evaluated now, under these
@@ -652,7 +659,7 @@ Result<CellAdmissionClaimDTO> KernelCellAdmissionOwner::AcquireClaim(
   // parent alternative still requires its positive plan validation below.
   if (route_recovery_pending_ &&
       intent.claim_kind != CellAdmissionClaimKindDTO::kInterventionOrRecovery) {
-    return AuthoringNotReady<CellAdmissionClaimDTO>(generation_, "route_recovery_pending");
+    return AuthoringNotReady<CellAdmissionClaimDTO>(generation_, ErrorReason::route_recovery_pending);
   }
   const auto retire_released = [&](const auto& entry) {
     return entry.release.has_value() && entry.claim.intent.owner_role == intent.owner_role;
@@ -660,7 +667,7 @@ Result<CellAdmissionClaimDTO> KernelCellAdmissionOwner::AcquireClaim(
   const auto retired_count =
       static_cast<std::size_t>(std::count_if(entries_.begin(), entries_.end(), retire_released));
   if (membership_.size() - retired_count >= capacity_) {
-    return Reject<CellAdmissionClaimDTO>("request_ledger_full", "claim_capacity_exhausted");
+    return Reject<CellAdmissionClaimDTO>("request_ledger_full", ErrorReason::claim_capacity_exhausted);
   }
 
   std::vector<CellAdmissionClaimDTO> configuration_held;
@@ -670,7 +677,7 @@ Result<CellAdmissionClaimDTO> KernelCellAdmissionOwner::AcquireClaim(
         if (entry.claim.intent.claim_kind != CellAdmissionClaimKindDTO::kManagerApply ||
             entry.claim.intent.owner_role != ApplicationRole::kManager) {
           return AuthoringNotReady<CellAdmissionClaimDTO>(generation_,
-                                                          "configuration_apply_foreign_claim");
+                                                          ErrorReason::configuration_apply_foreign_claim);
         }
         configuration_held.push_back(entry.claim);
       }
@@ -688,7 +695,7 @@ Result<CellAdmissionClaimDTO> KernelCellAdmissionOwner::AcquireClaim(
       readiness_.program_cycle_status->state == ProgramCycleStateDTO::kResetting &&
       readiness_.program_cycle_status->cycle_claim_generation ==
           parent_program_cycle_claim(intent)) {
-    return AuthoringNotReady<CellAdmissionClaimDTO>(generation_, "program_cycle_resetting");
+    return AuthoringNotReady<CellAdmissionClaimDTO>(generation_, ErrorReason::program_cycle_resetting);
   }
   if (intent.program_node_evidence.has_value()) {
     const auto& evidence = *intent.program_node_evidence;
@@ -697,7 +704,7 @@ Result<CellAdmissionClaimDTO> KernelCellAdmissionOwner::AcquireClaim(
         parent->claim.intent.owner_transaction_id !=
             CellAdmissionOwnerTransactionId(evidence.program_run_id)) {
       return AuthoringNotReady<CellAdmissionClaimDTO>(generation_,
-                                                      "program_node_parent_not_current");
+                                                      ErrorReason::program_node_parent_not_current);
     }
     // A captured first tick can overtake Manager's first Starting publication.
     // Only the exact held parent and sealed capture below authorize that child;
@@ -715,12 +722,12 @@ Result<CellAdmissionClaimDTO> KernelCellAdmissionOwner::AcquireClaim(
     if (!readiness_.program_cycle_status_current || !cycle ||
         (!idle_predecessor && !matching_cycle)) {
       auto rejected =
-          AuthoringNotReady<CellAdmissionClaimDTO>(generation_, "program_node_cycle_not_current");
+          AuthoringNotReady<CellAdmissionClaimDTO>(generation_, ErrorReason::program_node_cycle_not_current);
       auto error = rejected.error();
-      error.details.emplace("program_cycle_status_current",
-                            readiness_.program_cycle_status_current ? "true" : "false");
-      error.details.emplace("observed_program_cycle_state",
-                            cycle ? std::string(to_string(cycle->state)) : "unknown");
+      auto* details = DetailsOf<link::ErrorDetailsAuthoringAdmissionT>(error);
+      details->program_cycle_status_current = readiness_.program_cycle_status_current;
+      // Absent when no cycle status is held.
+      if (cycle) details->observed_program_cycle_state = CycleStateMember(cycle->state);
       return Result<CellAdmissionClaimDTO>::Err(std::move(error));
     }
     if (!manager_liveness_required_set_.has_value() ||
@@ -729,33 +736,17 @@ Result<CellAdmissionClaimDTO> KernelCellAdmissionOwner::AcquireClaim(
         readiness_.blocking_fault_count != 0U || readiness_.unresolved_owner_count != 0U ||
         readiness_.unsettled_effect_count != 0U) {
       auto rejected = AuthoringNotReady<CellAdmissionClaimDTO>(
-          generation_, "program_node_dependencies_not_current");
+          generation_, ErrorReason::program_node_dependencies_not_current);
       auto error = rejected.error();
-      error.details.emplace("manager_liveness_required_set_present",
-                            manager_liveness_required_set_.has_value() ? "true" : "false");
-      error.details.emplace("manager_liveness_current_unfenced_count",
-                            std::to_string(manager_liveness_current_unfenced_count_));
-      error.details.emplace("manager_liveness_required_count",
-                            std::to_string(manager_liveness_rows_.size()));
-      error.details.emplace("deployment_status_current",
-                            readiness_.deployment_status_current ? "true" : "false");
-      error.details.emplace("deployment_converged",
-                            readiness_.deployment_converged ? "true" : "false");
-      error.details.emplace("blocking_fault_count",
-                            std::to_string(readiness_.blocking_fault_count));
-      error.details.emplace("unresolved_owner_count",
-                            std::to_string(readiness_.unresolved_owner_count));
-      error.details.emplace("unsettled_effect_count",
-                            std::to_string(readiness_.unsettled_effect_count));
-      // Program failure projections retain the bounded message, while their
-      // registered detail keys intentionally omit private admission facts.
-      for (const auto* key : {"manager_liveness_required_set_present",
-                              "manager_liveness_current_unfenced_count",
-                              "manager_liveness_required_count", "deployment_status_current",
-                              "deployment_converged", "blocking_fault_count",
-                              "unresolved_owner_count", "unsettled_effect_count"}) {
-        error.message.append("; ").append(key).append("=").append(error.details.at(key));
-      }
+      auto* details = DetailsOf<link::ErrorDetailsAuthoringAdmissionT>(error);
+      details->manager_liveness_required_set_present = manager_liveness_required_set_.has_value();
+      details->manager_liveness_current_unfenced_count = manager_liveness_current_unfenced_count_;
+      details->manager_liveness_required_count = manager_liveness_rows_.size();
+      details->deployment_status_current = readiness_.deployment_status_current;
+      details->deployment_converged = readiness_.deployment_converged;
+      details->blocking_fault_count = readiness_.blocking_fault_count;
+      details->unresolved_owner_count = readiness_.unresolved_owner_count;
+      details->unsettled_effect_count = readiness_.unsettled_effect_count;
       return Result<CellAdmissionClaimDTO>::Err(std::move(error));
     }
     // Concurrent children of this parent retain their owners' existing narrow
@@ -766,7 +757,7 @@ Result<CellAdmissionClaimDTO> KernelCellAdmissionOwner::AcquireClaim(
                  (!entry.claim.intent.program_node_evidence.has_value() ||
                   parent_program_cycle_claim(entry.claim.intent) != parent->claim.claim_generation);
         })) {
-      return AuthoringNotReady<CellAdmissionClaimDTO>(generation_, "program_node_claim_conflict");
+      return AuthoringNotReady<CellAdmissionClaimDTO>(generation_, ErrorReason::program_node_claim_conflict);
     }
     // Ordinary admission is held by the composing Kernel across this bounded
     // fence check and the commit below. Resume cannot release the fence until
@@ -780,7 +771,7 @@ Result<CellAdmissionClaimDTO> KernelCellAdmissionOwner::AcquireClaim(
         !readiness_.program_cycle_status_current || !readiness_.program_cycle_status ||
         readiness_.program_cycle_status->state != ProgramCycleStateDTO::kIdleAfterReset) {
       return AuthoringNotReady<CellAdmissionClaimDTO>(
-          generation_, "configuration_apply_dependencies_not_current");
+          generation_, ErrorReason::configuration_apply_dependencies_not_current);
     }
     // Installed inventory and each immutable old terminal must be independently
     // proved. This is not a generic readiness/fault bypass or live-owner takeover.
@@ -793,39 +784,36 @@ Result<CellAdmissionClaimDTO> KernelCellAdmissionOwner::AcquireClaim(
     if (intent.claim_kind == CellAdmissionClaimKindDTO::kManualOperation) {
       if (!ManualParentReadyLocked(parent)) {
         return AuthoringNotReady<CellAdmissionClaimDTO>(generation_,
-                                                        "manual_handover_parent_not_current");
+                                                        ErrorReason::manual_handover_parent_not_current);
       }
     }
     const bool compatible =
         held_claim_count_ == 0U || (held_claim_count_ == 1U && parent != nullptr);
     if (!compatible || !validate_offer) {
-      return AuthoringNotReady<CellAdmissionClaimDTO>(generation_, "intervention_offer_not_exact");
+      return AuthoringNotReady<CellAdmissionClaimDTO>(generation_, ErrorReason::intervention_offer_not_exact);
     }
     auto evidence = validate_offer(
         intent,
         parent == nullptr ? std::nullopt : std::optional<CellAdmissionClaimDTO>(parent->claim));
     if (!evidence.ok()) {
       auto error =
-          AuthoringNotReady<CellAdmissionClaimDTO>(generation_, "intervention_offer_not_current")
+          AuthoringNotReady<CellAdmissionClaimDTO>(generation_, ErrorReason::intervention_offer_not_current)
               .error();
-      const auto reason = evidence.error().details.find("reason");
-      error.details.emplace("intervention_offer_reason", reason == evidence.error().details.end()
-                                                             ? evidence.error().code
-                                                             : reason->second);
+      SetCause(error, evidence.error());
       return Result<CellAdmissionClaimDTO>::Err(std::move(error));
     }
   } else if (intent.claim_kind == CellAdmissionClaimKindDTO::kProgramReset) {
     if (!program_reset_status || !MatchingProgramResetLocked(intent, *program_reset_status)) {
-      return AuthoringNotReady<CellAdmissionClaimDTO>(generation_, "program_reset_not_current");
+      return AuthoringNotReady<CellAdmissionClaimDTO>(generation_, ErrorReason::program_reset_not_current);
     }
   } else if (!AdmissionLocked().authoring_allowed && !MatchingStartingProgramCycleLocked(intent)) {
-    return AuthoringNotReady<CellAdmissionClaimDTO>(generation_, "positive_admission_required");
+    return AuthoringNotReady<CellAdmissionClaimDTO>(generation_, ErrorReason::positive_admission_required);
   }
 
   CellAdmissionClaimDTO claim{intent, next_claim_generation_, generation_, clock_.now()};
   if (claim.accepted_at_ns < 0 || generation_.value() >= 9'007'199'254'740'991ULL ||
       next_claim_generation_.value() >= 9'007'199'254'740'991ULL) {
-    return AuthoringNotReady<CellAdmissionClaimDTO>(generation_, "acceptance_time_invalid");
+    return AuthoringNotReady<CellAdmissionClaimDTO>(generation_, ErrorReason::acceptance_time_invalid);
   }
   std::vector<CellAdmissionRecoveryLedgerEntryDTO> footprint_entries;
   footprint_entries.reserve(entries_.size() + 1U);
@@ -838,7 +826,7 @@ Result<CellAdmissionClaimDTO> KernelCellAdmissionOwner::AcquireClaim(
   const auto footprint = ComputeCellAdmissionRecoveryFootprint(
       AdmissionGeneration(generation_.value() + 1U), footprint_entries);
   if (!footprint.ok() || !footprint.value().admitted()) {
-    return Reject<CellAdmissionClaimDTO>("invalid_request", "recovery_footprint_exceeded");
+    return Reject<CellAdmissionClaimDTO>("invalid_request", ErrorReason::recovery_footprint_exceeded);
   }
   std::vector<RequestKey> retired_request_keys;
   retired_request_keys.reserve(retired_count);
@@ -904,12 +892,12 @@ Result<AuthoringAdmissionDTO> KernelCellAdmissionOwner::ReleaseCellAdmissionClai
   if (entry == nullptr || !SameReleaseIdentity(entry->claim, release) ||
       !SettlementKindCompatible(entry->claim.intent.claim_kind,
                                 release.settlement.settlement_kind)) {
-    return Reject<AuthoringAdmissionDTO>("stale_generation", "claim_release_not_exact");
+    return Reject<AuthoringAdmissionDTO>("stale_generation", ErrorReason::claim_release_not_exact);
   }
   if (entry->claim.intent.claim_kind == CellAdmissionClaimKindDTO::kProgramCycle &&
       HasUnsettledChildrenLocked(entry->claim.claim_generation)) {
     return AuthoringNotReady<AuthoringAdmissionDTO>(generation_,
-                                                    "parent_cycle_intervention_unsettled");
+                                                    ErrorReason::parent_cycle_intervention_unsettled);
   }
   // Program-cycle and Program-Reset releases: the exact held identity, the
   // settlement kind and the settled children above are the whole proof; the
@@ -918,17 +906,17 @@ Result<AuthoringAdmissionDTO> KernelCellAdmissionOwner::ReleaseCellAdmissionClai
       entry->claim.intent.claim_kind != CellAdmissionClaimKindDTO::kProgramReset) {
     if (!settlement_validator_) {
       return AuthoringNotReady<AuthoringAdmissionDTO>(generation_,
-                                                      "settlement_validator_unavailable");
+                                                      ErrorReason::settlement_validator_unavailable);
     }
     const auto settlement_start = detail::AdmissionTiming::Clock::now();
     auto settlement = settlement_validator_(entry->claim, release);
     timing.record->settlement += detail::AdmissionTiming::Clock::now() - settlement_start;
     if (!settlement.ok()) {
-      return AuthoringNotReady<AuthoringAdmissionDTO>(generation_, "settlement_not_proven");
+      return AuthoringNotReady<AuthoringAdmissionDTO>(generation_, ErrorReason::settlement_not_proven);
     }
   }
   if (generation_.value() >= 9'007'199'254'740'991ULL) {
-    return AuthoringNotReady<AuthoringAdmissionDTO>(generation_, "admission_generation_exhausted");
+    return AuthoringNotReady<AuthoringAdmissionDTO>(generation_, ErrorReason::admission_generation_exhausted);
   }
   entry->release = release;
   --held_claim_count_;
@@ -956,7 +944,7 @@ Result<AuthoringAdmissionDTO> KernelCellAdmissionOwner::ReleaseTerminalApplyClai
       !SameReleaseIdentity(fresh_claim, fresh_success_release) ||
       fresh_success_release.settlement.settlement_kind !=
           CellAdmissionSettlementKindDTO::kTerminalEffectsSettled) {
-    return Reject<AuthoringAdmissionDTO>("invalid_request", "fresh_apply_success_not_exact");
+    return Reject<AuthoringAdmissionDTO>("invalid_request", ErrorReason::fresh_apply_success_not_exact);
   }
   std::vector<CellAdmissionClaimDTO> old;
   for (const auto& entry : entries_) {
@@ -964,7 +952,7 @@ Result<AuthoringAdmissionDTO> KernelCellAdmissionOwner::ReleaseTerminalApplyClai
     if (entry.claim.intent.claim_kind != CellAdmissionClaimKindDTO::kManagerApply ||
         entry.claim.intent.owner_role != ApplicationRole::kManager) {
       return AuthoringNotReady<AuthoringAdmissionDTO>(generation_,
-                                                      "fresh_apply_success_foreign_claim");
+                                                      ErrorReason::fresh_apply_success_foreign_claim);
     }
     if (entry.claim == fresh_claim) continue;
     old.push_back(entry.claim);
@@ -1109,10 +1097,10 @@ Result<void> KernelCellAdmissionOwner::ValidateProgramResetSceneAuthorization(
   if (std::none_of(entries_.begin(), entries_.end(), [&](const auto& row) {
         return row.claim.claim_generation == held_generation && !row.release;
       })) {
-    return AuthoringNotReady<void>(generation_, "program_reset_claim_not_exact");
+    return AuthoringNotReady<void>(generation_, ErrorReason::program_reset_claim_not_exact);
   }
   if (!readiness_.program_cycle_status_current || !readiness_.program_cycle_status.has_value()) {
-    return AuthoringNotReady<void>(generation_, "program_reset_status_not_current");
+    return AuthoringNotReady<void>(generation_, ErrorReason::program_reset_status_not_current);
   }
   if (authorization.reset_claim) {
     const auto& expected = *authorization.reset_claim;
@@ -1122,7 +1110,7 @@ Result<void> KernelCellAdmissionOwner::ValidateProgramResetSceneAuthorization(
     if (entry == entries_.end() || entry->release || held_claim_count_ != 1U ||
         entry->claim.intent.claim_kind != CellAdmissionClaimKindDTO::kProgramReset ||
         entry->claim.intent.owner_role != ApplicationRole::kProgramRunner) {
-      return AuthoringNotReady<void>(generation_, "program_reset_claim_not_exact");
+      return AuthoringNotReady<void>(generation_, ErrorReason::program_reset_claim_not_exact);
     }
     const auto current = CurrentResetLocked(entry->claim.intent, authorization.program_cycle_status);
     if (!current.ok()) return Result<void>::Err(current.error());
@@ -1136,7 +1124,7 @@ Result<void> KernelCellAdmissionOwner::ValidateProgramResetSceneAuthorization(
         accepted.reset_claim_generation != expected.reset_claim_generation ||
         !identity.ok() ||
         entry->claim.intent.request_key != identity.value()) {
-      return AuthoringNotReady<void>(generation_, "program_reset_status_mismatch");
+      return AuthoringNotReady<void>(generation_, ErrorReason::program_reset_status_mismatch);
     }
     return Result<void>::Ok();
   }
@@ -1148,23 +1136,23 @@ Result<void> KernelCellAdmissionOwner::ValidateProgramResetSceneAuthorization(
       entry->claim.intent.owner_role != ApplicationRole::kProgramRunner ||
       entry->claim.intent.owner_transaction_id !=
           CellAdmissionOwnerTransactionId(authorization.program_run_id)) {
-    return AuthoringNotReady<void>(generation_, "program_reset_claim_not_exact");
+    return AuthoringNotReady<void>(generation_, ErrorReason::program_reset_claim_not_exact);
   }
   const auto current = CurrentResetLocked(entry->claim.intent, authorization.program_cycle_status);
   if (!current.ok()) return Result<void>::Err(current.error());
   const auto& status = current.value();
   if (!status.accepted_reset->reload_initial_scene) {
-    return AuthoringNotReady<void>(generation_, "program_reset_scene_not_selected");
+    return AuthoringNotReady<void>(generation_, ErrorReason::program_reset_scene_not_selected);
   }
   if (status.program_run_id != std::optional<ProgramRunNumber>{authorization.program_run_id} ||
       status.cycle_claim_generation !=
           std::optional<CellAdmissionClaimGeneration>{authorization.cycle_claim_generation} ||
       status.terminal_or_settlement_reference !=
           std::optional<ContentDigest>{authorization.terminal_or_settlement_reference}) {
-    return AuthoringNotReady<void>(generation_, "program_reset_status_mismatch");
+    return AuthoringNotReady<void>(generation_, ErrorReason::program_reset_status_mismatch);
   }
   if (HasUnsettledChildrenLocked(entry->claim.claim_generation)) {
-    return AuthoringNotReady<void>(generation_, "program_reset_child_unsettled");
+    return AuthoringNotReady<void>(generation_, ErrorReason::program_reset_child_unsettled);
   }
   return Result<void>::Ok();
 }

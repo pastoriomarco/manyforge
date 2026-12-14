@@ -46,18 +46,20 @@ using BodyList = std::vector<const CollisionWorldBody*>;
   return found != world.bodies.end() && found->body_id == body_id ? &*found : nullptr;
 }
 
+using SelectionKind = decltype(link::ErrorDetailsCollisionT::selection_kind)::value_type;
+
 struct SelectedBodies {
   BodyList bodies;
   /// False when a selection that must name something names nothing.
   bool resolved = true;
-  std::string_view unresolved_kind;
+  SelectionKind unresolved_kind{};
   std::string unresolved_reference;
 };
 
 void select(const CollisionWorldSnapshot& world, const CollisionRuleSelection& selection,
             SelectedBodies& selected) {
   const auto before = selected.bodies.size();
-  const auto unresolved = [&](const std::string_view kind, std::string reference) {
+  const auto unresolved = [&](const SelectionKind kind, std::string reference) {
     if (selected.resolved) {
       selected.resolved = false;
       selected.unresolved_kind = kind;
@@ -76,13 +78,13 @@ void select(const CollisionWorldSnapshot& world, const CollisionRuleSelection& s
             }
           }
           if (selected.bodies.size() == before) {
-            unresolved("component", value.component_id.value());
+            unresolved(SelectionKind::component, value.component_id.value());
           }
         } else if constexpr (std::is_same_v<Value, CollisionRuleResolvedBodiesSelection>) {
           for (const auto& body_id : value.collision_body_ids) {
             const auto* body = find_body(world, body_id);
             if (body == nullptr || body->owner_kind != CollisionOwnerKind::kComponentModelBody) {
-              unresolved("collision_body", body_id);
+              unresolved(SelectionKind::collision_body, body_id);
               continue;
             }
             selected.bodies.push_back(body);
@@ -96,7 +98,7 @@ void select(const CollisionWorldSnapshot& world, const CollisionRuleSelection& s
             }
           }
           if (selected.bodies.size() == before) {
-            unresolved("link", value.component_id.value() + "/" + value.link);
+            unresolved(SelectionKind::link, value.component_id.value() + "/" + value.link);
           }
         } else if constexpr (std::is_same_v<Value, CollisionRuleAttachedObjectSelection>) {
           // Nothing carried is a rule without pairs, not an error.
@@ -133,7 +135,7 @@ void select(const CollisionWorldSnapshot& world, const CollisionRuleSelection& s
             }
           }
           if (selected.bodies.size() == before) {
-            unresolved("scene_object", value.scene_resource_id.value());
+            unresolved(SelectionKind::scene_object, value.scene_resource_id.value());
           }
         }
       },
@@ -163,14 +165,12 @@ struct PairRule {
 using PairRules = std::map<CollisionPairId, PairRule>;
 
 [[nodiscard]] ErrorDTO unresolved_error(const CollisionRule& rule, const SelectedBodies& side) {
-  return ErrorDTO{kErrorInvalidCollisionRule,
-                  "Collision rule '" + rule.rule_id + "' selects a " +
-                      std::string(side.unresolved_kind) + " that is not in the collision world: " +
-                      side.unresolved_reference,
-                  {{"reason", "collision_rule_selection_unresolved"},
-                   {"collision_rule_id", rule.rule_id},
-                   {"selection_kind", std::string(side.unresolved_kind)},
-                   {"reference_id", side.unresolved_reference}}};
+  link::ErrorDetailsCollisionT details;
+  details.collision_rule_id = rule.rule_id;
+  details.selection_kind = side.unresolved_kind;
+  details.reference_id = side.unresolved_reference;
+  return MakeError(kErrorInvalidCollisionRule, ErrorReason::collision_rule_selection_unresolved,
+                   std::move(details));
 }
 
 /// The pairs outside the rule table: two static bodies, and the grip pairs of
@@ -217,15 +217,14 @@ struct NeverRuled {
         const auto [held, inserted] =
             pairs.emplace(std::move(pair), PairRule{&rule, side_a_is_body_b});
         if (!inserted && held->second.rule != &rule) {
-          return Result<PairRules>::Err(ErrorDTO{
-              kErrorInvalidCollisionRule,
-              "Collision rules '" + held->second.rule->rule_id + "' and '" + rule.rule_id +
-                  "' hold the same pair: " + held->first.body_a + " and " + held->first.body_b,
-              {{"reason", "collision_rules_overlap"},
-               {"collision_rule_id", held->second.rule->rule_id},
-               {"other_collision_rule_id", rule.rule_id},
-               {"body_a", held->first.body_a},
-               {"body_b", held->first.body_b}}});
+          link::ErrorDetailsCollisionT details;
+          details.collision_rule_id = held->second.rule->rule_id;
+          details.other_collision_rule_id = rule.rule_id;
+          details.body_a = held->first.body_a;
+          details.body_b = held->first.body_b;
+          return Result<PairRules>::Err(MakeError(kErrorInvalidCollisionRule,
+                                                  ErrorReason::collision_rules_overlap,
+                                                  std::move(details)));
         }
       }
     }
@@ -368,13 +367,12 @@ Result<std::vector<CollisionPairId>> resolve_collision_selection_pairs(
     const CollisionWorldSnapshot& world, const std::vector<CollisionRuleSelection>& a,
     const std::vector<CollisionRuleSelection>& b) {
   const auto unresolved = [](const SelectedBodies& side) {
-    return Result<std::vector<CollisionPairId>>::Err(ErrorDTO{
-        kErrorInvalidCollisionRule,
-        "The selection names a " + std::string(side.unresolved_kind) +
-            " that is not in the collision world: " + side.unresolved_reference,
-        {{"reason", "collision_rule_selection_unresolved"},
-         {"selection_kind", std::string(side.unresolved_kind)},
-         {"reference_id", side.unresolved_reference}}});
+    link::ErrorDetailsCollisionT details;
+    details.selection_kind = side.unresolved_kind;
+    details.reference_id = side.unresolved_reference;
+    return Result<std::vector<CollisionPairId>>::Err(
+        MakeError(kErrorInvalidCollisionRule, ErrorReason::collision_rule_selection_unresolved,
+                  std::move(details)));
   };
   const auto side_a = select_side(world, a);
   if (!side_a.resolved) {

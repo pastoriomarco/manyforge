@@ -12,8 +12,8 @@ namespace {
 namespace core = manyforge::core;
 namespace deployment = manyforge::deployment;
 
-[[noreturn]] void Fail(const std::string &detail) {
-  throw ManagerSelectedBundleTransitionCoordinatorError(detail);
+[[noreturn]] void Fail(std::string path, const core::ProblemKind kind) {
+  throw ManagerSelectedBundleTransitionCoordinatorError(std::move(path), kind);
 }
 
 [[nodiscard]] bool ExactPublication(
@@ -42,14 +42,16 @@ namespace deployment = manyforge::deployment;
 
 ManagerSelectedBundleTransitionEffectUncertainError::
     ManagerSelectedBundleTransitionEffectUncertainError(
-        std::string detail,
+        std::string path, const core::ProblemKind kind,
         core::ActiveBundlePublicationRequestDTO publication_request,
         core::ProjectionMaintenanceInitializationQueryDTO scene_status_query,
         std::optional<core::ActiveBundlePublicationReceiptDTO>
             observed_publication,
         std::optional<core::ProjectionMaintenanceInitializationStatusDTO>
-            observed_scene_status)
-    : ManagerSelectedBundleTransitionCoordinatorError(std::move(detail)),
+            observed_scene_status,
+        std::optional<core::ErrorDTO> cause)
+    : ManagerSelectedBundleTransitionCoordinatorError(
+          std::move(path), kind, std::nullopt, {}, std::move(cause)),
       publication_request_(std::move(publication_request)),
       scene_status_query_(std::move(scene_status_query)),
       observed_publication_(std::move(observed_publication)),
@@ -122,7 +124,7 @@ ManagerSelectedBundleTransitionCoordinator::Advance(
        initialized->state !=
            core::ProjectionMaintenanceInitializationState::kCompleted) ||
       !initialized->initial_scene_installed) {
-    Fail("selected-bundle publication requires the final initial Scene");
+    Fail("journal.staged_ready", core::ProblemKind::missing);
   }
   if (!core::SameProjectionIdentity(
           initialized->predecessor_projection_revision,
@@ -131,7 +133,7 @@ ManagerSelectedBundleTransitionCoordinator::Advance(
           apply->intent.candidate_retained_bundle_id ||
       initialized->target_projection_revision.graph_revision !=
           apply->intent.candidate_graph_revision) {
-    Fail("Scene initialization identity differs from the durable Apply");
+    Fail("scene_initialization", core::ProblemKind::mismatch);
   }
 
   if (!deployment::verify_retained_bundle_identity(predecessor) ||
@@ -146,14 +148,14 @@ ManagerSelectedBundleTransitionCoordinator::Advance(
           apply->intent.expected_active_projection_revision.graph_revision ||
       candidate.value().cell_graph.graph_revision !=
           apply->intent.candidate_graph_revision) {
-    Fail("selected retained bundles differ from the durable Apply");
+    Fail("retained_bundle", core::ProblemKind::mismatch);
   }
 
   const auto canonical_bytes = candidate.canonical_bytes();
   if (canonical_bytes.empty() ||
       canonical_bytes.size() >
           static_cast<std::size_t>(std::numeric_limits<std::uint64_t>::max())) {
-    Fail("selected retained bundle has an invalid canonical byte extent");
+    Fail("candidate_bundle", core::ProblemKind::invalid_value);
   }
   // Publication names the Apply's recorded Scene revision as evidence; the
   // Scene owner's own row holds the Scene it actually adopted.
@@ -175,7 +177,7 @@ ManagerSelectedBundleTransitionCoordinator::Advance(
   if (!durable_materialization.has_value() ||
       durable_materialization->private_materialization !=
           expected_materialization) {
-    Fail("selected runtime composition is not durably materialized");
+    Fail("journal.private_materialization", core::ProblemKind::missing);
   }
   ManagerApplyPrivateMaterializationWriteResult materialization{
       *durable_materialization, false};
@@ -189,12 +191,13 @@ ManagerSelectedBundleTransitionCoordinator::Advance(
       materialization.record.private_materialization_content_digest,
   };
   if (!publication_request.valid()) {
-    Fail("selected-bundle publication request is invalid");
+    Fail("publication_request", core::ProblemKind::invalid_value);
   }
   const auto previous_generation =
       ready->staged_ready.predecessor_publication_generation.value();
   if (previous_generation == std::numeric_limits<std::uint64_t>::max()) {
-    Fail("active-bundle publication generation is exhausted");
+    Fail("active_publication.publication_generation",
+         core::ProblemKind::out_of_range);
   }
   const core::ActiveBundlePublicationGeneration expected_generation(
       previous_generation + 1U);
@@ -205,8 +208,11 @@ ManagerSelectedBundleTransitionCoordinator::Advance(
       return publication_store_.ReadActiveBundlePublication(value);
     } catch (const std::exception &error) {
       throw ManagerSelectedBundleTransitionEffectUncertainError(
-          "active-bundle head read failed: " + std::string(error.what()),
-          publication_request, scene_query);
+          "active_publication", core::ProblemKind::integrity_failed,
+          publication_request, scene_query,
+          std::nullopt, std::nullopt,
+          ManagerCauseOf(error, "configuration_preservation_failed",
+                         "component_manager"));
     }
   };
 
@@ -217,7 +223,7 @@ ManagerSelectedBundleTransitionCoordinator::Advance(
         existing.has_value()) {
       if (!ExactPublication(existing->publication.publication_receipt,
                             publication_request, expected_generation)) {
-        Fail("durable publication differs from the selected transition");
+        Fail("journal.publication_receipt", core::ProblemKind::mismatch);
       }
       return ManagerApplyPublicationReceiptWriteResult{*existing, false};
     }
@@ -226,7 +232,7 @@ ManagerSelectedBundleTransitionCoordinator::Advance(
       if (!ExactPublication(possible.value(), publication_request,
                             expected_generation)) {
         throw ManagerSelectedBundleTransitionEffectUncertainError(
-            "current publication belongs to a different transaction",
+            "active_publication", core::ProblemKind::mismatch,
             publication_request, scene_query, possible.value());
       }
       path = ManagerSelectedBundleTransitionPath::kRecoveredPublicationHead;
@@ -240,7 +246,7 @@ ManagerSelectedBundleTransitionCoordinator::Advance(
         !ExactPredecessorPublication(predecessor_head.value(), apply->intent,
                                     *ready)) {
       throw ManagerSelectedBundleTransitionEffectUncertainError(
-          "neither predecessor nor candidate is the durable publication head",
+          "active_publication", core::ProblemKind::stale,
           publication_request, scene_query,
           predecessor_head.ok()
               ? std::optional<core::ActiveBundlePublicationReceiptDTO>{
@@ -251,18 +257,20 @@ ManagerSelectedBundleTransitionCoordinator::Advance(
       try {
         return publication_store_.PublishActiveBundle(publication_request);
       } catch (const std::exception &error) {
+        const auto cause = ManagerCauseOf(
+            error, "configuration_preservation_failed", "component_manager");
         const auto recovered = read_head(expected_generation);
         if (!recovered.ok() ||
             !ExactPublication(recovered.value(), publication_request,
                               expected_generation)) {
           throw ManagerSelectedBundleTransitionEffectUncertainError(
-              "active-bundle publication outcome is uncertain: " +
-                  std::string(error.what()),
+              "active_publication", core::ProblemKind::integrity_failed,
               publication_request, scene_query,
               recovered.ok()
                   ? std::optional<core::ActiveBundlePublicationReceiptDTO>{
                         recovered.value()}
-                  : std::nullopt);
+                  : std::nullopt,
+              std::nullopt, cause);
         }
         path = ManagerSelectedBundleTransitionPath::kRecoveredPublicationHead;
         return recovered.value();
@@ -270,7 +278,7 @@ ManagerSelectedBundleTransitionCoordinator::Advance(
     }();
     if (!ExactPublication(receipt, publication_request, expected_generation)) {
       throw ManagerSelectedBundleTransitionEffectUncertainError(
-          "publication store returned foreign evidence", publication_request,
+          "active_publication", core::ProblemKind::mismatch, publication_request,
           scene_query, receipt);
     }
     return apply_journal_.EnsurePublicationReceipt(
@@ -283,7 +291,8 @@ ManagerSelectedBundleTransitionCoordinator::Advance(
     if (!core::SamePublicationIdentity(
             initialized->publication_receipt,
             durable_publication.record.publication.publication_receipt)) {
-      Fail("completed Scene state differs from durable publication");
+      Fail("scene_initialization.publication_receipt",
+           core::ProblemKind::mismatch);
     }
     return {materialization, durable_publication, true,
             ManagerSelectedBundleTransitionPath::kRecoveredCompletedOwnerStatus};
@@ -299,11 +308,15 @@ ManagerSelectedBundleTransitionCoordinator::Advance(
           initialized->authoritative_snapshot_identity,
           durable_publication.record.publication.publication_receipt});
     } catch (const std::exception &error) {
-      const auto observed = scene_owner_.ReadMaintenanceInitialization(scene_query);
+      const auto cause = ManagerCauseOf(
+          error, "configuration_preservation_failed", "component_manager");
+      const auto observed =
+          scene_owner_.ReadMaintenanceInitialization(scene_query);
       throw ManagerSelectedBundleTransitionEffectUncertainError(
-          "Scene completion outcome is uncertain: " + std::string(error.what()),
+          "scene_initialization", core::ProblemKind::integrity_failed,
           publication_request, scene_query,
-          durable_publication.record.publication.publication_receipt, observed);
+          durable_publication.record.publication.publication_receipt, observed,
+          cause);
     }
   }();
   if (!completed.valid() ||
@@ -313,7 +326,7 @@ ManagerSelectedBundleTransitionCoordinator::Advance(
           completed.publication_receipt,
           durable_publication.record.publication.publication_receipt)) {
     throw ManagerSelectedBundleTransitionEffectUncertainError(
-        "Scene returned foreign completion evidence", publication_request,
+        "scene_initialization", core::ProblemKind::mismatch, publication_request,
         scene_query, durable_publication.record.publication.publication_receipt,
         completed);
   }

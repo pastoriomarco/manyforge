@@ -52,10 +52,10 @@ function state(patch: Partial<ComponentState>): ComponentState {
 
 const owner = state({
   component_id: 'lite6', lifecycle: 'fault', capabilities: ['power_off', 'reboot'],
-  fault: { code: 'fault_protective_stop', message: 'C31', clearable: true, operator_action: 'recover',
+  fault: { code: 'fault_protective_stop', clearable: true, operator_action: 'recover',
     concerns: ['lite6_robot_controller_io'], since_ns: 1 },
 });
-const unavailable = { code: 'owner_unavailable', message: 'through lite6: C31' };
+const unavailable = { code: 'owner_unavailable' };
 const states: ComponentState[] = [
   owner,
   state({ component_id: 'lite6_robot', owner_id: 'lite6', role: 'arm', lifecycle: 'offline', reason: unavailable }),

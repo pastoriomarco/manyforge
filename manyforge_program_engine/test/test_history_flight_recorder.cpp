@@ -91,8 +91,9 @@ TEST(HistoryFlightRecorder, AFailurePauseSavesItsFlightRecorder) {
   options.arm_policy = RecoveryPolicy::kPauseForOperator;
   OwnerRig rig = HistoryRig(options);
   rig.Result(rig.Submit("arm_move"), Motion({{"outcome", Text("failed")},
-              {"terminal_error", Obj({{"code", Text("planning_no_feasible_plan")}, {"message", Text("no path")},
-                                      {"details", Obj({})}})}}));
+              {"terminal_error", Obj({{"code", Text("planning_no_feasible_plan")},
+                                      {"details", Obj({})},
+                                      {"external_text", Obj({{"text", Text("no path")}, {"cut", Flag(false)}})}})}}));
   ASSERT_EQ(rig.owner->state(), RunState::kInterventionRequired);
   const auto saves = Saves(rig);
   ASSERT_EQ(saves.size(), 1U);

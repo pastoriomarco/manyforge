@@ -21,6 +21,7 @@
 #include <iterator>
 #include <manyforge_core/geometry/pose_math.hpp>
 #include <manyforge_core/collision/collision_policy_evaluator.hpp>
+#include <manyforge_core/types/typed_error.hpp>
 #include <manyforge_roboplan/process_contained_candidate_client.hpp>
 #include <map>
 #include <memory>
@@ -52,14 +53,6 @@ constexpr std::size_t kHeaderBytes = 16U;
 constexpr std::chrono::milliseconds kPollSlice{20};
 constexpr std::size_t kMaximumProjectedWorkerGeometries = 65'536U;
 constexpr std::size_t kMaximumProjectedWorkerAllowedPairs = 262'144U;
-
-[[nodiscard]] core::ErrorDTO
-error(core::ErrorCode code, std::string message, std::string reason,
-      std::map<std::string, std::string> details = {}) {
-  details["reason"] = std::move(reason);
-  return {std::string(core::to_string(code)), std::move(message),
-          std::move(details)};
-}
 
 [[nodiscard]] std::string
 native_geometry_name(const std::string_view body_id,
@@ -369,11 +362,18 @@ enum class RequestFailureKind {
   kSceneMeshUnavailable,
 };
 
+/// A request that did not produce an answer. `error` is the worker's typed
+/// error when the worker answered with one (C18): the refusal the failure
+/// becomes carries it as its cause. For a scene mesh failure `what()` is the
+/// mesh identity.
 class RequestFailure final : public std::runtime_error {
 public:
-  RequestFailure(RequestFailureKind kind, std::string detail)
-      : std::runtime_error(std::move(detail)), kind(kind) {}
+  RequestFailure(RequestFailureKind kind, std::string detail,
+                 std::optional<core::ErrorDTO> error = std::nullopt)
+      : std::runtime_error(std::move(detail)), kind(kind),
+        error(std::move(error)) {}
   RequestFailureKind kind;
+  std::optional<core::ErrorDTO> error;
 };
 
 class ProcessSignalHandle final {
@@ -664,37 +664,51 @@ request_deadline(double timeout_s, std::chrono::milliseconds grace,
 
 [[nodiscard]] core::ErrorDTO
 request_failure_error(const RequestFailure &failure, bool ik) {
+  const auto code = ik ? core::ErrorCode::kIkFailed
+                       : core::ErrorCode::kPlanningFailed;
   switch (failure.kind) {
-  case RequestFailureKind::kCancelled:
-    return error(core::ErrorCode::kPlanningFailed,
-                 ik ? "RoboPlan IK was cancelled"
-                    : "RoboPlan planning was cancelled",
-                 "planning_cancelled_by_interrupt");
-  case RequestFailureKind::kTimeout:
-    return error(core::ErrorCode::kPlanningTimeout,
-                 ik ? "RoboPlan IK exceeded its deadline"
-                    : "RoboPlan planning exceeded its deadline",
-                 "planning_timeout");
-  case RequestFailureKind::kProtocol:
-    return error(core::ErrorCode::kInvariantViolation,
-                 "RoboPlan worker protocol rejected a message",
-                 ik ? "native_ik_worker_protocol_failure"
-                    : "native_planner_worker_protocol_failure");
-  case RequestFailureKind::kTransport:
-    return error(ik ? core::ErrorCode::kIkFailed
-                    : core::ErrorCode::kPlanningFailed,
-                 "RoboPlan worker became unavailable",
-                 ik ? "native_ik_worker_unavailable"
-                    : "native_planner_worker_unavailable");
-  case RequestFailureKind::kSceneMeshUnavailable:
-    return error(ik ? core::ErrorCode::kIkFailed
-                    : core::ErrorCode::kPlanningFailed,
-                 "A scene mesh's captured content is unavailable to the "
-                 "planner",
-                 "scene_mesh_unavailable", {{"detail", failure.what()}});
+  case RequestFailureKind::kCancelled: {
+    // The caller's cancellation classification is unchanged (OD-517 H-4): an
+    // interrupted request is a planning failure, the worker's typed error its
+    // cause when it carried one.
+    auto error = core::MakeError(
+        core::ErrorCode::kPlanningFailed,
+        core::ErrorReason::planning_cancelled_by_interrupt);
+    if (failure.error) {
+      core::SetCause(error, *failure.error);
+    }
+    return error;
   }
-  return error(core::ErrorCode::kInternalError, "RoboPlan worker failed",
-               "native_worker_failure");
+  case RequestFailureKind::kTimeout:
+    return core::MakeError(core::ErrorCode::kPlanningTimeout,
+                           core::ErrorReason::planning_timeout);
+  case RequestFailureKind::kProtocol: {
+    auto error = core::MakeError(
+        core::ErrorCode::kInvariantViolation,
+        ik ? core::ErrorReason::native_ik_worker_protocol_failure
+           : core::ErrorReason::native_planner_worker_protocol_failure);
+    if (failure.error) {
+      core::SetCause(error, *failure.error);
+    }
+    return error;
+  }
+  case RequestFailureKind::kTransport:
+    return core::MakeError(
+        code, ik ? core::ErrorReason::native_ik_worker_unavailable
+                 : core::ErrorReason::native_planner_worker_unavailable);
+  case RequestFailureKind::kSceneMeshUnavailable: {
+    link::ErrorDetailsPlanningFailureT details;
+    details.mesh = failure.what();
+    auto error = core::MakeError(code, core::ErrorReason::scene_mesh_unavailable,
+                                 std::move(details));
+    if (failure.error) {
+      core::SetCause(error, *failure.error);
+    }
+    return error;
+  }
+  }
+  return core::MakeError(core::ErrorCode::kInternalError,
+                         core::ErrorReason::native_worker_failure);
 }
 
 } // namespace
@@ -827,17 +841,25 @@ struct ProcessContainedRoboPlanCandidateClient::Impl final {
   [[nodiscard]] core::Result<void>
   select_projection(const RoboPlanCandidateProjectionDTO &projection) {
     if (!config.require_retained_projection) {
-      return core::Result<void>::Err(
-          error(core::ErrorCode::kInvalidStateTransition,
-                "Fixed RoboPlan worker cannot select a retained projection",
-                "native_planner_projection_selection_unavailable"));
+      return core::Result<void>::Err(core::MakeError(
+          core::ErrorCode::kInvalidStateTransition,
+          core::ErrorReason::native_planner_projection_selection_unavailable));
     }
+    // A projection that cannot be built refuses the selection; the caught
+    // explanation travels with it (C18/C19): a ManyForge typed error as the
+    // refused error's cause, any other one's what() as outside text.
     const auto margin_failure = [](const std::exception &exception) {
-      return core::Result<void>::Err(
-          error(core::ErrorCode::kInvalidRequest,
-                "Retained RoboPlan worker projection failed: " +
-                    std::string(exception.what()),
-                "native_planner_projection_selection_failed"));
+      auto refused = core::MakeError(
+          core::ErrorCode::kInvalidRequest,
+          core::ErrorReason::native_planner_projection_selection_failed);
+      if (dynamic_cast<const core::TypedError *>(&exception) != nullptr ||
+          dynamic_cast<const core::ProblemError *>(&exception) != nullptr) {
+        core::SetCause(refused, core::CauseOf<link::ErrorDetailsInvalidRequestT>(
+                                    exception, refused.code, {}));
+      } else {
+        core::SetExternalText(refused, exception.what());
+      }
+      return core::Result<void>::Err(std::move(refused));
     };
     if (const auto current = selection.load(std::memory_order_acquire);
         current && current->matches(projection)) {
@@ -880,16 +902,14 @@ struct ProcessContainedRoboPlanCandidateClient::Impl final {
     }
     std::lock_guard lock(request_mutex);
     if (active_request.load(std::memory_order_acquire)) {
-      return core::Result<void>::Err(
-          error(core::ErrorCode::kInvalidStateTransition,
-                "RoboPlan worker projection changed during an active request",
-                "native_planner_projection_selection_busy"));
+      return core::Result<void>::Err(core::MakeError(
+          core::ErrorCode::kInvalidStateTransition,
+          core::ErrorReason::native_planner_projection_selection_busy));
     }
     if (source_generation != base_model_generation) {
-      return core::Result<void>::Err(
-          error(core::ErrorCode::kInvalidStateTransition,
-                "RoboPlan worker model changed during projection selection",
-                "native_planner_projection_selection_busy"));
+      return core::Result<void>::Err(core::MakeError(
+          core::ErrorCode::kInvalidStateTransition,
+          core::ErrorReason::native_planner_projection_selection_busy));
     }
     if (const auto current = selection.load(std::memory_order_acquire);
         current && current->matches(projection)) {
@@ -937,10 +957,9 @@ struct ProcessContainedRoboPlanCandidateClient::Impl final {
   [[nodiscard]] core::Result<void>
   replace_model(const RoboPlanWorkerModelDTO &replacement) {
     if (!config.require_retained_projection) {
-      return core::Result<void>::Err(
-          error(core::ErrorCode::kInvalidStateTransition,
-                "Fixed RoboPlan worker cannot replace its planning model",
-                "native_planner_model_replacement_unavailable"));
+      return core::Result<void>::Err(core::MakeError(
+          core::ErrorCode::kInvalidStateTransition,
+          core::ErrorReason::native_planner_model_replacement_unavailable));
     }
     if (replacement.native_scene_name.empty() ||
         !replacement.urdf_path.is_absolute() ||
@@ -948,17 +967,15 @@ struct ProcessContainedRoboPlanCandidateClient::Impl final {
         replacement.package_paths.empty() ||
         !replacement.geometries.empty() ||
         !replacement.allowed_collision_pairs.empty()) {
-      return core::Result<void>::Err(
-          error(core::ErrorCode::kInvalidRequest,
-                "Retained RoboPlan model replacement is not one base model",
-                "native_planner_model_replacement_invalid"));
+      return core::Result<void>::Err(core::MakeError(
+          core::ErrorCode::kInvalidRequest,
+          core::ErrorReason::native_planner_model_replacement_invalid));
     }
     std::lock_guard lock(request_mutex);
     if (active_request.load(std::memory_order_acquire)) {
-      return core::Result<void>::Err(
-          error(core::ErrorCode::kInvalidStateTransition,
-                "RoboPlan worker model changed during an active request",
-                "native_planner_model_replacement_busy"));
+      return core::Result<void>::Err(core::MakeError(
+          core::ErrorCode::kInvalidStateTransition,
+          core::ErrorReason::native_planner_model_replacement_busy));
     }
     // The selected projection was resolved against the previous model. Clear
     // it with the worker so the next request reprojects onto this model.
@@ -982,10 +999,9 @@ struct ProcessContainedRoboPlanCandidateClient::Impl final {
       return core::Result<void>::Ok();
     }
     if (active_request.load(std::memory_order_acquire)) {
-      return core::Result<void>::Err(
-          error(core::ErrorCode::kInvalidStateTransition,
-                "RoboPlan worker settings changed during an active request",
-                "native_planner_settings_replacement_busy"));
+      return core::Result<void>::Err(core::MakeError(
+          core::ErrorCode::kInvalidStateTransition,
+          core::ErrorReason::native_planner_settings_replacement_busy));
     }
     shutdown_worker();
     candidate_config = replacement;
@@ -1137,16 +1153,17 @@ struct ProcessContainedRoboPlanCandidateClient::Impl final {
           receive_frame(worker->socket.get(), config.maximum_response_bytes,
                         request, deadline);
       if (ready.type == MessageType::kProtocolError) {
-        auto detail = worker_protocol::decode_protocol_error(ready.payload);
-        if (detail.starts_with(
-                worker_protocol::kSceneMeshUnavailableDetailPrefix)) {
-          throw RequestFailure(
-              RequestFailureKind::kSceneMeshUnavailable,
-              detail.substr(
-                  worker_protocol::kSceneMeshUnavailableDetailPrefix.size()));
+        auto protocol =
+            worker_protocol::decode_protocol_error(ready.payload);
+        if (protocol.kind ==
+            worker_protocol::ProtocolErrorKind::kSceneMeshUnavailable) {
+          throw RequestFailure(RequestFailureKind::kSceneMeshUnavailable,
+                               std::move(protocol.mesh),
+                               std::move(protocol.error));
         }
         throw RequestFailure(RequestFailureKind::kProtocol,
-                             "worker rejected initialization");
+                             "worker rejected initialization",
+                             std::move(protocol.error));
       }
       if (ready.type != MessageType::kReady || !ready.payload.empty()) {
         throw RequestFailure(RequestFailureKind::kProtocol,
@@ -1222,10 +1239,9 @@ struct ProcessContainedRoboPlanCandidateClient::Impl final {
     if (!active_request.compare_exchange_strong(expected, active,
                                                 std::memory_order_acq_rel,
                                                 std::memory_order_acquire)) {
-      return core::Result<Value>::Err(
-          error(core::ErrorCode::kInvalidStateTransition,
-                "RoboPlan candidate client already has an active request",
-                "native_planner_concurrent_request_rejected"));
+      return core::Result<Value>::Err(core::MakeError(
+          core::ErrorCode::kInvalidStateTransition,
+          core::ErrorReason::native_planner_concurrent_request_rejected));
     }
     struct ActiveGuard final {
       std::atomic<std::shared_ptr<ActiveRequest>> &slot;
@@ -1248,10 +1264,9 @@ struct ProcessContainedRoboPlanCandidateClient::Impl final {
 
     if (config.require_retained_projection &&
         !selection.load(std::memory_order_acquire)) {
-      return core::Result<Value>::Err(
-          error(core::ErrorCode::kInvalidStateTransition,
-                "RoboPlan worker has no selected retained projection",
-                "native_planner_projection_not_selected"));
+      return core::Result<Value>::Err(core::MakeError(
+          core::ErrorCode::kInvalidStateTransition,
+          core::ErrorReason::native_planner_projection_not_selected));
     }
 
     try {
@@ -1281,10 +1296,17 @@ struct ProcessContainedRoboPlanCandidateClient::Impl final {
                         active, deadline);
       check_request(active, deadline);
       if (response.type == MessageType::kProtocolError) {
-        static_cast<void>(
-            worker_protocol::decode_protocol_error(response.payload));
+        auto protocol =
+            worker_protocol::decode_protocol_error(response.payload);
+        if (protocol.kind ==
+            worker_protocol::ProtocolErrorKind::kSceneMeshUnavailable) {
+          throw RequestFailure(RequestFailureKind::kSceneMeshUnavailable,
+                               std::move(protocol.mesh),
+                               std::move(protocol.error));
+        }
         throw RequestFailure(RequestFailureKind::kProtocol,
-                             "worker rejected request");
+                             "worker rejected request",
+                             std::move(protocol.error));
       }
       if (response.type != response_type) {
         throw RequestFailure(RequestFailureKind::kProtocol,
@@ -1303,37 +1325,52 @@ struct ProcessContainedRoboPlanCandidateClient::Impl final {
       }
     } catch (const RequestFailure &failure) {
       auto diagnosed = request_failure_error(failure, ik);
+      // The moving replacement's own diagnostics travel with every identified
+      // worker failure: its failed stage on the arm the refusal carries, and
+      // the transport timings the planning job's arm carries.
       if (whole_preparation_budget) {
-        const auto elapsed = [&](Clock::time_point stamp) {
-          return std::to_string(
+        const auto elapsed_ns = [&](Clock::time_point stamp) {
+          return static_cast<std::uint64_t>(
               std::chrono::duration_cast<std::chrono::nanoseconds>(
                   stamp - request_started)
                   .count());
         };
-        diagnosed.details.try_emplace("moving_worker_phase", diagnostic_phase);
-        diagnosed.details.try_emplace("moving_worker_request_elapsed_ns",
-                                      elapsed(Clock::now()));
-        if (client_lock_acquired)
-          diagnosed.details.try_emplace("moving_worker_lock_wait_ns",
-                                        elapsed(*client_lock_acquired));
-        if (worker_ready)
-          diagnosed.details.try_emplace("moving_worker_ready_after_ns",
-                                        elapsed(*worker_ready));
-        if (send_completed)
-          diagnosed.details.try_emplace("moving_worker_send_completed_after_ns",
-                                        elapsed(*send_completed));
-        diagnosed.details.try_emplace(
-            "moving_worker_pid", std::to_string(worker ? worker->pid : -1));
+        if (auto *job =
+                core::DetailsOf<link::ErrorDetailsPlanningJobT>(diagnosed)) {
+          job->failure_stage = std::string(diagnostic_phase);
+          job->worker_request_elapsed_ns =
+              flatbuffers::Optional<std::uint64_t>(elapsed_ns(Clock::now()));
+          if (client_lock_acquired) {
+            job->worker_lock_wait_ns = flatbuffers::Optional<std::uint64_t>(
+                elapsed_ns(*client_lock_acquired));
+          }
+          if (worker_ready) {
+            job->worker_ready_after_ns = flatbuffers::Optional<std::uint64_t>(
+                elapsed_ns(*worker_ready));
+          }
+          if (send_completed) {
+            job->worker_send_completed_after_ns =
+                flatbuffers::Optional<std::uint64_t>(
+                    elapsed_ns(*send_completed));
+          }
+          if (worker) {
+            job->worker_pid = flatbuffers::Optional<std::uint64_t>(
+                static_cast<std::uint64_t>(worker->pid));
+          }
+        } else if (auto *planning =
+                       core::DetailsOf<link::ErrorDetailsPlanningFailureT>(
+                           diagnosed)) {
+          planning->failure_stage = std::string(diagnostic_phase);
+        }
       }
       terminate_worker();
       return core::Result<Value>::Err(std::move(diagnosed));
     } catch (...) {
       terminate_worker();
-      return core::Result<Value>::Err(error(
+      return core::Result<Value>::Err(core::MakeError(
           ik ? core::ErrorCode::kIkFailed : core::ErrorCode::kPlanningFailed,
-          "RoboPlan worker transport failed",
-          ik ? "native_ik_worker_unavailable"
-             : "native_planner_worker_unavailable"));
+          ik ? core::ErrorReason::native_ik_worker_unavailable
+             : core::ErrorReason::native_planner_worker_unavailable));
     }
   }
 
@@ -1400,7 +1437,9 @@ namespace {
   other.positions.assign(other.joint_names.size(), 0.0);
   if (const auto unavailable = core::overlay_cell_model_state(
           bound, config.clock->now(), std::span<double>(other.positions))) {
-    return Result::Err(core::peer_state_unavailable_error(unavailable, code));
+    return Result::Err(
+        core::peer_state_unavailable_error<link::ErrorDetailsPlanningFailureT>(
+            unavailable, code));
   }
   // Only what the planner's model can pose is sent: its scalar joints. A
   // source coordinate that is not one of them is refused here, not dropped
@@ -1413,13 +1452,15 @@ namespace {
       if (!std::binary_search(model_joints.scalar.begin(), model_joints.scalar.end(), name)) {
         const bool known = std::binary_search(model_joints.other.begin(),
                                               model_joints.other.end(), name);
-        return Result::Err(core::ErrorDTO{
-            code,
-            "Component " + source.component_id.value() + " coordinate '" + name +
-                "' cannot be posed in the planning model",
-            {{"reason", known ? "robot_state_joint_not_scalar" : "kinematic_coordinate_missing"},
-             {"peer_component_id", source.component_id.value()},
-             {"joint", name}}});
+        // Both are codes of their own (error_details.yaml), not reasons of
+        // the request's wrapper code.
+        if (known) {
+          link::ErrorDetailsRobotJointT details;
+          details.joint_name = name;
+          return Result::Err(core::MakeError(
+              "robot_state_joint_not_scalar", std::move(details)));
+        }
+        return Result::Err(core::MakeError("kinematic_coordinate_missing"));
       }
       written.joint_names.push_back(name);
       written.positions.push_back(other.positions[index]);
@@ -1452,8 +1493,9 @@ ProcessContainedRoboPlanCandidateClient::compute_with_target(
   if (request.collision_mode == core::PlannerCollisionMode::kDiagnosticDisabled) {
     request.planning_timeout_s -= std::chrono::duration<double>(Clock::now() - request_started).count();
     if (request.planning_timeout_s <= 0.0)
-      return core::Result<core::TrajectoryDTO>::Err(error(core::ErrorCode::kPlanningTimeout,
-          "Diagnostic planning timed out", "planning_timeout"));
+      return core::Result<core::TrajectoryDTO>::Err(core::MakeError(
+          core::ErrorCode::kPlanningTimeout,
+          core::ErrorReason::planning_timeout));
   }
   return impl_->transact<core::TrajectoryDTO>(
       MessageType::kPlan, MessageType::kPlanResult,

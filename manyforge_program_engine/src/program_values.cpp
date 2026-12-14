@@ -35,15 +35,31 @@ constexpr double kMaximumExactInteger = 9007199254740991.0;
 /// `what`: the refused `key` or `node` (the details member naming it).
 enum class Refused { kKey, kNode };
 
-[[nodiscard]] TypedError CaptureRefused(const Refused what, const std::string &name,
-                                        const std::string &problem) {
-  link::HistErrorDetailsProgramCaptureResolutionFailedIn details;
+[[nodiscard]] TypedError CaptureRefused(const Refused what, const std::string &name, const ProblemKind kind) {
+  link::ValidationProblemIn problem;
+  problem.path = name;
+  problem.problem = kind;
+  link::ErrorDetailsProgramNodeIn details;
   (what == Refused::kKey ? details.key : details.node) = name;
-  details.problem = problem;
-  const std::string message = "the Program values cannot be run: " +
-                              std::string(what == Refused::kKey ? "key" : "node") + " '" + name +
-                              "': " + problem;
-  return TypedError::Encode(codes::kProgramCaptureResolutionFailed, message, details);
+  details.problem = &problem;
+  return TypedError::Encode(codes::kProgramCaptureResolutionFailed, ErrorReason::program_values_not_runnable,
+                            details);
+}
+
+/// The expression engine's finding on the key's or node's expression.
+[[nodiscard]] TypedError DiagnosticRefused(const Refused what, const std::string &name,
+                                           const expr::Diagnostic &diagnostic) {
+  link::ErrorDetailsProgramNodeDiagnosticIn row;
+  row.code = diagnostic.code;
+  row.position = static_cast<std::uint64_t>(diagnostic.position);
+  row.length = static_cast<std::uint64_t>(diagnostic.length);
+  if (!diagnostic.name.empty())
+    row.name = diagnostic.name;
+  link::ErrorDetailsProgramNodeIn details;
+  (what == Refused::kKey ? details.key : details.node) = name;
+  details.diagnostic = &row;
+  return TypedError::Encode(codes::kProgramCaptureResolutionFailed, ErrorReason::program_values_not_runnable,
+                            details);
 }
 
 /// program_expressions.py `_ENGINE_TYPES`.
@@ -75,17 +91,6 @@ enum class Refused { kKey, kNode };
   if (type == "string")
     return expr::ValueKind::kString;
   return std::nullopt;
-}
-
-[[nodiscard]] std::string DescribeDiagnostic(const expr::Diagnostic &d) {
-  return d.code + " at character " + std::to_string(d.position) + ": " +
-         d.message;
-}
-
-[[nodiscard]] std::string DescribeDiagnostics(
-    const std::vector<expr::Diagnostic> &diagnostics) {
-  return diagnostics.empty() ? std::string("the expression does not check")
-                             : DescribeDiagnostic(diagnostics.front());
 }
 
 [[nodiscard]] bool IsString(const CanonicalValue &value) noexcept {
@@ -192,26 +197,19 @@ struct Excess {
 
 // ---------------------------------------------------------------------------
 // The Program's value rules (program.py, format v5 with its direct
-// references): messages "<path>: <problem>" as `_program_error`.
+// references): a finding names the value's path and its problem.
 // ---------------------------------------------------------------------------
 
 struct RuleFailure {
-  std::string message;
+  std::string path;
+  ProblemKind problem{ProblemKind::invalid_value};
   /// A captured-frame refusal (ProgramFrameReferenceError).
   std::optional<FrameRefusal> frame;
 };
 using RuleResult = std::optional<RuleFailure>;
 
-[[nodiscard]] RuleResult Refused(const std::string &path, const std::string &problem) {
-  return RuleFailure{path + ": " + problem, {}};
-}
-
-/// Python's repr of a sorted list of names: ['a', 'b'].
-[[nodiscard]] std::string NameList(const std::vector<std::string> &names) {
-  std::string text = "[";
-  for (const auto &name : names)
-    text += (text.size() == 1U ? "'" : ", '") + name + "'";
-  return text + "]";
+[[nodiscard]] RuleResult Refused(const std::string &path, const ProblemKind problem) {
+  return RuleFailure{path, problem, {}};
 }
 
 /// `_program_closed`: exactly the required fields.
@@ -231,9 +229,9 @@ using RuleResult = std::optional<RuleFailure>;
   std::sort(missing.begin(), missing.end());
   std::sort(unknown.begin(), unknown.end());
   if (!missing.empty())
-    return Refused(path, "is missing required fields " + NameList(missing));
+    return Refused(path, ProblemKind::missing);
   if (!unknown.empty())
-    return Refused(path, "contains unknown fields " + NameList(unknown));
+    return Refused(path, ProblemKind::unknown_member);
   return std::nullopt;
 }
 
@@ -262,12 +260,12 @@ using RuleResult = std::optional<RuleFailure>;
 [[nodiscard]] RuleResult Identifier(const CanonicalValue &value, const std::string &path) {
   constexpr std::size_t kMaximumIdentifierCharacters = 256U;  // _MAX_IDENTIFIER_CHARS
   if (!IsNonEmptyString(value))
-    return Refused(path, "must be a non-empty string");
+    return Refused(path, value.is_string() ? ProblemKind::empty : ProblemKind::wrong_type);
   const std::string &text = value.as_string();
   if (Characters(text) > kMaximumIdentifierCharacters || text.find('\0') != std::string::npos)
-    return Refused(path, "exceeds its text bound or contains NUL");
+    return Refused(path, ProblemKind::too_large);
   if (!IdentifierText(text, false))
-    return Refused(path, "must be a portable lower-case identifier");
+    return Refused(path, ProblemKind::invalid_identifier);
   return std::nullopt;
 }
 
@@ -276,17 +274,17 @@ using RuleResult = std::optional<RuleFailure>;
                                          const std::string_view member) {
   constexpr std::size_t kMaximumReferenceCharacters = 128U;
   if (!value.is_object())
-    return Refused(path, "must be a mapping");
+    return Refused(path, ProblemKind::wrong_type);
   if (auto closed = Closed(value, {"component_id", member}, path))
     return closed;
   const CanonicalValue &component = *value.find_object_member("component_id");
   if (!component.is_string() || Characters(component.as_string()) > kMaximumReferenceCharacters ||
       !IdentifierText(component.as_string(), false))
-    return Refused(path + ".component_id", "must be a Deployment component ID");
+    return Refused(path + ".component_id", ProblemKind::invalid_identifier);
   const CanonicalValue &identity = *value.find_object_member(member);
   if (!identity.is_string() || Characters(identity.as_string()) > kMaximumReferenceCharacters ||
       !IdentifierText(identity.as_string(), true))
-    return Refused(path + "." + std::string(member), "must be a catalog feature ID");
+    return Refused(path + "." + std::string(member), ProblemKind::invalid_identifier);
   return std::nullopt;
 }
 
@@ -299,7 +297,7 @@ struct ValueRules {
   /// `_validate_pose_frame_ref` (direct references).
   [[nodiscard]] RuleResult FrameRef(const CanonicalValue &frame, const std::string &path) const {
     if (!frame.is_object())
-      return Refused(path, "must be a mapping");
+      return Refused(path, ProblemKind::wrong_type);
     const CanonicalValue *kind = frame.find_object_member("kind");
     const std::string text = kind != nullptr && kind->is_string() ? kind->as_string() : std::string();
     if (text == "cell_frame")
@@ -311,11 +309,11 @@ struct ValueRules {
       if (auto refused = Identifier(resource, path + ".scene_resource_id"))
         return refused;
       if (scene_resource_ids.find(resource.as_string()) == scene_resource_ids.end())
-        return Refused(path + ".scene_resource_id", "does not name a declared scene resource");
+        return Refused(path + ".scene_resource_id", ProblemKind::unknown_reference);
       return std::nullopt;
     }
     if (text != "target_frame")
-      return Refused(path + ".kind", "must be cell_frame, target_frame, or scene_resource");
+      return Refused(path + ".kind", ProblemKind::invalid_value);
     if (auto closed = Closed(frame, {"kind", "frame"}, path))
       return closed;
     return DirectReference(*frame.find_object_member("frame"), path + ".frame", "frame_id");
@@ -336,8 +334,7 @@ struct ValueRules {
     const std::int64_t count = found == frame_facts->end() ? 0 : found->second;
     if (count == 1)
       return std::nullopt;
-    const std::string reason = count == 0 ? "frame_missing" : "reference_ambiguous";
-    return RuleFailure{path + ": " + reason + ": " + component + "/" + frame_id,
+    return RuleFailure{path, count == 0 ? ProblemKind::missing : ProblemKind::ambiguous_reference,
                        FrameRefusal{component, frame_id, count != 0}};
   }
 
@@ -360,7 +357,7 @@ struct ValueRules {
       if (auto refused = Identifier(value, path))
         return refused;
       if (scene_resource_ids.find(value.as_string()) == scene_resource_ids.end())
-        return Refused(path, "does not name a declared scene resource");
+        return Refused(path, ProblemKind::unknown_reference);
       return std::nullopt;
     }
     if (type == "string_list") {
@@ -390,7 +387,7 @@ struct ValueRules {
     if (auto refused = List(position, path + ".position_m"))
       return refused;
     if (position.as_array().size() != 3U)
-      return Refused(path + ".position_m", "must contain three numbers");
+      return Refused(path + ".position_m", ProblemKind::cardinality);
     if (auto refused = Numbers(position, path + ".position_m"))
       return refused;
     if (auto refused = Orientation(*value.find_object_member("orientation"), path + ".orientation"))
@@ -401,7 +398,7 @@ struct ValueRules {
     if (declaration.allowed_frames.has_value() &&
         std::none_of(declaration.allowed_frames->begin(), declaration.allowed_frames->end(),
                      [&frame](const CanonicalValue &allowed) { return allowed == frame; }))
-      return Refused(path + ".frame_ref", "is not one of the key's allowed_frames");
+      return Refused(path + ".frame_ref", ProblemKind::not_allowed);
     return CapturedFrame(frame, path + ".frame_ref");
   }
 
@@ -410,10 +407,10 @@ struct ValueRules {
   [[nodiscard]] static RuleResult Text(const CanonicalValue &value, const std::string &path) {
     constexpr std::size_t kMaximumValueCharacters = 1000000U;  // _MAX_VALUE_STRING_CHARS
     if (!IsNonEmptyString(value))
-      return Refused(path, "must be a non-empty string");
+      return Refused(path, value.is_string() ? ProblemKind::empty : ProblemKind::wrong_type);
     const std::string &text = value.as_string();
     if (Characters(text) > kMaximumValueCharacters || text.find('\0') != std::string::npos)
-      return Refused(path, "exceeds its text bound or contains NUL");
+      return Refused(path, ProblemKind::too_large);
     return std::nullopt;
   }
 
@@ -421,9 +418,9 @@ struct ValueRules {
   [[nodiscard]] static RuleResult List(const CanonicalValue &value, const std::string &path) {
     constexpr std::size_t kMaximumItems = 100000U;  // _MAX_PROGRAM_DECLARATIONS
     if (!value.is_array())
-      return Refused(path, "must be a list");
+      return Refused(path, ProblemKind::wrong_type);
     if (value.as_array().size() > kMaximumItems)
-      return Refused(path, "exceeds the fixed item bound");
+      return Refused(path, ProblemKind::too_large);
     return std::nullopt;
   }
 
@@ -433,7 +430,7 @@ struct ValueRules {
     for (std::size_t index = 0U; index < items.size(); ++index) {
       const std::string item = path + "[" + std::to_string(index) + "]";
       if (!items[index].is_number())
-        return Refused(item, "must be a finite number");
+        return Refused(item, ProblemKind::not_finite);
       if (auto refused = SafeInteger(items[index], item))
         return refused;
     }
@@ -451,25 +448,24 @@ struct ValueRules {
     const double number = value.as_number();
     if (std::trunc(number) != number || std::fabs(number) <= kMaximumSafeInteger)
       return std::nullopt;
-    return RuleFailure{path + " integer literal is outside the exact range ±(2^53−1) (±9007199254740991)",
-                       {}};
+    return RuleFailure{path, ProblemKind::out_of_range, {}};
   }
 
   /// `_validate_orientation`: exactly one of xyzw (a unit quaternion) or
   /// rpy_deg.
   [[nodiscard]] static RuleResult Orientation(const CanonicalValue &value, const std::string &path) {
     if (!value.is_object())
-      return Refused(path, "must be a mapping");
+      return Refused(path, ProblemKind::wrong_type);
     const auto &row = value.as_object();
     if (row.size() != 1U || (row.front().first != "xyzw" && row.front().first != "rpy_deg"))
-      return Refused(path, "must contain exactly one of xyzw or rpy_deg");
+      return Refused(path, ProblemKind::cardinality);
     const std::string &name = row.front().first;
     const std::string field = path + "." + name;
     if (auto refused = List(row.front().second, field))
       return refused;
     const std::size_t expected = name == "xyzw" ? 4U : 3U;
     if (row.front().second.as_array().size() != expected)
-      return Refused(field, "must contain " + std::to_string(expected) + " numbers");
+      return Refused(field, ProblemKind::cardinality);
     if (auto refused = Numbers(row.front().second, field))
       return refused;
     if (name == "xyzw") {
@@ -477,7 +473,7 @@ struct ValueRules {
       for (const auto &item : row.front().second.as_array())
         squared += item.as_number() * item.as_number();
       if (std::fabs(squared - 1.0) > 1e-6)
-        return Refused(field, "must already be a unit quaternion");
+        return Refused(field, ProblemKind::invalid_value);
     }
     return std::nullopt;
   }
@@ -489,7 +485,7 @@ struct ValueRules {
     if (type == "stored_pose") {
       const CanonicalValue *frame = value.is_object() ? value.find_object_member("frame_ref") : nullptr;
       if (frame == nullptr)
-        return RuleFailure{path + " must contain frame_ref", {}};
+        return RuleFailure{path, ProblemKind::missing, {}};
       return PoseFrame(*frame, path + ".frame_ref");
     }
     if (type != "cartesian_path" || !value.is_array())
@@ -678,6 +674,18 @@ template <std::size_t Size>
   return result;
 }
 
+/// A value that does not convert to the expression's type, as the engine's
+/// diagnostic (C19): code `invalid_value`, naming the reference it was read
+/// from (empty for a result that is not representable).
+[[nodiscard]] expr::Diagnostic ConversionDiagnostic(std::string message,
+                                                    std::string name) {
+  expr::Diagnostic diagnostic;
+  diagnostic.code = "invalid_value";
+  diagnostic.message = std::move(message);
+  diagnostic.name = std::move(name);
+  return diagnostic;
+}
+
 }  // namespace
 
 std::variant<expr::Value, std::string> ToExpressionValue(
@@ -810,7 +818,7 @@ ProgramValues::Compile(ProgramValuesInput input) {
     if (declaration.persistence == KeyPersistence::kPersistent)
       declaration.fingerprint = DeclarationFingerprint(declaration);
     if (!values->keys_.emplace(key, std::move(declaration)).second)
-      return CaptureRefused(Refused::kKey, key, "the key is declared twice");
+      return CaptureRefused(Refused::kKey, key, ProblemKind::duplicate);
   }
   // ExpressionEnvironment.from_declarations.
   expr::TypeEnvironment environment;
@@ -831,15 +839,17 @@ ProgramValues::Compile(ProgramValuesInput input) {
       continue;
     const auto destination = Destination(declaration.type);
     if (!destination.has_value())
-      return CaptureRefused(Refused::kKey, key,
-                            "a computed key must be bool, int64, float64 or string");
+      return CaptureRefused(Refused::kKey, key, ProblemKind::wrong_type);
     auto parsed = expr::parse(*declaration.expression);
     if (auto *diagnostic = std::get_if<expr::Diagnostic>(&parsed))
-      return CaptureRefused(Refused::kKey, key, DescribeDiagnostic(*diagnostic));
+      return DiagnosticRefused(Refused::kKey, key, *diagnostic);
     auto checked = expr::check(std::get<expr::ParsedExpression>(parsed),
                                environment, *destination);
-    if (auto *diagnostics = std::get_if<std::vector<expr::Diagnostic>>(&checked))
-      return CaptureRefused(Refused::kKey, key, DescribeDiagnostics(*diagnostics));
+    if (auto *diagnostics = std::get_if<std::vector<expr::Diagnostic>>(&checked)) {
+      if (!diagnostics->empty())
+        return DiagnosticRefused(Refused::kKey, key, diagnostics->front());
+      return CaptureRefused(Refused::kKey, key, ProblemKind::invalid_value);
+    }
     values->computed_.emplace(key,
                               std::get<expr::CheckedExpression>(std::move(checked)));
   }
@@ -873,7 +883,7 @@ ProgramValues::Compile(ProgramValuesInput input) {
     std::vector<std::string> stack;
     visit(key, stack);
     if (cycle.has_value())
-      return CaptureRefused(Refused::kKey, key, "computed keys read each other: " + *cycle);
+      return CaptureRefused(Refused::kKey, key, ProblemKind::graph_shape);
   }
   values->computed_order_ = std::move(order);
   // The stored keys each computed key reads, through computed keys.
@@ -892,11 +902,14 @@ ProgramValues::Compile(ProgramValuesInput input) {
     const std::string name = source.node_instance_id + " value_sources." + source.path;
     auto parsed = expr::parse(source.text);
     if (auto *diagnostic = std::get_if<expr::Diagnostic>(&parsed))
-      return CaptureRefused(Refused::kNode, name, DescribeDiagnostic(*diagnostic));
+      return DiagnosticRefused(Refused::kNode, name, *diagnostic);
     auto checked = expr::check(std::get<expr::ParsedExpression>(parsed),
                                environment, source.destination);
-    if (auto *diagnostics = std::get_if<std::vector<expr::Diagnostic>>(&checked))
-      return CaptureRefused(Refused::kNode, name, DescribeDiagnostics(*diagnostics));
+    if (auto *diagnostics = std::get_if<std::vector<expr::Diagnostic>>(&checked)) {
+      if (!diagnostics->empty())
+        return DiagnosticRefused(Refused::kNode, name, diagnostics->front());
+      return CaptureRefused(Refused::kNode, name, ProblemKind::invalid_value);
+    }
     values->value_sources_.emplace(
         std::make_pair(std::move(source.node_instance_id), std::move(source.path)),
         std::get<expr::CheckedExpression>(std::move(checked)));
@@ -940,7 +953,7 @@ const std::vector<std::string> &ProgramValues::StoredInputs(
   return found == stored_inputs_.end() ? kNone : found->second;
 }
 
-std::optional<std::string> ProgramValues::Check(
+std::optional<ValueProblem> ProgramValues::Check(
     const KeyDeclaration &declaration, const CanonicalValue &value,
     const std::string_view label, std::optional<FrameRefusal> *frame) const {
   const std::string name(label);
@@ -948,11 +961,11 @@ std::optional<std::string> ProgramValues::Check(
   std::optional<RuleFailure> failure;
   if (IsAuthoredType(declaration.type)) {
     if (!MatchesAuthoredShape(value, declaration.type))
-      return name + " does not match " + declaration.type;
+      return ValueProblem{name, ProblemKind::wrong_type};
     failure = rules.KeyValue(declaration, value, name);
   } else {
     if (!MatchesScalarType(value, declaration.type))
-      return name + " does not match " + declaration.type;
+      return ValueProblem{name, ProblemKind::wrong_type};
     // _validate_fields: exactly the declared fields, each of its type; the
     // model-response and selection exceptions keep their empty identities.
     if (!declaration.fields.empty() && value.is_object()) {
@@ -960,12 +973,8 @@ std::optional<std::string> ProgramValues::Check(
       bool same = object.size() == declaration.fields.size();
       for (const auto &field : declaration.fields)
         same = same && value.find_object_member(field.name) != nullptr;
-      if (!same) {
-        std::string names;
-        for (const auto &field : declaration.fields)
-          names += (names.empty() ? "'" : ", '") + field.name + "'";
-        return name + " must contain exactly declared fields [" + names + "]";
-      }
+      if (!same)
+        return ValueProblem{name, ProblemKind::cardinality};
       const bool model = declaration.type == "model_response" ||
                          declaration.type == "scene_selection_result";
       for (const auto &field : declaration.fields) {
@@ -983,7 +992,7 @@ std::optional<std::string> ProgramValues::Check(
                                   item.as_string().empty();
         if (!empty_identity && !empty_reason &&
             !MatchesScalarType(item, field.type))
-          return name + "." + field.name + " does not match " + field.type;
+          return ValueProblem{name + "." + field.name, ProblemKind::wrong_type};
       }
     }
     // _validate_pose_frames: the poses inside the value, and inside each
@@ -1000,7 +1009,7 @@ std::optional<std::string> ProgramValues::Check(
     return std::nullopt;
   if (frame != nullptr)
     *frame = std::move(failure->frame);
-  return std::move(failure->message);
+  return ValueProblem{std::move(failure->path), failure->problem};
 }
 
 std::optional<TypedError> CheckValueCapacity(const ValueCapacity &capacity, const std::string_view key,
@@ -1010,43 +1019,34 @@ std::optional<TypedError> CheckValueCapacity(const ValueCapacity &capacity, cons
     return std::nullopt;
   const bool text = excess->limit == "text_bytes";
   const std::size_t limit = text ? capacity.text_bytes : capacity.list_items;
-  link::HistErrorDetailsProgramValueCapacityExceededIn details;
+  link::ErrorDetailsProgramValueIn details;
   details.capacity = static_cast<std::int64_t>(limit);
   details.key = key;
-  details.limit = text ? link::HistErrorDetailsProgramValueCapacityExceededLimit::text_bytes
-                       : link::HistErrorDetailsProgramValueCapacityExceededLimit::list_items;
+  details.limit = text ? link::ErrorDetailsProgramValueLimit::text_bytes
+                       : link::ErrorDetailsProgramValueLimit::list_items;
   details.size = static_cast<std::int64_t>(excess->size);
-  const std::string message = "blackboard key '" + std::string(key) + "' holds at most " +
-                              std::to_string(limit) + (text ? " bytes of text" : " list items") +
-                              " (Program setting value_capacity." + std::string(excess->limit) +
-                              "); the value has " + std::to_string(excess->size);
-  return TypedError::Encode(codes::kProgramValueCapacityExceeded, message, details);
+  return TypedError::Encode(codes::kProgramValueCapacityExceeded, details);
 }
 
 std::optional<TypedError> StoredValuesBeyondCapacity(const ValueCapacity &capacity, const KeyValues &stored) {
-  std::vector<link::HistErrorDetailsProgramValueCapacityExceededValuesItemIn> exceeding;
-  std::string names;
+  std::vector<link::ErrorDetailsProgramValueValuesItemIn> exceeding;
   for (const auto &[key, value] : stored)
     if (const auto excess = FirstExcess(value, capacity)) {
-      names += (names.empty() ? "'" : ", '") + key + "'";
       const bool text = excess->limit == "text_bytes";
-      link::HistErrorDetailsProgramValueCapacityExceededValuesItemIn row;
+      link::ErrorDetailsProgramValueValuesItemIn row;
       row.capacity = static_cast<std::int64_t>(text ? capacity.text_bytes : capacity.list_items);
       row.key = key;
-      row.limit = text ? link::HistErrorDetailsProgramValueCapacityExceededLimit::text_bytes
-                       : link::HistErrorDetailsProgramValueCapacityExceededLimit::list_items;
+      row.limit = text ? link::ErrorDetailsProgramValueLimit::text_bytes
+                       : link::ErrorDetailsProgramValueLimit::list_items;
       row.size = static_cast<std::int64_t>(excess->size);
       exceeding.push_back(row);
     }
   if (exceeding.empty())
     return std::nullopt;
-  link::HistErrorDetailsProgramValueCapacityExceededIn details;
-  details.problem = link::HistErrorDetailsProgramValueCapacityExceededProblem::stored_value_exceeds_capacity;
-  details.values = link::Seq<link::HistErrorDetailsProgramValueCapacityExceededValuesItemIn>{exceeding.data(), exceeding.size()};
-  return TypedError::Encode(codes::kProgramValueCapacityExceeded,
-                            "stored values exceed the Program setting value_capacity: " + names +
-                                "; reset them to their initial values, or cancel",
-                            details);
+  link::ErrorDetailsProgramValueIn details;
+  details.problem = link::ErrorDetailsProgramValueProblem::stored_value_exceeds_capacity;
+  details.values = link::Seq<link::ErrorDetailsProgramValueValuesItemIn>{exceeding.data(), exceeding.size()};
+  return TypedError::Encode(codes::kProgramValueCapacityExceeded, details);
 }
 
 std::optional<TypedError> ProgramValues::CheckCapacity(
@@ -1055,10 +1055,7 @@ std::optional<TypedError> ProgramValues::CheckCapacity(
 }
 
 std::variant<CanonicalValue, ExpressionFailure> ProgramValues::Evaluate(
-    const expr::CheckedExpression &checked, const KeyValues &keys,
-    const std::string_view label) const {
-  const std::string prefix =
-      std::string(label) + " = '" + std::string(checked.text()) + "': ";
+    const expr::CheckedExpression &checked, const KeyValues &keys) const {
   expr::ValueSnapshot snapshot;
   for (const auto &[reference, type] : checked.references()) {
     const bool parameter = reference.source == expr::Source::kParameter;
@@ -1068,19 +1065,21 @@ std::variant<CanonicalValue, ExpressionFailure> ProgramValues::Evaluate(
       continue;  // The engine's missing_value.
     auto converted = ToExpressionValue(found->second, type);
     if (auto *refusal = std::get_if<std::string>(&converted))
-      return ExpressionFailure{prefix + "invalid_value: " + *refusal, std::nullopt,
-                               std::nullopt};
+      // The value read does not convert to the reference's type: an
+      // `invalid_value` diagnostic naming that reference (C19).
+      return ExpressionFailure{
+          ConversionDiagnostic(std::move(*refusal),
+                               std::string(parameter ? "param." : "key.") + reference.name),
+          std::nullopt};
     (parameter ? snapshot.parameters : snapshot.keys)
         .emplace(reference.name, std::get<expr::Value>(std::move(converted)));
   }
   auto result = expr::evaluate(checked, snapshot);
   if (auto *diagnostic = std::get_if<expr::Diagnostic>(&result))
-    return ExpressionFailure{prefix + DescribeDiagnostic(*diagnostic), *diagnostic,
-                             std::nullopt};
+    return ExpressionFailure{*diagnostic, std::nullopt};
   auto value = FromExpressionValue(std::get<expr::Value>(result));
   if (auto *refusal = std::get_if<std::string>(&value))
-    return ExpressionFailure{prefix + "invalid_value: " + *refusal, std::nullopt,
-                             std::nullopt};
+    return ExpressionFailure{ConversionDiagnostic(std::move(*refusal), {}), std::nullopt};
   return std::get<CanonicalValue>(std::move(value));
 }
 

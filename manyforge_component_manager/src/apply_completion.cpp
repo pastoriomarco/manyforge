@@ -12,25 +12,25 @@ bool ManagerApplyFenceReleasedDTO::valid() const noexcept {
 }
 
 bool ManagerApplyFailureEvidenceDTO::valid() const noexcept {
-  if (cause_details.size() > kMaximumManagerApplyFailureCauseDetails) {
+  // The one typed error already carries the failure's code, producer, typed
+  // cause, details arm and outside text: its own capacities are the bounds,
+  // checked here without encoding it.
+  if (intent_digest.empty() || error.code.empty() ||
+      error.code.size() > kMaximumManagerApplyFailureCodeBytes ||
+      error.producer.empty() ||
+      error.producer.size() > kMaximumManagerApplyFailureProducerBytes) {
     return false;
   }
-  for (const auto &[key, value] : cause_details) {
-    if (key.empty() || key.size() > kMaximumManagerApplyFailureCauseDetailKeyBytes ||
-        value.size() > kMaximumManagerApplyFailureCauseDetailValueBytes) {
+  if (error.cause != nullptr) {
+    if (error.cause->code.empty() ||
+        error.cause->code.size() > kMaximumManagerApplyFailureCodeBytes ||
+        error.cause->producer.size() >
+            kMaximumManagerApplyFailureProducerBytes) {
       return false;
     }
   }
-  return !intent_digest.empty() && !failure_code.empty() &&
-         failure_code.size() <= kMaximumManagerApplyFailureCodeBytes &&
-         !failure_message.empty() &&
-         failure_message.size() <= kMaximumManagerApplyFailureMessageBytes &&
-         !cause_code.empty() &&
-         cause_code.size() <= kMaximumManagerApplyFailureCodeBytes &&
-         !producer.empty() &&
-         producer.size() <= kMaximumManagerApplyFailureProducerBytes &&
-         (effect_boundary != ManagerApplyEffectBoundary::kBeforeEffect ||
-          effect_disposition == ManagerApplyEffectDisposition::kKnown);
+  return effect_boundary != ManagerApplyEffectBoundary::kBeforeEffect ||
+         effect_disposition == ManagerApplyEffectDisposition::kKnown;
 }
 
 bool ManagerApplyTerminalOutcomeDTO::valid() const noexcept {

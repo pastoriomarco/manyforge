@@ -10,6 +10,8 @@
 
 #include <flatbuffers/flatbuffers.h>
 
+#include <algorithm>
+#include <iterator>
 #include <utility>
 
 namespace manyforge::engine_link {
@@ -47,7 +49,8 @@ namespace cat = link::catalog;
 template <class Message>
 [[nodiscard]] std::optional<std::string> Finish(const Link which, link::Encoder &encoder,
                                                 const Message type, const void *message) {
-  encoder.Begin();
+  // `encoder` is a fresh ColdEncoder: a refusal's error is built into it
+  // before its frame (EncodeError).
   std::span<const std::uint8_t> bytes;
   switch (which) {
     case Link::kL1: {
@@ -179,16 +182,45 @@ std::string EncodeHello(const Link which, const Role role, const std::string_vie
   return Finish(which, encoder, IndexOf(which).hello, &hello).value_or(std::string());
 }
 
+link::ErrorDetails ArmOf(const std::string_view code) noexcept {
+  const auto *const begin = std::begin(link::kErrorShapes);
+  const auto *const end = std::end(link::kErrorShapes);
+  const auto *row = std::lower_bound(begin, end, code, [](const link::ErrorShapeRow &r, const std::string_view c) {
+    return r.code < c;
+  });
+  return row != end && row->code == code ? row->arm : link::ErrorDetails::none;
+}
+
+flatbuffers::Offset<link::LinkError> EncodeError(link::Encoder &encoder, const LinkErrorIn &error) {
+  if (!error.built.IsNull() || error.details.value != nullptr || !error.details.built.IsNull())
+    return link::Encode(encoder, error);
+  // The arm named by its type alone: an empty table of that arm.
+  LinkErrorIn in = error;
+  if (encoder.failed() || !encoder.Reserve(cat::kErrorDetailsNoneMaxWireBytes)) return {};
+  auto &fbb = encoder.builder();
+  in.details.built = flatbuffers::Offset<void>(fbb.EndTable(fbb.StartTable()));
+  return link::Encode(encoder, in);
+}
+
 std::optional<std::string> EncodeErrorFrame(const Link which, const LinkErrorIn &error) {
-  link::ErrorFrameIn frame;
-  frame.error = &error;
   auto encoder = ColdEncoder(which);
+  LinkErrorIn built;
+  built.built = EncodeError(encoder, error);
+  link::ErrorFrameIn frame;
+  frame.error = &built;
   return Finish(which, encoder, IndexOf(which).error, &frame);
 }
 
-std::optional<std::string> EncodeRefusal(const Link which, const std::uint64_t request_id,
-                                         const LinkErrorIn &in) {
+namespace {
+
+/// A refused request's result of `which` whose error `build` writes into the
+/// frame's own encoder (an input view, or a verified error copied whole).
+template <class Build>
+[[nodiscard]] std::optional<std::string> RefusalOf(const Link which, const std::uint64_t request_id,
+                                                   Build &&build) {
   auto encoder = ColdEncoder(which);
+  LinkErrorIn in;
+  in.built = build(encoder);
   switch (which) {
     case Link::kL1: {
       link::L1ResultFrameIn frame;
@@ -211,15 +243,42 @@ std::optional<std::string> EncodeRefusal(const Link which, const std::uint64_t r
   return Finish(which, encoder, IndexOf(which).result, &frame);
 }
 
-std::string EncodeReceiverRefusal(const ReceiverProfile &profile, const std::uint64_t request_id,
-                                  const LinkErrorIn &error) {
-  if (auto frame = EncodeRefusal(profile.link, request_id, error)) return std::move(*frame);
+}  // namespace
+
+std::optional<std::string> EncodeRefusal(const Link which, const std::uint64_t request_id,
+                                         const LinkErrorIn &error) {
+  return RefusalOf(which, request_id, [&error](link::Encoder &encoder) { return EncodeError(encoder, error); });
+}
+
+std::optional<std::string> EncodeRefusal(const Link which, const std::uint64_t request_id,
+                                         const link::LinkError &error) {
+  return RefusalOf(which, request_id, [&error](link::Encoder &encoder) { return link::Copy(encoder, error); });
+}
+
+namespace {
+
+/// `refused` (an encoded refusal), else the profile's defect refusal.
+[[nodiscard]] std::string OrDefect(const ReceiverProfile &profile, const std::uint64_t request_id,
+                                   std::optional<std::string> refused) {
+  if (refused.has_value()) return std::move(*refused);
   // A member over its schema capacity: its producer's defect (a refusal at
   // its schema maxima fits the link's bound: TypedErrorMaxWireBytes).
-  // OD-506 (83) L2: the message names the defect case.
-  const PlainError too_large(profile.frame_too_large_code,
-                             "a member of the refusal's error passes its schema capacity", profile.producer);
-  return *EncodeRefusal(profile.link, request_id, too_large.in());
+  // OD-506 (83) L2: the reason names the defect case.
+  return *EncodeRefusal(profile.link, request_id,
+                        CodeError(profile.frame_too_large_code, link::ErrorReason::member_over_capacity,
+                                  profile.producer));
+}
+
+}  // namespace
+
+std::string EncodeReceiverRefusal(const ReceiverProfile &profile, const std::uint64_t request_id,
+                                  const LinkErrorIn &error) {
+  return OrDefect(profile, request_id, EncodeRefusal(profile.link, request_id, error));
+}
+
+std::string EncodeReceiverRefusal(const ReceiverProfile &profile, const std::uint64_t request_id,
+                                  const link::LinkError &error) {
+  return OrDefect(profile, request_id, EncodeRefusal(profile.link, request_id, error));
 }
 
 FactView FactOf(const Link which, const std::string_view frame) noexcept {

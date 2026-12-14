@@ -1,6 +1,7 @@
 #pragma once
 
 #include <manyforge_component_manager/manager_active_runtime_coordinator.hpp>
+#include <manyforge_component_manager/manager_problem.hpp>
 #include <manyforge_component_manager/manager_apply_fence_coordinator.hpp>
 #include <manyforge_component_manager/manager_apply_fence_release_coordinator.hpp>
 #include <manyforge_component_manager/manager_planned_maintenance_coordinator.hpp>
@@ -49,9 +50,9 @@ ValidateManagerPneumaticNoneProcessOwner(
     const ManagerComponentProcessInventoryRequestDTO &expected_inventory_request,
     const ManagerComponentProcessOccurrenceDTO &occurrence);
 
-class ManagerNamedApplyCoordinatorError : public std::runtime_error {
+class ManagerNamedApplyCoordinatorError : public ManagerProblemError {
 public:
-  using std::runtime_error::runtime_error;
+  using ManagerProblemError::ManagerProblemError;
 };
 
 /// Certain, pre-effect rejection of a new Apply while another Apply or an
@@ -284,16 +285,15 @@ private:
   /// Retain a terminal failure; a known one also releases this Apply's own
   /// admission claim (or defers that release to the heartbeat).
   [[nodiscard]] ManagerNamedApplyResult RetainPreEffectFailure(
-      const PersistedManagerApplyIntent &durable, const std::string &code,
-      const manyforge::core::TypedCause &cause, ManagerApplyEffectDisposition disposition,
-      ManagerApplyEffectBoundary boundary, bool request_replayed);
+      const PersistedManagerApplyIntent &durable, manyforge::core::ErrorDTO error,
+      ManagerApplyEffectDisposition disposition, ManagerApplyEffectBoundary boundary,
+      bool request_replayed);
   /// The Manager ends this Apply itself (OD-188 P1, P2): before a fence
   /// attempt nothing outside the Manager's records changed, so it is a known
   /// before-effect failure that releases its claim; from the fence attempt
   /// on its effect is unknown.
   [[nodiscard]] ManagerNamedApplyResult EndApplyByManager(
-      const PersistedManagerApplyIntent &durable, const std::string &code,
-      const manyforge::core::TypedCause &cause);
+      const PersistedManagerApplyIntent &durable, manyforge::core::ErrorDTO error);
   /// Log a failed settlement retry once per distinct error.
   std::optional<std::string> last_settlement_retry_error_;
   /// For a command that would wait for operation_mutex_: refused at once,

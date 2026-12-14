@@ -6,37 +6,6 @@
 
 namespace manyforge::core {
 
-std::string bounded_operation_journal_diagnostic_text(std::string_view value,
-                                                      std::size_t maximum_bytes) {
-  if (content_identity::is_utf8_nfc(value)) {
-    auto size = std::min(value.size(), maximum_bytes);
-    while (size < value.size() && size > 0U &&
-           (static_cast<unsigned char>(value[size]) & 0xc0U) == 0x80U)
-      --size;
-    return std::string(value.substr(0U, size));
-  }
-  // Match the existing launch-output policy for otherwise unrepresentable
-  // bytes. A marker identifies the representation; never split an escape.
-  constexpr std::string_view marker = "escaped bytes: ";
-  constexpr char hex[] = "0123456789abcdef";
-  std::string result(marker.substr(0U, maximum_bytes));
-  for (const auto character : value) {
-    const auto byte = static_cast<unsigned char>(character);
-    const std::size_t needed = byte >= 0x80U ? 4U : character == '\\' ? 2U : 1U;
-    if (needed > maximum_bytes - result.size()) break;
-    if (byte >= 0x80U) {
-      result += "\\x";
-      result += hex[byte >> 4U];
-      result += hex[byte & 0x0fU];
-    } else if (character == '\\') {
-      result += "\\\\";
-    } else {
-      result += character;
-    }
-  }
-  return result;
-}
-
 std::optional<OperationJournalWriteFaultDTO>
 ResourceAddressedExecutionKernel::get_operation_journal_write_fault() const {
   std::lock_guard state_lock(state_mutex_);
@@ -58,9 +27,7 @@ bool ResourceAddressedExecutionKernel::retain_operation_journal_write_fault_fact
   // blocks no motion and clears when the episode ends.
   if (operation_journal_write_fault_) return false;
   OperationJournalWriteFaultDTO fact{
-      bounded_operation_journal_diagnostic_text(write_kind, 64U),
-      ErrorDTO{bounded_operation_journal_diagnostic_text(failure.code, 256U),
-               bounded_operation_journal_diagnostic_text(failure.message, 1024U), {}},
+      std::string(write_kind), failure,
       std::nullopt, std::nullopt, std::move(request_key), std::nullopt, std::nullopt, false};
   if (state) {
     fact.operation_id = state->operation_id;
@@ -76,7 +43,8 @@ bool ResourceAddressedExecutionKernel::retain_operation_journal_write_fault_fact
 void ResourceAddressedExecutionKernel::stamp_operation_capture_locked(ActiveOperation& operation,
                                                                       OperationStateDTO& state) {
   if (operation.last_capture_order == static_cast<std::uint64_t>(INT64_MAX)) {
-    throw std::overflow_error("operation journal capture order exhausted");
+    throw TypedError(MakeError(ErrorCode::kInternalError,
+                               ErrorReason::operation_journal_capture_order_exhausted));
   }
   for (auto& participant : state.participants) {
     if (participant.terminal_fact && !terminal(participant.state))
@@ -98,8 +66,7 @@ Result<bool> ResourceAddressedExecutionKernel::record_operation_state_locked(
     std::optional<RequestKey> request_key) {
   auto* operation = find_active_operation_locked(state.operation_id);
   if (operation == nullptr || !operation->ordinary_commit_in_flight)
-    return reject<bool>("operation capture has no ordinary commit guard",
-                        "operation_commit_guard_missing", ErrorCode::kInvariantViolation);
+    return reject<bool>(ErrorReason::operation_commit_guard_missing, ErrorCode::kInvariantViolation);
   if (operation->recovery_effect_in_flight || operation->pre_dispatch_cancellation_in_flight)
     return Result<bool>::Ok(false);
   // The lock stays held: the capture is stamped, posted and then applied by
@@ -269,10 +236,10 @@ bool ResourceAddressedExecutionKernel::write_journal_batch(
   try {
     result = journal_.WriteBatch(taken, dropped);
   } catch (const std::exception& exception) {
-    fail_all(error("operation_journal_exception", exception.what(), "operation_journal_exception"));
+    fail_all(CauseOf(exception, "operation_journal_exception", {},
+                     ErrorReason::operation_journal_exception));
   } catch (...) {
-    fail_all(error("operation_journal_exception", "journal write threw",
-                   "operation_journal_exception"));
+    fail_all(MakeError("operation_journal_exception", ErrorReason::operation_journal_exception));
   }
   std::optional<OperationJournalWriteFaultDTO> episode_started;
   bool episode_ended = false;
@@ -448,28 +415,26 @@ ResourceAddressedExecutionKernel::ResourceAddressedExecutionKernel(
        std::adjacent_find(config_.empty_runtime_resource_inventory.begin(),
                           config_.empty_runtime_resource_inventory.end()) !=
            config_.empty_runtime_resource_inventory.end())) {
-    throw std::invalid_argument(
-        "bootstrap resource inventory lacks one exact empty-runtime product");
+    throw ProblemError("empty_runtime_resource_inventory", ProblemKind::invalid_value);
   }
   if (config_.operator_alarm_attention.has_value() &&
       (config_.operator_alarm_attention->maximum_snapshot_age_ns <= 0 ||
        config_.operator_alarm_attention->host_boot_id.empty())) {
-    throw std::invalid_argument(
-        "operator-alarm attention policy needs a positive age bound and the host boot id");
+    throw ProblemError("operator_alarm_attention", ProblemKind::invalid_value);
   }
-  if (config_.application_start_id.value == 0U || config_.cell_id.empty() ||
-      config_.request_replay_capacity == 0U ||
-      config_.request_replay_capacity > kMaxOperationReplayEntries ||
-      config_.cell_admission_claim_capacity == 0U ||
-      config_.cell_admission_claim_capacity > kMaximumCellAdmissionClaims) {
-    throw std::invalid_argument(
-        "addressed Kernel request-owner epoch, cell identity, or replay bound is invalid");
-  }
+  if (config_.application_start_id.value == 0U)
+    throw ProblemError("application_start_id", ProblemKind::missing);
+  if (config_.cell_id.empty()) throw ProblemError("cell_id", ProblemKind::empty);
+  if (config_.request_replay_capacity == 0U ||
+      config_.request_replay_capacity > kMaxOperationReplayEntries)
+    throw ProblemError("request_replay_capacity", ProblemKind::out_of_range);
+  if (config_.cell_admission_claim_capacity == 0U ||
+      config_.cell_admission_claim_capacity > kMaximumCellAdmissionClaims)
+    throw ProblemError("cell_admission_claim_capacity", ProblemKind::out_of_range);
   if (config_.operation_admission_gate != nullptr &&
       !resource_slots_->shares_admission_mutex(
           config_.operation_admission_gate->shared_admission_mutex())) {
-    throw std::invalid_argument(
-        "addressed Kernel admission gate does not share its resource mutex");
+    throw ProblemError("operation_admission_gate", ProblemKind::mismatch);
   }
   auto stop_facts = derive_stop_static_facts(registrations_, config_);
   stop_retained_bundle_id_ = std::move(stop_facts.retained_bundle_id);
@@ -495,10 +460,8 @@ ResourceAddressedExecutionKernel::ResourceAddressedExecutionKernel(
           : config_.prequalified_max_live_stop_participants;
   if (initially_qualified_participants > prequalified_max_live_stop_participants_ ||
       prequalified_max_live_stop_participants_ >
-          kMaximumPrequalifiedStopStageAttemptLanes / kMaxStopEscalationStages ||
-      prequalified_max_live_stop_participants_ > kMaximumStopControlWorkSlots) {
-    throw std::invalid_argument(
-        "Stop-qualified runtime participants exceed the prequalified attempt-isolation bound");
+          kMaximumPrequalifiedStopStageAttemptLanes / kMaxStopEscalationStages) {
+    throw ProblemError("prequalified_max_live_stop_participants", ProblemKind::out_of_range);
   }
   // Stop state (§2.2, §2.4), allocated once: N_max Stop lane indexes
   // (generations from 1), R event records each sized for N_max covered
@@ -525,12 +488,15 @@ ResourceAddressedExecutionKernel::ResourceAddressedExecutionKernel(
   stop_touched_operations_.reserve(lanes);
   stop_fence_scratch_ = std::make_unique<ResourceSlotStopFenceScratch>(lanes);
   rebuild_stop_component_table_locked();  // construction is single-threaded
+  init_stop_scratch_pool(lanes,
+                         (stop_component_count_.load(std::memory_order_relaxed) + 63U) / 64U);
   journal_writer_ = std::make_unique<JournalWriter>(*this);
   stop_control_executor_ = std::make_unique<BoundedStopControlExecutor>(
       lanes, clock_, static_cast<IStopControlWorkReceiver&>(*this));
   if (!stop_control_executor_->prequalified_ready() ||
       stop_control_executor_->capacity() != lanes) {
-    throw std::runtime_error("StopControl executor failed its Stop-lane capacity join");
+    throw TypedError(MakeError(ErrorCode::kInternalError,
+                               ErrorReason::stop_control_executor_not_ready));
   }
   // Pre-start only the current cell's attempt workers; reconfiguration
   // resizes the pool (up to the ceiling above) at its commit.
@@ -540,7 +506,8 @@ ResourceAddressedExecutionKernel::ResourceAddressedExecutionKernel(
       static_cast<IStopStageAttemptCompletionReceiver&>(*this));
   if (!stop_stage_attempt_executor_->prequalified_ready() ||
       stop_stage_attempt_executor_->prequalified_max_live_participants() != pool_participants) {
-    throw std::runtime_error("Stop-stage attempt isolation failed its admission prequalification");
+    throw TypedError(MakeError(ErrorCode::kInternalError,
+                               ErrorReason::stop_stage_attempt_workers_not_ready));
   }
   auto operation_control_engines = distinct_execution_engines(registrations_);
   if (!operation_control_engines.empty()) {
@@ -548,15 +515,18 @@ ResourceAddressedExecutionKernel::ResourceAddressedExecutionKernel(
         std::move(operation_control_engines),
         static_cast<IOperationControlEffectCompletionReceiver&>(*this));
     if (!operation_control_executor_->prequalified_ready()) {
-      throw std::runtime_error("operation-control isolation failed its admission prequalification");
+      throw TypedError(MakeError(ErrorCode::kInternalError,
+                                 ErrorReason::operation_control_lanes_not_ready));
     }
   }
 
   auto begun = journal_.BeginStart(config_.application_start_id, clock_.now(),
                                   config_.request_replay_capacity);
   if (!begun.ok()) {
-    throw std::runtime_error("addressed Kernel durable owner admission failed: " +
-                             begun.error().code + ": " + begun.error().message);
+    auto failure = MakeError(ErrorCode::kInternalError,
+                             ErrorReason::kernel_durable_owner_admission_failed);
+    SetCause(failure, begun.error());
+    throw TypedError(std::move(failure));
   }
   cell_admission_owner_ = std::make_unique<KernelCellAdmissionOwner>(
       std::min(config_.request_replay_capacity, config_.cell_admission_claim_capacity), clock_,
@@ -568,8 +538,7 @@ ResourceAddressedExecutionKernel::ResourceAddressedExecutionKernel(
         }
         return config_.cell_admission_settlement_validator
                    ? config_.cell_admission_settlement_validator(claim, release)
-                   : reject<void>("settlement owner is unavailable",
-                                  "settlement_owner_reader_unavailable");
+                   : reject<void>(ErrorReason::settlement_owner_reader_unavailable);
       },
       config_.manager_liveness_required_set,
       [this](const ProgramNodeAdmissionEvidenceDTO& evidence) {
@@ -592,7 +561,8 @@ ResourceAddressedExecutionKernel::ResourceAddressedExecutionKernel(
       auto* engine = registration.engine;
       auto component_id = registration.binding.value().controllable_component_id.value();
       if (next_engine_subscription_id_ == std::numeric_limits<std::uint64_t>::max())
-        throw std::overflow_error("engine subscription identity exhausted");
+        throw TypedError(MakeError(ErrorCode::kInternalError,
+                                   ErrorReason::engine_subscription_identity_exhausted));
       const auto sequence_id = next_engine_subscription_id_++;
       auto ingress = engine_event_ingress_;
       const auto handle = engine->subscribe_events(
@@ -650,11 +620,10 @@ ResourceAddressedExecutionKernel::~ResourceAddressedExecutionKernel() {
     static_cast<void>(retire_program_blackboard_source_locked());
   }
   for (const auto& failure : rule_retire_failures) {
-    const auto reason = failure.details.find("reason");
     (void)std::fprintf(stderr, "manyforge_fault code=%.*s error=%s reason=%s\n",
                        static_cast<int>(error_codes::kIoRuleTeardownRetireFailed.size()),
                        error_codes::kIoRuleTeardownRetireFailed.data(), failure.code.c_str(),
-                       reason == failure.details.end() ? "-" : reason->second.c_str());
+                       failure.reason ? link::EnumNameErrorReason(*failure.reason) : "-");
   }
 
   // With participant events drained, each lane can close its own ingress and

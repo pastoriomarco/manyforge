@@ -41,10 +41,14 @@ def test_recover_enable_preflight_and_confirmation_forward_exact_native_values(m
     client = fake_client(_unanswered)
     commands = []
     preflight = {"snapshot_id": "native-snapshot", "components": [
-        {"component_id": "controller", "cause": {"code": "estop", "message": "E-stop",
-         "vendor_code": "C2", "clearable": True, "operator_action": "recover", "concerns": ["arm"]},
-         "stop": {"code": "estop", "message": "E-stop", "since_ns": 1,
-                  "since_utc_ns": "1795122990477663500", "vendor_code": "C2"}, "eligibility": "recover"},
+        # execution_reply.fbs RecoveryCause / shared.fbs ComponentStop: no
+        # text of ManyForge's own (OD-518 D-C4), the controller's text marked.
+        {"component_id": "controller", "cause": {"code": "estop",
+         "vendor_code": "C2", "external_text": {"text": "C2 E-stop", "cut": False},
+         "clearable": True, "operator_action": "recover", "concerns": ["arm"]},
+         "stop": {"code": "estop", "since_ns": 1,
+                  "since_utc_ns": "1795122990477663500", "vendor_code": "C2",
+                  "external_text": {"text": "C2 E-stop", "cut": False}}, "eligibility": "recover"},
         {"component_id": "arm", "owner_id": "controller", "cause": None, "eligibility": "ready"},
     ]}
     def exchange(command):
@@ -105,9 +109,9 @@ def test_recovery_preflight_rejects_wrong_or_malformed_native_projection(monkeyp
 def test_recovery_preflight_keeps_simultaneous_fault_and_stop(monkeypatch, tmp_path):
     client = fake_client(_unanswered)
     row = {"component_id": "arm", "eligibility": "recover", "cause": {
-        "code": "communication", "message": "Fault", "clearable": True,
+        "code": "fault_communication", "clearable": True,
         "operator_action": "recover", "concerns": [],
-    }, "stop": {"code": "estop", "message": "Stopped", "since_ns": 3, "vendor_code": "C2"}}
+    }, "stop": {"code": "estop", "since_ns": 3, "since_utc_ns": 4, "vendor_code": "C2"}}
     _answer(client, lambda _command: {
         "ok": True, "command": "component_recovery_preflight",
         "preflight": {"snapshot_id": "native", "components": [row]},
@@ -118,7 +122,7 @@ def test_recovery_preflight_keeps_simultaneous_fault_and_stop(monkeypatch, tmp_p
 def test_recovery_preflight_rejects_stop_cause_without_stop_evidence(monkeypatch, tmp_path):
     client = fake_client(_unanswered)
     row = {"component_id": "arm", "eligibility": "recover", "cause": {
-        "code": "estop", "message": "Stopped", "clearable": True,
+        "code": "estop", "clearable": True,
         "operator_action": "recover", "concerns": [],
     }}
     _answer(client, lambda _command: {
@@ -2095,7 +2099,7 @@ def test_a_core_failure_is_the_same_typed_error_and_one_warning(caplog) -> None:
 
     def lost(_command: dict[str, Any]) -> dict[str, Any]:
         raise GatewayError(
-            "execution_owner_unavailable", "native execution transport failed",
+            "execution_owner_unavailable", None,
             {"peer_socket": "execution-control.sock"}, "headless_api",
         )
 
@@ -2109,7 +2113,6 @@ def test_a_core_failure_is_the_same_typed_error_and_one_warning(caplog) -> None:
                 trusted_principal_id=None,
             )
     assert failed.value.code == "execution_owner_unavailable"
-    assert str(failed.value) == "native execution transport failed"
     assert failed.value.details == {"peer_socket": "execution-control.sock"}
     assert failed.value.producer == "headless_api"
     warnings = [record for record in caplog.records if record.levelno == logging.WARNING]

@@ -19,6 +19,30 @@
 namespace manyforge::core {
 namespace {
 
+using ContactRuleDetails = link::ErrorDetailsCollisionContactRuleT;
+
+/// The contact-rule member of a pre-dispatch refusal, null when the bundle
+/// has no contact-rule violation.
+std::unique_ptr<ContactRuleDetails> contact_rule_violation_details(
+    const CollisionValidationDecisionBundle& bundle, const CollisionPolicySnapshot& policy,
+    const ContactRuleResponse response) {
+  ValidationCollisionDetails details;
+  if (!append_contact_rule_violation(details, bundle, policy, response)) {
+    return nullptr;
+  }
+  return std::move(details.contact_rule);
+}
+
+/// The kept raw-diagnostics value of `key`, empty when absent.
+std::string raw_diagnostic(const link::ErrorDetailsCollisionCollisionResultT& result,
+                           const std::string_view key) {
+  for (const auto& entry : result.raw_diagnostics) {
+    if (entry->key == key) {
+      return entry->value;
+    }
+  }
+  return {};
+}
 
 class MockCollisionQueryEngine : public ICollisionQueryEngine {
  public:
@@ -557,10 +581,10 @@ TEST(CollisionValidationCoordinatorTest,
             "penetration_depth");
   EXPECT_EQ(result.raw_diagnostics.at("requested_distance_request_mode"),
             "selected_colliding_pairs");
-  std::map<std::string, std::string> details;
+  ValidationCollisionDetails details;
   append_collision_failure_diagnostics(details, bundle);
-  EXPECT_EQ(details.at("collision_result_raw_required_capability"),
-            "penetration_depth");
+  ASSERT_NE(details.collision_result, nullptr);
+  EXPECT_EQ(raw_diagnostic(*details.collision_result, "required_capability"), "penetration_depth");
 }
 
 TEST(CollisionValidationCoordinatorTest,
@@ -880,28 +904,31 @@ TEST(CollisionValidationCoordinatorTest,
             "0.005000");
   EXPECT_EQ(diagnostics.at("contact_release_current_penetration_m"),
             "0.006000");
-  const auto violation = contact_rule_violation_details(
-      bundle, cfg.policy_snapshot, "block_dispatch");
-  ASSERT_TRUE(violation.has_value());
-  EXPECT_EQ(violation->at("contact_rule_violation"), "contact_penetration_exceeded");
-  EXPECT_EQ(violation->at("policy_mode"), "contact");
-  EXPECT_EQ(violation->at("collision_rule_id"), "bounded_contact");
-  EXPECT_EQ(violation->at("contact_body_a"),
-            "component/arm/model/arm_model/body/grasp/collision/0");
-  EXPECT_EQ(violation->at("contact_body_b"), "scene/box/shape/0");
-  EXPECT_EQ(violation->find("zone_id"), violation->end());
-  EXPECT_EQ(violation->at("contact_present"), "true");
-  EXPECT_EQ(violation->at("initial_contact_pair_count"), "0");
-  EXPECT_EQ(violation->at("current_contact_pair_count"), "1");
-  EXPECT_EQ(violation->at("distance_request_mode"),
-            "selected_colliding_pairs");
-  EXPECT_EQ(violation->at("evaluated_distance_pair_count"), "1");
-  EXPECT_DOUBLE_EQ(std::stod(violation->at("penetration_depth_m")), 0.006);
-  EXPECT_DOUBLE_EQ(std::stod(violation->at("max_penetration_m")), 0.005);
-  EXPECT_EQ(violation->at("within_penetration_bound"), "false");
-  EXPECT_EQ(violation->at("response"), "block_dispatch");
-  EXPECT_EQ(violation->at("classification"), "blocking_collision");
-  EXPECT_EQ(violation->find("release_evidence_mode"), violation->end());
+  const auto violation = contact_rule_violation_details(bundle, cfg.policy_snapshot,
+                                                        ContactRuleResponse::block_dispatch);
+  ASSERT_NE(violation, nullptr);
+  EXPECT_EQ(violation->contact_rule_violation, ErrorReason::contact_penetration_exceeded);
+  EXPECT_EQ(violation->policy_mode, decltype(ContactRuleDetails::policy_mode)::value_type::contact);
+  EXPECT_EQ(violation->collision_rule_id, "bounded_contact");
+  EXPECT_EQ(violation->contact_body_a, "component/arm/model/arm_model/body/grasp/collision/0");
+  EXPECT_EQ(violation->contact_body_b, "scene/box/shape/0");
+  // CHANGED-BY: error-text slice (OD-516/518): the typed contact-rule member has no zone_id, so its
+  // absence needs no check.
+  EXPECT_EQ(violation->contact_present, true);
+  EXPECT_EQ(violation->initial_contact_pair_count, 0U);
+  EXPECT_EQ(violation->current_contact_pair_count, 1U);
+  EXPECT_EQ(
+      violation->distance_request_mode,
+      decltype(ContactRuleDetails::distance_request_mode)::value_type::selected_colliding_pairs);
+  EXPECT_EQ(violation->evaluated_distance_pair_count, 1U);
+  EXPECT_DOUBLE_EQ(*violation->penetration_depth_m, 0.006);
+  EXPECT_DOUBLE_EQ(*violation->max_penetration_m, 0.005);
+  EXPECT_EQ(violation->within_penetration_bound, false);
+  EXPECT_EQ(violation->response,
+            decltype(ContactRuleDetails::response)::value_type::block_dispatch);
+  EXPECT_EQ(violation->classification,
+            decltype(ContactRuleDetails::classification)::value_type::blocking_collision);
+  EXPECT_FALSE(violation->release_evidence_mode.has_value());
 }
 
 TEST(CollisionValidationCoordinatorTest,
@@ -1027,16 +1054,18 @@ TEST(CollisionValidationCoordinatorTest,
             "binary_contact");
   EXPECT_EQ(diagnostics.find("contact_release_current_penetration_m"),
             diagnostics.end());
-  const auto violation = contact_rule_violation_details(
-      bundle, cfg.policy_snapshot, "block_dispatch");
-  ASSERT_TRUE(violation.has_value());
-  EXPECT_EQ(violation->at("release_evidence_mode"), "binary_contact");
-  EXPECT_EQ(violation->at("distance_request_mode"), "none");
-  EXPECT_EQ(violation->at("evaluated_distance_pair_count"), "0");
-  EXPECT_EQ(violation->find("penetration_depth_m"), violation->end());
-  EXPECT_EQ(violation->at("policy_mode"), "release");
-  EXPECT_EQ(violation->at("collision_rule_id"), "release_rule");
-  EXPECT_EQ(violation->find("max_penetration_m"), violation->end());
+  const auto violation = contact_rule_violation_details(bundle, cfg.policy_snapshot,
+                                                        ContactRuleResponse::block_dispatch);
+  ASSERT_NE(violation, nullptr);
+  EXPECT_EQ(violation->release_evidence_mode,
+            decltype(ContactRuleDetails::release_evidence_mode)::value_type::binary_contact);
+  EXPECT_EQ(violation->distance_request_mode,
+            decltype(ContactRuleDetails::distance_request_mode)::value_type::none);
+  EXPECT_EQ(violation->evaluated_distance_pair_count, 0U);
+  EXPECT_FALSE(violation->penetration_depth_m.has_value());
+  EXPECT_EQ(violation->policy_mode, decltype(ContactRuleDetails::policy_mode)::value_type::release);
+  EXPECT_EQ(violation->collision_rule_id, "release_rule");
+  EXPECT_FALSE(violation->max_penetration_m.has_value());
 }
 
 TEST(CollisionValidationCoordinatorTest,
@@ -1121,13 +1150,16 @@ TEST(CollisionValidationCoordinatorTest,
   EXPECT_EQ(bundle.waypoint_records.front()
                 .result.raw_diagnostics.at("contact_release_violation"),
             "initial_penetration_exceeds_policy");
-  std::map<std::string, std::string> details;
+  // CHANGED-BY: error-text slice (OD-516/518): pre_dispatch_collision_validation_message is
+  // deleted; the refusal names the violation and pair as members.
+  ValidationCollisionDetails details;
   append_collision_failure_diagnostics(details, bundle);
-  EXPECT_EQ(pre_dispatch_collision_validation_message(
-                details, bundle.decision.action),
-            "Release pair starts deeper than its rule allows: "
-            "component/arm/model/arm_model/body/grasp/collision/0 "
-            "<-> scene/box/shape/0");
+  ASSERT_NE(details.collision_result, nullptr);
+  EXPECT_EQ(details.collision_result->contact_release_violation,
+            ErrorReason::initial_penetration_exceeds_policy);
+  EXPECT_EQ(details.collision_result->contact_release_pair,
+            (std::vector<std::string>{"component/arm/model/arm_model/body/grasp/collision/0",
+                                      "scene/box/shape/0"}));
 }
 
 TEST(CollisionValidationCoordinatorTest,
@@ -1216,18 +1248,16 @@ TEST(CollisionValidationCoordinatorTest,
                 .result.raw_diagnostics.at("contact_release_violation"),
             "final_sample_not_separated");
 
-  std::map<std::string, std::string> details;
+  ValidationCollisionDetails details;
   append_collision_failure_diagnostics(details, bundle);
-  EXPECT_EQ(details.at("collision_result_contact_release_violation"),
-            "final_sample_not_separated");
-  EXPECT_EQ(details.at("collision_result_contact_release_pair"),
-            "component/arm/model/arm_model/body/grasp/collision/0 <-> "
-            "scene/box/shape/0");
-  EXPECT_EQ(pre_dispatch_collision_validation_message(
-                details, bundle.decision.action),
-            "Release pair did not separate by the final waypoint: "
-            "component/arm/model/arm_model/body/grasp/collision/0 <-> "
-            "scene/box/shape/0");
+  ASSERT_NE(details.collision_result, nullptr);
+  EXPECT_EQ(details.collision_result->contact_release_violation,
+            ErrorReason::final_sample_not_separated);
+  EXPECT_EQ(details.collision_result->contact_release_pair,
+            (std::vector<std::string>{"component/arm/model/arm_model/body/grasp/collision/0",
+                                      "scene/box/shape/0"}));
+  // CHANGED-BY: error-text slice (OD-516/518): pre_dispatch_collision_validation_message is
+  // deleted; the two members above carry what its text named.
 }
 
 TEST(CollisionValidationCoordinatorTest,
@@ -1338,27 +1368,29 @@ TEST(CollisionValidationCoordinatorTest,
   EXPECT_EQ(record.result.raw_diagnostics.at("contact_rule_violation"),
             "missing_signed_clearance");
 
-  const auto violation = contact_rule_violation_details(
-      bundle, cfg.policy_snapshot, "block_dispatch");
-  ASSERT_TRUE(violation.has_value());
-  EXPECT_EQ(violation->at("contact_rule_violation"),
-            "missing_grasp_contact_clearance");
-  EXPECT_EQ(violation->at("collision_rule_id"), "fingers_on_part");
-  EXPECT_EQ(violation->at("policy_mode"), "contact");
-  EXPECT_EQ(violation->at("contact_body_a"),
+  const auto violation = contact_rule_violation_details(bundle, cfg.policy_snapshot,
+                                                        ContactRuleResponse::block_dispatch);
+  ASSERT_NE(violation, nullptr);
+  EXPECT_EQ(violation->contact_rule_violation, ErrorReason::missing_grasp_contact_clearance);
+  EXPECT_EQ(violation->collision_rule_id, "fingers_on_part");
+  EXPECT_EQ(violation->policy_mode, decltype(ContactRuleDetails::policy_mode)::value_type::contact);
+  EXPECT_EQ(violation->contact_body_a,
             "component/arm/model/arm_model/body/finger_left/collision/0");
-  EXPECT_EQ(violation->at("contact_body_b"), "scene/part/shape/0");
-  EXPECT_EQ(violation->at("contact_present"), "true");
-  EXPECT_EQ(violation->at("distance_request_mode"),
-            "selected_colliding_pairs");
-  EXPECT_EQ(violation->at("evaluated_distance_pair_count"), "0");
-  EXPECT_EQ(violation->at("classification"), "diagnostic_incomplete");
-  EXPECT_EQ(violation->at("response"), "block_dispatch");
-  EXPECT_EQ(violation->find("penetration_depth_m"), violation->end());
-  EXPECT_EQ(violation->find("current_penetration_m"), violation->end());
-  EXPECT_EQ(violation->find("initial_contact_pair_count"), violation->end());
-  EXPECT_EQ(violation->find("current_contact_pair_count"), violation->end());
-  EXPECT_EQ(violation->find("release_evidence_mode"), violation->end());
+  EXPECT_EQ(violation->contact_body_b, "scene/part/shape/0");
+  EXPECT_EQ(violation->contact_present, true);
+  EXPECT_EQ(
+      violation->distance_request_mode,
+      decltype(ContactRuleDetails::distance_request_mode)::value_type::selected_colliding_pairs);
+  EXPECT_EQ(violation->evaluated_distance_pair_count, 0U);
+  EXPECT_EQ(violation->classification,
+            decltype(ContactRuleDetails::classification)::value_type::diagnostic_incomplete);
+  EXPECT_EQ(violation->response,
+            decltype(ContactRuleDetails::response)::value_type::block_dispatch);
+  EXPECT_FALSE(violation->penetration_depth_m.has_value());
+  EXPECT_FALSE(violation->current_penetration_m.has_value());
+  EXPECT_FALSE(violation->initial_contact_pair_count.has_value());
+  EXPECT_FALSE(violation->current_contact_pair_count.has_value());
+  EXPECT_FALSE(violation->release_evidence_mode.has_value());
 }
 
 TEST(CollisionValidationCoordinatorTest, SpringContactRefusesACompressionJump) {
@@ -1390,12 +1422,12 @@ TEST(CollisionValidationCoordinatorTest, SpringContactRefusesACompressionJump) {
     ASSERT_FALSE(bundle.decision.accepted);
     ASSERT_TRUE(bundle.decision.first_failing_waypoint);
     EXPECT_EQ(*bundle.decision.first_failing_waypoint, 7);
-    const auto violation =
-        contact_rule_violation_details(bundle, cfg.policy_snapshot, "block_dispatch");
-    ASSERT_TRUE(violation.has_value());
-    EXPECT_EQ(violation->at("contact_rule_violation"), "contact_compression_step_exceeded");
-    EXPECT_EQ(violation->at("collision_rule_id"), "holder_spring");
-    EXPECT_DOUBLE_EQ(std::stod(violation->at("max_compression_step_m")), 0.002);
+    const auto violation = contact_rule_violation_details(bundle, cfg.policy_snapshot,
+                                                          ContactRuleResponse::block_dispatch);
+    ASSERT_NE(violation, nullptr);
+    EXPECT_EQ(violation->contact_rule_violation, ErrorReason::contact_compression_step_exceeded);
+    EXPECT_EQ(violation->collision_rule_id, "holder_spring");
+    EXPECT_DOUBLE_EQ(*violation->max_compression_step_m, 0.002);
 
     // The same press, 1.5 mm per sample, is accepted.
     engine.result_by_waypoint[7] = make_colliding_result_with_clearance(pair, -0.0025);
@@ -1459,10 +1491,11 @@ TEST(CollisionValidationCoordinatorTest, GroupedSpringIsCheckedAsOneSpring) {
         ASSERT_FALSE(handover.decision.accepted);
         ASSERT_TRUE(handover.decision.first_failing_waypoint);
         EXPECT_EQ(*handover.decision.first_failing_waypoint, 7);
-        const auto violation =
-            contact_rule_violation_details(handover, cfg.policy_snapshot, "block_dispatch");
-        ASSERT_TRUE(violation.has_value());
-        EXPECT_EQ(violation->at("contact_rule_violation"), "contact_compression_step_exceeded");
+        const auto violation = contact_rule_violation_details(handover, cfg.policy_snapshot,
+                                                              ContactRuleResponse::block_dispatch);
+        ASSERT_NE(violation, nullptr);
+        EXPECT_EQ(violation->contact_rule_violation,
+                  ErrorReason::contact_compression_step_exceeded);
         continue;
       }
 
@@ -1473,12 +1506,12 @@ TEST(CollisionValidationCoordinatorTest, GroupedSpringIsCheckedAsOneSpring) {
       ASSERT_FALSE(jump.decision.accepted);
       ASSERT_TRUE(jump.decision.first_failing_waypoint);
       EXPECT_EQ(*jump.decision.first_failing_waypoint, 8);
-      const auto violation =
-          contact_rule_violation_details(jump, cfg.policy_snapshot, "block_dispatch");
-      ASSERT_TRUE(violation.has_value());
-      EXPECT_EQ(violation->at("contact_rule_violation"), "contact_compression_step_exceeded");
-      EXPECT_EQ(violation->at("collision_rule_id"), "tube_into_endplate");
-      EXPECT_EQ(violation->at("contact_body_a"), slider.body_a);
+      const auto violation = contact_rule_violation_details(jump, cfg.policy_snapshot,
+                                                            ContactRuleResponse::block_dispatch);
+      ASSERT_NE(violation, nullptr);
+      EXPECT_EQ(violation->contact_rule_violation, ErrorReason::contact_compression_step_exceeded);
+      EXPECT_EQ(violation->collision_rule_id, "tube_into_endplate");
+      EXPECT_EQ(violation->contact_body_a, slider.body_a);
     }
   }
 }
@@ -1503,22 +1536,22 @@ TEST(CollisionValidationCoordinatorTest,
   EXPECT_EQ(bundle.waypoint_records[3]
                 .result.raw_diagnostics.at("contact_rule_violation"),
             "contact_penetration_exceeded");
-  const auto violation = contact_rule_violation_details(
-      bundle, cfg.policy_snapshot, "block_dispatch");
-  ASSERT_TRUE(violation.has_value());
-  EXPECT_EQ(violation->at("contact_rule_violation"),
-            "contact_penetration_exceeded");
-  EXPECT_EQ(violation->at("collision_rule_id"), "fingers_on_part");
-  EXPECT_EQ(violation->at("policy_mode"), "contact");
-  EXPECT_EQ(violation->at("within_penetration_bound"), "false");
-  EXPECT_DOUBLE_EQ(std::stod(violation->at("end_from_fraction")), 0.75);
-  EXPECT_DOUBLE_EQ(std::stod(violation->at("penetration_depth_m")), 0.004);
-  EXPECT_DOUBLE_EQ(std::stod(violation->at("current_penetration_m")), 0.004);
-  EXPECT_DOUBLE_EQ(std::stod(violation->at("max_penetration_m")), 0.003);
-  EXPECT_EQ(violation->at("inside_window"), "true");
-  EXPECT_EQ(violation->find("zone_id"), violation->end());
-  EXPECT_EQ(violation->find("initial_contact_pair_count"), violation->end());
-  EXPECT_EQ(violation->find("release_evidence_mode"), violation->end());
+  const auto violation = contact_rule_violation_details(bundle, cfg.policy_snapshot,
+                                                        ContactRuleResponse::block_dispatch);
+  ASSERT_NE(violation, nullptr);
+  EXPECT_EQ(violation->contact_rule_violation, ErrorReason::contact_penetration_exceeded);
+  EXPECT_EQ(violation->collision_rule_id, "fingers_on_part");
+  EXPECT_EQ(violation->policy_mode, decltype(ContactRuleDetails::policy_mode)::value_type::contact);
+  EXPECT_EQ(violation->within_penetration_bound, false);
+  EXPECT_DOUBLE_EQ(*violation->end_from_fraction, 0.75);
+  EXPECT_DOUBLE_EQ(*violation->penetration_depth_m, 0.004);
+  EXPECT_DOUBLE_EQ(*violation->current_penetration_m, 0.004);
+  EXPECT_DOUBLE_EQ(*violation->max_penetration_m, 0.003);
+  EXPECT_EQ(violation->inside_window, true);
+  // CHANGED-BY: error-text slice (OD-516/518): the typed contact-rule member has no zone_id, so its
+  // absence needs no check.
+  EXPECT_FALSE(violation->initial_contact_pair_count.has_value());
+  EXPECT_FALSE(violation->release_evidence_mode.has_value());
 }
 
 TEST(CollisionValidationCoordinatorTest,
@@ -1540,13 +1573,12 @@ TEST(CollisionValidationCoordinatorTest,
   EXPECT_EQ(bundle.waypoint_records[0]
                 .result.raw_diagnostics.at("contact_rule_violation"),
             "initial_sample_in_contact");
-  const auto violation = contact_rule_violation_details(
-      bundle, cfg.policy_snapshot, "block_dispatch");
-  ASSERT_TRUE(violation.has_value());
-  EXPECT_EQ(violation->at("contact_rule_violation"),
-            "initial_sample_in_contact");
-  EXPECT_EQ(violation->at("inside_window"), "false");
-  EXPECT_DOUBLE_EQ(std::stod(violation->at("penetration_depth_m")), 0.001);
+  const auto violation = contact_rule_violation_details(bundle, cfg.policy_snapshot,
+                                                        ContactRuleResponse::block_dispatch);
+  ASSERT_NE(violation, nullptr);
+  EXPECT_EQ(violation->contact_rule_violation, ErrorReason::initial_sample_in_contact);
+  EXPECT_EQ(violation->inside_window, false);
+  EXPECT_DOUBLE_EQ(*violation->penetration_depth_m, 0.001);
 }
 
 TEST(CollisionValidationCoordinatorTest,
@@ -1571,15 +1603,14 @@ TEST(CollisionValidationCoordinatorTest,
   EXPECT_EQ(bundle.waypoint_records[1]
                 .result.raw_diagnostics.at("contact_rule_violation"),
             "contact_before_terminal_window");
-  const auto violation = contact_rule_violation_details(
-      bundle, cfg.policy_snapshot, "block_dispatch");
-  ASSERT_TRUE(violation.has_value());
-  EXPECT_EQ(violation->at("contact_rule_violation"),
-            "grasp_contact_before_terminal_window");
-  EXPECT_EQ(violation->at("policy_mode"), "contact");
-  EXPECT_EQ(violation->at("inside_window"), "false");
-  EXPECT_DOUBLE_EQ(std::stod(violation->at("penetration_depth_m")), 0.001);
-  EXPECT_DOUBLE_EQ(std::stod(violation->at("max_penetration_m")), 0.003);
+  const auto violation = contact_rule_violation_details(bundle, cfg.policy_snapshot,
+                                                        ContactRuleResponse::block_dispatch);
+  ASSERT_NE(violation, nullptr);
+  EXPECT_EQ(violation->contact_rule_violation, ErrorReason::grasp_contact_before_terminal_window);
+  EXPECT_EQ(violation->policy_mode, decltype(ContactRuleDetails::policy_mode)::value_type::contact);
+  EXPECT_EQ(violation->inside_window, false);
+  EXPECT_DOUBLE_EQ(*violation->penetration_depth_m, 0.001);
+  EXPECT_DOUBLE_EQ(*violation->max_penetration_m, 0.003);
 }
 
 TEST(CollisionValidationCoordinatorTest, WindowedContactRuntimePrefixUsesOriginalTrajectoryFraction) {
@@ -1789,29 +1820,26 @@ TEST(CollisionValidationCoordinatorTest,
   ASSERT_FALSE(engine.observed_queries.empty());
   EXPECT_EQ(engine.observed_queries.front().clearance_margins, margins);
 
-  std::map<std::string, std::string> details;
+  // A clearance-only refusal is the one with `signed_clearance_m`.
+  ValidationCollisionDetails details;
   append_collision_failure_diagnostics(details, bundle, margins.get());
-  EXPECT_EQ(details.at("classification"), "clearance");
-  EXPECT_EQ(details.at("collision_rule_id"), "wrist_near_wall");
-  EXPECT_DOUBLE_EQ(std::stod(details.at("clearance_m")), 0.005);
-  EXPECT_DOUBLE_EQ(std::stod(details.at("signed_clearance_m")), 0.002);
+  ASSERT_NE(details.collision_result, nullptr);
+  ASSERT_TRUE(details.collision_result->signed_clearance_m.has_value());
+  EXPECT_EQ(details.collision_result->clearance_rule_id, "wrist_near_wall");
+  EXPECT_DOUBLE_EQ(*details.collision_result->clearance_m, 0.005);
+  EXPECT_DOUBLE_EQ(*details.collision_result->signed_clearance_m, 0.002);
 
-  // Without the margins the refusal keeps its classification only.
-  std::map<std::string, std::string> plain;
+  // Without the margins the refusal keeps its clearance evidence only.
+  ValidationCollisionDetails plain;
   append_collision_failure_diagnostics(plain, bundle);
-  EXPECT_EQ(plain.at("classification"), "clearance");
-  EXPECT_EQ(plain.find("collision_rule_id"), plain.end());
+  ASSERT_NE(plain.collision_result, nullptr);
+  EXPECT_TRUE(plain.collision_result->signed_clearance_m.has_value());
+  EXPECT_TRUE(plain.collision_result->clearance_rule_id.empty());
 }
 
-TEST(CollisionValidationCoordinatorTest, RejectionMessageNamesTheCollidingPair) {
-  const std::map<std::string, std::string> details{
-      {"collision_result_first_failure_pair", "component/arm/body/link6 <-> scene/endplate/shape/0"}};
-  EXPECT_EQ(pre_dispatch_collision_validation_message(details, CollisionDecisionAction::kReject),
-            "Collision validation rejected trajectory: component/arm/body/link6 <-> "
-            "scene/endplate/shape/0");
-  EXPECT_EQ(pre_dispatch_collision_validation_message({}, CollisionDecisionAction::kReject),
-            "Collision validation rejected trajectory");
-}
+// CHANGED-BY: error-text slice (OD-516/518): RejectionMessageNamesTheCollidingPair tested
+// pre_dispatch_collision_validation_message, which is deleted; the pair is the collision_result
+// first_failure_pair member.
 
 }  // namespace
 }  // namespace manyforge::core

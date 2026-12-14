@@ -161,7 +161,7 @@ TEST(RuntimeCollisionMonitorTest, DetachFromOwnCallbackRefusesBeforeClosing) {
       clock, scheduler, RuntimeCollisionMonitor::Config{10'000'000},
       [&] {
         const auto result = monitor_ptr->detach();
-        refused = !result.ok() && result.error().details.at("reason") == "scheduler_not_ready";
+        refused = !result.ok() && HasReason(result.error(), ErrorReason::scheduler_not_ready);
         return Result<void>::Ok();
       }, [] { return true; }};
   monitor_ptr = &monitor;

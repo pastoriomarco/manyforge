@@ -1,4 +1,5 @@
 import {
+  memo,
   useCallback,
   useEffect,
   useRef,
@@ -144,7 +145,9 @@ function ScenarioIconButton({
  * Program and Deployment are separately editable Drafts, but the operator
  * saves and loads them together as one Scenario project.
  */
-export function ScenarioDocumentCommands({
+// Memoized: App renders it on every root render; it renders again only when
+// one of its own inputs changes.
+export const ScenarioDocumentCommands = memo(function ScenarioDocumentCommands({
   controller,
   deploymentDirty = false,
   deploymentUnapplied = false,
@@ -965,4 +968,4 @@ export function ScenarioDocumentCommands({
       </OverlayPanel>
     </>
   );
-}
+});

@@ -1,6 +1,8 @@
 import { describe, expect, it, vi } from 'vitest';
 
 import { ERROR_CATALOG } from '../api/errorCatalog.generated';
+import { typedErrorText } from './componentPresentation';
+import { errorCatalogRow } from './commandRefusal';
 import type { ManagerApplyFailure } from '../types/api';
 import { activationFailureNotice, failedApplyHold } from './activationNotices';
 
@@ -11,6 +13,9 @@ function shownNotice(...args: Parameters<typeof activationFailureNotice>) {
   return notice;
 }
 
+/** The catalogue's compact text of a code; the code itself without a row. */
+const compact = (code: string) => errorCatalogRow(code)?.[0] ?? code;
+
 describe('activation failure notice', () => {
   it('keeps the owner failure phase, code and effect disposition', () => {
     const notice = shownNotice(
@@ -19,16 +24,7 @@ describe('activation failure notice', () => {
       {
         state: 'unknown_effect',
         failureAcknowledgement: 'unavailable',
-        failure: {
-          code: 'runtime_composition_publication_verification_failed',
-          message: 'native candidate routes are not ready.',
-          phase: 'runtime_converged',
-          effectDisposition: 'unknown',
-          causeCode: 'typed_cause_code',
-          causeDetails: {},
-          producer: 'component_manager',
-          effectBoundary: 'unknown',
-        },
+        failure: { error: { code: 'runtime_composition_publication_verification_failed', reason: null, details: {}, producer: 'component_manager', cause: { code: 'typed_cause_code', reason: null, producer: 'component_manager' } }, phase: 'runtime_converged', effectDisposition: 'unknown', effectBoundary: 'unknown' },
       },
       false,
     );
@@ -54,16 +50,7 @@ describe('activation failure notice', () => {
         {
           state: 'unknown_effect',
           failureAcknowledgement: 'unavailable',
-          failure: {
-            code,
-            message: 'the Apply ended.',
-            phase: 'runtime_converged',
-            effectDisposition: 'unknown',
-            causeCode: code,
-            causeDetails: {},
-            producer: 'component_manager',
-            effectBoundary: 'unknown',
-          },
+          failure: { error: { code: code, reason: null, details: {}, producer: 'component_manager' }, phase: 'runtime_converged', effectDisposition: 'unknown', effectBoundary: 'unknown' },
         },
         false,
       );
@@ -79,22 +66,13 @@ describe('activation failure notice', () => {
     const notice = shownNotice('activation.b:1', '3f9a/apply2', {
       state: 'failed',
       failureAcknowledgement: 'unavailable',
-      failure: {
-        code: 'manager_apply_preflight_refused',
-        message: 'Candidate preflight was refused.',
-        phase: 'accepted',
-        effectDisposition: 'known',
-        causeCode: 'typed_cause_code',
-        causeDetails: {},
-        producer: 'component_manager',
-        effectBoundary: 'unknown',
-      },
+      failure: { error: { code: 'apply_admission_failed', reason: null, details: {}, producer: 'component_manager', cause: { code: 'typed_cause_code', reason: null, producer: 'component_manager' } }, phase: 'accepted', effectDisposition: 'known', effectBoundary: 'unknown' },
     }, true, { busy: false, error: null, outcomeUnknown: false, run, dismiss });
     // A failed Apply is an error (item 21): red, never a warning.
     expect(notice).toMatchObject({ title: 'Activation failed', severity: 'error' });
     expect(notice.acknowledgeable).toBeUndefined();
     expect(notice.message).toContain(
-      'Candidate preflight was refused. Failed during accepted (manager_apply_preflight_refused); its effects are known.',
+      `${compact('apply_admission_failed')} Failed during accepted (apply_admission_failed); its effects are known.`,
     );
     expect(notice.message).toContain(
       'Manager recorded a known pre-effect refusal.',
@@ -115,17 +93,8 @@ describe('activation failure notice', () => {
 
   it('sends the durable Acknowledge while the Manager offers it', () => {
     const run = vi.fn();
-    const failure = {
-      code: 'manager_apply_preflight_refused',
-      message: 'Candidate preflight was refused.',
-      // The Manager offers the durable Acknowledge only after the fence.
-      phase: 'fence_accepted' as const,
-      effectDisposition: 'known' as const,
-      causeCode: 'typed_cause_code',
-      causeDetails: {},
-      producer: 'component_manager',
-      effectBoundary: 'before_effect' as const,
-    };
+    const failure = { error: { code: 'apply_admission_failed', reason: null, details: {}, producer: 'component_manager', cause: { code: 'typed_cause_code', reason: null, producer: 'component_manager' } }, // The Manager offers the durable Acknowledge only after the fence.
+      phase: 'fence_accepted' as const, effectDisposition: 'known' as const, effectBoundary: 'before_effect' as const };
     const available = shownNotice('activation.ack:1', '3f9a/apply3', {
       state: 'failed', failure, failureAcknowledgement: 'available',
     }, true, { busy: true, error: null, outcomeUnknown: false, run, dismiss: vi.fn() });
@@ -136,7 +105,7 @@ describe('activation failure notice', () => {
       label: 'Acknowledging…', disabled: true,
       title: expect.stringContaining('Release this failed Apply'),
     })]);
-    expect(available.message).toContain('Candidate preflight was refused.');
+    expect(available.message).toContain(`${compact('apply_admission_failed')} Failed during`);
     available.actions?.[0]?.run();
     expect(run).toHaveBeenCalledTimes(1);
 
@@ -159,16 +128,7 @@ describe('activation failure notice', () => {
       state: 'failed',
       // The refusal had `effect: none` and the Manager still offers acknowledgement.
       failureAcknowledgement: 'available',
-      failure: {
-        code: 'apply_admission_failed',
-        message: 'The Apply was refused before effects began.',
-        phase: 'fence_accepted',
-        effectDisposition: 'known',
-        causeCode: 'stale_generation',
-        causeDetails: {},
-        producer: 'kernel',
-        effectBoundary: 'before_effect',
-      },
+      failure: { error: { code: 'apply_admission_failed', reason: null, details: {}, producer: 'kernel', cause: { code: 'stale_generation', reason: null, producer: 'kernel' } }, phase: 'fence_accepted', effectDisposition: 'known', effectBoundary: 'before_effect' },
     }, false, {
       busy: false,
       error: 'Acknowledgement was refused (The predecessor changed.).',
@@ -192,16 +152,7 @@ describe('activation failure notice', () => {
       state: 'failed',
       // Even if a read says available, a sent attempt with an unknown outcome is never resent.
       failureAcknowledgement: 'available',
-      failure: {
-        code: 'apply_admission_failed',
-        message: 'The Apply was refused before effects began.',
-        phase: 'fence_accepted',
-        effectDisposition: 'known',
-        causeCode: 'stale_generation',
-        causeDetails: {},
-        producer: 'kernel',
-        effectBoundary: 'before_effect',
-      },
+      failure: { error: { code: 'apply_admission_failed', reason: null, details: {}, producer: 'kernel', cause: { code: 'stale_generation', reason: null, producer: 'kernel' } }, phase: 'fence_accepted', effectDisposition: 'known', effectBoundary: 'before_effect' },
     }, false, { busy: false, error: 'Acknowledgement was not confirmed.', outcomeUnknown: true, run: vi.fn(), dismiss: vi.fn() });
 
     expect(notice.severity).toBe('error');
@@ -223,16 +174,7 @@ describe('activation failure notice', () => {
     const notice = shownNotice('activation.ack:5', '3f9a/apply3', {
       state: 'failed',
       failureAcknowledgement: 'unavailable',
-      failure: {
-        code: 'apply_admission_failed',
-        message: 'The Apply was refused before effects began.',
-        phase: 'fence_accepted',
-        effectDisposition: 'known',
-        causeCode: 'stale_generation',
-        causeDetails: {},
-        producer: 'kernel',
-        effectBoundary: 'before_effect',
-      },
+      failure: { error: { code: 'apply_admission_failed', reason: null, details: {}, producer: 'kernel', cause: { code: 'stale_generation', reason: null, producer: 'kernel' } }, phase: 'fence_accepted', effectDisposition: 'known', effectBoundary: 'before_effect' },
     }, false, { busy: false, error: null, outcomeUnknown: false, run: vi.fn(), dismiss: vi.fn() });
 
     expect(notice.severity).toBe('error');
@@ -260,16 +202,7 @@ describe('activation failure notice', () => {
         const notice = shownNotice('activation.m:1', '3f9a/apply5', {
           state: 'failed',
           failureAcknowledgement,
-          failure: {
-            code: 'apply_admission_failed',
-            message: 'Refused.',
-            phase,
-            effectDisposition,
-            causeCode: 'stale_generation',
-            causeDetails: {},
-            producer: 'kernel',
-            effectBoundary,
-          },
+          failure: { error: { code: 'apply_admission_failed', reason: null, details: {}, producer: 'kernel', cause: { code: 'stale_generation', reason: null, producer: 'kernel' } }, phase, effectDisposition, effectBoundary },
         }, null, { busy, error, outcomeUnknown, run, dismiss });
         expect(notice.severity).toBe('error');
         expect(notice.acknowledgeable).toBeUndefined();
@@ -289,16 +222,7 @@ describe('activation failure notice', () => {
     const notice = activationFailureNotice('activation.acknowledged:1', '3f9a/apply6', {
       state: 'failed',
       failureAcknowledgement: 'acknowledged',
-      failure: {
-        code: 'manager_apply_preflight_refused',
-        message: 'Candidate preflight was refused.',
-        phase: 'accepted',
-        effectDisposition: 'known',
-        causeCode: 'typed_cause_code',
-        causeDetails: {},
-        producer: 'component_manager',
-        effectBoundary: 'before_effect',
-      },
+      failure: { error: { code: 'apply_admission_failed', reason: null, details: {}, producer: 'component_manager', cause: { code: 'typed_cause_code', reason: null, producer: 'component_manager' } }, phase: 'accepted', effectDisposition: 'known', effectBoundary: 'before_effect' },
     }, false);
 
     expect(notice).toBeNull();
@@ -308,24 +232,13 @@ describe('activation failure notice', () => {
     const notice = shownNotice('activation.r:1', '3f9a/apply10', {
       state: 'failed',
       failureAcknowledgement: 'unavailable',
-      failure: {
-        code: 'runtime_composition_preparation_failed',
-        message: 'Scenario refused: RoboPlan addressed planner construction is inconsistent',
-        phase: 'runtime_converged',
-        effectDisposition: 'known',
-        causeCode: 'scenario_composition_refused',
-        causeDetails: {
-          cause: 'RoboPlan addressed planner construction is inconsistent',
-          component_id: 'arm.1',
-        },
-        producer: 'execution_host',
-        effectBoundary: 'unknown',
-      },
+      failure: { error: { code: 'runtime_composition_preparation_failed', reason: null, details: { cause: 'RoboPlan addressed planner construction is inconsistent', component_id: 'arm.1' }, producer: 'execution_host', cause: { code: 'scenario_composition_refused', reason: null, producer: 'execution_host' } }, phase: 'runtime_converged', effectDisposition: 'known', effectBoundary: 'unknown' },
     }, false);
 
     expect(notice).toMatchObject({ severity: 'error', domain: 'activation', title: 'Scenario refused' });
     expect(notice.message).toBe(
-      'Scenario refused: RoboPlan addressed planner construction is inconsistent (component arm.1). '
+      `${typedErrorText({ code: 'runtime_composition_preparation_failed',
+        cause: { code: 'scenario_composition_refused', reason: null, producer: 'execution_host' } })} (component arm.1). `
         + 'The Scenario was not applied and nothing changed: composing its configuration found an '
         + 'inconsistency in its data or setup. Fix the cause named in the details before loading '
         + 'again. Use New to clear the failed Apply, then correct the Scenario and Load again. (3f9a/apply10)',
@@ -338,21 +251,12 @@ describe('activation failure notice', () => {
     const notice = shownNotice('activation.c:1', '3f9a/apply11', {
       state: 'failed',
       failureAcknowledgement: 'unavailable',
-      failure: {
-        code: 'runtime_convergence_failed',
-        message: 'Runtime convergence failed.',
-        phase: 'runtime_converged',
-        effectDisposition: 'known',
-        causeCode: 'typed_cause_code',
-        causeDetails: {},
-        producer: 'component_manager',
-        effectBoundary: 'unknown',
-      },
+      failure: { error: { code: 'planned_maintenance_initialization_failed', reason: null, details: {}, producer: 'component_manager', cause: { code: 'typed_cause_code', reason: null, producer: 'component_manager' } }, phase: 'runtime_converged', effectDisposition: 'known', effectBoundary: 'unknown' },
     }, false);
 
     expect(notice).toMatchObject({ severity: 'error', title: 'Activation failed' });
     expect(notice.message).toMatch(
-      /^Runtime convergence failed\. Failed during runtime converged \(runtime_convergence_failed\); its effects are known\. Cause: /,
+      new RegExp(`^${compact('planned_maintenance_initialization_failed')} Failed during runtime converged \\(planned_maintenance_initialization_failed\\); its effects are known\\. Cause: `),
     );
     expect(notice.message).toMatch(
       / Applied state was not confirmed \(3f9a\/apply11\)\. What the Apply changed in the cell is not confirmed\. Use New to clear the failed Apply and empty the cell, then Load again\.$/,
@@ -375,16 +279,7 @@ describe('activation failure notice', () => {
     const notice = shownNotice('activation.f:1', '3f9a/apply14', {
       state: 'failed',
       failureAcknowledgement: 'unavailable',
-      failure: {
-        code: 'manager_apply_preflight_refused',
-        message: 'Candidate preflight was refused.',
-        phase: 'accepted',
-        effectDisposition: 'known',
-        causeCode: 'typed_cause_code',
-        causeDetails: {},
-        producer: 'component_manager',
-        effectBoundary: 'before_effect',
-      },
+      failure: { error: { code: 'apply_admission_failed', reason: null, details: {}, producer: 'component_manager', cause: { code: 'typed_cause_code', reason: null, producer: 'component_manager' } }, phase: 'accepted', effectDisposition: 'known', effectBoundary: 'before_effect' },
     }, false);
 
     expect(notice.message).toContain(
@@ -399,16 +294,7 @@ describe('activation failure notice', () => {
     const notice = shownNotice('activation.g:1', '3f9a/apply15', {
       state: 'failed',
       failureAcknowledgement: 'unavailable',
-      failure: {
-        code: 'manager_apply_preflight_refused',
-        message: 'Candidate preflight was refused.',
-        phase: 'accepted',
-        effectDisposition: 'known',
-        causeCode: 'typed_cause_code',
-        causeDetails: {},
-        producer: 'component_manager',
-        effectBoundary: 'before_effect',
-      },
+      failure: { error: { code: 'apply_admission_failed', reason: null, details: {}, producer: 'component_manager', cause: { code: 'typed_cause_code', reason: null, producer: 'component_manager' } }, phase: 'accepted', effectDisposition: 'known', effectBoundary: 'before_effect' },
     }, null);
 
     expect(notice.message).toContain(
@@ -423,16 +309,7 @@ describe('activation failure notice', () => {
     const notice = shownNotice('activation.h:1', '3f9a/apply16', {
       state: 'failed',
       failureAcknowledgement: 'available',
-      failure: {
-        code: 'apply_admission_failed',
-        message: 'The Apply was refused before effects began.',
-        phase: 'fence_accepted',
-        effectDisposition: 'known',
-        causeCode: 'stale_generation',
-        causeDetails: {},
-        producer: 'kernel',
-        effectBoundary: 'before_effect',
-      },
+      failure: { error: { code: 'apply_admission_failed', reason: null, details: {}, producer: 'kernel', cause: { code: 'stale_generation', reason: null, producer: 'kernel' } }, phase: 'fence_accepted', effectDisposition: 'known', effectBoundary: 'before_effect' },
     }, false, {
       busy: false, error: null, outcomeUnknown: false, run, dismiss: vi.fn(),
     });
@@ -454,16 +331,7 @@ describe('activation failure notice', () => {
     const notice = shownNotice('activation.i:1', '3f9a/apply17', {
       state: 'failed',
       failureAcknowledgement: 'unavailable',
-      failure: {
-        code: 'apply_admission_failed',
-        message: 'The Apply was refused before effects began.',
-        phase: 'fence_accepted',
-        effectDisposition: 'known',
-        causeCode: 'stale_generation',
-        causeDetails: {},
-        producer: 'kernel',
-        effectBoundary: 'before_effect',
-      },
+      failure: { error: { code: 'apply_admission_failed', reason: null, details: {}, producer: 'kernel', cause: { code: 'stale_generation', reason: null, producer: 'kernel' } }, phase: 'fence_accepted', effectDisposition: 'known', effectBoundary: 'before_effect' },
     }, true, { busy: false, error: null, outcomeUnknown: false, run, dismiss: vi.fn() });
 
     expect(notice.message).toContain('Authoring is available again; nothing is held.');
@@ -478,16 +346,7 @@ describe('activation failure notice', () => {
     const notice = shownNotice('activation.j:1', '3f9a/apply18', {
       state: 'failed',
       failureAcknowledgement: 'unavailable',
-      failure: {
-        code: 'runtime_convergence_failed',
-        message: 'Runtime convergence failed.',
-        phase: 'fence_accepted',
-        effectDisposition: 'known',
-        causeCode: 'runtime_convergence_failed',
-        causeDetails: {},
-        producer: 'component_manager',
-        effectBoundary: 'unknown',
-      },
+      failure: { error: { code: 'apply_fence_acquire_failed', reason: null, details: {}, producer: 'component_manager' }, phase: 'fence_accepted', effectDisposition: 'known', effectBoundary: 'unknown' },
     }, true, undefined, failedApplyHold(true));
 
     expect(notice.title).toBe('Activation failed');
@@ -508,10 +367,7 @@ describe('the way out of an ended Apply', () => {
     effectBoundary: 'before_effect' | 'unknown',
     code = 'typed_failure',
     causeCode = 'typed_cause_code',
-  ) => ({
-    code, message: 'The Apply ended.', phase, effectDisposition, causeCode,
-    causeDetails: {}, producer: 'component_manager', effectBoundary,
-  }) satisfies ManagerApplyFailure;
+  ) => ({ error: { code: code, reason: null, details: {}, producer: 'component_manager', cause: { code: causeCode, reason: null, producer: 'component_manager' } }, phase, effectDisposition, effectBoundary }) satisfies ManagerApplyFailure;
   const ack = (outcomeUnknown = false) => ({
     busy: false, error: null, outcomeUnknown, run: vi.fn(), dismiss: vi.fn(),
   });
@@ -551,18 +407,20 @@ describe('the way out of an ended Apply', () => {
       failure: {
         ...failure('runtime_converged', 'known', 'unknown', 'runtime_composition_preparation_failed',
           'scenario_composition_refused'),
-        causeDetails: { component_id: 'arm.1' },
+        error: { code: 'runtime_composition_preparation_failed', reason: null, details: { component_id: 'arm.1' }, producer: 'component_manager',
+          cause: { code: 'scenario_composition_refused', reason: null, producer: 'execution_host' } },
       },
     };
     const guidance = ERROR_CATALOG.scenario_composition_refused[1];
+    const refusedText = typedErrorText(refused.failure.error);
     expect(shownNotice('activation.c3:1', '3f9a/apply3', refused, false, ack(),
       failedApplyHold(false)).message).toBe(
-      `The Apply ended. (component arm.1). ${guidance} `
+      `${refusedText} (component arm.1). ${guidance} `
         + 'Use New to clear the failed Apply, then correct the Scenario and Load again. (3f9a/apply3)',
     );
     expect(shownNotice('activation.c3:1', '3f9a/apply3', refused, true, ack(),
       failedApplyHold(true)).message).toBe(
-      `The Apply ended. (component arm.1). ${guidance} `
+      `${refusedText} (component arm.1). ${guidance} `
         + 'Nothing was changed; correct the Scenario and Load again. (3f9a/apply3)',
     );
     // Before effect after the fence: Acknowledge, no restart.
@@ -575,7 +433,7 @@ describe('the way out of an ended Apply', () => {
     expect(beforeEffect.actions?.[0]?.title).toContain('Release this failed Apply');
   });
 
-  it.each(['runtime_convergence_failed', 'apply_progression_failed'])(
+  it.each(['planned_maintenance_initialization_failed', 'apply_progression_failed'])(
     'class 4: unknown effect after the fence (%s): New clears it, no lock or restart',
     (code) => {
       const notice = shownNotice('activation.c4:1', '3f9a/apply4', {

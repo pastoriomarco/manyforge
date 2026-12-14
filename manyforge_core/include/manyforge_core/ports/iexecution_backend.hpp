@@ -9,6 +9,7 @@
 #include <manyforge_core/types/prepared_execution.hpp>
 #include <manyforge_core/types/runtime_scale.hpp>
 #include <manyforge_core/types/trajectory_dto.hpp>
+#include <manyforge_core/types/typed_error.hpp>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -26,7 +27,7 @@ namespace manyforge::core {
 class ExecutionCriticalFault final : public std::runtime_error {
  public:
   explicit ExecutionCriticalFault(ErrorDTO error)
-      : std::runtime_error(error.message), error_(std::move(error)) {}
+      : std::runtime_error(ErrorJson(error)), error_(std::move(error)) {}
   [[nodiscard]] const ErrorDTO& error() const noexcept { return error_; }
 
  private:
@@ -105,7 +106,7 @@ class IExecutionBackend : public IControlDomainExecutionPort {
       const PreparedMotionReplacementSourceDTO& /*source*/) {
     return MakePrepareParticipantResult(
                participant, PrepareParticipantResultStateDTO::kRejected,
-               ErrorDTO{kErrorUnsupportedCapability, "Motion replacement is unsupported", {}})
+               MakeError(kErrorUnsupportedCapability))
         .value();
   }
 
@@ -120,7 +121,7 @@ class IExecutionBackend : public IControlDomainExecutionPort {
       const ControllerGoalId& /*successor_goal*/, std::int64_t /*preparation_deadline_ns*/,
       const ReplacementSendRecheck& /*recheck_before_send*/ = {}) {
     return {{ExecutionPortDispatch::kNotDispatched, ExecutionPortRefusal::kUnsupported,
-             ErrorDTO{kErrorUnsupportedCapability, "Motion replacement is unsupported", {}}},
+             MakeError(kErrorUnsupportedCapability)},
             std::nullopt};
   }
 
@@ -326,9 +327,7 @@ class IExecutionBackend : public IControlDomainExecutionPort {
     ControlledStopResultDTO result;
     result.accepted = false;
     result.backend_stop_confirmed = false;
-    result.error = ErrorDTO{std::string(kErrorMotionInterruptBackendStopFailed),
-                            "execute_controlled_stop is not implemented by this backend",
-                            {{"reason", "controlled_stop_port_not_implemented"}}};
+    result.error = MakeError(kErrorMotionInterruptBackendStopFailed, ErrorReason::controlled_stop_port_not_implemented);
     return result;
   }
 

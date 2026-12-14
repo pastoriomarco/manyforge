@@ -36,8 +36,9 @@ TEST(RuntimeReference, ARecoveryIdentityThatDoesNotMatchTheAppliedGraphRefusesTh
   const Object frame = FrameOf(rig.owner);
   const auto &failure = Member(frame, "failure").as_object();
   EXPECT_EQ(Member(failure, "code"), Text("program_run_started_then_failed"));
-  EXPECT_EQ(Member(Member(failure, "details").as_object(), "cause_code"),
-            Text("program_run_recovery_fence_unavailable"));
+  // The start's refusal, typed, as the failure's cause (C18).
+  const auto &cause = Member(failure, "cause").as_object();
+  EXPECT_EQ(Member(cause, "code"), Text("program_run_recovery_fence_unavailable"));
 }
 
 }  // namespace

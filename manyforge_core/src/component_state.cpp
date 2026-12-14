@@ -124,18 +124,14 @@ ComponentState presented_member_state(ComponentState member, const ComponentStat
   if (owner.stop && owner.lifecycle != ComponentLifecycle::kFault &&
       owner.lifecycle != ComponentLifecycle::kOffline) {
     member.lifecycle = ComponentLifecycle::kPrepared;
-    member.reason = ComponentStateReason{std::string(kStoppedByEstopReason),
-                                         "Stopped by e-stop"};
+    member.reason = ComponentStateReason{std::string(kStoppedByEstopReason)};
     return member;
   }
   if (owner_usable(owner)) return member;
-  const auto why = owner.reason   ? owner.reason->message
-                   : owner.fault  ? owner.fault->message
-                                  : std::string("not prepared");
+  // The owner is the member's `owner_id`; its own state says why.
   member.lifecycle = ComponentLifecycle::kOffline;
   member.fault.reset();
-  member.reason = ComponentStateReason{std::string(kOwnerUnavailableReason),
-                                       "through " + owner.component_id + ": " + why};
+  member.reason = ComponentStateReason{std::string(kOwnerUnavailableReason)};
   return member;
 }
 
@@ -192,14 +188,18 @@ std::vector<CellLatchCause> cell_latch_causes(const std::vector<ComponentState>&
       const auto* owner = owner_of(state, states);
       if (owner != nullptr && owner->stop) continue;
       if (owner != nullptr && owner->lifecycle == ComponentLifecycle::kFault)
-        causes.push_back({owner->component_id, CellLatchCauseKind::kFault, owner->fault});
+        causes.push_back(
+            {owner->component_id, CellLatchCauseKind::kFault,
+             owner->fault ? std::optional<Fault>(*owner->fault) : std::nullopt});
       else
         causes.push_back({*state.owner_id, CellLatchCauseKind::kOffline, std::nullopt});
       continue;
     }
     if (listed(state.component_id)) continue;
     if (state.lifecycle == ComponentLifecycle::kFault) {
-      causes.push_back({state.component_id, CellLatchCauseKind::kFault, state.fault});
+      causes.push_back(
+          {state.component_id, CellLatchCauseKind::kFault,
+           state.fault ? std::optional<Fault>(*state.fault) : std::nullopt});
     } else if (state.lifecycle == ComponentLifecycle::kOffline) {
       causes.push_back({state.component_id, CellLatchCauseKind::kOffline, std::nullopt});
     } else if (state.activity == ComponentActivity::kUnknown) {

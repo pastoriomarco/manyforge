@@ -278,8 +278,7 @@ inline void SetOperationIds(Object &value, const std::uint64_t operation) {
   if (type == "result" && !Member(frame, "ok").as_bool()) {
     const Object &error = Member(frame, "error").as_object();
     return RefusalFrame(LinkId::kExecutionHost, id, Member(error, "code").as_string(),
-                        Member(error, "details").as_object(), Member(error, "message").as_string(),
-                        Member(error, "producer").as_string());
+                        Member(error, "details").as_object(), std::nullopt, Member(error, "producer").as_string());
   }
   Object value = Member(frame, "value").as_object();
   if (request.has_value())
@@ -433,7 +432,7 @@ class HarnessObserver final : public RunObserver, public AfterResultSink {
     else
       open_.erase(open);
     Line(id, "end " + Name(attempt) + " " + EndText(end) + (ended_by_parent ? " by_parent" : "") +
-                 (failure != nullptr ? " code=" + std::string(failure->code()) + " message=" + std::string(failure->message()) : ""));
+                 (failure != nullptr ? " code=" + std::string(failure->code()) + " error=" + ErrorJson(*failure) : ""));
   }
 
   void OnCompositeFailed(const NodeSpec &node, const NodeFailure &failure) override {
@@ -531,7 +530,7 @@ inline RunRecord RunOnce(const HarnessProgram &program, const Perturbation &pert
   auto opened = ValueStore::Open(Program(program.keys, program.parameters), RunId{7}, nullptr, {}, &events,
                                  &rig.frames);
   if (!std::holds_alternative<std::unique_ptr<ValueStore>>(opened)) {
-    ADD_FAILURE() << program.name << ": the store was refused: " << std::get<TypedError>(opened).message();
+    ADD_FAILURE() << program.name << ": the store was refused: " << ErrorJson(std::get<TypedError>(opened));
     return record;
   }
   rig.store = std::get<std::unique_ptr<ValueStore>>(std::move(opened));
@@ -577,7 +576,7 @@ inline RunRecord RunOnce(const HarnessProgram &program, const Perturbation &pert
   auto run_opened = loop.OpenRun(std::move(setup));
   if (!std::holds_alternative<::manyforge::program_engine::Run *>(run_opened)) {
     ADD_FAILURE() << program.name << ": the run was refused: " << std::get<TypedError>(run_opened).code() << " "
-                  << std::get<TypedError>(run_opened).message();
+                  << ErrorJson(std::get<TypedError>(run_opened));
     return record;
   }
   ::manyforge::program_engine::Run *run = std::get<::manyforge::program_engine::Run *>(run_opened);

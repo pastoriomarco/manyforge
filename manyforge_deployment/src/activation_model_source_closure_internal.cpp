@@ -12,6 +12,7 @@
 
 #include <zlib.h>
 
+#include <manyforge_core/types/typed_error.hpp>
 #include <manyforge_deployment/content_identity.hpp>
 #include <manyforge_deployment/model_source.hpp>
 
@@ -29,21 +30,21 @@ constexpr std::size_t kMaximumTransferChunkCharacters = 700000U;
 constexpr std::size_t kMaximumTransferChunksPerArtifact = 1024U;
 constexpr std::uint64_t kMaximumGzipOverheadBytes = 1024ULL * 1024ULL;
 
-[[noreturn]] void fail(std::string message) {
-  throw std::invalid_argument("model_source_closure " + std::move(message));
+[[noreturn]] void fail(std::string path, const core::ProblemKind kind) {
+  throw core::ProblemError(std::move(path), kind);
 }
 
 [[nodiscard]] const Object &object(const CanonicalValue &value,
                                    std::string_view label) {
   const auto *result = std::get_if<Object>(&value.storage());
-  if (result == nullptr) fail(std::string(label) + " must be an object");
+  if (result == nullptr) fail(std::string(label), core::ProblemKind::wrong_type);
   return *result;
 }
 
 [[nodiscard]] const Array &array(const CanonicalValue &value,
                                  std::string_view label) {
   const auto *result = std::get_if<Array>(&value.storage());
-  if (result == nullptr) fail(std::string(label) + " must be an array");
+  if (result == nullptr) fail(std::string(label), core::ProblemKind::wrong_type);
   return *result;
 }
 
@@ -51,9 +52,8 @@ constexpr std::uint64_t kMaximumGzipOverheadBytes = 1024ULL * 1024ULL;
                                            std::string_view name,
                                            std::string_view label) {
   const auto *result = value.find_object_member(name);
-  if (result == nullptr) {
-    fail(std::string(label) + " is missing " + std::string(name));
-  }
+  if (result == nullptr)
+    fail(std::string(label) + "." + std::string(name), core::ProblemKind::missing);
   return *result;
 }
 
@@ -71,12 +71,12 @@ void require_fields(const CanonicalValue &value,
   if (actual != wanted) {
     for (const auto &name : wanted) {
       if (!actual.contains(name)) {
-        fail(std::string(label) + " is missing " + name);
+        fail(std::string(label) + "." + name, core::ProblemKind::missing);
       }
     }
     for (const auto &name : actual) {
       if (!wanted.contains(name)) {
-        fail(std::string(label) + " has unexpected field " + name);
+        fail(std::string(label) + "." + name, core::ProblemKind::unknown_member);
       }
     }
   }
@@ -85,9 +85,10 @@ void require_fields(const CanonicalValue &value,
 [[nodiscard]] const std::string &text(const CanonicalValue &value,
                                       std::string_view label) {
   const auto *result = std::get_if<std::string>(&value.storage());
-  if (result == nullptr || result->empty()) {
-    fail(std::string(label) + " must be non-empty text");
-  }
+  if (result == nullptr)
+    fail(std::string(label), core::ProblemKind::wrong_type);
+  if (result->empty())
+    fail(std::string(label), core::ProblemKind::empty);
   return *result;
 }
 
@@ -95,10 +96,11 @@ void require_fields(const CanonicalValue &value,
                                             std::uint64_t maximum,
                                             std::string_view label) {
   const auto *number = std::get_if<double>(&value.storage());
-  if (number == nullptr || !std::isfinite(*number) || *number < 0.0 ||
-      std::floor(*number) != *number ||
+  if (number == nullptr) fail(std::string(label), core::ProblemKind::wrong_type);
+  if (!std::isfinite(*number)) fail(std::string(label), core::ProblemKind::not_finite);
+  if (*number < 0.0 || std::floor(*number) != *number ||
       *number > static_cast<double>(maximum)) {
-    fail(std::string(label) + " must be a bounded non-negative integer");
+    fail(std::string(label), core::ProblemKind::out_of_range);
   }
   return static_cast<std::uint64_t>(*number);
 }
@@ -154,7 +156,7 @@ void append_base64(std::string_view encoded, std::string &output,
                    std::string_view label) {
   if (encoded.empty() || encoded.size() > kMaximumTransferChunkCharacters ||
       encoded.size() % 4U != 0U) {
-    fail(std::string(label) + " is not one bounded base64 chunk");
+    fail(std::string(label), core::ProblemKind::invalid_value);
   }
   for (std::size_t offset = 0U; offset < encoded.size(); offset += 4U) {
     const bool final_group = offset + 4U == encoded.size();
@@ -169,11 +171,11 @@ void append_base64(std::string_view encoded, std::string &output,
     if (first < 0 || second < 0 || third < 0 || fourth < 0 ||
         (third_padding && !fourth_padding) ||
         ((third_padding || fourth_padding) && !final_group)) {
-      fail(std::string(label) + " is not canonical base64");
+      fail(std::string(label), core::ProblemKind::not_canonical);
     }
     if ((third_padding && (second & 0x0f) != 0) ||
         (!third_padding && fourth_padding && (third & 0x03) != 0)) {
-      fail(std::string(label) + " has non-zero base64 padding bits");
+      fail(std::string(label), core::ProblemKind::not_canonical);
     }
     output.push_back(static_cast<char>((first << 2) | (second >> 4)));
     if (!third_padding) {
@@ -193,7 +195,7 @@ void append_base64(std::string_view encoded, std::string &output,
   if (compressed.empty() || compressed.size() >
                                 kMaxModelSourceOpaqueArtifactBytes +
                                     kMaximumGzipOverheadBytes) {
-    fail(std::string(label) + " has an invalid compressed size");
+    fail(std::string(label), core::ProblemKind::too_large);
   }
   std::string result(expected_size, '\0');
   z_stream stream{};
@@ -203,7 +205,7 @@ void append_base64(std::string_view encoded, std::string &output,
   stream.next_out = reinterpret_cast<Bytef *>(result.data());
   stream.avail_out = static_cast<uInt>(result.size());
   if (inflateInit2(&stream, 16 + MAX_WBITS) != Z_OK) {
-    fail(std::string(label) + " could not initialize gzip decoding");
+    fail(std::string(label), core::ProblemKind::invalid_value);
   }
   const int status = inflate(&stream, Z_FINISH);
   const auto consumed = stream.total_in;
@@ -211,7 +213,7 @@ void append_base64(std::string_view encoded, std::string &output,
   const int end_status = inflateEnd(&stream);
   if (status != Z_STREAM_END || end_status != Z_OK ||
       consumed != compressed.size() || produced != expected_size) {
-    fail(std::string(label) + " is not one exact gzip stream");
+    fail(std::string(label), core::ProblemKind::not_canonical);
   }
   return result;
 }
@@ -226,18 +228,18 @@ void append_base64(std::string_view encoded, std::string &output,
   const auto byte_size = bounded_integer(member(value, "byte_size", label),
                                          maximum_bytes,
                                          std::string(label) + ".byte_size");
-  if (byte_size == 0U) fail(std::string(label) + " is empty");
+  if (byte_size == 0U) fail(std::string(label), core::ProblemKind::empty);
   const auto &encoding = text(member(value, "encoding", label),
                               std::string(label) + ".encoding");
   if (encoding != "gzip+base64") {
-    fail(std::string(label) + " has unsupported encoding");
+    fail(std::string(label) + ".encoding", core::ProblemKind::unsupported);
   }
   const auto &media_type = text(member(value, "media_type", label),
                                 std::string(label) + ".media_type");
   const auto &digest = text(member(value, "content_digest", label),
                             std::string(label) + ".content_digest");
   if (!is_sha256_digest(digest)) {
-    fail(std::string(label) + " has an invalid content digest");
+    fail(std::string(label) + ".content_digest", core::ProblemKind::invalid_identifier);
   }
   const auto transferred_size = bounded_integer(
       member(value, "transferred_byte_size", label),
@@ -245,25 +247,27 @@ void append_base64(std::string_view encoded, std::string &output,
       std::string(label) + ".transferred_byte_size");
   const auto &chunks = array(member(value, "chunks", label),
                              std::string(label) + ".chunks");
-  if (chunks.empty() || chunks.size() > kMaximumTransferChunksPerArtifact) {
-    fail(std::string(label) + " has an invalid chunk count");
-  }
+  if (chunks.empty())
+    fail(std::string(label) + ".chunks", core::ProblemKind::empty);
+  if (chunks.size() > kMaximumTransferChunksPerArtifact)
+    fail(std::string(label) + ".chunks", core::ProblemKind::too_large);
   std::string compressed;
   compressed.reserve(static_cast<std::size_t>(transferred_size));
   for (std::size_t index = 0U; index < chunks.size(); ++index) {
-    append_base64(text(chunks[index], std::string(label) + ".chunk"),
-                  compressed, std::string(label) + ".chunk");
+    const auto chunk_label =
+        std::string(label) + ".chunks[" + std::to_string(index) + "]";
+    append_base64(text(chunks[index], chunk_label), compressed, chunk_label);
     if (compressed.size() > transferred_size) {
-      fail(std::string(label) + " exceeds its transferred size");
+      fail(std::string(label) + ".chunks", core::ProblemKind::too_large);
     }
   }
   if (compressed.size() != transferred_size) {
-    fail(std::string(label) + " does not match its transferred size");
+    fail(std::string(label) + ".chunks", core::ProblemKind::mismatch);
   }
   auto bytes = inflate_gzip(compressed, static_cast<std::size_t>(byte_size),
                             label);
   if (sha256_digest(bytes) != digest) {
-    fail(std::string(label) + " does not match its content digest");
+    fail(std::string(label) + ".content_digest", core::ProblemKind::integrity_failed);
   }
   return {std::move(logical_uri), media_type, core::ContentDigest(digest),
           std::move(bytes)};
@@ -277,7 +281,7 @@ void append_base64(std::string_view encoded, std::string &output,
   auto result = parse_artifact(value, std::string(kind),
                                kMaxModelSourceXmlEntrypointBytes, label);
   if (result.media_type != "application/xml") {
-    fail(label + " must use application/xml");
+    fail(label + ".media_type", core::ProblemKind::unsupported);
   }
   return result;
 }
@@ -291,7 +295,8 @@ void append_base64(std::string_view encoded, std::string &output,
   const auto &uri = text(member(value, "logical_uri", "resource"),
                          "resource.logical_uri");
   if (!safe_package_uri(uri)) {
-    fail(std::string(component_id) + ".resource has an unsafe logical URI");
+    fail(std::string(component_id) + ".resource.logical_uri",
+         core::ProblemKind::invalid_identifier);
   }
   CanonicalValue::Object artifact_members;
   for (const auto &[name, child] : object(value, "resource")) {
@@ -315,12 +320,12 @@ parse_activation_model_source_closure(const CanonicalValue &value) {
   require_fields(value, {"components", "schema_version"}, "root");
   if (text(member(value, "schema_version", "root"), "schema_version") !=
       kSchema) {
-    fail("has an unsupported schema version");
+    fail("root.schema_version", core::ProblemKind::version_unsupported);
   }
   const auto &components = array(member(value, "components", "root"),
                                  "components");
   if (components.size() > kMaximumComponents) {
-    fail("has an invalid component count");
+    fail("root.components", core::ProblemKind::too_large);
   }
   std::vector<CapturedComponentModelSource> result;
   result.reserve(components.size());
@@ -346,10 +351,13 @@ parse_activation_model_source_closure(const CanonicalValue &value) {
                      "component");
     const auto &component_id = text(member(component, "component_id", "component"),
                                     "component.component_id");
-    if (!portable_id(component_id) || !component_ids.insert(component_id).second ||
-        (!previous_component.empty() && component_id < previous_component)) {
-      fail("components are not uniquely canonical-sorted portable identifiers");
-    }
+    if (!portable_id(component_id))
+      fail("components[" + component_id + "].component_id",
+           core::ProblemKind::invalid_identifier);
+    if (!component_ids.insert(component_id).second)
+      fail("components[" + component_id + "]", core::ProblemKind::duplicate);
+    if (!previous_component.empty() && component_id < previous_component)
+      fail("components[" + component_id + "]", core::ProblemKind::not_canonical);
     previous_component = component_id;
     const auto &entrypoints = member(component, "entrypoints", "component");
     const auto &entrypoint_members = object(entrypoints, "entrypoints");
@@ -357,7 +365,7 @@ parse_activation_model_source_closure(const CanonicalValue &value) {
         entrypoints.find_object_member("urdf") == nullptr ||
         (entrypoint_members.size() == 2U &&
          entrypoints.find_object_member("srdf") == nullptr)) {
-      fail(component_id + ".entrypoints has an invalid shape");
+      fail(component_id + ".entrypoints", core::ProblemKind::cardinality);
     }
     auto urdf = parse_entrypoint(member(entrypoints, "urdf", "entrypoints"),
                                  "urdf", component_id);
@@ -374,22 +382,22 @@ parse_activation_model_source_closure(const CanonicalValue &value) {
     for (const auto &resource :
          array(member(component, "resources", "component"), "resources")) {
       if (++resource_count > kMaximumResources) {
-        fail("exceeds the resource count bound");
+        fail(component_id + ".resources", core::ProblemKind::too_large);
       }
       auto parsed = parse_resource(resource, component_id);
-      if (!resource_uris.insert(parsed.logical_uri).second ||
-          (!previous_uri.empty() && parsed.logical_uri < previous_uri)) {
-        fail(component_id + ".resources are not uniquely canonical-sorted");
-      }
+      if (!resource_uris.insert(parsed.logical_uri).second)
+        fail(component_id + ".resources", core::ProblemKind::duplicate);
+      if (!previous_uri.empty() && parsed.logical_uri < previous_uri)
+        fail(component_id + ".resources", core::ProblemKind::not_canonical);
       previous_uri = parsed.logical_uri;
       closure_bytes += parsed.bytes.size();
       if (closure_bytes > kMaxModelSourceClosureBytes) {
-        fail("exceeds the decoded byte bound");
+        fail("root", core::ProblemKind::too_large);
       }
       resources.push_back(std::move(parsed));
     }
     if (closure_bytes > kMaxModelSourceClosureBytes) {
-      fail("exceeds the decoded byte bound");
+      fail("root", core::ProblemKind::too_large);
     }
     result.push_back({component_id, std::move(urdf), std::move(srdf),
                       std::move(resources),

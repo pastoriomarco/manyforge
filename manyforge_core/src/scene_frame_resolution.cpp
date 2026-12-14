@@ -3,6 +3,7 @@
 #include <manyforge_content_identity/canonical_value.hpp>
 #include <manyforge_content_identity/content_identity.hpp>
 #include <manyforge_core/types/scene_frame_resolution.hpp>
+#include <manyforge_core/types/typed_error.hpp>
 #include <stdexcept>
 #include <string>
 #include <type_traits>
@@ -261,7 +262,7 @@ bool SceneFrameResolutionReceiptDTO::valid() const noexcept {
 SceneFrameResolutionReceiptDTO MakeSceneFrameResolutionReceipt(
     const ResolvedSceneFramePoseDTO& resolution) {
   if (!resolution.valid()) {
-    throw std::invalid_argument("cannot make a receipt from invalid scene-frame resolution");
+    throw ProblemError("resolution", ProblemKind::invalid_value);
   }
   return {resolution.resolved_frame, resolution.frame_pose_in_cell,
           resolution.component_attachment_revisions, resolution.projection_binding,
@@ -272,8 +273,7 @@ SceneFrameResolutionReceiptDTO MakeSceneFrameResolutionReceipt(
 ContentDigest ComputeCandidateStateEvidenceDigest(
     const ControlledStateDTO& state) {
   if (!validate_controlled_state(state).ok()) {
-    throw std::invalid_argument(
-        "candidate controlled-state evidence is invalid");
+    throw ProblemError("state", ProblemKind::invalid_value);
   }
   return ContentDigest(content_identity::framed_sha256(
       "manyforge.candidate_controlled_state",
@@ -290,7 +290,7 @@ ContentDigest ComputeSceneFrameResolutionEvidenceDigest(
       !IsExactLowercaseSha256Digest(resolution.kinematic_state_path_view.view_digest.value()) ||
       (resolution.predicted_state_digest.has_value() &&
        !IsExactLowercaseSha256Digest(resolution.predicted_state_digest->value()))) {
-    throw std::invalid_argument("scene-frame resolution evidence input is incomplete");
+    throw ProblemError("resolution", ProblemKind::incomplete);
   }
   CanonicalValue::Object fields{
       {"component_attachment_revisions",

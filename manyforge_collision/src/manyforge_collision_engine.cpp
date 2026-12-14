@@ -41,6 +41,8 @@ typedef std::shared_ptr<ModelInterface> ModelInterfaceSharedPtr;
 #include <manyforge_collision/mesh_depth.hpp>
 #include <manyforge_collision/scene_asset_root.hpp>
 #include <manyforge_core/types/projection_common.hpp>
+#include <manyforge_core/types/error_catalog.generated.hpp>
+#include <manyforge_core/types/typed_error.hpp>
 #include <map>
 #include <optional>
 #include <pinocchio/algorithm/frames.hpp>
@@ -560,24 +562,19 @@ core::Pose3DTO pose_from_se3(const pinocchio::SE3& pose) {
   };
 }
 
+/// invariant_violation with the typed problem (arm validation_problem).
 core::Result<RetainedComponentCollisionProjection> projection_error(
-    std::string message) {
+    std::string path, const core::ProblemKind kind) {
   return core::Result<RetainedComponentCollisionProjection>::Err(
-      core::ErrorDTO{
-          std::string(core::to_string(core::ErrorCode::kInvariantViolation)),
-          std::move(message),
-          {},
-      });
+      core::ProblemError("component_collision_projection." + std::move(path), kind)
+          .AsError(core::error_codes::kInvariantViolation));
 }
 
 core::Result<RetainedCarriedObjectParentProjection>
-carried_parent_projection_error(std::string message) {
+carried_parent_projection_error(std::string path, const core::ProblemKind kind) {
   return core::Result<RetainedCarriedObjectParentProjection>::Err(
-      core::ErrorDTO{
-          std::string(core::to_string(core::ErrorCode::kInvariantViolation)),
-          std::move(message),
-          {},
-      });
+      core::ProblemError("carried_object_parent." + std::move(path), kind)
+          .AsError(core::error_codes::kInvariantViolation));
 }
 
 std::string component_collision_body_id(
@@ -1058,16 +1055,22 @@ core::Result<core::Pose3DTO> ManyForgeCollisionEngine::resolve_retained_frame_po
     SharedModelPtr shared_model, const std::string& compiled_cell_frame_name,
     const std::string& compiled_target_frame_name,
     const std::span<const RetainedKinematicCoordinateValue> coordinates) {
-  const auto fail = [](std::string message) {
-    return core::Result<core::Pose3DTO>::Err(
-        core::ErrorDTO{std::string(core::to_string(core::ErrorCode::kMissingReference)),
-                       std::move(message),
-                       {{"reason", "retained_frame_resolution_failed"}}});
+  const auto fail = [](const std::string &path, const core::ProblemKind kind,
+                       const char *external_text = nullptr) {
+    link::ErrorDetailsSceneObjectT details;
+    details.problem = std::make_unique<link::ValidationProblemT>();
+    details.problem->path = path;
+    details.problem->problem = kind;
+    auto error = core::MakeError(core::error_codes::kMissingReference,
+                                 core::ErrorReason::retained_frame_resolution_failed,
+                                 std::move(details));
+    if (external_text != nullptr) core::SetExternalText(error, external_text);
+    return core::Result<core::Pose3DTO>::Err(std::move(error));
   };
   if (!shared_model || compiled_cell_frame_name.empty() || compiled_target_frame_name.empty() ||
       !shared_model->model.existFrame(compiled_cell_frame_name) ||
       !shared_model->model.existFrame(compiled_target_frame_name)) {
-    return fail("retained frame resolution names an unknown model frame");
+    return fail("model.frame", core::ProblemKind::unknown_reference);
   }
 
   Eigen::VectorXd q = pinocchio::neutral(shared_model->model);
@@ -1075,16 +1078,16 @@ core::Result<core::Pose3DTO> ManyForgeCollisionEngine::resolve_retained_frame_po
   for (const auto& coordinate : coordinates) {
     if (coordinate.compiled_joint_name.empty() || !std::isfinite(coordinate.position_si) ||
         !shared_model->model.existJointName(coordinate.compiled_joint_name)) {
-      return fail("retained frame state names an invalid scalar coordinate");
+      return fail("coordinates.joint", core::ProblemKind::invalid_value);
     }
     const auto joint = shared_model->model.getJointId(coordinate.compiled_joint_name);
     if (joint >= shared_model->model.idx_qs.size() || joint >= shared_model->model.nqs.size() ||
         shared_model->model.nqs[joint] != 1 || !assigned.insert(joint).second) {
-      return fail("retained frame state is non-scalar or duplicated");
+      return fail("coordinates.joint_index", core::ProblemKind::duplicate);
     }
     const auto index = shared_model->model.idx_qs[joint];
     if (index < 0 || index >= q.size()) {
-      return fail("retained frame state has an invalid model index");
+      return fail("coordinates.q_index", core::ProblemKind::out_of_range);
     }
     q[index] = coordinate.position_si;
   }
@@ -1095,27 +1098,27 @@ core::Result<core::Pose3DTO> ManyForgeCollisionEngine::resolve_retained_frame_po
     const auto cell = shared_model->model.getFrameId(compiled_cell_frame_name);
     const auto target = shared_model->model.getFrameId(compiled_target_frame_name);
     if (cell >= data.oMf.size() || target >= data.oMf.size()) {
-      return fail("retained frame resolution index is out of range");
+      return fail("model.frame_index", core::ProblemKind::out_of_range);
     }
     return core::Result<core::Pose3DTO>::Ok(
         pose_from_se3(data.oMf[cell].inverse() * data.oMf[target]));
   } catch (const std::exception& error) {
-    return fail("retained frame FK failed: " + std::string(error.what()));
+    return fail("model.kinematics", core::ProblemKind::invalid_value, error.what());
   } catch (...) {
-    return fail("retained frame FK failed");
+    return fail("model.kinematics", core::ProblemKind::invalid_value);
   }
 }
 
 core::Result<std::vector<double>> ManyForgeCollisionEngine::retained_neutral_scalar_joint_positions(
     SharedModelPtr shared_model, const std::span<const std::string> compiled_joint_names) {
-  const auto fail = [](std::string message) {
+  const auto fail = [](std::string path, const core::ProblemKind kind) {
     return core::Result<std::vector<double>>::Err(
-        core::ErrorDTO{std::string(core::to_string(core::ErrorCode::kInvariantViolation)),
-                       std::move(message),
-                       {{"reason", "retained_neutral_state_projection_failed"}}});
+        core::ProblemError("retained_neutral_state." + std::move(path), kind)
+            .AsError(core::error_codes::kInvariantViolation,
+                     core::ErrorReason::retained_neutral_state_projection_failed));
   };
   if (!shared_model) {
-    return fail("retained neutral state requires a loaded model");
+    return fail("model", core::ProblemKind::missing);
   }
   const Eigen::VectorXd neutral = pinocchio::neutral(shared_model->model);
   std::set<pinocchio::JointIndex> selected;
@@ -1123,16 +1126,16 @@ core::Result<std::vector<double>> ManyForgeCollisionEngine::retained_neutral_sca
   values.reserve(compiled_joint_names.size());
   for (const auto& name : compiled_joint_names) {
     if (name.empty() || !shared_model->model.existJointName(name)) {
-      return fail("retained neutral state names an unknown joint");
+      return fail("joints", core::ProblemKind::unknown_reference);
     }
     const auto joint = shared_model->model.getJointId(name);
     if (joint >= shared_model->model.idx_qs.size() || joint >= shared_model->model.nqs.size() ||
         shared_model->model.nqs[joint] != 1 || !selected.insert(joint).second) {
-      return fail("retained neutral state names a duplicate or non-scalar joint");
+      return fail("joints", core::ProblemKind::duplicate);
     }
     const auto index = shared_model->model.idx_qs[joint];
     if (index < 0 || index >= neutral.size() || !std::isfinite(neutral[index])) {
-      return fail("retained neutral state has an invalid model index");
+      return fail("joints.model_index", core::ProblemKind::out_of_range);
     }
     values.push_back(neutral[index]);
   }
@@ -1150,20 +1153,20 @@ ManyForgeCollisionEngine::select_retained_static_component_bodies(
     SharedModelPtr shared_model,
     const std::span<const RetainedComponentCollisionBodyProjectionInput> bodies,
     const std::span<const std::string> dynamic_compiled_joint_names) {
-  const auto fail = [](std::string message) {
+  const auto fail = [](std::string path, const core::ProblemKind kind) {
     return core::Result<std::vector<core::CollisionBodyId>>::Err(
-        core::ErrorDTO{std::string(core::to_string(core::ErrorCode::kInvariantViolation)),
-                       std::move(message),
-                       {{"reason", "retained_static_body_projection_failed"}}});
+        core::ProblemError("retained_static_bodies." + std::move(path), kind)
+            .AsError(core::error_codes::kInvariantViolation,
+                     core::ErrorReason::retained_static_body_projection_failed));
   };
   if (!shared_model) {
-    return fail("retained static-body selection requires a loaded model");
+    return fail("model", core::ProblemKind::missing);
   }
   std::set<pinocchio::JointIndex> dynamic_joints;
   for (const auto& name : dynamic_compiled_joint_names) {
     if (name.empty() || !shared_model->model.existJointName(name) ||
         !dynamic_joints.insert(shared_model->model.getJointId(name)).second) {
-      return fail("retained dynamic-coordinate inventory is invalid");
+      return fail("dynamic_joints", core::ProblemKind::invalid_value);
     }
   }
 
@@ -1172,7 +1175,7 @@ ManyForgeCollisionEngine::select_retained_static_component_bodies(
   for (const auto& body : bodies) {
     if (body.compiled_frame_name.empty() ||
         !shared_model->model.existFrame(body.compiled_frame_name)) {
-      return fail("retained component body names an unknown frame");
+      return fail("bodies.compiled_frame", core::ProblemKind::unknown_reference);
     }
     auto joint =
         shared_model->model.frames[shared_model->model.getFrameId(body.compiled_frame_name)]
@@ -1185,14 +1188,14 @@ ManyForgeCollisionEngine::select_retained_static_component_bodies(
       }
       if (joint >= shared_model->model.parents.size() ||
           shared_model->model.parents[joint] == joint) {
-        return fail("retained component-body kinematic ancestry is invalid");
+        return fail("bodies.kinematic_ancestry", core::ProblemKind::invalid_value);
       }
       joint = shared_model->model.parents[joint];
     }
     if (!dynamic) {
       core::CollisionBodyId id(component_collision_body_id(body));
       if (!ids.insert(id).second) {
-        return fail("retained static component body identity is duplicated");
+        return fail("bodies", core::ProblemKind::duplicate);
       }
       result.push_back(std::move(id));
     }
@@ -1208,18 +1211,14 @@ ManyForgeCollisionEngine::project_retained_component_collision(
     std::span<const RetainedComponentCollisionBodyProjectionInput> bodies,
     std::span<const RetainedComponentModelFrameProjectionInput> frames) {
   if (!shared_model) {
-    return projection_error(
-        "retained component collision projection requires a loaded model");
+    return projection_error("model", core::ProblemKind::missing);
   }
   if (compiled_cell_frame_name.empty() ||
       !shared_model->model.existFrame(compiled_cell_frame_name)) {
-    return projection_error(
-        "retained component collision projection cell frame is absent from "
-        "the loaded model");
+    return projection_error("cell_frame", core::ProblemKind::unknown_reference);
   }
   if (bodies.empty()) {
-    return projection_error(
-        "retained component collision projection has no component bodies");
+    return projection_error("component_bodies", core::ProblemKind::empty);
   }
 
   using OccurrenceKey =
@@ -1236,17 +1235,14 @@ ManyForgeCollisionEngine::project_retained_component_collision(
         input.collision_body_role_id.empty() ||
         input.compiled_frame_name.empty() ||
         !shared_model->model.existFrame(input.compiled_frame_name)) {
-      return projection_error(
-          "retained component collision body mapping is incomplete or names "
-          "an unknown compiled frame");
+      return projection_error("component_bodies.compiled_frame", core::ProblemKind::unknown_reference);
     }
     if (!body_index_by_compiled_frame
              .emplace(input.compiled_frame_name,
                       projection.component_bodies.size())
              .second) {
       return projection_error(
-          "retained collision-body roles overlap on compiled frame: " +
-          input.compiled_frame_name);
+          "component_bodies[" + input.compiled_frame_name + "]", core::ProblemKind::duplicate);
     }
     collision_occurrences.emplace(input.controllable_component_id,
                                   input.model_instance_id,
@@ -1263,42 +1259,36 @@ ManyForgeCollisionEngine::project_retained_component_collision(
   for (const auto& geometry_object :
        shared_model->base_collision_model.geometryObjects) {
     if (geometry_object.parentFrame >= shared_model->model.frames.size()) {
-      return projection_error(
-          "retained native collision geometry has an invalid parent frame: " +
-          geometry_object.name);
+      return projection_error("geometries[" + geometry_object.name + "].parent_frame",
+                              core::ProblemKind::out_of_range);
     }
     if (!native_geometry_names.insert(geometry_object.name).second) {
-      return projection_error(
-          "retained native collision geometry name is not unique: " +
-          geometry_object.name);
+      return projection_error("geometries[" + geometry_object.name + "]",
+                              core::ProblemKind::duplicate);
     }
     const std::string& compiled_frame_name =
         shared_model->model.frames[geometry_object.parentFrame].name;
     const auto body_match =
         body_index_by_compiled_frame.find(compiled_frame_name);
     if (body_match == body_index_by_compiled_frame.end()) {
-      return projection_error(
-          "retained native geometry has no compiler-owned collision-body "
-          "mapping: " +
-          geometry_object.name + " (frame=" + compiled_frame_name + ")");
+      return projection_error("geometries[" + geometry_object.name + "].collision_body",
+                              core::ProblemKind::missing);
     }
     auto& body = projection.component_bodies[body_match->second];
     try {
       body.geometries.push_back(retained_geometry_descriptor(
           body.body_id, bodies[body_match->second], shared_model->model,
           geometry_object));
-    } catch (const std::exception& error) {
-      return projection_error(
-          "cannot describe retained native collision geometry " +
-          geometry_object.name + ": " + error.what());
+    } catch (const std::exception&) {
+      // retained_geometry_descriptor's only refusal: an invalid parent frame.
+      return projection_error("geometries[" + geometry_object.name + "].parent_frame",
+                              core::ProblemKind::out_of_range);
     }
   }
   for (const auto& body : projection.component_bodies) {
     if (body.geometries.empty()) {
-      return projection_error(
-          "compiler-owned component collision body has no retained native "
-          "geometry: " +
-          body.body_id);
+      return projection_error("component_bodies[" + body.body_id + "].geometries",
+                              core::ProblemKind::empty);
     }
   }
 
@@ -1309,9 +1299,7 @@ ManyForgeCollisionEngine::project_retained_component_collision(
   const auto cell_frame_id =
       shared_model->model.getFrameId(compiled_cell_frame_name);
   if (cell_frame_id >= neutral_data.oMf.size()) {
-    return projection_error(
-        "retained component collision projection cell frame index is out of "
-        "range");
+    return projection_error("cell_frame", core::ProblemKind::out_of_range);
   }
   const pinocchio::SE3 world_from_model =
       neutral_data.oMf[cell_frame_id].inverse();
@@ -1332,22 +1320,18 @@ ManyForgeCollisionEngine::project_retained_component_collision(
         input.model_instance_id.empty() || input.model_revision.empty() ||
         input.frame_role_id.empty() || input.compiled_frame_name.empty() ||
         !shared_model->model.existFrame(input.compiled_frame_name)) {
-      return projection_error(
-          "retained component-model frame mapping is incomplete or names an "
-          "unknown compiled frame");
+      return projection_error("component_model_frames.compiled_frame", core::ProblemKind::unknown_reference);
     }
     const FrameKey frame_key{input.controllable_component_id,
                              input.model_instance_id, input.frame_role_id};
     if (!frame_keys.insert(frame_key).second) {
-      return projection_error(
-          "retained component-model frame mapping is duplicated");
+      return projection_error("component_model_frames", core::ProblemKind::duplicate);
     }
     const auto frame_id =
         shared_model->model.getFrameId(input.compiled_frame_name);
     if (frame_id >= neutral_data.oMf.size()) {
       return projection_error(
-          "retained component-model frame index is out of range: " +
-          input.compiled_frame_name);
+          "component_model_frames[" + input.compiled_frame_name + "]", core::ProblemKind::out_of_range);
     }
     const pinocchio::SE3 world_from_frame =
         world_from_model * neutral_data.oMf[frame_id];
@@ -1363,9 +1347,7 @@ ManyForgeCollisionEngine::project_retained_component_collision(
   }
   for (const auto& occurrence : collision_occurrences) {
     if (!framed_occurrences.contains(occurrence)) {
-      return projection_error(
-          "component/model collision occurrence has no retained frame "
-          "projection");
+      return projection_error("component_model_frames.occurrence", core::ProblemKind::missing);
     }
   }
 
@@ -1396,24 +1378,20 @@ ManyForgeCollisionEngine::resolve_retained_carried_object_parent(
     std::span<const RetainedComponentCollisionBodyProjectionInput>
         target_bodies) {
   if (!shared_model) {
-    return carried_parent_projection_error(
-        "carried-object parent resolution requires a loaded model");
+    return carried_parent_projection_error("model", core::ProblemKind::missing);
   }
   if (compiled_carrier_frame_name.empty() ||
       !shared_model->model.existFrame(compiled_carrier_frame_name)) {
-    return carried_parent_projection_error(
-        "carried-object carrier frame is absent from the loaded model");
+    return carried_parent_projection_error("carrier_frame", core::ProblemKind::unknown_reference);
   }
   if (target_bodies.empty()) {
-    return carried_parent_projection_error(
-        "carried-object command target has no collision-body candidates");
+    return carried_parent_projection_error("target_bodies", core::ProblemKind::empty);
   }
 
   const auto carrier_frame_id =
       shared_model->model.getFrameId(compiled_carrier_frame_name);
   if (carrier_frame_id >= shared_model->model.frames.size()) {
-    return carried_parent_projection_error(
-        "carried-object carrier frame index is out of range");
+    return carried_parent_projection_error("carrier_frame", core::ProblemKind::out_of_range);
   }
   const auto& carrier_frame = shared_model->model.frames[carrier_frame_id];
 
@@ -1428,15 +1406,12 @@ ManyForgeCollisionEngine::resolve_retained_carried_object_parent(
         candidate.collision_body_role_id.empty() ||
         candidate.compiled_frame_name.empty() ||
         !shared_model->model.existFrame(candidate.compiled_frame_name)) {
-      return carried_parent_projection_error(
-          "carried-object target collision-body mapping is incomplete or "
-          "names an unknown compiled frame");
+      return carried_parent_projection_error("target_bodies.compiled_frame", core::ProblemKind::unknown_reference);
     }
     const auto candidate_frame_id =
         shared_model->model.getFrameId(candidate.compiled_frame_name);
     if (candidate_frame_id >= shared_model->model.frames.size()) {
-      return carried_parent_projection_error(
-          "carried-object target collision-body frame index is out of range");
+      return carried_parent_projection_error("target_bodies.compiled_frame", core::ProblemKind::out_of_range);
     }
     const auto& candidate_frame =
         shared_model->model.frames[candidate_frame_id];
@@ -1462,14 +1437,10 @@ ManyForgeCollisionEngine::resolve_retained_carried_object_parent(
   }
 
   if (rigid_candidates_by_frame.empty()) {
-    return carried_parent_projection_error(
-        "carried-object carrier frame has no rigid collision-body parent in "
-        "the addressed command target");
+    return carried_parent_projection_error("carrier_frame.parent_body", core::ProblemKind::missing);
   }
   if (rigid_candidates_by_frame.size() != 1U) {
-    return carried_parent_projection_error(
-        "carried-object carrier frame has multiple rigid collision-body "
-        "parents in the addressed command target");
+    return carried_parent_projection_error("carrier_frame.parent_body", core::ProblemKind::ambiguous_reference);
   }
   const auto* selected = rigid_candidates_by_frame.begin()->second;
 

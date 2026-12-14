@@ -21,11 +21,29 @@ using Array = Value::Array;
 constexpr auto kIoConfigurationSchema =
     "manyforge.value_schema.runtime.io_provider_execution.v1";
 
+/// A build invariant of this file: the compiler's own catalog or schema.
+[[noreturn]] void invariant() {
+  throw core::TypedError(core::MakeError(
+      "invariant_violation", core::ErrorReason::deployment_internal_invariant));
+}
+
+/// `sensor_configuration_invalid`: the component and the typed problem.
+[[noreturn]] void refuse_sensor(const std::string &component_id,
+                                std::string path, const core::ProblemKind kind) {
+  link::ErrorDetailsComponentReferenceT details;
+  details.component_id = component_id;
+  core::ValidationProblem problem;
+  problem.path = std::move(path);
+  problem.problem = kind;
+  details.problem = std::make_unique<core::ValidationProblem>(std::move(problem));
+  throw core::TypedError(
+      core::MakeError("sensor_configuration_invalid", std::move(details)));
+}
+
 const Value &member(const Value &value, std::string_view name) {
   const auto *result = value.find_object_member(name);
   if (!result)
-    throw std::invalid_argument("I/O configuration missing " +
-                                std::string(name));
+    throw core::ProblemError(std::string(name), core::ProblemKind::missing);
   return *result;
 }
 
@@ -47,13 +65,10 @@ Value normalize_configuration(const Value &value) {
   for (const auto &entry : registry.value_schemas()) {
     if (entry.schema_id().value() != kIoConfigurationSchema)
       continue;
-    if (selected)
-      throw std::logic_error("I/O configuration schema identity is ambiguous");
+    if (selected) invariant();
     selected = &entry;
   }
-  if (!selected)
-    throw std::invalid_argument(
-        "I/O component configuration schema is not qualified by this build");
+  if (!selected) invariant();
   return validate_and_normalize_build_qualified_value(*selected, value)
       .normalized_value();
 }
@@ -62,22 +77,17 @@ const QualifiedCapabilityDefinition &
 capability(std::string_view name,
            std::span<const QualifiedCapabilityDefinition> capabilities) {
   const auto *builtin = core::find_builtin_capability_definition(name);
-  if (!builtin)
-    throw std::invalid_argument(
-        "I/O capability is not qualified by this build");
+  if (!builtin) invariant();
   const QualifiedCapabilityDefinition *selected = nullptr;
   for (const auto &candidate : capabilities) {
     if (candidate.value().capability_id.value() != name ||
         candidate.value().capability_definition_revision.value() !=
             builtin->capability_definition_revision)
       continue;
-    if (selected)
-      throw std::invalid_argument("I/O capability closure is ambiguous");
+    if (selected) invariant();
     selected = &candidate;
   }
-  if (!selected)
-    throw std::invalid_argument(
-        "I/O capability missing from exact source catalog");
+  if (!selected) invariant();
   return *selected;
 }
 
@@ -97,8 +107,7 @@ derived_type_of_shape(const std::string &component_id, std::string_view tag,
   const auto *schema =
       build_qualified_closed_schema_registry().find_catalog_schema_family(
           core::CatalogRecordKind::kComponentType);
-  if (!schema || !schema->compiled_schema())
-    throw std::logic_error("component type schema is unavailable");
+  if (!schema || !schema->compiled_schema()) invariant();
   const auto normalized =
       validate_and_normalize_unqualified_artifact_candidate(
           *schema->compiled_schema(),
@@ -174,25 +183,30 @@ std::vector<ActivationPreparedIoType> prepare_activation_io_types(
     const ActivationDeploymentIntent &intent,
     std::span<const ActivationComponentProfile> profiles,
     std::span<const QualifiedCapabilityDefinition> capabilities) {
-  if (intent.components.size() != profiles.size())
-    throw std::invalid_argument("I/O component profile join differs");
+  if (intent.components.size() != profiles.size()) invariant();
   std::vector<ActivationPreparedIoType> result;
   for (std::size_t index = 0; index != profiles.size(); ++index) {
     const auto &profile = profiles[index];
     const auto &component = intent.components[index];
-    if (component.component_id != profile.component_id)
-      throw std::invalid_argument("I/O component profile ordering differs");
+    if (component.component_id != profile.component_id) invariant();
     if (profile.runtime_kind != ActivationRuntimeKind::kIoProvider)
       continue;
     const auto config = normalize_configuration(
         member(component.configuration, "runtime_configuration"));
     const auto &devices = member(config, "io_provider_devices").as_array();
     const auto &signals = member(config, "io_signals").as_array();
-    if (devices.size() != 1U || signals.empty() ||
-        member(devices.front(), "controllable_component_id").as_string() !=
-            component.component_id)
-      throw std::invalid_argument(
-          "I/O device configuration does not name its actual component");
+    const auto at = "components[" + component.component_id +
+                    "].configuration.runtime_configuration";
+    if (devices.size() != 1U)
+      throw core::ProblemError(at + ".io_provider_devices",
+                               core::ProblemKind::cardinality);
+    if (signals.empty())
+      throw core::ProblemError(at + ".io_signals", core::ProblemKind::empty);
+    if (member(devices.front(), "controllable_component_id").as_string() !=
+        component.component_id)
+      throw core::ProblemError(
+          at + ".io_provider_devices[0].controllable_component_id",
+          core::ProblemKind::mismatch);
     struct Target {
       std::set<std::string> roles, capabilities;
     };
@@ -200,15 +214,20 @@ std::vector<ActivationPreparedIoType> prepare_activation_io_types(
     std::set<std::string> names;
     std::set<std::string> required;
     for (const auto &signal : signals) {
+      const auto signal_at =
+          at + ".io_signals[" + member(signal, "signal_name").as_string() + "]";
       if (member(signal, "controllable_component_id").as_string() !=
-              component.component_id ||
-          !names.insert(member(signal, "signal_name").as_string()).second)
-        throw std::invalid_argument("I/O-only component has an invalid signal "
-                                    "owner or name");
+          component.component_id)
+        throw core::ProblemError(signal_at + ".controllable_component_id",
+                                 core::ProblemKind::mismatch);
+      if (!names.insert(member(signal, "signal_name").as_string()).second)
+        throw core::ProblemError(signal_at + ".signal_name",
+                                 core::ProblemKind::duplicate);
       auto &target = targets[member(signal, "command_target_id").as_string()];
       if (!target.roles.insert(member(signal, "resource_role_id").as_string())
                .second)
-        throw std::invalid_argument("I/O target repeats a resource role");
+        throw core::ProblemError(signal_at + ".resource_role_id",
+                                 core::ProblemKind::duplicate);
       if (member(signal, "direction").as_string() == "input") {
         target.capabilities.insert("io.gpio.get_input");
         target.capabilities.insert("io.gpio.wait_for_input");
@@ -254,8 +273,7 @@ namespace manyforge::deployment::detail {
 std::vector<ActivationPreparedIoType> prepare_activation_robot_controller_types(
     const ActivationDeploymentIntent &intent,
     std::span<const ActivationComponentProfile> profiles) {
-  if (intent.components.size() != profiles.size())
-    throw std::invalid_argument("robot controller component profile join differs");
+  if (intent.components.size() != profiles.size()) invariant();
   std::vector<ActivationPreparedIoType> result;
   for (std::size_t index = 0; index != profiles.size(); ++index) {
     const auto &profile = profiles[index];
@@ -310,41 +328,39 @@ bool absolute_ros_name(std::string_view name) {
 
 /// The effective settings of one point-cloud source.
 Value pointcloud_settings(const std::string &component_id, const Value &authored) {
-  const auto invalid = [&](const std::string &problem) {
-    return core::TypedError(
-        "sensor_configuration_invalid",
-        "Activation sensor: sensor_configuration_invalid: " + component_id +
-            ": " + problem,
-        {{"component_id", component_id}});
-  };
   if (!authored.is_object())
-    throw invalid("runtime_configuration must be an object");
+    refuse_sensor(component_id, "runtime_configuration", core::ProblemKind::wrong_type);
   for (const auto &[name, unused] : authored.as_object()) {
     static_cast<void>(unused);
     if (name != "topic" && name != "source_frame_id" && name != "max_points" &&
         name != "minimum_period_s")
-      throw invalid("unknown setting " + name);
+      refuse_sensor(component_id, "runtime_configuration." + name,
+                    core::ProblemKind::unknown_member);
   }
   const auto *topic = authored.find_object_member("topic");
   if (topic == nullptr || !topic->is_string() ||
       !absolute_ros_name(topic->as_string()))
-    throw invalid("topic must be an absolute ROS topic name");
+    refuse_sensor(component_id, "runtime_configuration.topic",
+                  core::ProblemKind::invalid_identifier);
   const auto *frame = authored.find_object_member("source_frame_id");
   if (frame == nullptr || !frame->is_string() || frame->as_string().empty() ||
       frame->as_string().size() > 256U)
-    throw invalid("source_frame_id must be a frame name");
+    refuse_sensor(component_id, "runtime_configuration.source_frame_id",
+                  core::ProblemKind::invalid_identifier);
   const auto *points = authored.find_object_member("max_points");
   const auto *point_count =
       points == nullptr ? nullptr : std::get_if<double>(&points->storage());
   if (point_count == nullptr || !(*point_count >= 1.0) ||
       *point_count > 200000.0 || std::floor(*point_count) != *point_count)
-    throw invalid("max_points must be a whole number from 1 to 200000");
+    refuse_sensor(component_id, "runtime_configuration.max_points",
+                  core::ProblemKind::out_of_range);
   const auto *period = authored.find_object_member("minimum_period_s");
   const auto *seconds =
       period == nullptr ? nullptr : std::get_if<double>(&period->storage());
   if (seconds == nullptr || !std::isfinite(*seconds) || *seconds < 0.0 ||
       *seconds > 10.0)
-    throw invalid("minimum_period_s must be seconds from 0 to 10");
+    refuse_sensor(component_id, "runtime_configuration.minimum_period_s",
+                  core::ProblemKind::out_of_range);
   return Value(Object{{"max_points", *points},
                       {"minimum_period_s", *period},
                       {"source_frame_id", *frame},
@@ -356,8 +372,7 @@ Value pointcloud_settings(const std::string &component_id, const Value &authored
 std::vector<ActivationPreparedIoType> prepare_activation_sensor_types(
     const ActivationDeploymentIntent &intent,
     std::span<const ActivationComponentProfile> profiles) {
-  if (intent.components.size() != profiles.size())
-    throw std::invalid_argument("sensor component profile join differs");
+  if (intent.components.size() != profiles.size()) invariant();
   std::vector<ActivationPreparedIoType> result;
   for (std::size_t index = 0; index != profiles.size(); ++index) {
     const auto &profile = profiles[index];
@@ -367,12 +382,8 @@ std::vector<ActivationPreparedIoType> prepare_activation_sensor_types(
     const auto *sensor = profile.model_descriptor.find_object_member("sensor");
     if (sensor == nullptr || !sensor->is_string() ||
         sensor->as_string() != "pointcloud")
-      throw core::TypedError(
-          "sensor_configuration_invalid",
-          "Activation sensor: sensor_configuration_invalid: " +
-              component.component_id + ": model " +
-              component.component_profile_id + " names no supported sensor",
-          {{"component_id", component.component_id}});
+      refuse_sensor(component.component_id, "model.sensor",
+                    core::ProblemKind::unsupported);
     const auto settings = pointcloud_settings(
         component.component_id,
         member(component.configuration, "runtime_configuration"));
@@ -391,8 +402,7 @@ std::vector<ActivationPreparedIoType> prepare_activation_sensor_types(
 std::vector<ActivationPreparedIoType> prepare_activation_assistant_types(
     const ActivationDeploymentIntent &intent,
     std::span<const ActivationComponentProfile> profiles) {
-  if (intent.components.size() != profiles.size())
-    throw std::invalid_argument("assistant component profile join differs");
+  if (intent.components.size() != profiles.size()) invariant();
   std::vector<ActivationPreparedIoType> result;
   for (std::size_t index = 0; index != profiles.size(); ++index) {
     const auto &profile = profiles[index];
@@ -404,9 +414,9 @@ std::vector<ActivationPreparedIoType> prepare_activation_assistant_types(
     const auto *profile_id = authored.find_object_member("assistant_profile_id");
     if (model_id == nullptr || !model_id->is_string() || profile_id == nullptr ||
         !profile_id->is_string() || authored.as_object().size() != 2U)
-      throw std::invalid_argument(
-          "Activation assistant: " + component.component_id +
-          ".runtime_configuration must be {model_component_id, assistant_profile_id}");
+      throw core::ProblemError("components[" + component.component_id +
+                                   "].configuration.runtime_configuration",
+                               core::ProblemKind::cardinality);
     // The AI model component it names; its endpoint is part of the
     // assistant's spec, so a changed URL or token name replaces it.
     const auto model = std::find_if(
@@ -419,9 +429,8 @@ std::vector<ActivationPreparedIoType> prepare_activation_assistant_types(
             : model->configuration.find_object_member("runtime_kind");
     if (model_kind == nullptr || !model_kind->is_string() ||
         model_kind->as_string() != "ai_model")
-      throw std::invalid_argument(
-          "Activation assistant: assistant_model_component_unresolved: " +
-          model_id->as_string() + " is not an AI model component");
+      throw core::TypedError(
+          core::MakeError("assistant_model_component_unresolved"));
     const auto &model_settings = member(model->configuration, "runtime_configuration");
     const auto *api_key_env = model_settings.find_object_member("api_key_env");
     const Value settings(Object{
@@ -444,16 +453,14 @@ std::vector<ActivationPreparedIoType> prepare_activation_assistant_types(
 std::vector<ActivationPreparedIoType> prepare_activation_simulator_types(
     const ActivationDeploymentIntent &intent,
     std::span<const ActivationComponentProfile> profiles) {
-  if (intent.components.size() != profiles.size())
-    throw std::invalid_argument("simulator component profile join differs");
+  if (intent.components.size() != profiles.size()) invariant();
   std::vector<ActivationPreparedIoType> result;
   for (std::size_t index = 0; index != profiles.size(); ++index) {
     const auto &profile = profiles[index];
     if (profile.runtime_kind != ActivationRuntimeKind::kSimulator)
       continue;
     const auto &component = intent.components[index];
-    if (!profile.lane_row)
-      throw std::logic_error("resolved simulator lost its lane row");
+    if (!profile.lane_row) invariant();
     // Its adapter row is its model's lane row (services and timing); it has
     // no settings of its own.
     Object row{{"adapter_row", Value(canonical_json(*profile.lane_row))},

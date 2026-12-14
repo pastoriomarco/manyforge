@@ -99,8 +99,7 @@ import type {
   PersistentKeyValues,
   ProgramRunKeyValues,
   ApplyCommandRow,
-  CommandRow,
-  RunnerCommandRowKind,
+  RunnerCommandRow,
   ExpressionCheckRequest,
   ExpressionCheckResult,
   AuthoringWorkspaceSnapshot,
@@ -460,12 +459,11 @@ export function authoringRefusalMessage(error: unknown): string | null {
 
 /**
  * The typed cause the activation preparer named for a refused preparation
- * (`details.cause_code`, a catalog code), or null.
+ * (the refusal's `cause.code`, a catalog code), or null.
  */
 export function preparationCauseCode(error: unknown): string | null {
   if (!(error instanceof ApiError) || apiErrorCode(error) !== 'activation_preparation_failed') return null;
-  const cause = error.structuredError?.details?.cause_code;
-  return typeof cause === 'string' && cause !== '' ? cause : null;
+  return error.structuredError?.cause?.code ?? null;
 }
 
 /**
@@ -1234,7 +1232,7 @@ export const api = {
      */
     editPersistentValue: (
       body: PersistentKeyValueEditBody,
-    ): Promise<CommandRow<RunnerCommandRowKind>> => sendKeyedCommand(
+    ): Promise<RunnerCommandRow> => sendKeyedCommand(
       persistentValuesPath('value' in body ? '' : '/reset'),
       body,
       parseProgramCommandReply,
@@ -1242,7 +1240,7 @@ export const api = {
     ),
     clearPersistentValues: (
       body: PersistentKeyRequestIdentity & { project_path: string },
-    ): Promise<CommandRow<RunnerCommandRowKind>> => sendKeyedCommand(
+    ): Promise<RunnerCommandRow> => sendKeyedCommand(
       persistentValuesPath('/clear'),
       body,
       parseProgramCommandReply,

@@ -118,20 +118,20 @@ TEST(IoWatchTransportReference, HostErrorEnvelopesKeepTheirCodeAndReason) {
                {"request_id", Int(static_cast<std::int64_t>(context.LastRef().request_id))},
                {"ok", Flag(false)},
                {"error", Obj({{"code", Text("stale_generation")},
-                              {"message", Text("I/O signal identity is no longer current")},
-                              {"details", Obj({{"reason", Text("io_watch_generation_stale")}})},
+                              {"reason", Text("io_watch_generation_stale")},
+                              {"details", Obj({})},
                               {"producer", Text("kernel")}})}}));
   ASSERT_TRUE(refused.failed());
-  EXPECT_EQ(refused.failure()->code(), "stale_generation");
-  // The code has no details shape of its own: the reason is a fallback
-  // member, kept as text (OD-491).
-  ASSERT_EQ(refused.failure()->details_type(), link::HistErrorDetails::fallback);
-  const auto *members = refused.failure()->error().details_as_fallback()->rest_members();
-  ASSERT_NE(members, nullptr);
-  const auto *reason = members->LookupByKey("reason");
-  ASSERT_NE(reason, nullptr);
-  EXPECT_EQ(reason->value()->string_view(), "io_watch_generation_stale");
-  EXPECT_EQ(refused.failure()->producer(), "kernel");
+  // OD-531 / OD-517 E-1: the wait's own code (the engine's, no producer);
+  // the host's envelope as its cause: its code, its reason and its producer
+  // (a cause carries no details, OD-547 (3)).
+  EXPECT_EQ(refused.failure()->code(), "io_wait_refused");
+  EXPECT_EQ(refused.failure()->producer(), "");
+  const auto *cause = refused.failure()->cause();
+  ASSERT_NE(cause, nullptr);
+  EXPECT_EQ(cause->code()->string_view(), "stale_generation");
+  EXPECT_EQ(cause->reason(), std::optional<ErrorReason>(ErrorReason::io_watch_generation_stale));
+  EXPECT_EQ(cause->producer()->string_view(), "kernel");
 }
 
 }  // namespace

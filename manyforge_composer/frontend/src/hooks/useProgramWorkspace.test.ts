@@ -914,8 +914,8 @@ describe('useProgramWorkspace Draft policy interaction', () => {
     const refusalCodes: Array<string | null | undefined> = [];
     apiMock.cellApply.load.mockResolvedValueOnce({
       kind: 'scenario_load', requestKey: 'e'.repeat(32), step: 'previewing', stepSource: null,
-      acceptedAtNs: '1', end: { outcome: 'refused', code: 'activation_preparation_failed',
-        details: null, finishedAtNs: '2' },
+      components: null, acceptedAtNs: '1', end: { outcome: 'refused', finishedAtNs: '2',
+        error: { code: 'activation_preparation_failed', details: {}, producer: 'headless_api' } },
     } satisfies ApplyCommandRow);
     await act(async () => {
       await latest?.loadScenarioDocument('/workspace/cell', (message, _failed, code) => {
@@ -986,7 +986,7 @@ describe('useProgramWorkspace Draft policy interaction', () => {
     // one that ended refused shows its catalogue text as its refusal.
     const accepted: ApplyCommandRow = {
       kind: 'program_revert', requestKey: 'd'.repeat(32), step: 'previewing',
-      stepSource: null, acceptedAtNs: '1', end: null,
+      stepSource: null, components: null, acceptedAtNs: '1', end: null,
     };
     apiMock.programWorkspace.revert.mockResolvedValueOnce(accepted);
     await act(async () => {
@@ -997,7 +997,8 @@ describe('useProgramWorkspace Draft policy interaction', () => {
     expect(apiMock.programWorkspace.revert).toHaveBeenCalledTimes(3);
     expect(latest?.state.error).toBeNull();
     await rerender({ ...snapshot, applyCommands: { inProgress: null, ended: [{ ...accepted,
-      end: { outcome: 'refused', code: 'scenario_revert_requires_deployment', details: null, finishedAtNs: '2' },
+      end: { outcome: 'refused', finishedAtNs: '2',
+        error: { code: 'scenario_revert_requires_deployment', details: {}, producer: 'composer' } },
     }] } });
     await act(async () => { await Promise.resolve(); await Promise.resolve(); });
     expect(latest?.state.error).toBe(

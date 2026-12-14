@@ -10,29 +10,24 @@ namespace {
 
 namespace codes = core::error_codes;
 
-constexpr std::size_t kMaximumFaultMessageBytes = 1024U;
-
-/// bbkey_publication.py `publisher_fault_error`: the message bounded to
-/// 1 KiB at a character boundary.
-[[nodiscard]] TypedError FaultError(std::string message) {
-  if (message.empty())
-    message = std::string(codes::kProgramBbkeyPublicationFailed);
-  if (message.size() > kMaximumFaultMessageBytes) {
-    std::size_t cut = kMaximumFaultMessageBytes;
-    while (cut > 0U && (static_cast<unsigned char>(message[cut]) & 0xC0U) == 0x80U)
-      --cut;
-    message.resize(cut);
-  }
-  return TypedError::Plain(codes::kProgramBbkeyPublicationFailed, message);
+/// The source's one publication fault: the code this publisher has always
+/// reported, its own reason when nothing else failed, else the refusal it
+/// reports as its typed cause (C18).
+[[nodiscard]] TypedError FaultError(const link::LinkError *refusal = nullptr,
+                                    const std::optional<ErrorReason> reason = std::nullopt) {
+  return TypedError::Make(codes::kProgramBbkeyPublicationFailed, reason, ErrorParts{.cause = refusal});
 }
 
-/// A refusal's `reason` detail (its code has no details shape of its own:
-/// the fallback arm's text members, error_details.fbs).
-[[nodiscard]] std::string ErrorReason(const link::LinkError &error) {
-  const auto *fallback = error.details_as_fallback();
-  const auto *members = fallback != nullptr ? fallback->rest_members() : nullptr;
-  const auto *reason = members != nullptr ? members->LookupByKey("reason") : nullptr;
-  return reason != nullptr ? reason->value()->str() : std::string();
+/// An unpublishable row's fault: the publication code stays the outer one,
+/// with the row's own `program_capture_resolution_failed` /
+/// `key_not_publishable` error, naming the key, as its typed cause (C18,
+/// C19).
+[[nodiscard]] TypedError RowFaultError(const RowRefusal &refusal) {
+  link::ErrorDetailsProgramNodeIn cause;
+  cause.key = refusal.key;
+  const TypedError row = TypedError::Encode(codes::kProgramCaptureResolutionFailed,
+                                            refusal.reason, cause);
+  return FaultError(&row.error());
 }
 
 }  // namespace
@@ -42,7 +37,7 @@ ValuePublisher::ValuePublisher(PublicationScope scope,
                                PublicationFaultSink *faults)
     : scope_(std::move(scope)), source_ordinal_(source_ordinal), faults_(faults) {}
 
-std::optional<std::string> ValuePublisher::Rows(
+std::optional<RowRefusal> ValuePublisher::Rows(
     const std::vector<PublishedChange> &changes,
     std::map<std::string, PublicationRow, std::less<>> &rows) const {
   // bbkey_publication.py `_row`.
@@ -58,7 +53,7 @@ std::optional<std::string> ValuePublisher::Rows(
     else if (change.value_type == "string")
       row.value_type = link::ProgramBlackboardValueType::string_;
     else
-      return "referenced key '" + change.key + "' is not publishable";
+      return RowRefusal{ErrorReason::key_not_publishable, change.key};
     if (!change.value.has_value()) {
       row.kind = link::ValueKind::Null;  // An unset key is published as null.
     } else if (row.value_type == link::ProgramBlackboardValueType::bool_ && change.value->is_bool()) {
@@ -74,7 +69,7 @@ std::optional<std::string> ValuePublisher::Rows(
       row.kind = link::ValueKind::Text;
       row.text = change.value->as_string();  // CanonicalValue strings are NFC.
     } else {
-      return "referenced key '" + change.key + "' is not publishable";
+      return RowRefusal{ErrorReason::key_not_publishable, change.key};
     }
     rows[change.key] = std::move(row);
   }
@@ -154,8 +149,8 @@ std::vector<PublicationFrame> ValuePublisher::Start(
   if (state_ != PublisherState::kUnstarted && state_ != PublisherState::kPending)
     return {};
   std::map<std::string, PublicationRow, std::less<>> rows;
-  if (auto refusal = Rows(baseline, rows))
-    return Latch(std::move(*refusal));
+  if (const auto refusal = Rows(baseline, rows))
+    return Latch(RowFaultError(*refusal));
   if (rows.empty()) {
     // The union is empty: nothing to send (runtime.py: the qualified
     // catalog proves no global rule key).
@@ -182,14 +177,14 @@ std::vector<PublicationFrame> ValuePublisher::CaptureUpdate(
       changes.empty())
     return {};
   std::map<std::string, PublicationRow, std::less<>> rows;
-  if (auto refusal = Rows(changes, rows))
-    return Latch(std::move(*refusal));
+  if (const auto refusal = Rows(changes, rows))
+    return Latch(RowFaultError(*refusal));
   for (const auto &[name, row] : rows)
     current_[name] = row;
   if (!capturing())
     return {};  // The source does not exist yet: the write only commits.
   if (next_sequence_ == kMaximumPublicationSequence)
-    return Latch("BB publication sequence is exhausted");
+    return Latch(FaultError(nullptr, ErrorReason::publication_sequence_exhausted));
   return {Frame(link::ProgramBlackboardPublicationBody::update, next_sequence_++, rows, false)};
 }
 
@@ -198,8 +193,8 @@ std::vector<PublicationFrame> ValuePublisher::CaptureLevel(
   if (!capturing() || changes.empty())
     return {};
   std::map<std::string, PublicationRow, std::less<>> rows;
-  if (auto refusal = Rows(changes, rows))
-    return Latch(std::move(*refusal));
+  if (const auto refusal = Rows(changes, rows))
+    return Latch(RowFaultError(*refusal));
   std::erase_if(rows, [this](const auto &row) {
     const auto last = current_.find(row.first);
     return last != current_.end() && last->second == row.second;
@@ -209,7 +204,7 @@ std::vector<PublicationFrame> ValuePublisher::CaptureLevel(
   for (const auto &[name, row] : rows)
     current_[name] = row;
   if (next_sequence_ == kMaximumPublicationSequence)
-    return Latch("BB publication sequence is exhausted");
+    return Latch(FaultError(nullptr, ErrorReason::publication_sequence_exhausted));
   std::vector<PublicationFrame> frames{Frame(link::ProgramBlackboardPublicationBody::update, next_sequence_++, rows, false)};
   frames.front().level = true;
   return frames;
@@ -220,8 +215,8 @@ FrameOutcome ValuePublisher::OnResult(const PublicationFrame &frame,
                                       std::vector<PublicationFrame> &to_send) {
   if (frame.kind == link::ProgramBlackboardPublicationBody::lost) {
     const link::LinkError *error = result.error();
-    loss_confirmed_ =
-        error != nullptr && ErrorReason(*error) == kSourceLostReason;
+    loss_confirmed_ = error != nullptr &&
+                      error->reason() == link::ErrorReason::program_bb_source_lost;
     if (faults_ != nullptr)
       faults_->OnLossSettled(*this, loss_confirmed_);
     return FrameOutcome::kRecorded;
@@ -236,9 +231,7 @@ FrameOutcome ValuePublisher::OnResult(const PublicationFrame &frame,
       next_sequence_ = 1U;
       return FrameOutcome::kRecorded;
     }
-    auto frames = Latch("BB publication " + std::to_string(frame.sequence) +
-                        " was not acknowledged: code=" + error->code()->str() +
-                        " reason=" + ErrorReason(*error) + ": " + error->message()->str());
+    auto frames = Latch(FaultError(error));
     to_send.insert(to_send.end(), frames.begin(), frames.end());
     return FrameOutcome::kLost;
   }
@@ -249,8 +242,7 @@ FrameOutcome ValuePublisher::OnResult(const PublicationFrame &frame,
   // frame's sequence and `superseded` names none; any other pairing is an
   // invalid reply, the source's loss.
   if ((accepted || superseded) && accepted != (reply->accepted_sequence() != nullptr)) {
-    auto frames = Latch("BB publication " + std::to_string(frame.sequence) +
-                        " reply is invalid: its status and accepted sequence disagree");
+    auto frames = Latch(FaultError());
     to_send.insert(to_send.end(), frames.begin(), frames.end());
     return FrameOutcome::kLost;
   }
@@ -260,13 +252,12 @@ FrameOutcome ValuePublisher::OnResult(const PublicationFrame &frame,
     return FrameOutcome::kSuperseded;
   }
   if (!accepted || reply->source_epoch()->size() == 0U) {
-    auto frames = Latch("BB publication " + std::to_string(frame.sequence) +
-                        " reply has the wrong status or no source epoch");
+    auto frames = Latch(FaultError());
     to_send.insert(to_send.end(), frames.begin(), frames.end());
     return FrameOutcome::kLost;
   }
   if (source_epoch_.has_value() && *source_epoch_ != reply->source_epoch()->string_view()) {
-    auto frames = Latch("BB publication source epoch changed within the Run");
+    auto frames = Latch(FaultError());
     to_send.insert(to_send.end(), frames.begin(), frames.end());
     return FrameOutcome::kLost;
   }
@@ -279,7 +270,7 @@ FrameOutcome ValuePublisher::OnResult(const PublicationFrame &frame,
 }
 
 FrameOutcome ValuePublisher::OnUnknown(const PublicationFrame &frame,
-                                       const std::string_view code,
+                                       const link::LinkError &failure,
                                        std::vector<PublicationFrame> &to_send) {
   if (frame.kind == link::ProgramBlackboardPublicationBody::lost) {
     loss_confirmed_ = false;
@@ -289,8 +280,7 @@ FrameOutcome ValuePublisher::OnUnknown(const PublicationFrame &frame,
   }
   if (!capturing() || frame.generation != generation_)
     return FrameOutcome::kRecorded;
-  auto frames = Latch("BB publication " + std::to_string(frame.sequence) +
-                      " was not acknowledged: code=" + std::string(code));
+  auto frames = Latch(FaultError(&failure));
   to_send.insert(to_send.end(), frames.begin(), frames.end());
   return FrameOutcome::kLost;
 }
@@ -300,14 +290,14 @@ void ValuePublisher::Retire() {
     state_ = PublisherState::kRetired;
 }
 
-std::vector<PublicationFrame> ValuePublisher::Fail(std::string message) {
-  return Latch(std::move(message));
+std::vector<PublicationFrame> ValuePublisher::Fail(const TypedError &refusal) {
+  return Latch(FaultError(&refusal.error()));
 }
 
-std::vector<PublicationFrame> ValuePublisher::Latch(std::string message) {
+std::vector<PublicationFrame> ValuePublisher::Latch(TypedError fault) {
   if (fault_.has_value() || state_ == PublisherState::kRetired)
     return {};
-  fault_ = FaultError(std::move(message));
+  fault_ = std::move(fault);
   state_ = PublisherState::kFaulted;
   std::vector<PublicationFrame> frames;
   if (!loss_declared_ && !current_.empty()) {

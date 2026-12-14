@@ -25,6 +25,7 @@
 #include "catalog_artifact_store_internal.hpp"
 #include "composed_model_symbol_role_map_internal.hpp"
 #include "control_domain_control_internal.hpp"
+#include "manyforge_core/types/typed_error.hpp"
 #include "manyforge_deployment/artifact_codec.hpp"
 #include "manyforge_deployment/content_identity.hpp"
 #include "manyforge_deployment/control_interface_contract_codec.hpp"
@@ -363,8 +364,8 @@ read_verified_catalog_entry(const std::filesystem::path &catalog_data,
       maximum_single_payload_bytes >
           std::numeric_limits<std::uint64_t>::max() -
               detail::kMaximumCatalogArtifactEnvelopeOverhead) {
-    throw std::invalid_argument(
-        "read-only catalog-artifact byte bound is invalid");
+    throw core::ProblemError("catalog_artifacts.byte_bound",
+                             core::ProblemKind::out_of_range);
   }
   const std::uint64_t maximum_envelope_bytes =
       maximum_single_payload_bytes +
@@ -1466,8 +1467,7 @@ void require_symbol_role_map_matches_retained_bundle_impl(
     if (!target)
       continue;
     const auto verified = ValidateNonCoordinateProviderTarget(graph, provider);
-    if (!verified.ok())
-      detail::fail_retained_bundle(verified.error().details.at("reason"));
+    if (!verified.ok()) throw core::TypedError(verified.error());
     const auto key = std::pair{target->controllable_component_id.value(),
                                target->command_target_id.value()};
     if (expected_targets.insert(key).second)
@@ -2401,8 +2401,8 @@ FilesystemVerifiedCatalogArtifactSource::
       maximum_single_payload_bytes_ >
           std::numeric_limits<std::uint64_t>::max() -
               detail::kMaximumCatalogArtifactEnvelopeOverhead) {
-    throw std::invalid_argument(
-        "read-only catalog-artifact byte bound is invalid");
+    throw core::ProblemError("catalog_artifacts.maximum_payload_bytes",
+                             core::ProblemKind::out_of_range);
   }
 }
 
@@ -2431,7 +2431,8 @@ FilesystemVerifiedRawArtifactSource::FilesystemVerifiedRawArtifactSource(
           trusted_root, kPosixErrors, kTrustedRootMessages)),
       maximum_single_payload_bytes_(maximum_single_payload_bytes) {
   if (maximum_single_payload_bytes_ == 0U) {
-    throw std::invalid_argument("read-only raw-artifact byte bound is invalid");
+    throw core::ProblemError("raw_artifacts.maximum_payload_bytes",
+                             core::ProblemKind::out_of_range);
   }
   (void)require_read_only_retention_paths(trusted_root_);
 }
@@ -2442,8 +2443,8 @@ std::optional<std::string> FilesystemVerifiedRawArtifactSource::get_verified(
     const std::optional<std::uint64_t> expected_size) const {
   if (expected_size.has_value() &&
       *expected_size > maximum_single_payload_bytes_) {
-    throw std::invalid_argument(
-        "read-only raw-artifact size exceeds its configured bound");
+    throw core::ProblemError("raw_artifacts.expected_size",
+                             core::ProblemKind::too_large);
   }
   const auto current_root =
       require_unchanged_trusted_root(trusted_root_, "read-only raw-artifact");
@@ -2452,8 +2453,7 @@ std::optional<std::string> FilesystemVerifiedRawArtifactSource::get_verified(
       paths.raw_data, key, expected_digest, expected_size,
       "selected raw-artifact reference");
   if (bytes.size() > maximum_single_payload_bytes_) {
-    throw std::invalid_argument(
-        "read-only raw-artifact content exceeds its configured bound");
+    throw core::ProblemError("raw_artifacts", core::ProblemKind::too_large);
   }
   return bytes;
 }
@@ -2465,7 +2465,8 @@ FilesystemVerifiedProgramSource::FilesystemVerifiedProgramSource(
           trusted_package_root, kPosixErrors, kTrustedRootMessages)),
       maximum_single_program_bytes_(maximum_single_program_bytes) {
   if (maximum_single_program_bytes_ == 0U) {
-    throw std::invalid_argument("read-only Program byte bound is invalid");
+    throw core::ProblemError("program.maximum_bytes",
+                             core::ProblemKind::out_of_range);
   }
 }
 
@@ -2493,18 +2494,17 @@ FilesystemVerifiedProgramSource::get_verified(
   std::optional<VerifiedRetainedModelMap> model_map;
   const auto &maps = retained_bundle.value().compiled_products.symbol_role_maps;
   if (maps.size() > 1U)
-    throw ProgramContractError("read-only Program has multiple retained model maps");
+    throw core::ProblemError("program", core::ProblemKind::cardinality);
   if (!maps.empty()) {
     FilesystemVerifiedRetainedModelMapSource model_source(current_root);
     model_map = model_source.get_verified({retained_bundle.retained_bundle_id(), maps.front().product_id});
     if (!model_map)
-      throw ProgramContractError("read-only Program retained model map is unavailable");
+      throw core::ProblemError("program", core::ProblemKind::missing);
   }
   FilesystemVerifiedCatalogArtifactSource catalog(current_root);
   const auto program = verify_program_binding_contract(*bytes, retained_bundle, model_map, catalog);
   if (program->value().program_revision != program_revision) {
-    throw ProgramContractError(
-        "read-only Program key/content or Program identity mismatch");
+    throw core::ProblemError("program", core::ProblemKind::mismatch);
   }
   return program;
 }
@@ -2516,8 +2516,8 @@ FilesystemVerifiedProgramBindingSource::FilesystemVerifiedProgramBindingSource(
           trusted_package_root, kPosixErrors, kTrustedRootMessages)),
       maximum_single_binding_bytes_(maximum_single_binding_bytes) {
   if (maximum_single_binding_bytes_ == 0U) {
-    throw std::invalid_argument(
-        "read-only Program-Binding byte bound is invalid");
+    throw core::ProblemError("program_binding.maximum_bytes",
+                             core::ProblemKind::out_of_range);
   }
 }
 
@@ -2547,7 +2547,7 @@ FilesystemVerifiedProgramBindingSource::get_verified(
   const auto binding = reload_verified_program_binding(*bytes, retained_bundle,
                                                        retained_model_map, catalog_source);
   if (binding->program_binding_id() != program_binding_id) {
-    throw ProgramBindingError("read-only Program-Binding key/content mismatch");
+    throw core::ProblemError("program_binding", core::ProblemKind::mismatch);
   }
   return binding;
 }

@@ -15,8 +15,7 @@ NativeSceneProviderBindings(const RetainedBundleDTO &bundle) {
   std::set<core::RuntimeUnitId> declared_runtime_units;
   for (const auto &runtime_unit : bundle.cell_graph.runtime_units) {
     if (!declared_runtime_units.insert(runtime_unit.runtime_unit_id).second) {
-      throw LogicalSceneOwnerIntegrityError(
-          "verified retained bundle repeats a runtime-unit identity");
+      throw LogicalSceneOwnerIntegrityError(core::ErrorReason::scene_verified_retained_bundle_repeats_a_runtime_unit_identity);
     }
   }
   ProjectionProviderRuntimeRequirements result;
@@ -34,16 +33,13 @@ NativeSceneProviderBindings(const RetainedBundleDTO &bundle) {
       const auto *runtime_unit =
           std::get_if<core::RuntimeUnitId>(&endpoint.source_id);
       if (runtime_unit == nullptr || runtime_unit->empty()) {
-        throw LogicalSceneOwnerIntegrityError(
-            "verified native provider has a malformed runtime endpoint");
+        throw LogicalSceneOwnerIntegrityError(core::ErrorReason::scene_verified_native_provider_has_a_malformed_runtime_endpoint);
       }
       runtime_sources.insert(*runtime_unit);
     }
     if (runtime_sources.size() != 1U ||
         !declared_runtime_units.contains(*runtime_sources.begin())) {
-      throw LogicalSceneOwnerIntegrityError(
-          "verified native provider does not resolve one declared runtime "
-          "unit");
+      throw LogicalSceneOwnerIntegrityError(core::ErrorReason::scene_verified_native_provider_does_not_resolve_one_declared_runtime_unit);
     }
     const auto inserted = result.emplace(
         ProjectionProviderBindingKey{
@@ -51,8 +47,7 @@ NativeSceneProviderBindings(const RetainedBundleDTO &bundle) {
             binding.capability_provider_binding_revision},
         *runtime_sources.begin());
     if (!inserted.second) {
-      throw LogicalSceneOwnerIntegrityError(
-          "verified retained bundle repeats a native scene provider binding");
+      throw LogicalSceneOwnerIntegrityError(core::ErrorReason::scene_verified_retained_bundle_repeats_a_native_scene_provider_binding);
     }
   }
   return result;
@@ -75,8 +70,7 @@ ProjectionMaintenanceInitializationStatusDTO MaintenanceStatus(
       state.initial_baseline_installed,
   };
   if (!result.valid()) {
-    throw LogicalSceneOwnerIntegrityError(
-        "maintenance initialization cannot form a valid status");
+    throw LogicalSceneOwnerIntegrityError(core::ErrorReason::scene_maintenance_initialization_cannot_form_a_valid_status);
   }
   return result;
 }
@@ -112,8 +106,7 @@ LogicalSceneSnapshotDTO BuildInitialSceneBaseline(
       predecessor.cell_id != request.candidate_retained_bundle.cell_graph.cell_id ||
       predecessor.revision.revision_id >= kMaximumSafeIntegral ||
       predecessor.topology_epoch >= kMaximumSafeIntegral) {
-    throw LogicalSceneOwnerConflictError(
-        "initial Scene baseline has no exact predecessor lineage");
+    throw LogicalSceneOwnerConflictError(core::ErrorReason::scene_initial_scene_baseline_has_no_exact_predecessor_lineage);
   }
   auto candidate = predecessor;
   candidate.objects.clear();
@@ -129,9 +122,7 @@ LogicalSceneSnapshotDTO BuildInitialSceneBaseline(
           std::get_if<core::ComponentSceneFrameRefDTO>(&operation.frame_ref);
       if (component == nullptr) {
         throw SceneRequestRejectionError(
-            "missing_reference",
-            "initial Scene object frame is not a supported candidate frame",
-            {{"scene_resource_id", operation.scene_resource_id.value()}});
+            SceneObjectError("missing_reference", operation.scene_resource_id));
       }
       resolution = ResolveFrameAcrossProjections(
           core::SceneFrameResolutionSelectorDTO{
@@ -152,18 +143,15 @@ LogicalSceneSnapshotDTO BuildInitialSceneBaseline(
   candidate.revision.content_hash =
       core::logical_scene_identity::ComputeLogicalSceneContentHash(candidate);
   if (!candidate.locally_valid()) {
-    throw SceneRequestRejectionError(
-        "invalid_request", "initial Scene baseline is invalid", {});
+    throw SceneRequestRejectionError(SceneError(
+        "invalid_request", core::ErrorReason::scene_candidate_request_invalid));
   }
   // The same bound as a Commit: the Scene must fit its status publication.
   if (const auto bytes =
           logical_scene_codec_internal::EncodeSnapshot(candidate).size();
       bytes > kMaximumLogicalSceneSnapshotBytes) {
-    throw SceneRequestRejectionError(
-        "scene_too_large", "the initial Scene would exceed its size limit",
-        {{"scene_bytes", std::to_string(bytes)},
-         {"maximum_scene_bytes",
-          std::to_string(kMaximumLogicalSceneSnapshotBytes)}});
+    throw SceneRequestRejectionError(SceneSizeError(
+        "scene_too_large", bytes, kMaximumLogicalSceneSnapshotBytes));
   }
   static_cast<void>(ProjectEffectivePolicy(candidate, projections));
   return candidate;
@@ -187,7 +175,7 @@ void RecordMaintenanceResult(
   row.result_state = state;
   row.effects_unknown = effects_unknown;
   if (error.has_value()) {
-    row.first_error = ErrorDTO{error->code, error->message, {}};
+    row.first_error = *error;
   }
 }
 
@@ -390,8 +378,8 @@ void ValidateAdoptionRequest(const Request &request,
               "target_projection") ||
       invalid(request.execution_host_bindings.size() > kMaximumNativeProjectionBindings,
               "native_bindings_limit")) {
-    throw std::invalid_argument(
-        std::string("Scene configuration adoption is invalid: ") + failed_guard);
+    throw core::ProblemError(std::string(failed_guard),
+                             core::ProblemKind::invalid_value);
   }
   for (std::size_t index = 0U;
        index < request.execution_host_bindings.size(); ++index) {
@@ -399,7 +387,8 @@ void ValidateAdoptionRequest(const Request &request,
         (index != 0U && !core::CanonicalProjectionNativeBindingLess(
                            request.execution_host_bindings[index - 1U],
                            request.execution_host_bindings[index]))) {
-      throw std::invalid_argument("qualified Scene adoption bindings are invalid");
+      throw core::ProblemError("execution_host_bindings",
+                               core::ProblemKind::invalid_value);
     }
   }
 }
@@ -411,8 +400,7 @@ void RequireHeldAdoptionParent(
     const core::IManagerKernelApplyFencePort *original_parent_fence,
     const core::ApplyFenceAcquireAttemptQueryDTO *original_fence_attempt = nullptr) {
   if (admission == nullptr) {
-    throw LogicalSceneOwnerConflictError(
-        "qualified Scene adoption held-parent dependencies are unavailable");
+    throw LogicalSceneOwnerConflictError(core::ErrorReason::scene_qualified_scene_adoption_held_parent_dependencies_are_unavailable);
   }
   const auto &claim = AdoptionClaim(request);
   const auto &held_fence_query = AdoptionFence(request);
@@ -423,8 +411,7 @@ void RequireHeldAdoptionParent(
           core::CellAdmissionRecoveryReceiptStatusDTO::kHeldExact ||
       receipt.value().matched_claim != claim ||
       receipt.value().matched_release.has_value()) {
-    throw LogicalSceneOwnerConflictError(
-        "qualified Scene adoption requires the exact still-held Apply claim");
+    throw LogicalSceneOwnerConflictError(core::ErrorReason::scene_qualified_scene_adoption_requires_the_exact_still_held_apply_claim);
   }
   if (original_fence_attempt != nullptr) {
     const auto &query = *original_fence_attempt;
@@ -436,8 +423,7 @@ void RequireHeldAdoptionParent(
         intent.scope != held.expected_scope ||
         intent.expected_retained_bundle_id != predecessor.request.candidate_retained_bundle_id ||
         intent.expected_graph_revision != predecessor.request.candidate_graph_revision) {
-      throw LogicalSceneOwnerConflictError(
-          "qualified Scene staging requires the exact original fence attempt");
+      throw LogicalSceneOwnerConflictError(core::ErrorReason::scene_qualified_scene_staging_requires_the_exact_original_fence_attempt);
     }
     // This read proves held presence without inventing candidate configuration
     // rows. It is not an interlock; only the original Manager operation may
@@ -450,8 +436,7 @@ void RequireHeldAdoptionParent(
         presence.accepted_fence->configuration_fence_generation != held.configuration_fence_generation ||
         presence.accepted_fence->captured_scope != held.expected_scope ||
         presence.execution_host_epoch.publication_generation != predecessor.publication_generation) {
-      throw LogicalSceneOwnerConflictError(
-          "qualified Scene staging requires the exact still-held Apply fence");
+      throw LogicalSceneOwnerConflictError(core::ErrorReason::scene_qualified_scene_staging_requires_the_exact_still_held_apply_fence);
     }
     return;
   }
@@ -461,8 +446,7 @@ void RequireHeldAdoptionParent(
   if (!status.matches(held_fence_query) ||
       status.state != core::ConfigurationFenceState::kHeld ||
       !status.admission_fenced) {
-    throw LogicalSceneOwnerConflictError(
-        "qualified Scene adoption requires the exact still-held Apply fence");
+    throw LogicalSceneOwnerConflictError(core::ErrorReason::scene_qualified_scene_adoption_requires_the_exact_still_held_apply_fence);
   }
 }
 
@@ -472,8 +456,7 @@ void RequireVerifiedAdoptionCandidate(
     const deployment::IVerifiedRetainedBundleSource *source,
     const core::IPlannerSceneProjectionResolver *resolver) {
   if (source == nullptr || resolver == nullptr) {
-    throw LogicalSceneOwnerConflictError(
-        "qualified Scene adoption candidate dependencies are unavailable");
+    throw LogicalSceneOwnerConflictError(core::ErrorReason::scene_qualified_scene_adoption_candidate_dependencies_are_unavailable);
   }
   const auto candidate = source->get_verified(
       request.candidate_retained_bundle.retained_bundle_id);
@@ -482,16 +465,14 @@ void RequireVerifiedAdoptionCandidate(
   for (const auto &binding : request.execution_host_bindings) {
     if (!supplied.emplace(binding.provider_binding_id,
                           binding.provider_binding_revision).second) {
-      throw LogicalSceneOwnerConflictError(
-          "qualified Scene adoption repeats a required provider binding");
+      throw LogicalSceneOwnerConflictError(core::ErrorReason::scene_qualified_scene_adoption_repeats_a_required_provider_binding);
     }
   }
   if (candidate == nullptr ||
       !deployment::verify_retained_bundle_identity(*candidate) ||
       candidate->value() != request.candidate_retained_bundle ||
       !CandidateBindingsMatch(candidate->value(), request.execution_host_bindings)) {
-    throw LogicalSceneOwnerConflictError(
-        "qualified Scene adoption candidate or binding set is not exact");
+    throw LogicalSceneOwnerConflictError(core::ErrorReason::scene_qualified_scene_adoption_candidate_or_binding_set_is_not_exact);
   }
 }
 
@@ -510,8 +491,7 @@ void RequireAdoptionCurrentScene(
       !state.active_scene_snapshot.has_value() ||
       !SameSnapshotScene(state.active_scene_snapshot->identity(),
                          request.expected_snapshot_identity)) {
-    throw LogicalSceneOwnerConflictError(
-        "qualified Scene adoption requires the same synchronized current Scene");
+    throw LogicalSceneOwnerConflictError(core::ErrorReason::scene_qualified_scene_adoption_requires_the_same_synchronized_current_scene);
   }
 }
 
@@ -526,8 +506,7 @@ void RequireAdoptionRow(
       row.bindings != request.execution_host_bindings ||
       row.initial_baseline_request_digest.has_value() ||
       row.repaired_transaction_sequence.has_value()) {
-    throw LogicalSceneOwnerConflictError(
-        "qualified Scene adoption identity is already bound differently");
+    throw LogicalSceneOwnerConflictError(core::ErrorReason::scene_qualified_scene_adoption_identity_is_already_bound_differently);
   }
 }
 
@@ -536,8 +515,7 @@ void RequireCurrentPublication(
     const ActiveBundlePublicationReceiptDTO &expected) {
   const auto current = reader.ReadActiveBundlePublication(expected.publication_generation);
   if (!current.ok() || current.value() != expected) {
-    throw LogicalSceneOwnerConflictError(
-        "qualified Scene adoption publication is not the exact current head");
+    throw LogicalSceneOwnerConflictError(core::ErrorReason::scene_qualified_scene_adoption_publication_is_not_the_exact_current_head);
   }
 }
 
@@ -739,8 +717,8 @@ std::optional<ProjectionMaintenanceInitializationStatusDTO>
 LogicalSceneOwner::ReadMaintenanceInitialization(
     const ProjectionMaintenanceInitializationQueryDTO &query) const {
   if (!query.valid()) {
-    throw std::invalid_argument(
-        "maintenance initialization query is invalid");
+    throw core::ProblemError("maintenance_initialization_query",
+                             core::ProblemKind::invalid_value);
   }
   std::lock_guard lock(impl_->mutex_);
   const auto state = impl_->ReadStateTransaction();
@@ -793,8 +771,7 @@ LogicalSceneOwner::OriginalManagerAdoptionProjectionHealthImpl(
   const auto state = impl_->ReadStateTransaction();
   RequireAdoptionCurrentScene(state, request);
   if (impl_->live_adoption_.has_value() || !AccessStatus(state).scene_writes_open) {
-    throw LogicalSceneOwnerConflictError(
-        "candidate projection staging has no open original Scene window");
+    throw LogicalSceneOwnerConflictError(core::ErrorReason::scene_candidate_projection_staging_has_no_open_original_scene_window);
   }
   // Stage from the latest Scene. A later commit does not invalidate staging:
   // Begin brings the candidate projections forward to the Scene it captures.
@@ -814,8 +791,7 @@ LogicalSceneOwner::OriginalManagerAdoptionProjectionHealthImpl(
     if (observed.execution_host_binding != binding ||
         (observed.state == ProjectionHealthState::kHealthy &&
          !observed.healthy_for_identity(target))) {
-      throw LogicalSceneOwnerConflictError(
-          "candidate projection staging requires its exact binding and target");
+      throw LogicalSceneOwnerConflictError(core::ErrorReason::scene_candidate_projection_staging_requires_its_exact_binding_and_target);
     }
     if (stage && !observed.healthy_for_identity(target)) {
       const core::NativeProjectionRebuildDTO rebuild{
@@ -833,9 +809,7 @@ LogicalSceneOwner::OriginalManagerAdoptionProjectionHealthImpl(
           rebuilt.proposed_projection_revision != target ||
           rebuilt.resulting_health.execution_host_binding != binding ||
           (!accepted && !committed)) {
-        const auto detail = rebuilt.error.has_value() ? ": " + rebuilt.error->message : std::string{};
-        throw LogicalSceneOwnerConflictError(
-            "candidate native projection did not accept the exact preserved snapshot" + detail);
+        throw LogicalSceneOwnerConflictError(core::ErrorReason::scene_candidate_native_projection_did_not_accept_the_exact_preserved_snapshot);
       }
       observed = rebuilt.resulting_health;
     }
@@ -853,8 +827,7 @@ LogicalSceneOwner::OriginalManagerAdoptionProjectionHealthImpl(
   const auto current = impl_->ReadStateTransaction();
   RequireAdoptionCurrentScene(current, request);
   if (!AccessStatus(current).scene_writes_open) {
-    throw LogicalSceneOwnerConflictError(
-        "logical Scene closed while staging candidate projections");
+    throw LogicalSceneOwnerConflictError(core::ErrorReason::scene_logical_scene_closed_while_staging_candidate_projections);
   }
   return health;
 }
@@ -899,13 +872,11 @@ LogicalSceneOwner::BeginQualifiedAdoptionImpl(
         found != std::prev(state.maintenance_initializations.end()) ||
         found->result_state != ProjectionMaintenanceInitializationState::kInitialized ||
         found->publication_receipt.has_value()) {
-      throw LogicalSceneOwnerConflictError(
-          "qualified Scene adoption has no exact original live continuation");
+      throw LogicalSceneOwnerConflictError(core::ErrorReason::scene_qualified_scene_adoption_has_no_exact_original_live_continuation);
     }
   } else if (impl_->live_adoption_.has_value() ||
              !AccessStatus(state).scene_writes_open) {
-    throw LogicalSceneOwnerConflictError(
-        "qualified Scene adoption cannot enter this maintenance window");
+    throw LogicalSceneOwnerConflictError(core::ErrorReason::scene_qualified_scene_adoption_cannot_enter_this_maintenance_window);
   }
   const auto staged_target = AdoptionTarget(request, state.active_scene_snapshot->revision);
   lock.unlock();
@@ -913,8 +884,7 @@ LogicalSceneOwner::BeginQualifiedAdoptionImpl(
     const auto projection = ResolveRequiredProjection(
             binding, impl_->projection_resolver_, staged_target);
     if (!projection.preflight_health->healthy_for_identity(staged_target)) {
-      throw LogicalSceneOwnerConflictError(
-          "qualified Scene adoption requires already healthy candidate projections");
+      throw LogicalSceneOwnerConflictError(core::ErrorReason::scene_qualified_scene_adoption_requires_already_healthy_candidate_projections);
     }
   }
   // The original Manager caller retains durable exclusion, not a frozen
@@ -938,8 +908,7 @@ LogicalSceneOwner::BeginQualifiedAdoptionImpl(
       return MaintenanceStatus(*found);
     }
     if (!AccessStatus(state).scene_writes_open) {
-      throw LogicalSceneOwnerConflictError(
-          "qualified Scene adoption lost its maintenance window");
+      throw LogicalSceneOwnerConflictError(core::ErrorReason::scene_qualified_scene_adoption_lost_its_maintenance_window);
     }
     room = MakeRoomForMaintenanceInitialization(memory, recovered_claims, state);
     if (!room.has_value() || !room->claims_to_settle) {
@@ -960,8 +929,7 @@ LogicalSceneOwner::BeginQualifiedAdoptionImpl(
   impl_->live_adoption_ = request;
   try {
     if (!room.has_value()) {
-      throw LogicalSceneOwnerConflictError(
-          "qualified Scene adoption cannot enter this maintenance window");
+      throw LogicalSceneOwnerConflictError(core::ErrorReason::scene_qualified_scene_adoption_cannot_enter_this_maintenance_window);
     }
     const auto sequence = NextMaintenanceInitializationSequence(state);
     static_cast<void>(CheckedSafeCounter(sequence, "initialization sequence"));
@@ -995,8 +963,7 @@ LogicalSceneOwner::BeginQualifiedAdoptionImpl(
       continue;
     }
     if (!health.healthy_for_identity(target)) {
-      throw LogicalSceneOwnerConflictError(
-          "qualified Scene adoption lost a healthy candidate projection");
+      throw LogicalSceneOwnerConflictError(core::ErrorReason::scene_qualified_scene_adoption_lost_a_healthy_candidate_projection);
     }
     const auto rebuilt = projection.projection->RebuildProjection(
         {binding, target,
@@ -1007,9 +974,7 @@ LogicalSceneOwner::BeginQualifiedAdoptionImpl(
         rebuilt.result != core::ProjectionCommitResultStateDTO::kCommitted ||
         rebuilt.acknowledged_projection_revision != target ||
         !rebuilt.resulting_health.healthy_for_target(target)) {
-      const auto detail = rebuilt.error.has_value() ? ": " + rebuilt.error->message : std::string{};
-      throw LogicalSceneOwnerConflictError(
-          "candidate native projection did not adopt the captured Scene" + detail);
+      throw LogicalSceneOwnerConflictError(core::ErrorReason::scene_candidate_native_projection_did_not_adopt_the_captured_scene);
     }
   }
   if (original_parent_fence != nullptr) {
@@ -1027,13 +992,12 @@ LogicalSceneOwner::BeginMaintenanceInitialization(
   if (!request.valid() ||
       request.execution_host_bindings.size() >
           kMaximumNativeProjectionBindings) {
-    throw std::invalid_argument(
-        "maintenance initialization request is invalid");
+    throw core::ProblemError("maintenance_initialization_request",
+                             core::ProblemKind::invalid_value);
   }
   if (impl_->retained_bundle_source_ == nullptr ||
       impl_->projection_resolver_ == nullptr) {
-    throw LogicalSceneOwnerConflictError(
-        "maintenance initialization dependencies are unavailable");
+    throw LogicalSceneOwnerConflictError(core::ErrorReason::scene_maintenance_initialization_dependencies_are_unavailable);
   }
   const auto initial_scene_digest = InitialSceneRequestDigest(request);
   std::lock_guard operation_lock(impl_->maintenance_operation_mutex_);
@@ -1045,8 +1009,7 @@ LogicalSceneOwner::BeginMaintenanceInitialization(
       candidate->value().cell_graph.cell_id != impl_->fixed_query_.cell_id ||
       !CandidateBindingsMatch(candidate->value(),
                               request.execution_host_bindings)) {
-    throw LogicalSceneOwnerConflictError(
-        "maintenance initialization candidate or binding set is not exact");
+    throw LogicalSceneOwnerConflictError(core::ErrorReason::scene_maintenance_initialization_candidate_or_binding_set_is_not_exact);
   }
 
   std::unique_lock lock(impl_->mutex_);
@@ -1080,14 +1043,12 @@ LogicalSceneOwner::BeginMaintenanceInitialization(
           (!access.scene_writes_open && latest == nullptr &&
            !explicitly_repairable) ||
           !prior_settled) {
-        throw LogicalSceneOwnerConflictError(
-            "maintenance initialization does not match the exact active Scene");
+        throw LogicalSceneOwnerConflictError(core::ErrorReason::scene_maintenance_initialization_does_not_match_the_exact_active_scene);
       }
       auto provisional_snapshot = *state.active_scene_snapshot;
       if (provisional_snapshot.revision.revision_id >= kMaximumSafeIntegral ||
           provisional_snapshot.topology_epoch >= kMaximumSafeIntegral) {
-        throw LogicalSceneOwnerLimitError(
-            "candidate Scene revision cannot advance");
+        throw core::TypedError(core::MakeError("scene_identity_exhausted", core::ErrorReason::scene_candidate_scene_revision_cannot_advance));
       }
       provisional_snapshot.objects.clear();
       provisional_snapshot.carried_object_attachments.clear();
@@ -1097,8 +1058,7 @@ LogicalSceneOwner::BeginMaintenanceInitialization(
           core::logical_scene_identity::ComputeLogicalSceneContentHash(
               provisional_snapshot);
       if (!provisional_snapshot.locally_valid()) {
-        throw LogicalSceneOwnerIntegrityError(
-            "private empty candidate Scene is invalid");
+        throw LogicalSceneOwnerIntegrityError(core::ErrorReason::scene_private_empty_candidate_scene_is_invalid);
       }
       const ProjectionRevisionDTO target{
           request.candidate_retained_bundle.retained_bundle_id,
@@ -1114,8 +1074,7 @@ LogicalSceneOwner::BeginMaintenanceInitialization(
         continue;
       }
       if (!room.has_value()) {
-        throw LogicalSceneOwnerConflictError(
-            "maintenance initialization does not match the exact active Scene");
+        throw LogicalSceneOwnerConflictError(core::ErrorReason::scene_maintenance_initialization_does_not_match_the_exact_active_scene);
       }
       const auto sequence = NextMaintenanceInitializationSequence(state);
       static_cast<void>(CheckedSafeCounter(request.apply_generation.value(),
@@ -1150,8 +1109,7 @@ LogicalSceneOwner::BeginMaintenanceInitialization(
           request.candidate_retained_bundle.cell_graph.graph_revision ||
       found->bindings != request.execution_host_bindings ||
       found->initial_baseline_request_digest != initial_scene_digest) {
-    throw LogicalSceneOwnerConflictError(
-        "maintenance initialization identity is already bound differently");
+    throw LogicalSceneOwnerConflictError(core::ErrorReason::scene_maintenance_initialization_identity_is_already_bound_differently);
   }
   if (found->result_state.has_value() ||
       found->publication_receipt.has_value()) {
@@ -1209,11 +1167,7 @@ LogicalSceneOwner::BeginMaintenanceInitialization(
           continue;
         }
         if (!exact_apply_predecessor) {
-          failure = ErrorDTO{
-              "native_projection_initialization_failed",
-              "a required native projection is neither at the Apply target "
-              "nor at its exact predecessor",
-              {}};
+          failure = core::MakeError("native_projection_initialization_failed");
           effects_unknown =
               projection_effect_pending_or_committed ||
               projection.preflight_health->state ==
@@ -1252,16 +1206,10 @@ LogicalSceneOwner::BeginMaintenanceInitialization(
           rebuilt.acknowledged_projection_revision != initialization.target ||
           !rebuilt.resulting_health.healthy_for_target(
               initialization.target)) {
-        const std::string detail =
-            rebuilt.error.has_value()
-                ? ": " + rebuilt.error->code + ": " +
-                      rebuilt.error->message
-                : std::string{};
-        failure = ErrorDTO{
-            "native_projection_initialization_failed",
-            "a required native projection did not acknowledge the exact "
-            "authoritative snapshot" + detail,
-            {}};
+        failure = core::MakeError("native_projection_initialization_failed");
+        if (rebuilt.error.has_value()) {
+          core::SetCause(*failure, *rebuilt.error);
+        }
         effects_unknown =
             projection_effect_pending_or_committed ||
             !rebuilt.rollback_proven;
@@ -1269,15 +1217,22 @@ LogicalSceneOwner::BeginMaintenanceInitialization(
       }
       projection_effect_pending_or_committed = true;
     } catch (const std::exception &error) {
-      failure = ErrorDTO{"native_projection_initialization_uncertain",
-                         error.what(), {}};
+      failure = core::MakeError("native_projection_initialization_uncertain");
+      if (dynamic_cast<const core::TypedError *>(&error) != nullptr ||
+          dynamic_cast<const core::ProblemError *>(&error) != nullptr) {
+        // A ManyForge failure: its typed error is the cause; a typed problem
+        // nests as the projection request's own failure
+        // (native_projection_request_failed, validation_problem arm).
+        core::SetCause(*failure,
+                       core::CauseOf(error, "native_projection_request_failed", "scene"));
+      } else {
+        // A library's text: outside text.
+        core::SetExternalText(*failure, error.what());
+      }
       effects_unknown = true;
       break;
     } catch (...) {
-      failure = ErrorDTO{"native_projection_initialization_uncertain",
-                         "native projection initialization raised a "
-                         "non-standard exception",
-                         {}};
+      failure = core::MakeError("native_projection_initialization_uncertain");
       effects_unknown = true;
       break;
     }
@@ -1308,7 +1263,8 @@ LogicalSceneOwner::InstallInitialScene(
     const ProjectionMaintenanceInitializationRequestDTO &request) {
   if (!request.valid() ||
       impl_->projection_resolver_ == nullptr) {
-    throw std::invalid_argument("initial Scene installation request is invalid");
+    throw core::ProblemError("initial_scene_installation_request",
+                             core::ProblemKind::invalid_value);
   }
   const auto request_digest = InitialSceneRequestDigest(request);
   std::lock_guard operation_lock(impl_->maintenance_operation_mutex_);
@@ -1332,8 +1288,7 @@ LogicalSceneOwner::InstallInitialScene(
           request.candidate_retained_bundle.cell_graph.graph_revision ||
       found->bindings != request.execution_host_bindings ||
       found->initial_baseline_request_digest != request_digest) {
-    throw LogicalSceneOwnerConflictError(
-        "initial Scene request differs from its durable Apply intent");
+    throw LogicalSceneOwnerConflictError(core::ErrorReason::scene_initial_scene_request_differs_from_its_durable_apply_intent);
   }
   if (found->initial_baseline_installed || found->initial_baseline_error ||
       found->publication_receipt.has_value()) {
@@ -1346,8 +1301,7 @@ LogicalSceneOwner::InstallInitialScene(
   // One process-local call may perform the effect. An existing recorded
   // finalization intent without its result is uncertain, never retried.
   if (found->initial_baseline_intent_recorded) {
-    throw LogicalSceneOwnerConflictError(
-        "initial Scene installation has an unresolved effect");
+    throw LogicalSceneOwnerConflictError(core::ErrorReason::scene_initial_scene_installation_has_an_unresolved_effect);
   }
   const auto provisional = *found;
   lock.unlock();
@@ -1362,20 +1316,20 @@ LogicalSceneOwner::InstallInitialScene(
             binding, impl_->projection_resolver_, provisional.target);
       if (!projection.preflight_health->healthy_for_target(
               provisional.target)) {
-        throw LogicalSceneOwnerConflictError(
-            "candidate projection is not healthy at its private revision");
+        throw LogicalSceneOwnerConflictError(core::ErrorReason::scene_candidate_projection_is_not_healthy_at_its_private_revision);
       }
       projections.push_back(std::move(projection));
     }
     final_snapshot = BuildInitialSceneBaseline(
         request, provisional.authoritative_snapshot, provisional.target,
         projections);
+  } catch (const core::TypedError &error) {
+    preflight_error = SceneErrorCausedBy("initial_scene_preparation_failed", error);
   } catch (const std::exception &error) {
-    preflight_error = ErrorDTO{"initial_scene_preparation_failed",
-                                error.what(), {}};
+    preflight_error = core::CauseOf(error, "initial_scene_preparation_failed",
+                                    "scene");
   } catch (...) {
-    preflight_error = ErrorDTO{"initial_scene_preparation_failed",
-                                "initial Scene preparation aborted", {}};
+    preflight_error = core::MakeError("initial_scene_preparation_failed");
   }
 
   lock.lock();
@@ -1387,15 +1341,14 @@ LogicalSceneOwner::InstallInitialScene(
       found->initialization_sequence != provisional.initialization_sequence ||
       found->initial_baseline_request_digest != request_digest ||
       found->initial_baseline_installed || found->initial_baseline_error) {
-    throw LogicalSceneOwnerConflictError(
-        "initial Scene preparation lost its exact owner intent");
+    throw LogicalSceneOwnerConflictError(core::ErrorReason::scene_initial_scene_preparation_lost_its_exact_owner_intent);
   }
   // A failed or interrupted baseline result dominates the provisional
   // result.
   const auto record_baseline_failure = [](MaintenanceInitializationState &row,
                                           const ErrorDTO &error,
                                           const bool effects_unknown) {
-    row.initial_baseline_error = ErrorDTO{error.code, error.message, {}};
+    row.initial_baseline_error = error;
     row.initial_baseline_effects_unknown = effects_unknown;
     row.result_state =
         effects_unknown ? ProjectionMaintenanceInitializationState::kInterrupted
@@ -1440,20 +1393,20 @@ LogicalSceneOwner::InstallInitialScene(
         continue;
       }
       uncertain = any_committed || !result.rollback_proven;
-      effect_error = ErrorDTO{
-          "initial_scene_projection_failed",
-          "a required native projection did not acknowledge the final Scene",
-          {}};
+      effect_error = core::MakeError("initial_scene_projection_failed");
+      break;
+    } catch (const core::TypedError &error) {
+      uncertain = true;
+      effect_error = SceneErrorCausedBy("initial_scene_projection_uncertain", error);
       break;
     } catch (const std::exception &error) {
       uncertain = true;
-      effect_error = ErrorDTO{"initial_scene_projection_uncertain",
-                              error.what(), {}};
+      effect_error = core::CauseOf(error, "initial_scene_projection_uncertain",
+                                   "scene");
       break;
     } catch (...) {
       uncertain = true;
-      effect_error = ErrorDTO{"initial_scene_projection_uncertain",
-                              "native projection effect aborted", {}};
+      effect_error = core::MakeError("initial_scene_projection_uncertain");
       break;
     }
   }
@@ -1490,8 +1443,7 @@ LogicalSceneOwner::CompleteOriginalManagerConfigurationAdoption(
   ValidateAdoptionRequest(request, impl_->fixed_query_.cell_id);
   if (publication.request.expected_previous_publication_generation !=
       request.expected_predecessor_publication.publication_generation) {
-    throw LogicalSceneOwnerConflictError(
-        "qualified Scene adoption publication changed its predecessor");
+    throw LogicalSceneOwnerConflictError(core::ErrorReason::scene_qualified_scene_adoption_publication_changed_its_predecessor);
   }
   const auto &owner = AdoptionOwner(request);
   return CompleteMaintenanceInitializationImpl(
@@ -1507,7 +1459,8 @@ LogicalSceneOwner::CompleteMaintenanceInitializationImpl(
     const Request *adoption,
     const core::IManagerKernelApplyFencePort *original_parent_fence) {
   if (!completion.valid()) {
-    throw std::invalid_argument("maintenance completion is invalid");
+    throw core::ProblemError("maintenance_completion",
+                             core::ProblemKind::invalid_value);
   }
   std::lock_guard operation_lock(impl_->maintenance_operation_mutex_);
   if (adoption != nullptr) {
@@ -1529,28 +1482,24 @@ LogicalSceneOwner::CompleteMaintenanceInitializationImpl(
                                     completion.target_projection_revision) ||
       !SameSnapshotScene(found->authoritative_snapshot.identity(),
                          completion.authoritative_snapshot_identity)) {
-    throw LogicalSceneOwnerConflictError(
-        "maintenance completion has no exact initialized Scene operation");
+    throw LogicalSceneOwnerConflictError(core::ErrorReason::scene_maintenance_completion_has_no_exact_initialized_scene_operation);
   }
   if (adoption != nullptr) {
     RequireAdoptionRow(*found, *adoption);
     RequireAdoptionCurrentScene(state, *adoption, found->publication_receipt.has_value());
     if ((original_parent_fence != nullptr || !found->publication_receipt.has_value()) &&
         !LiveAdoptionMatches(impl_->live_adoption_, *adoption)) {
-      throw LogicalSceneOwnerConflictError(
-          "qualified Scene adoption has no exact original live continuation");
+      throw LogicalSceneOwnerConflictError(core::ErrorReason::scene_qualified_scene_adoption_has_no_exact_original_live_continuation);
     }
   } else if (impl_->live_adoption_.has_value() &&
              AdoptionOwner(*impl_->live_adoption_) ==
                  core::ApplyFenceOwnerDTO{completion.apply_id, completion.apply_generation}) {
-    throw LogicalSceneOwnerConflictError(
-        "private Scene adoption requires its still-held parent completion");
+    throw LogicalSceneOwnerConflictError(core::ErrorReason::scene_private_scene_adoption_requires_its_still_held_parent_completion);
   }
   if (found->publication_receipt.has_value()) {
     if (!core::SamePublicationIdentity(*found->publication_receipt,
                                        completion.publication_receipt)) {
-      throw LogicalSceneOwnerConflictError(
-          "maintenance completion replay changed the publication receipt");
+      throw LogicalSceneOwnerConflictError(core::ErrorReason::scene_maintenance_completion_replay_changed_the_publication_receipt);
     }
     if (adoption == nullptr) {
       return MaintenanceStatus(*found);
@@ -1559,16 +1508,14 @@ LogicalSceneOwner::CompleteMaintenanceInitializationImpl(
   if (found->result_state !=
           ProjectionMaintenanceInitializationState::kInitialized ||
       !found->initial_baseline_installed) {
-    throw LogicalSceneOwnerConflictError(
-        "maintenance completion requires the final Program baseline");
+    throw LogicalSceneOwnerConflictError(core::ErrorReason::scene_maintenance_completion_requires_the_final_program_baseline);
   }
   const auto initialization = *found;
   lock.unlock();
   const auto current = impl_->publication_reader_.ReadActiveBundlePublication(
       completion.publication_receipt.publication_generation);
   if (!current.ok() || current.value() != completion.publication_receipt) {
-    throw LogicalSceneOwnerConflictError(
-        "maintenance completion publication is not the exact current head");
+    throw LogicalSceneOwnerConflictError(core::ErrorReason::scene_maintenance_completion_publication_is_not_the_exact_current_head);
   }
   for (const auto &binding : initialization.bindings) {
     auto projection =
@@ -1576,8 +1523,7 @@ LogicalSceneOwner::CompleteMaintenanceInitializationImpl(
             binding, impl_->projection_resolver_, initialization.target);
     if (!projection.preflight_health->healthy_for_target(
             initialization.target)) {
-      throw LogicalSceneOwnerConflictError(
-          "maintenance completion lost exact native initialization health");
+      throw LogicalSceneOwnerConflictError(core::ErrorReason::scene_maintenance_completion_lost_exact_native_initialization_health);
     }
   }
   if (adoption != nullptr) {
@@ -1599,22 +1545,19 @@ LogicalSceneOwner::CompleteMaintenanceInitializationImpl(
       found->authoritative_snapshot.identity() !=
           initialization.authoritative_snapshot.identity() ||
       found->bindings != initialization.bindings) {
-    throw LogicalSceneOwnerConflictError(
-        "maintenance initialization changed before completion commit");
+    throw LogicalSceneOwnerConflictError(core::ErrorReason::scene_maintenance_initialization_changed_before_completion_commit);
   }
   if (adoption != nullptr) {
     RequireAdoptionRow(*found, *adoption);
     RequireAdoptionCurrentScene(state, *adoption, found->publication_receipt.has_value());
     if (*state.active_scene_snapshot != initialization.authoritative_snapshot) {
-      throw LogicalSceneOwnerConflictError(
-          "qualified Scene adoption snapshot changed before completion");
+      throw LogicalSceneOwnerConflictError(core::ErrorReason::scene_qualified_scene_adoption_snapshot_changed_before_completion);
     }
   }
   if (found->publication_receipt.has_value()) {
     if (!core::SamePublicationIdentity(*found->publication_receipt,
                                        completion.publication_receipt)) {
-      throw LogicalSceneOwnerConflictError(
-          "maintenance completion replay changed the publication receipt");
+      throw LogicalSceneOwnerConflictError(core::ErrorReason::scene_maintenance_completion_replay_changed_the_publication_receipt);
     }
     const auto result = MaintenanceStatus(*found);
     if (original_parent_fence != nullptr) {
@@ -1630,8 +1573,7 @@ LogicalSceneOwner::CompleteMaintenanceInitializationImpl(
   }
   if (found->result_state !=
       ProjectionMaintenanceInitializationState::kInitialized) {
-    throw LogicalSceneOwnerConflictError(
-        "maintenance initialization is no longer ready for completion");
+    throw LogicalSceneOwnerConflictError(core::ErrorReason::scene_maintenance_initialization_is_no_longer_ready_for_completion);
   }
   RecordMaintenanceCompletion(impl_->memory_, *found,
                               completion.publication_receipt);
@@ -1691,8 +1633,7 @@ void LogicalSceneOwner::EndOriginalManagerConfigurationAdoption(
         !core::SameProjectionIdentity(
             publication->request.candidate_projection_revision,
             found->target)) {
-      throw LogicalSceneOwnerConflictError(
-          "Scene adoption end publication does not name its target");
+      throw LogicalSceneOwnerConflictError(core::ErrorReason::scene_adoption_end_publication_does_not_name_its_target);
     }
     impl_->InvalidateSceneCommitState();
     RecordMaintenanceCompletion(impl_->memory_, *found, *publication);
@@ -1700,10 +1641,7 @@ void LogicalSceneOwner::EndOriginalManagerConfigurationAdoption(
     impl_->InvalidateSceneCommitState();
     auto &row = MaintenanceRow(impl_->memory_, found->initialization_sequence);
     row.result_state = ProjectionMaintenanceInitializationState::kInterrupted;
-    row.first_error =
-        ErrorDTO{std::string(kAdoptionEndedWithoutPublicationCode),
-                 std::string(kAdoptionEndedWithoutPublicationMessage),
-                 {}};
+    row.first_error = core::MakeError(kAdoptionEndedWithoutPublicationCode);
     row.effects_unknown = true;
   }
   release_capture();

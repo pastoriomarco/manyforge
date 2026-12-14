@@ -149,7 +149,7 @@ describe('Components tab status', () => {
         ? component('lite6_robot', 'fault', {
           owner_id: 'lite6',
           fault: {
-            code: 'fault_stream_stale', message: '', clearable: true, operator_action: 'recover', since_ns: 1,
+            code: 'fault_stream_stale', clearable: true, operator_action: 'recover', since_ns: 1,
           },
         })
         : state);

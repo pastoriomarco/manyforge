@@ -16,6 +16,7 @@ from typing import Any
 import rfc8785
 
 from .component_model import ComponentModel, owner_ids
+from .error_render import render_error, typed_error
 from .error_codes import MANAGER_STATUS_SECTION_OVERSIZED as _OVERSIZED_SECTION
 from .error_codes import MANAGER_STATUS_UNAVAILABLE as _MANAGER_NOT_ANSWERING
 
@@ -217,15 +218,15 @@ def _component_state_tiles(
     owners = owner_ids(model.component_states)
     for state in model.component_states:
         lifecycle = state["lifecycle"]
-        if lifecycle == "fault":
-            reason = state.get("fault", {}).get("code")
-            detail = state.get("fault", {}).get("message", "fault")
-        elif "stop" in state:
-            reason = state["stop"]["code"]
-            detail = state["stop"]["message"]
-        else:
-            reason = state.get("reason", {}).get("code")
-            detail = state.get("reason", {}).get("message", lifecycle.replace("_", " "))
+        # Fault, Stop and reason are typed (OD-518 D-C4): their text renders
+        # from the catalog here, with the controller's own text.
+        cause = state.get("fault") if lifecycle == "fault" else state.get("stop", state.get("reason"))
+        reason = None if cause is None else cause["code"]
+        detail = (
+            ("fault" if lifecycle == "fault" else lifecycle.replace("_", " "))
+            if cause is None
+            else render_error(typed_error(cause))
+        )
         tile_id = f"component:{state['component_id']}"
         components.append(
             _component(

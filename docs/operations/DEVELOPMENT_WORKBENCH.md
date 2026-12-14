@@ -18,7 +18,11 @@ checkout is needed.
 - **Host**: Linux with Docker host networking, x86_64 (amd64) or arm64.
   Ubuntu 24.04 is the reference; Jetson AGX Thor and Orin run JetPack 7.2.1.
   Docker Desktop on macOS or Windows is not supported.
-- **Software**: Docker Engine and Python 3 (the launcher's helpers). Options 2
+- **Software**: Docker Engine and bash (launcher helpers run inside the
+  ManyForge image; no host Python is required). The launcher also grants
+  `--ulimit rtprio=50` (the highest real-time priority ManyForge configures)
+  so real-time kernels can schedule `ros2_control_node` as `SCHED_FIFO`.
+  Options 2
   and 3 also need Git; building the ROS image
   ([option 3](#option-3-build-the-ros-image-from-source)) also needs the
   Compose v2 plugin and BuildKit.
@@ -37,7 +41,7 @@ checkout is needed.
 
 | Option | For | You need | Commands |
 | --- | --- | --- | --- |
-| **1. Run the prebuilt ManyForge image** (default) | Using ManyForge: nothing compiles, no checkout. | Docker, Python 3, your Scenario folders | `./manyforge run` from the launcher folder ([option 1](#option-1-run-the-prebuilt-manyforge-image)) |
+| **1. Run the prebuilt ManyForge image** (default) | Using ManyForge: nothing compiles, no checkout. | Docker, bash, your Scenario folders | `./manyforge run` from the launcher folder ([option 1](#option-1-run-the-prebuilt-manyforge-image)) |
 | **2. Pull the ROS image, build ManyForge from the checkout** | Developing ManyForge: the GUI with hot reload, programs built from your source. | A release checkout (`main` or a `vX.Y.Z` tag) | `./scripts/compose-dev.sh pull`, then `./scripts/compose-dev.sh start` |
 | **3. Build the ROS image from source** | You changed `Dockerfile.ros-lyrical-full` or what it installs, your checkout is not a release, or the host cannot reach `ghcr.io`. About an hour. | Any checkout | `./scripts/compose-dev.sh build`, then `./scripts/compose-dev.sh start` |
 | **4. Operator launcher** (advanced) | A digest-checked package with Composer served on the LAN at port 9000, or a remote Docker host next to Isaac Sim. | The image from option 2 or 3, plus the package preparation | `manyforge-operator start …` ([operator runbook](MANYFORGE_OPERATOR_RUNBOOK.md)) |
@@ -353,20 +357,20 @@ container name and the data folder.
 | `MANYFORGE_DEV_CONTAINER_NAME` | `manyforge-development-workbench` | Container name; use it for diagnosis too. |
 | `MANYFORGE_DEV_BUILD_JOBS` | CPU count, at most 8 | Parallel C++ build jobs in the native build step at start; lower it if compilation runs out of memory. |
 | `MANYFORGE_DEV_START_TIMEOUT_SECONDS` | `900` | How long `start` waits for readiness after the native build step; build time does not count. |
-| `ROS_DOMAIN_ID`, `ROS_AUTOMATIC_DISCOVERY_RANGE`, `ROS_STATIC_PEERS`, `RMW_IMPLEMENTATION` | ROS defaults (domain 0, `SUBNET`) | DDS topology; see [ROS and DDS](#ros-and-dds). |
+| `ROS_DOMAIN_ID`, `RMW_IMPLEMENTATION` | Domain 0, Fast DDS | ROS domain and middleware. See [ROS and DDS](#ros-and-dds) for discovery scope and manual overrides. |
 | `MANYFORGE_AI_*` | unset | Tokens for `ai_model` components, forwarded by name ([assistant cookbook](ASSISTANT_E2E_COOKBOOK.md)). |
 | `MANYFORGE_MOTION_TRACE_DIR` | `/tmp/manyforge-state/motion-traces` | Motion-trace snapshots for the debug export, in a capped store; empty keeps traces inline ([Reference](#reference)). |
 
 ### Site settings
 
-Machine facts live in one JSON file, `manyforge.site.v2`, never in a
+Machine facts live in one JSON file, `manyforge.site.v3`, never in a
 Scenario: robot addresses (`device_addresses`), the host project folders
 shown in Composer (`project_folders`), the [disk limits](#disk-limits) and
-whether processes may write core dumps (`core_dumps`).
+whether processes may write core dumps (`core_dumps`) and ROS discovery scope.
 For example:
 
 ```json
-{"schema":"manyforge.site.v2","device_addresses":{"lite6_main":"192.168.1.31"},"project_folders":["/home/USER/Projects"]}
+{"schema":"manyforge.site.v3","device_addresses":{"lite6_main":"192.168.1.31"},"project_folders":["/home/USER/Projects"],"ros_discovery":{"allowed_peers":["192.168.1.50"],"interface":"eth0"}}
 ```
 
 `schema` is required; every other member is optional, and no other field is
@@ -375,6 +379,7 @@ accepted:
 | Member | Default | Meaning |
 | --- | --- | --- |
 | `device_addresses` | none | Robot addresses by key. |
+| `ros_discovery` | this host only | `allowed_peers` lists remote ROS hosts by IPv4 address, IPv6 address or hostname. Nonempty lists require a local `interface`. |
 | `project_folders` | none | Host folders shown in Composer. |
 | `disk_max_percent` | `10` | The largest share of the disk ManyForge's own files may take, in percent; an integer from 1 to 100. |
 | `disk_always_free_bytes` | `10000000000` (10 GB) | The space that always stays free, in bytes; an integer from 0 to 9007199254740991. |
@@ -384,7 +389,8 @@ accepted:
 A missing member takes its default, so a file only needs the members it
 changes; without a file every default applies. A `manyforge.site.v1` file is
 still accepted and uses the default disk limits with core dumps off; a file
-with a disk member or `core_dumps` must say `manyforge.site.v2`. A Scenario names a `device_addresses` key (for
+with a disk member or `core_dumps` can use v2 or v3. Only v3 accepts `ros_discovery`.
+A Scenario names a `device_addresses` key (for
 example `lite6_main`), never the address. Set `MANYFORGE_DEV_SITE_SETTINGS`
 to the file's absolute host path before `start` (`MANYFORGE_SITE_SETTINGS`
 before `./manyforge run`). The file is read when the
@@ -395,26 +401,44 @@ a relative path, a missing file and an invalid file (see
 
 ### ROS and DDS
 
-The container uses the host network, so DDS sees the host's interfaces. The
-launcher passes `ROS_DOMAIN_ID`, `RMW_IMPLEMENTATION`,
-`ROS_AUTOMATIC_DISCOVERY_RANGE`, `ROS_STATIC_PEERS`, the Fast DDS and Cyclone
-DDS profile variables (`FASTRTPS_DEFAULT_PROFILES_FILE`,
+The container uses the host network. When `ros_discovery` is omitted or
+`allowed_peers` is empty, ROS discovery uses loopback. For remote ROS
+participants such as Isaac Sim, list their hosts and select the cell
+interface. The launcher resolves hostnames at startup and reports the
+resolved peers. Vendor TCP devices use their own address settings.
+
+The site setting selects where ManyForge sends discovery traffic. A remote
+host that lists this host can still initiate discovery. The integrator controls
+network access using network segmentation (zones and conduits).
+
+The launcher generates a unicast profile for the selected middleware.
+Fast DDS uses UDP with shared memory disabled. Cyclone DDS uses one address
+family per cell. When peers are set, it uses the selected interface for
+both local and remote discovery. Zenoh uses a router within
+the container on port 7447. Startup, status and Composer show the effective
+scope. Use the same ROS domain on all participating hosts.
+
+Manual discovery and profile settings override the generated profile and
+are passed through unchanged. This includes `ROS_AUTOMATIC_DISCOVERY_RANGE`,
+`ROS_STATIC_PEERS`, `FASTRTPS_DEFAULT_PROFILES_FILE`,
 `FASTDDS_DEFAULT_PROFILES_FILE`, `ROS_DISCOVERY_SERVER`, `ROS_SUPER_CLIENT`,
-`CYCLONEDDS_URI`) into the container unchanged, and only when they are set.
+`CYCLONEDDS_URI`, `ZENOH_ROUTER_CONFIG_URI`, `ZENOH_SESSION_CONFIG_URI` and
+`ZENOH_CONFIG_OVERRIDE`. Selecting `RMW_IMPLEMENTATION` alone keeps
+the generated profile.
 
 - `ROS_DOMAIN_ID`: ROS uses 0 when it is unset. Isaac Sim, any other ROS
   machine and the workbench must use the same domain.
-- `ROS_AUTOMATIC_DISCOVERY_RANGE`: leave it unset, or `SUBNET` (the ROS
-  default), when Isaac Sim or another ROS machine on the LAN must be reached.
-  `LOCALHOST` keeps discovery on this machine: use it to isolate a test
-  machine, or together with `ROS_STATIC_PEERS` listing every host to reach.
+- `ROS_AUTOMATIC_DISCOVERY_RANGE` and `ROS_STATIC_PEERS` are manual ROS
+  discovery settings. `SUBNET` enables subnet discovery. With Fast DDS,
+  `LOCALHOST` enables shared memory even when
+  `FASTDDS_BUILTIN_TRANSPORTS=UDPv4`. For manual loopback UDP isolation,
+  use a Fast DDS profile that binds UDP to loopback and disables built-in
+  transports.
 - `FASTDDS_BUILTIN_TRANSPORTS`: the launcher sets `UDPv4` unless it is set,
-  so Fast DDS uses UDP loopback instead of shared memory. A shared-memory port
+  so Fast DDS uses UDP instead of shared memory. A shared-memory port
   of a killed process (a hung `ros2_control_node` stopped by SIGKILL) stays
   behind: long-lived processes keep writing into the old port, and a
-  replacement that takes its port never receives their requests. With
-  `ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST`, rmw_fastrtps always adds shared
-  memory and ignores this variable.
+  replacement that takes its port never receives their requests.
 - A DDS profile file must exist at the same path inside the container; a
   host-only path does not become visible by exporting it.
 
@@ -470,8 +494,7 @@ The image ships Fast DDS only. To use Cyclone DDS (`rmw_cyclonedds_cpp`):
 
    To go back to Fast DDS, stop and start again without the two variables.
 
-Cyclone DDS uses one network interface. It picks the LAN interface on most
-machines; on a host with many interfaces (Docker bridges, VPN), name it with
+For a manual Cyclone DDS profile, select the interface with
 `CYCLONEDDS_URI`, for example
 `<CycloneDDS><Domain><General><Interfaces><NetworkInterface name="enp3s0"/></Interfaces></General></Domain></CycloneDDS>`.
 For Isaac Sim, see [Isaac Sim](STACK_SETUP.md#isaac-sim-ros-environment).
@@ -1371,7 +1394,7 @@ procedure for physical equipment.
 | `./manyforge run` fails to pull `ghcr.io/pastoriomarco/manyforge:<VERSION>` | No ManyForge image is published for the launcher folder's `VERSION`, or `ghcr.io` is unreachable. Copy the launcher kit out of a published version's image ([option 1](#option-1-run-the-prebuilt-manyforge-image)), or use option 2 or 3. |
 | `pull` fails (`manifest unknown`, `denied`, or a network error) | No image is published for the version in `VERSION` (a checkout that is not a release), or `ghcr.io` is unreachable. Check `cat VERSION` and the network, or use `./scripts/compose-dev.sh build` ([Fall back](#fall-back)). |
 | The first start on a new image compiles everything again | Expected: each image has its own build cache under `.manyforge-dev/images/<image id>/` ([Update](#update-to-a-new-version)). |
-| Start fails with `command failed with exit …: npm ci` | The first start on an image downloads the frontend's npm packages: check the network, then start again. |
+| Start fails with `command failed with exit …: bash /workspace/scripts/frontend-check.sh --install` | The first start on an image downloads the frontend's npm packages: check the network, then start again. |
 | Operator-mode start refused with `built Composer frontend is not a regular file: …/index.html` | The frontend build is missing: run the build step (`./scripts/compose-dev.sh build-native` in operator mode, which the operator launcher runs itself), or pass a built frontend with `--composer-static-dir` ([operator runbook](MANYFORGE_OPERATOR_RUNBOOK.md)). |
 | Site settings refused at start | See [Site file errors](TROUBLESHOOTING.md#site-file-errors). |
 | Project source missing, invalid or changed | Preserve the diagnostic, inspect the named project/source path, and review changes before retrying. Do not bypass identity checks or delete caches blindly. |

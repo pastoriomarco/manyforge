@@ -364,14 +364,13 @@ export interface HistorianRetention {
 }
 
 export interface HistorianEventSummary {
-  schemaVersion: 'manyforge.historian_event_summary.v3';
+  schemaVersion: 'manyforge.historian_event_summary.v4';
   eventId: string;
   component: string;
   eventType: string;
   severity: string;
   occurredAtNs: string;
   occurredAtWall: string;
-  message: string;
   programRunId: number | null;
   operationId: number | null;
   conditionId: string | null;
@@ -379,6 +378,10 @@ export interface HistorianEventSummary {
   occurredAtUtcNs: string | null;
   clockOwner: string | null;
   wallClockRegressed: boolean;
+  /** The record's one typed error's code, or its event token when it is an event; absent when it has neither. */
+  code?: string;
+  /** That error's reason token, when it has one; never on an event. */
+  reason?: string;
 }
 
 export type HistorianDetailSectionName =

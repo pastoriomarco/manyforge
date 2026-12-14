@@ -8,6 +8,7 @@
 #include <future>
 #include <iterator>
 #include <manyforge_core/kernel_cell_admission_owner.hpp>
+#include <manyforge_core/types/typed_error.hpp>
 #include <mutex>
 #include <span>
 #include <thread>
@@ -199,7 +200,7 @@ TEST(KernelCellAdmissionOwner, OldGenerationAfterDisableIsAcceptedOnCurrentFacts
   for (const auto& [kind, request] : requests) {
     auto intent = Intent(kind, observed, request);
     const auto accepted = owner.AcquireCellAdmissionClaim(intent);
-    ASSERT_TRUE(accepted.ok()) << request << ": " << accepted.error().message;
+    ASSERT_TRUE(accepted.ok()) << request << ": " << ErrorJson(accepted.error());
     EXPECT_EQ(accepted.value().intent.expected_admission_generation, observed);
     EXPECT_GT(accepted.value().acquired_admission_generation.value(), observed.value());
     // Exact replay still returns the recorded claim.
@@ -237,8 +238,7 @@ TEST(KernelCellAdmissionOwner, ConfigurationApplyRetainsTerminalMarkersUntilFres
       owner
           .AcquireConfigurationApplyClaim(fresh,
                                           [](const auto&, auto, const auto&) {
-                                            return Result<void>::Err(ErrorDTO{
-                                                "apply_live", "old Apply has no terminal", {}});
+                                            return Result<void>::Err(MakeError("apply_live"));
                                           })
           .ok());
   EXPECT_EQ(journal.sequence.load(), before);
@@ -268,7 +268,7 @@ TEST(KernelCellAdmissionOwner, ConfigurationApplyRetainsTerminalMarkersUntilFres
                        acquired.value(), Release(acquired.value()),
                        [](const auto&, const auto&, auto) {
                          return Result<void>::Err(
-                             ErrorDTO{"fence_held", "old fence remains held", {}});
+                             MakeError("fence_held"));
                        })
                    .ok());
   const auto settled = owner.ReleaseTerminalApplyClaimsAfterSuccess(
@@ -413,7 +413,7 @@ TEST(KernelCellAdmissionOwner, RouteRecoveryBarrierSurvivesReadyUpdatesAndClaimS
     const auto rejected = owner.AcquireCellAdmissionClaim(
         Intent(kind, owner.GetAuthoringAdmission().admission_generation));
     ASSERT_FALSE(rejected.ok());
-    EXPECT_EQ(rejected.error().details.at("reason"), "route_recovery_pending");
+    EXPECT_TRUE(HasReason(rejected.error(), ErrorReason::route_recovery_pending));
   }
   auto recovery = owner.AcquireCellAdmissionClaim(
       Intent(CellAdmissionClaimKindDTO::kInterventionOrRecovery,
@@ -441,7 +441,7 @@ TEST(KernelCellAdmissionOwner, ProgramChildrenReplayAfterHoldAndDrainBeforeReset
   auto ready = Ready();
   auto owner = Owner(clock, journal, 8U, [&](const auto&) {
     ++checks;
-    return held ? Result<void>::Err(ErrorDTO{"held", "selected node is held", {}})
+    return held ? Result<void>::Err(MakeError("held"))
                 : Result<void>::Ok();
   });
   ASSERT_TRUE(owner.UpdateCellAdmissionReadiness(ready).ok());
@@ -463,7 +463,7 @@ TEST(KernelCellAdmissionOwner, ProgramChildrenReplayAfterHoldAndDrainBeforeReset
                                                                 NodeAttemptNumber(1U),
                                                                 "scene.carried_attachment"};
   const auto scene = owner.AcquireCellAdmissionClaim(child);
-  ASSERT_TRUE(scene.ok()) << scene.error().message;
+  ASSERT_TRUE(scene.ok()) << ErrorJson(scene.error());
   EXPECT_FALSE(owner.GetAuthoringAdmission().authoring_allowed);
   EXPECT_EQ(owner.unsettled_program_child_nodes(parent.value().claim_generation),
             std::vector<std::string>{"attach"});
@@ -486,8 +486,7 @@ TEST(KernelCellAdmissionOwner, ProgramChildrenReplayAfterHoldAndDrainBeforeReset
   ready.program_cycle_status->terminal_or_settlement_reference = ContentDigest(kDigest);
   ASSERT_TRUE(owner.UpdateCellAdmissionReadiness(ready).ok());
   late.expected_admission_generation = owner.GetAuthoringAdmission().admission_generation;
-  EXPECT_EQ(owner.AcquireCellAdmissionClaim(late).error().details.at("reason"),
-            "program_cycle_resetting");
+  EXPECT_TRUE(HasReason(owner.AcquireCellAdmissionClaim(late).error(), ErrorReason::program_cycle_resetting));
   // The runner's current cycle status travels in the authorization.
   const ProgramResetSceneAuthorizationDTO reset{ProgramRunNumber(1U), parent.value().claim_generation,
       ContentDigest(kDigest), std::nullopt, *ready.program_cycle_status};
@@ -585,18 +584,17 @@ TEST(KernelCellAdmissionOwner, ProgramNodeDependencyRefusalReportsCurrentReadine
 
   ASSERT_FALSE(refused.ok());
   EXPECT_EQ(refused.error().code, "authoring_not_ready");
-  EXPECT_EQ(refused.error().details.at("reason"), "program_node_dependencies_not_current");
-  EXPECT_EQ(refused.error().details.at("manager_liveness_required_set_present"), "true");
-  EXPECT_EQ(refused.error().details.at("manager_liveness_current_unfenced_count"), "1");
-  EXPECT_EQ(refused.error().details.at("manager_liveness_required_count"), "2");
-  EXPECT_EQ(refused.error().details.at("deployment_status_current"), "false");
-  EXPECT_EQ(refused.error().details.at("deployment_converged"), "false");
-  EXPECT_EQ(refused.error().details.at("blocking_fault_count"), "2");
-  EXPECT_EQ(refused.error().details.at("unresolved_owner_count"), "3");
-  EXPECT_EQ(refused.error().details.at("unsettled_effect_count"), "4");
-  EXPECT_NE(refused.error().message.find("manager_liveness_current_unfenced_count=1"),
-            std::string::npos);
-  EXPECT_NE(refused.error().message.find("unsettled_effect_count=4"), std::string::npos);
+  EXPECT_TRUE(HasReason(refused.error(), ErrorReason::program_node_dependencies_not_current));
+  const auto* facts = DetailsOf<manyforge::link::ErrorDetailsAuthoringAdmissionT>(refused.error());
+  ASSERT_NE(facts, nullptr);
+  EXPECT_EQ(facts->manager_liveness_required_set_present, true);
+  EXPECT_EQ(facts->manager_liveness_current_unfenced_count, 1U);
+  EXPECT_EQ(facts->manager_liveness_required_count, 2U);
+  EXPECT_EQ(facts->deployment_status_current, false);
+  EXPECT_EQ(facts->deployment_converged, false);
+  EXPECT_EQ(facts->blocking_fault_count, 2U);
+  EXPECT_EQ(facts->unresolved_owner_count, 3U);
+  EXPECT_EQ(facts->unsettled_effect_count, 4U);
   EXPECT_EQ(journal.sequence.load(), sequence_before);
   EXPECT_FALSE(owner.GetAuthoringAdmission().authoring_allowed);
 
@@ -610,7 +608,7 @@ TEST(KernelCellAdmissionOwner, ProgramNodeDependencyRefusalReportsCurrentReadine
   const auto old_refused = owner.AcquireCellAdmissionClaim(old_child);
   ASSERT_FALSE(old_refused.ok());
   EXPECT_EQ(old_refused.error().code, "authoring_not_ready");
-  EXPECT_EQ(old_refused.error().details.at("reason"), "program_node_dependencies_not_current");
+  EXPECT_TRUE(HasReason(old_refused.error(), ErrorReason::program_node_dependencies_not_current));
   EXPECT_EQ(journal.sequence.load(), sequence_before);
 }
 
@@ -857,9 +855,7 @@ TEST(KernelCellAdmissionOwner, ProgramResetSceneAuthorizationRequiresExactResett
       acquired.value().claim_generation, ContentDigest(kDigest), std::nullopt,
       *resetting.program_cycle_status};
 
-  EXPECT_EQ(
-      owner.ValidateProgramResetSceneAuthorization(authorization).error().details.at("reason"),
-      "program_reset_status_mismatch");
+  EXPECT_TRUE(HasReason(owner.ValidateProgramResetSceneAuthorization(authorization).error(), ErrorReason::program_reset_status_mismatch));
 
   auto child_intent =
       Intent(CellAdmissionClaimKindDTO::kInterventionOrRecovery,
@@ -877,12 +873,11 @@ TEST(KernelCellAdmissionOwner, ProgramResetSceneAuthorizationRequiresExactResett
   authorization.program_cycle_status = *resetting.program_cycle_status;
   const auto blocked_reset = owner.ValidateProgramResetSceneAuthorization(authorization);
   ASSERT_FALSE(blocked_reset.ok());
-  EXPECT_EQ(blocked_reset.error().details.at("reason"), "program_reset_child_unsettled");
+  EXPECT_TRUE(HasReason(blocked_reset.error(), ErrorReason::program_reset_child_unsettled));
 
   auto stale = authorization;
   stale.terminal_or_settlement_reference = ContentDigest(kDigestB);
-  EXPECT_EQ(owner.ValidateProgramResetSceneAuthorization(stale).error().details.at("reason"),
-            "program_reset_status_mismatch");
+  EXPECT_TRUE(HasReason(owner.ValidateProgramResetSceneAuthorization(stale).error(), ErrorReason::program_reset_status_mismatch));
 
   const auto sequence_before_replay = journal.sequence.load();
   const auto replay = owner.AcquireCellAdmissionClaim(child_intent);
@@ -901,7 +896,7 @@ TEST(KernelCellAdmissionOwner, ProgramResetSceneAuthorizationRequiresExactResett
   const auto sequence_before_rejection = journal.sequence.load();
   const auto late_child = owner.AcquireCellAdmissionClaim(child_intent);
   ASSERT_FALSE(late_child.ok());
-  EXPECT_EQ(late_child.error().details.at("reason"), "program_cycle_resetting");
+  EXPECT_TRUE(HasReason(late_child.error(), ErrorReason::program_cycle_resetting));
   EXPECT_EQ(journal.sequence.load(), sequence_before_rejection);
   EXPECT_TRUE(owner.ValidateProgramResetSceneAuthorization(authorization).ok());
 }
@@ -926,8 +921,7 @@ TEST(KernelCellAdmissionOwner, SelectedIdleResetRequiresOriginalAcceptanceAndExc
   const auto carried = *ready.program_cycle_status;
   EXPECT_FALSE(owner.AcquireProgramResetClaim(foreign, carried).ok());
   // A Reset claim without the runner's status is never current.
-  EXPECT_EQ(owner.AcquireCellAdmissionClaim(intent).error().details.at("reason"),
-            "program_reset_not_current");
+  EXPECT_TRUE(HasReason(owner.AcquireCellAdmissionClaim(intent).error(), ErrorReason::program_reset_not_current));
   const auto acquired = owner.AcquireProgramResetClaim(intent, carried);
   ASSERT_TRUE(acquired.ok());
   EXPECT_EQ(owner.AcquireProgramResetClaim(intent, carried).value(), acquired.value());
@@ -984,6 +978,24 @@ TEST(KernelCellAdmissionOwner, NoRunResetProjectionRequiresSelectedAcceptedIdent
   EXPECT_TRUE(ValidateProgramCycleStatus(status).ok());
 }
 
+// OD-494 (5), C24: a failed idle Reset publishes terminal_awaiting_reset
+// with no run, no claim and no evidence; that state is valid, nothing is
+// invented. A terminal naming a run still needs its reference.
+TEST(KernelCellAdmissionOwner, AFailedIdleResetsTerminalWithoutRunOrEvidenceIsValid_C24) {
+  auto status = *Ready().program_cycle_status;
+  status.state = ProgramCycleStateDTO::kTerminalAwaitingReset;
+  status.program_run_id.reset();
+  status.cycle_claim_generation.reset();
+  status.terminal_or_settlement_reference.reset();
+  status.accepted_reset.reset();
+  EXPECT_TRUE(ValidateProgramCycleStatus(status).ok());
+  status.cycle_claim_generation = CellAdmissionClaimGeneration(5U);
+  EXPECT_FALSE(ValidateProgramCycleStatus(status).ok());
+  status.cycle_claim_generation.reset();
+  status.program_run_id = ProgramRunNumber(7U);
+  EXPECT_FALSE(ValidateProgramCycleStatus(status).ok());
+}
+
 // OD-139: every Reset proof (Reset claim, scene and position authorization)
 // uses the runner's status carried in the request; a wrong run in that status
 // is refused with the same code as when the runner's journal named it.
@@ -1014,7 +1026,7 @@ TEST(KernelCellAdmissionOwner, ResetGrantsUseTheCarriedStatusAndRefuseAWrongRun)
   scene.program_cycle_status = wrong_run;
   const auto refused_scene = owner.ValidateProgramResetSceneAuthorization(scene);
   ASSERT_FALSE(refused_scene.ok());
-  EXPECT_EQ(refused_scene.error().details.at("reason"), "program_reset_status_mismatch");
+  EXPECT_TRUE(HasReason(refused_scene.error(), ErrorReason::program_reset_status_mismatch));
 
   ProgramResetPositionAuthorizationDTO position{2U,
       accepted.request_key, accepted.request_payload_digest,
@@ -1024,7 +1036,7 @@ TEST(KernelCellAdmissionOwner, ResetGrantsUseTheCarriedStatusAndRefuseAWrongRun)
   position.program_cycle_status = wrong_run;
   const auto refused_position = owner.ValidateProgramResetPositionAuthorization(position);
   ASSERT_FALSE(refused_position.ok());
-  EXPECT_EQ(refused_position.error().details.at("reason"), "program_reset_status_mismatch");
+  EXPECT_TRUE(HasReason(refused_position.error(), ErrorReason::program_reset_status_mismatch));
 
   AdmissionJournal idle_journal;
   auto idle = Owner(clock, idle_journal);
@@ -1045,7 +1057,7 @@ TEST(KernelCellAdmissionOwner, ResetGrantsUseTheCarriedStatusAndRefuseAWrongRun)
   EXPECT_FALSE(idle.ProgramResetRunForCleanup(intent, idle_wrong_run).value().has_value());
   const auto refused_acquire = idle.AcquireProgramResetClaim(intent, idle_wrong_run);
   ASSERT_FALSE(refused_acquire.ok());
-  EXPECT_EQ(refused_acquire.error().details.at("reason"), "program_reset_not_current");
+  EXPECT_TRUE(HasReason(refused_acquire.error(), ErrorReason::program_reset_not_current));
   EXPECT_EQ(idle_journal.sequence.load(), before);
   EXPECT_FALSE(idle.has_unresolved_claims());
   ASSERT_TRUE(idle.AcquireProgramResetClaim(intent, *ready.program_cycle_status).ok());
@@ -1074,9 +1086,8 @@ TEST(KernelCellAdmissionOwner, ResetCleanupRunComesFromTheCarriedStatus) {
   auto closed = ready;
   closed.program_cycle_status_current = false;
   ASSERT_TRUE(owner.UpdateCellAdmissionReadiness(closed).ok());
-  EXPECT_EQ(owner.ProgramResetRunForCleanup(intent, *ready.program_cycle_status)
-                .error().details.at("reason"),
-            "program_reset_status_not_current");
+  EXPECT_TRUE(HasReason(owner.ProgramResetRunForCleanup(intent, *ready.program_cycle_status)
+                .error(), ErrorReason::program_reset_status_not_current));
 }
 
 TEST(KernelCellAdmissionOwner, ExactResetStatusJoinsCurrentOwnerWithoutWaitingForHeartbeat) {
@@ -1134,7 +1145,7 @@ TEST(KernelCellAdmissionOwner, ProgramReleasesNeedNoOwnerFile) {
         [](const auto&, const auto&) { return Result<void>::Ok(); },
         [&](const auto&, const auto&) {
           ++validator_calls;
-          return Result<void>::Err(ErrorDTO{"io_error", "owner file unreadable", {}});
+          return Result<void>::Err(MakeError("io_error"));
         },
         EmptyLivenessSet());
     auto ready = Ready();
@@ -1148,12 +1159,10 @@ TEST(KernelCellAdmissionOwner, ProgramReleasesNeedNoOwnerFile) {
     auto wrong_generation = Release(cycle.value());
     wrong_generation.claim_generation =
         CellAdmissionClaimGeneration(cycle.value().claim_generation.value() + 100U);
-    EXPECT_EQ(owner.ReleaseCellAdmissionClaim(wrong_generation).error().details.at("reason"),
-              "claim_release_not_exact");
+    EXPECT_TRUE(HasReason(owner.ReleaseCellAdmissionClaim(wrong_generation).error(), ErrorReason::claim_release_not_exact));
     auto wrong_kind = Release(cycle.value());
     wrong_kind.settlement.settlement_kind = CellAdmissionSettlementKindDTO::kOwnerCommit;
-    EXPECT_EQ(owner.ReleaseCellAdmissionClaim(wrong_kind).error().details.at("reason"),
-              "claim_release_not_exact");
+    EXPECT_TRUE(HasReason(owner.ReleaseCellAdmissionClaim(wrong_kind).error(), ErrorReason::claim_release_not_exact));
     ASSERT_TRUE(owner.ReleaseCellAdmissionClaim(Release(cycle.value())).ok());
 
     ready.program_cycle_status->state = ProgramCycleStateDTO::kResetting;
@@ -1171,8 +1180,7 @@ TEST(KernelCellAdmissionOwner, ProgramReleasesNeedNoOwnerFile) {
     auto reset_wrong_kind = reset_release;
     reset_wrong_kind.settlement.settlement_kind =
         CellAdmissionSettlementKindDTO::kTerminalEffectsSettled;
-    EXPECT_EQ(owner.ReleaseCellAdmissionClaim(reset_wrong_kind).error().details.at("reason"),
-              "claim_release_not_exact");
+    EXPECT_TRUE(HasReason(owner.ReleaseCellAdmissionClaim(reset_wrong_kind).error(), ErrorReason::claim_release_not_exact));
     ASSERT_TRUE(owner.ReleaseCellAdmissionClaim(reset_release).ok());
 
     EXPECT_EQ(validator_calls, 0U);
@@ -1357,12 +1365,17 @@ TEST(KernelCellAdmissionOwner, ClosedFreshMatrixAndReplayReleaseFences) {
         Intent(CellAdmissionClaimKindDTO::kAuthoringMutation,
                owner.GetAuthoringAdmission().admission_generation, "request.details"));
     ASSERT_FALSE(not_ready.ok());
-    EXPECT_EQ(not_ready.error().details.size(), 4U);
-    EXPECT_EQ(not_ready.error().details.at("admission_generation"),
-              std::to_string(owner.GetAuthoringAdmission().admission_generation.value()));
-    EXPECT_EQ(not_ready.error().details.at("retryable"), "true");
-    EXPECT_EQ(not_ready.error().details.at("required_action"),
-              "inspect_owner_status_and_restore_authoring_readiness");
+    const auto* facts = DetailsOf<manyforge::link::ErrorDetailsAuthoringAdmissionT>(not_ready.error());
+    ASSERT_NE(facts, nullptr);
+    ASSERT_NE(facts->admission_generation.Asinteger_value(), nullptr);
+    EXPECT_EQ(facts->admission_generation.Asinteger_value()->value,
+              static_cast<std::int64_t>(owner.GetAuthoringAdmission().admission_generation.value()));
+    EXPECT_EQ(facts->retryable, true);
+    EXPECT_EQ(facts->required_action, manyforge::link::ErrorDetailsAuthoringAdmissionRequiredAction::
+                                          inspect_owner_status_and_restore_authoring_readiness);
+    // Only the readiness members of this refusal are present.
+    EXPECT_FALSE(facts->program_cycle_status_current.has_value());
+    EXPECT_FALSE(facts->blocking_fault_count.has_value());
     auto release = Release(accepted.value());
     ASSERT_TRUE(owner.ReleaseCellAdmissionClaim(release).ok());
     EXPECT_EQ(owner.ReleaseCellAdmissionClaim(release).error().code, "stale_generation");
@@ -1503,7 +1516,7 @@ TEST(KernelCellAdmissionOwner, HeldManualClaimNeedsCurrentOfferAndRetainsProgram
   manual.expected_admission_generation = owner.GetAuthoringAdmission().admission_generation;
   offer_current = true;
   const auto acquired = owner.AcquireCellAdmissionClaim(manual);
-  ASSERT_TRUE(acquired.ok()) << acquired.error().message;
+  ASSERT_TRUE(acquired.ok()) << ErrorJson(acquired.error());
   EXPECT_FALSE(owner.CheckManualCellAdmissionReadiness(parent.value().claim_generation).ok());
   EXPECT_FALSE(owner.GetAuthoringAdmission().authoring_allowed);
   EXPECT_EQ(owner.unsettled_program_child_nodes(parent.value().claim_generation),
@@ -1777,10 +1790,9 @@ TEST(CellAdmission, RecoveryQueryAcceptsAReleaseWithTheCausingRequestKey) {
   release.request_key = TestRequestKey("causing.reset");
   EXPECT_TRUE(ValidateCellAdmissionRecoveryReceiptQuery({claim.intent, claim, release}).ok());
   release.claim_generation = CellAdmissionClaimGeneration(5U);
-  EXPECT_EQ(ValidateCellAdmissionRecoveryReceiptQuery({claim.intent, claim, release})
+  EXPECT_TRUE(HasReason(ValidateCellAdmissionRecoveryReceiptQuery({claim.intent, claim, release})
                 .error()
-                .details.at("reason"),
-            "recovery_expected_release_not_exact");
+                , ErrorReason::recovery_expected_release_not_exact));
 }
 
 TEST(KernelCellAdmissionOwner, ScopeIdentitiesAreBoundedBeforeRecoveryFootprintCalculation) {
@@ -1868,7 +1880,7 @@ TEST(KernelCellAdmissionOwner, RecoveryFootprintIsAggregateEncodingSafe) {
   const auto oversized_acquire = acquire_owner.AcquireCellAdmissionClaim(over_intent);
   ASSERT_FALSE(oversized_acquire.ok());
   EXPECT_EQ(oversized_acquire.error().code, "invalid_request");
-  EXPECT_EQ(oversized_acquire.error().details.at("reason"), "recovery_footprint_exceeded");
+  EXPECT_TRUE(HasReason(oversized_acquire.error(), ErrorReason::recovery_footprint_exceeded));
   EXPECT_EQ(acquire_journal.sequence.load(), sequence_before);
 
   auto intervention = Intent(CellAdmissionClaimKindDTO::kInterventionOrRecovery,
@@ -1899,7 +1911,7 @@ TEST(KernelCellAdmissionOwner, RecoveryFootprintIsAggregateEncodingSafe) {
   parent_intent.expected_admission_generation =
       child_owner.GetAuthoringAdmission().admission_generation;
   const auto cycle_parent = child_owner.AcquireCellAdmissionClaim(parent_intent);
-  ASSERT_TRUE(cycle_parent.ok()) << cycle_parent.error().message;
+  ASSERT_TRUE(cycle_parent.ok()) << ErrorJson(cycle_parent.error());
   child_ready.program_cycle_status =
       ProgramCycleStatusDTO{2U, ProgramCycleStateDTO::kRunning, ProgramRunNumber(105U),
                             cycle_parent.value().claim_generation, std::nullopt};
@@ -1915,12 +1927,12 @@ TEST(KernelCellAdmissionOwner, RecoveryFootprintIsAggregateEncodingSafe) {
     return child;
   };
   const auto first_child = child_owner.AcquireCellAdmissionClaim(program_child("attach.1"));
-  ASSERT_TRUE(first_child.ok()) << first_child.error().message;
+  ASSERT_TRUE(first_child.ok()) << ErrorJson(first_child.error());
   const auto child_sequence_before = child_journal.sequence.load();
   const auto second_child = child_owner.AcquireCellAdmissionClaim(program_child("attach.2"));
   ASSERT_FALSE(second_child.ok());
   EXPECT_EQ(second_child.error().code, "invalid_request");
-  EXPECT_EQ(second_child.error().details.at("reason"), "recovery_footprint_exceeded");
+  EXPECT_TRUE(HasReason(second_child.error(), ErrorReason::recovery_footprint_exceeded));
   EXPECT_EQ(child_journal.sequence.load(), child_sequence_before);
 
   const auto ordinary =
@@ -1946,7 +1958,7 @@ TEST(KernelCellAdmissionOwner, TypedTransactionIdentityReplayConflictReleaseAndE
     const auto intent = Intent(kind, owner.GetAuthoringAdmission().admission_generation);
     ASSERT_EQ(intent.owner_transaction_id, TransactionId(kind)) << to_string(kind);
     const auto acquired = owner.AcquireCellAdmissionClaim(intent);
-    ASSERT_TRUE(acquired.ok()) << to_string(kind) << ": " << acquired.error().message;
+    ASSERT_TRUE(acquired.ok()) << to_string(kind) << ": " << ErrorJson(acquired.error());
     EXPECT_EQ(acquired.value().intent, intent) << to_string(kind);
     const auto sequence = journal.sequence.load();
     EXPECT_EQ(owner.AcquireCellAdmissionClaim(intent).value(), acquired.value()) << to_string(kind);
@@ -1998,7 +2010,7 @@ TEST(KernelCellAdmissionOwner, ProgramResetClaimWithoutTransactionIdReplaysAndEx
   ASSERT_FALSE(intent.owner_transaction_id.has_value());
   const auto carried = *ready.program_cycle_status;
   const auto acquired = owner.AcquireProgramResetClaim(intent, carried);
-  ASSERT_TRUE(acquired.ok()) << acquired.error().message;
+  ASSERT_TRUE(acquired.ok()) << ErrorJson(acquired.error());
   EXPECT_EQ(owner.AcquireProgramResetClaim(intent, carried).value(), acquired.value());
   auto conflicting = intent;
   conflicting.expected_admission_generation =
@@ -2029,7 +2041,7 @@ TEST(KernelCellAdmissionOwner, TransactionIdMustMatchTheClaimKind) {
     const auto result = owner.AcquireCellAdmissionClaim(intent);
     ASSERT_FALSE(result.ok()) << to_string(kind);
     EXPECT_EQ(result.error().code, "invalid_request") << to_string(kind);
-    EXPECT_EQ(result.error().details.at("reason"), "claim_identity_invalid") << to_string(kind);
+    EXPECT_TRUE(HasReason(result.error(), ErrorReason::claim_identity_invalid)) << to_string(kind);
   };
   // Missing.
   refused(CellAdmissionClaimKindDTO::kProgramCycle, std::nullopt);
@@ -2059,7 +2071,7 @@ TEST(KernelCellAdmissionOwner, TransactionIdMustMatchTheClaimKind) {
   const auto release = owner.ReleaseCellAdmissionClaim(mistyped);
   ASSERT_FALSE(release.ok());
   EXPECT_EQ(release.error().code, "invalid_request");
-  EXPECT_EQ(release.error().details.at("reason"), "release_identity_invalid");
+  EXPECT_TRUE(HasReason(release.error(), ErrorReason::release_identity_invalid));
   EXPECT_TRUE(owner.ReleaseCellAdmissionClaim(Release(claim.value())).ok());
 }
 

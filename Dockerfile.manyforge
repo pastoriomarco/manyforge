@@ -69,7 +69,7 @@ RUN set -eu; \
     mkdir -p "$stage"; \
     cp -a --parents -t "$stage" \
         VERSION LICENSE NOTICE THIRD_PARTY_NOTICES.md \
-        manyforge scripts/dev-workbench.py scripts/compose-dev.sh scripts/lib \
+        manyforge scripts/dev-workbench.py scripts/compose-dev.sh scripts/manyforge-operator scripts/lib \
         manyforge_behavior/manyforge_behavior manyforge_behavior/resources \
         manyforge_headless_api \
         manyforge_headless/resources \

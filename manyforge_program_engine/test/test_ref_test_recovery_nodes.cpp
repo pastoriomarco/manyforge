@@ -36,9 +36,16 @@ TEST(RecoveryNodesReference, RecoveryNodesFailBeforeChildOrOfferAccess) {
     ASSERT_TRUE(std::holds_alternative<NodeFailure>(made)) << node_id;
     const NodeFailure &refused = std::get<NodeFailure>(made);
     EXPECT_EQ(refused.code(), "program_capture_resolution_failed");
-    ASSERT_EQ(refused.details_type(), link::HistErrorDetails::program_capture_resolution_failed) << node_id;
-    EXPECT_EQ(refused.error().details_as_program_capture_resolution_failed()->problem()->string_view(),
-              "node_kind_unsupported");
+    EXPECT_TRUE(refused.has_reason(ErrorReason::node_kind_unsupported)) << node_id;
+    ASSERT_EQ(refused.details_type(), link::ErrorDetails::program_node) << node_id;
+    const auto *details = refused.error().details_as_program_node();
+    ASSERT_NE(details, nullptr) << node_id;
+    ASSERT_NE(details->problem(), nullptr) << node_id;
+    EXPECT_EQ(details->problem()->path()->string_view(), "n1.kind") << node_id;
+    EXPECT_EQ(details->problem()->problem(), link::ProblemKind::unsupported) << node_id;
+    ASSERT_NE(details->node_instance_id(), nullptr) << node_id;
+    ASSERT_NE(details->node_instance_id()->value(), nullptr) << node_id;
+    EXPECT_EQ(details->node_instance_id()->value()->string_view(), "n1") << node_id;
     EXPECT_TRUE(rig.after.requests.empty());
     EXPECT_TRUE(rig.questions.open.empty());
   }

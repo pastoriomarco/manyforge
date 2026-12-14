@@ -15,6 +15,8 @@ enum ManagerHistoryPreviousSessionV3Schema : ubyte {
   v3 (json: "manyforge.workbench_previous_session.v3")
 }
 enum ManagerHistoryPreviousSessionV4Schema : ubyte { v4 (json: "manyforge.workbench_previous_session.v4") }
+/// v5 (0.5.0, OD-520): the body without `message`, with `code`.
+enum ManagerHistoryPreviousSessionV5Schema : ubyte { v5 (json: "manyforge.workbench_previous_session.v5") }
 enum ManagerHistoryPreviousSessionShutdown : ubyte { clean, unknown }
 enum ManagerHistoryPreviousSessionEffects : ubyte { closed, unresolved, unknown }
 enum ManagerHistoryPreviousSessionCoverage : ubyte { not_imported }
@@ -28,7 +30,8 @@ table ManagerHistoryUnfinishedOperation {
   operation_id:ulong;
 }
 
-/// The members of every version (HAC:274-331), less schema_version.
+/// The members of v2-v4 (HAC:274-331), less schema_version: the stored
+/// reports, read only (OD-510 (8), OD-520).
 table ManagerHistoryPreviousSessionBody {
   /// 32 lowercase hex.
   session_id:string (required);
@@ -38,6 +41,27 @@ table ManagerHistoryPreviousSessionBody {
   effects:ManagerHistoryPreviousSessionEffects;
   history_coverage:ManagerHistoryPreviousSessionCoverage;
   message:string (required);
+  journal_families:[ManagerHistoryJournalFamily] (required);
+  /// At most 64; null with unfinished_operation_count and
+  /// application_start_id when the journal was unreadable.
+  unfinished_operations:[ManagerHistoryUnfinishedOperation] (nullable);
+  unfinished_operation_count:ulong = null (nullable);
+  application_start_id:string (nullable);
+}
+
+/// The members of v5 (0.5.0), less schema_version: v4's without `message`;
+/// `code` `previous_session_report` instead, whose catalog text replaces the
+/// retention sentence (op/run_session.py:427), rendered with the typed facts
+/// (OD-516 (3.7), OD-520).
+table ManagerHistoryPreviousSessionV5Body {
+  /// 32 lowercase hex.
+  session_id:string (required);
+  /// "previous-runs/" + session_id.
+  archive_relative_path:string (required);
+  shutdown:ManagerHistoryPreviousSessionShutdown;
+  effects:ManagerHistoryPreviousSessionEffects;
+  history_coverage:ManagerHistoryPreviousSessionCoverage;
+  code:string (required);
   journal_families:[ManagerHistoryJournalFamily] (required);
   /// At most 64; null with unfinished_operation_count and
   /// application_start_id when the journal was unreadable.
@@ -73,15 +97,28 @@ table ManagerHistoryEndedProcess {
 table ManagerHistoryApplicationEnd {
   schema_version:ManagerHistoryApplicationEndSchema;
   ended_by:ManagerHistoryApplicationEndedBy;
-  /// Exactly when process_exit.
+  /// For process_exit, and for execution_host_stream_lost when the shutdown
+  /// reaped the host (role `execution_host`: the reaped exit, OD-518 G-10,
+  /// OD-519 (1)); null otherwise.
   process:ManagerHistoryEndedProcess (nullable);
   ended_at_wall:string (required);
 }
 
-/// v4: exactly 15 members (HAC:265-273, 337-351).
+/// v4: exactly 15 members (HAC:265-273, 337-351); stored, read only (OD-520).
 table ManagerHistoryPreviousSessionV4Payload {
   schema_version:ManagerHistoryPreviousSessionV4Schema;
   report:ManagerHistoryPreviousSessionBody (required, json_inline);
+  application_end:ManagerHistoryApplicationEnd (nullable);
+  /// "manyforge.workbench_session.v<digits>" or null (HAC:196-204).
+  archived_older_marker:string (nullable);
+  started_at_wall:string (nullable);
+  reported_at_wall:string (required);
+}
+
+/// v5 (0.5.0): v4's 15 members with the v5 body (OD-516 (3.7), OD-520).
+table ManagerHistoryPreviousSessionV5Payload {
+  schema_version:ManagerHistoryPreviousSessionV5Schema;
+  report:ManagerHistoryPreviousSessionV5Body (required, json_inline);
   application_end:ManagerHistoryApplicationEnd (nullable);
   /// "manyforge.workbench_session.v<digits>" or null (HAC:196-204).
   archived_older_marker:string (nullable);

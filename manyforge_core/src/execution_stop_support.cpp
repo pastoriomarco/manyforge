@@ -1,5 +1,7 @@
 #include <manyforge_core/execution_stop_support.hpp>
 
+#include <manyforge_core/types/typed_error.hpp>
+
 #include <chrono>
 
 namespace manyforge::core {
@@ -46,19 +48,11 @@ bool drain_execution_handle_bounded(ExecutionHandle& handle) {
   return false;
 }
 
-ErrorDTO operator_intervention_error(ErrorCode code,
-                                     std::string message,
-                                     std::string phase,
-                                     ExecutionState previous_state,
-                                     std::uint64_t execution_id,
-                                     const std::string& move_id) {
-  return ErrorDTO{std::string(to_string(code)),
-                  std::move(message),
-                  {{"requires_operator_intervention", "true"},
-                   {"phase", std::move(phase)},
-                   {"previous_state", to_string(previous_state)},
-                   {"execution_id", std::to_string(execution_id)},
-                   {"move_id", move_id}}};
+ErrorDTO operator_intervention_error(const ErrorDTO& cause) {
+  auto error =
+      MakeError(ErrorCode::kStopFailed, ErrorReason::software_stop_completion_not_observed);
+  SetCause(error, cause);
+  return error;
 }
 
 }  // namespace manyforge::core

@@ -170,8 +170,8 @@ def test_group_ends_on_the_owner_stall_fault_with_its_code(monkeypatch, caplog):
 
     def stall(_service, rows):
         rows[0].update(lifecycle="fault", action={"action": "enable", "started_at_ns": 123}, fault={
-            "code": "component_owner_stalled", "message": "stalled", "clearable": False,
-            "operator_action": "recover", "since_ns": 1})
+            "code": "component_owner_stalled", "clearable": False,
+            "operator_action": "recover", "since_ns": 1, "since_utc_ns": 2})
 
     service, targets, called = _recovering_service(monkeypatch, states, stall)
     with caplog.at_level("WARNING", logger="manyforge_headless_api.service"):
@@ -190,8 +190,8 @@ def test_group_keeps_waiting_through_another_fault_until_its_last_action(monkeyp
 
     def exited(service, rows):
         rows[0].update(lifecycle="fault", action={"action": "enable", "started_at_ns": 123}, fault={
-            "code": "fault_process_exited", "message": "exited", "clearable": True,
-            "operator_action": "recover", "since_ns": 1})
+            "code": "fault_process_exited", "clearable": True,
+            "operator_action": "recover", "since_ns": 1, "since_utc_ns": 2})
         model = service.component_model
 
         def read():

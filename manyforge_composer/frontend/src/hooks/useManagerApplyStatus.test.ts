@@ -49,16 +49,7 @@ function failedStatus(
     ...status('failed', applyIdentity),
     phase,
     lastProgress: { phase, recordDigest: digest },
-    failure: {
-      code: 'manager_apply_preflight_refused',
-      message: 'Apply was refused before effect.',
-      phase,
-      effectDisposition: 'known',
-      causeCode: 'manager_apply_preflight_refused',
-      causeDetails: {},
-      producer: 'component_manager',
-      effectBoundary: 'before_effect',
-    },
+    failure: { error: { code: 'apply_admission_failed', reason: null, details: {}, producer: 'component_manager' }, phase, effectDisposition: 'known', effectBoundary: 'before_effect' },
     failureAcknowledgement,
   };
 }

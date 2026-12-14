@@ -188,7 +188,7 @@ def test_unreadable_apply_status_is_followed_until_it_is_final() -> None:
             outcomes.events.append("status:unavailable")
             # The Manager answering again is a status change.
             outcomes.status.push()
-            raise HeadlessApiError("manager_unavailable", "Manager is not reachable")
+            raise HeadlessApiError("manager_command_unavailable", "Manager is not reachable")
         return outcomes.observe(apply_id, apply_generation)
 
     follower = _follower(outcomes, observe_apply=observe)

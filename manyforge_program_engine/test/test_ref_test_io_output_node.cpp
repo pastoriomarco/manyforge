@@ -34,8 +34,7 @@ TEST(SetOutputReference, AdapterSettlesOnTheOneCall) {
     const LeafStep failed = JudgeAct(*action,
         context, ResultOf(context, context.LastRef(),
                           {{"result", Obj({{"outcome", Text("failed")},
-                                           {"error", Obj({{"code", Text("io_output_acceptance_unknown")},
-                                                          {"message", Text("unknown")}})}})}}));
+                                           {"error", Obj({{"code", Text("io_output_acceptance_unknown")}, {"details", Obj({})}, {"producer", Text("kernel")}})}})}}));
     ASSERT_TRUE(failed.failed());
     EXPECT_EQ(failed.failure()->code(), "io_output_acceptance_unknown");
     EXPECT_EQ(context.sent.size(), 1U);

@@ -133,7 +133,7 @@ TEST(RuntimeRef8H06, ARefusedSceneRequestIsARowAndItsReplayIsRefusedAgain) {
   EXPECT_TRUE(Member(rows[0], "accepted_at_ns").is_null());
   const Object &end = Member(rows[0], "end").as_object();
   EXPECT_EQ(Member(end, "outcome"), Text("refused"));
-  EXPECT_EQ(Member(end, "code"), Text("authoring_not_ready"));
+  EXPECT_EQ(EndMember(end, "code"), Text("authoring_not_ready"));
   // Nothing ran: no host or Manager request.
   EXPECT_EQ(rig.manager.sent.size(), manager_sent);
   EXPECT_EQ(rig.engine.host.sent.size(), host_sent);
@@ -167,7 +167,7 @@ TEST(RuntimeRef8H06, AStaleRuntimeWriteIsRefusedBeforeAcceptanceAsARow) {
   const std::vector<Object> rows = EndedRows(rig, kStaleWriteKey);
   ASSERT_EQ(rows.size(), 1U);
   EXPECT_TRUE(Member(rows[0], "accepted_at_ns").is_null());
-  EXPECT_EQ(Member(Member(rows[0], "end").as_object(), "code"), Text("program_runtime_control_stale"));
+  EXPECT_EQ(EndMember(Member(rows[0], "end").as_object(), "code"), Text("program_runtime_control_stale"));
 }
 
 }  // namespace

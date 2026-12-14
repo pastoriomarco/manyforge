@@ -1,4 +1,5 @@
 #include <gtest/gtest.h>
+#include <manyforge_core/types/typed_error.hpp>
 
 #include <algorithm>
 #include <cstddef>
@@ -309,6 +310,19 @@ static_assert(
              {"chain"})});
 }
 
+/// Run `call` and assert it refuses with one typed problem.
+template <typename Call>
+void ExpectProblem(Call call, std::string_view path,
+                   const manyforge::core::ProblemKind kind) {
+  try {
+    call();
+    ADD_FAILURE() << "accepted; expected a refusal at " << path;
+  } catch (const manyforge::core::ProblemError &error) {
+    EXPECT_EQ(error.problem().path, std::string(path));
+    EXPECT_EQ(error.problem().problem, kind);
+  }
+}
+
 TEST(ControllerTopologyCodec,
      QualifiesDirectAndChainedDeclarationsWithoutRuntimeFacts) {
   std::vector<QualifiedControlInterfaceContract> contracts;
@@ -449,9 +463,8 @@ TEST(ControllerTopologyCodec,
       {}, {activation("direct", {"hardware"})},
       {route("direct_route", two_revisions.front(), {"hardware"},
              {"direct"})});
-  EXPECT_THROW(
-      qualify_topology(duplicate_contract_id, two_revisions),
-      ClosedSchemaError);
+  ExpectProblem([&] { (void)qualify_topology(duplicate_contract_id, two_revisions); },
+                "manyforge.controller_topology.v1.controllers[0].control_interface_claims", core::ProblemKind::duplicate);
 
   std::vector<QualifiedControlInterfaceContract> state_only;
   state_only.push_back(qualify_contract(
@@ -825,10 +838,10 @@ TEST(ControllerTopologyCodec, RejectsStrictShapeAndControllerBoundOverflow) {
   ASSERT_NE(closing, std::string::npos);
   open.insert(closing, ",\"plugin\":\"forbidden\"");
   const core::ContentAddressedStoreKey key{"sha256/open-topology"};
-  EXPECT_THROW(resolve_and_qualify_controller_topology(
+  ExpectProblem([&] { (void)resolve_and_qualify_controller_topology(
                    topology_reference("test_topology", open, key), key,
-                   open, contracts),
-               ClosedSchemaError);
+                   open, contracts); },
+                "manyforge.controller_topology.v1.plugin", core::ProblemKind::unknown_member);
 
   CanonicalValue::Array too_many_controllers;
   for (std::size_t index = 0U;
@@ -841,11 +854,11 @@ TEST(ControllerTopologyCodec, RejectsStrictShapeAndControllerBoundOverflow) {
       {activation("active", {"controller_0"})},
       {route("route", contracts.front(), {"controller_0"}, {"active"})});
   const auto overflow_document = topology_document(overflow);
-  EXPECT_THROW(resolve_and_qualify_controller_topology(
+  ExpectProblem([&] { (void)resolve_and_qualify_controller_topology(
                    topology_reference("test_topology", overflow_document,
                                       key),
-                   key, overflow_document, contracts),
-               ClosedSchemaError);
+                   key, overflow_document, contracts); },
+                "manyforge.controller_topology.v1.controllers", core::ProblemKind::too_large);
 }
 
 TEST(ControllerTopologyCodec, RejectsEveryOuterReferentMismatch) {

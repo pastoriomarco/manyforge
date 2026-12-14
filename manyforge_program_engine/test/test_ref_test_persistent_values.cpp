@@ -278,7 +278,7 @@ TEST_F(PersistentValuesReference, EditsAreValidatedAndRefusedByName) {
   EXPECT_EQ(Code(Set("layer", 1, 6)), codes::kPersistentKeyScenarioConflict);
   // Clear resets the Applied Program's writable keys, so it needs that Program.
   EXPECT_EQ(Code(Clear(7)), codes::kPersistentKeyScenarioConflict);
-  manager_.refusal = TypedError::Plain(codes::kPersistentKeyActivationUnavailable, "Apply in progress");
+  manager_.refusal = TypedError::Make(codes::kPersistentKeyActivationUnavailable, ErrorReason::activation_refused);
   EXPECT_EQ(Code(Run(StoredValueCommand::Action::kReconcile, {})), codes::kPersistentKeyActivationUnavailable);
   // A Scenario applied without a Program declares no keys to edit.
   manager_.Apply(nullptr);
@@ -361,10 +361,10 @@ TEST_F(PersistentValuesReference, AFailedResetLeavesTheStoredAndVisibleValue) {
       return inner_.Commit(declaration, value, origin);
     }
     std::optional<TypedError> Forget(const KeyDeclaration &, const WriteOrigin &) override {
-      return TypedError::Plain(codes::kPersistentKeyStorageUnavailable, "could not be reset");
+      return TypedError::Make(codes::kPersistentKeyStorageUnavailable);
     }
-    void Drop(const KeyDeclaration &declaration, const std::string_view reason, std::string detail) override {
-      inner_.Drop(declaration, reason, std::move(detail));
+    void Drop(const KeyDeclaration &declaration, const std::string_view reason, const TypedError &error) override {
+      inner_.Drop(declaration, reason, error);
     }
 
    private:
@@ -376,12 +376,17 @@ TEST_F(PersistentValuesReference, AFailedResetLeavesTheStoredAndVisibleValue) {
   ASSERT_TRUE(std::holds_alternative<InputWrite>(store->WriteInput("layer", Int(6), OperatorOrigin())));
   const auto refused = store->ResetToInitial("layer", OperatorOrigin());
   ASSERT_TRUE(std::holds_alternative<TypedError>(refused));
-  EXPECT_NE(std::get<TypedError>(refused).message().find("could not be reset"), std::string::npos);
+  EXPECT_EQ(std::get<TypedError>(refused).code(), codes::kPersistentKeyStorageUnavailable);
   EXPECT_EQ(std::get<CanonicalValue>(store->Read("layer")), Int(6));
   EXPECT_EQ(Stored().at("layer"), Int(6));
   const auto run_key = store->ResetToInitial("scratch", OperatorOrigin());
   ASSERT_TRUE(std::holds_alternative<TypedError>(run_key));
-  EXPECT_NE(std::get<TypedError>(run_key).message().find("not persistent"), std::string::npos);
+  EXPECT_EQ(std::get<TypedError>(run_key).code(), codes::kBlackboardWriteFailed);
+  EXPECT_EQ(std::get<TypedError>(run_key).reason(), std::optional<ErrorReason>(ErrorReason::key_not_persistent));
+  const auto *write = std::get<TypedError>(run_key).error().details_as_blackboard();
+  ASSERT_NE(write, nullptr);
+  ASSERT_NE(write->key(), nullptr);
+  EXPECT_EQ(write->key()->string_view(), "scratch");
 }
 
 // KEEP-AS-REFERENCE test_persistent_values.py::test_without_a_run_the_last_edit_wins_and_a_resend_never_applies
@@ -486,7 +491,7 @@ TEST_F(PersistentValuesReference, ARefusedActivationIsRefusedBeforeReconciliatio
   const std::uint64_t sequence = register_->sequence();
   const auto activation = register_->activation();
   manager_.Apply(Program({Key("scratch", "int64")}));
-  manager_.refusal = TypedError::Plain(codes::kPersistentKeyActivationUnavailable, "malformed");
+  manager_.refusal = TypedError::Make(codes::kPersistentKeyActivationUnavailable, ErrorReason::activation_refused);
   EXPECT_EQ(Code(Run(StoredValueCommand::Action::kReconcile, {})), codes::kPersistentKeyActivationUnavailable);
   EXPECT_EQ(register_->sequence(), sequence);
   EXPECT_EQ(register_->activation(), activation);

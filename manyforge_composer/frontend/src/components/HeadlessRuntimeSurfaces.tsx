@@ -42,6 +42,7 @@ import {
   type WorkbenchNotice,
 } from '../state/workbenchNotices';
 import { localText, utcText } from '../state/componentPresentation';
+import { historianEventText } from '../state/structuredError';
 import { OverlayPanel } from './OverlayPanel';
 import { NoticeActions, NoticeItem, NotificationRail } from './WorkbenchNotifications';
 
@@ -128,8 +129,8 @@ export function historianEventView(
     wallClockRegressed: stored.event.wallClockRegressed,
     channel: stored.event.component,
     message: stored.event.conditionId === null
-      ? stored.event.message
-      : `${stored.event.message}: ${stored.event.conditionId}`,
+      ? historianEventText(stored.event)
+      : `${historianEventText(stored.event)}: ${stored.event.conditionId}`,
     type: stored.event.eventType,
     alarmPhase: alarmPhase(stored.event.eventType),
     programRunId: stored.event.programRunId,

@@ -21,13 +21,22 @@ namespace deployment = manyforge::deployment;
 
 using content_identity::CanonicalValue;
 
-[[noreturn]] void Fail(const std::string& detail) {
-  throw SourceModelProjectionError("source model projection: " + detail);
+/// One projection refusal: the schema path the verified content broke and
+/// what was wrong with it.
+[[noreturn]] void Fail(const std::string_view path,
+                       const core::ProblemKind kind) {
+  throw SourceModelProjectionError(
+      core::ProblemError::Problem(std::string(path), kind));
 }
 
-void Require(const bool condition, const std::string& detail) {
+[[noreturn]] void Fail(core::ValidationProblem problem) {
+  throw SourceModelProjectionError(std::move(problem));
+}
+
+void Require(const bool condition, const std::string_view path,
+             const core::ProblemKind kind) {
   if (!condition) {
-    Fail(detail);
+    Fail(path, kind);
   }
 }
 
@@ -55,7 +64,7 @@ std::string JointType(const deployment::UrdfJointType value) {
     case deployment::UrdfJointType::kPlanar:
       return "planar";
   }
-  Fail("verified coordinate has an unknown URDF joint type");
+  Fail("source_model.coordinate_kind", core::ProblemKind::unsupported);
 }
 
 std::string CoordinateKind(const deployment::UrdfCoordinateKind value) {
@@ -71,7 +80,7 @@ std::string CoordinateKind(const deployment::UrdfCoordinateKind value) {
     case deployment::UrdfCoordinateKind::kFloating:
       return "floating";
   }
-  Fail("verified coordinate has an unknown coordinate kind");
+  Fail("source_model.coordinate_kind", core::ProblemKind::unsupported);
 }
 
 std::string CoordinateUnit(const deployment::CompositionCoordinateUnit value) {
@@ -87,7 +96,7 @@ std::string CoordinateUnit(const deployment::CompositionCoordinateUnit value) {
     case deployment::CompositionCoordinateUnit::kFloatingMetersRadians:
       return "floating_meters_radians";
   }
-  Fail("verified coordinate has an unknown unit");
+  Fail("source_model.coordinate_unit", core::ProblemKind::unsupported);
 }
 
 const deployment::OccurrenceSymbolRewrite& RequireCompiledSymbol(
@@ -98,11 +107,12 @@ const deployment::OccurrenceSymbolRewrite& RequireCompiledSymbol(
   for (const auto& symbol : model_map.symbols()) {
     if (symbol.source.model_instance_id == model_instance_id && symbol.source.kind == kind &&
         symbol.compiled_name == compiled_name) {
-      Require(match == nullptr, "compiled symbol is ambiguous");
+      Require(match == nullptr, "model_map.symbols",
+              core::ProblemKind::ambiguous_reference);
       match = &symbol;
     }
   }
-  Require(match != nullptr, "compiled symbol has no source-local referent");
+  Require(match != nullptr, "model_map.symbols", core::ProblemKind::missing);
   return *match;
 }
 
@@ -112,11 +122,12 @@ const deployment::OccurrenceSymbolRewrite& RequireOccurrenceSymbol(
   const deployment::OccurrenceSymbolRewrite* match = nullptr;
   for (const auto& symbol : model_map.symbols()) {
     if (symbol.source.model_instance_id == model_instance_id && symbol.source.kind == kind) {
-      Require(match == nullptr, "model occurrence has duplicate root symbols");
+      Require(match == nullptr, "model_map.symbols",
+              core::ProblemKind::duplicate);
       match = &symbol;
     }
   }
-  Require(match != nullptr, "model occurrence has no source root symbol");
+  Require(match != nullptr, "model_map.symbols", core::ProblemKind::missing);
   return *match;
 }
 
@@ -137,7 +148,7 @@ std::vector<const deployment::OccurrenceReferenceRewrite*> OwnerReferences(
   });
   for (std::size_t index = 1U; index < result.size(); ++index) {
     Require(result[index - 1U]->reference_ordinal < result[index]->reference_ordinal,
-            "source reference ordinals are duplicated");
+            "model_map.references", core::ProblemKind::duplicate);
   }
   return result;
 }
@@ -148,7 +159,8 @@ const deployment::OccurrenceReferenceRewrite& RequireOwnerReference(
     const std::string_view owner_scope_name, const std::string_view owner_source_name) {
   const auto matches =
       OwnerReferences(model_map, model_instance_id, kind, owner_scope_name, owner_source_name);
-  Require(matches.size() == 1U, "source owner reference is not singular");
+  Require(matches.size() == 1U, "model_map.references",
+          core::ProblemKind::cardinality);
   return *matches.front();
 }
 
@@ -182,14 +194,15 @@ CanonicalValue CoordinateValue(const deployment::VerifiedRetainedModelMap& model
   if (coordinate.mimic_source_compiled_joint_name.has_value()) {
     Require(mimic_references.size() == 1U && mimic_references.front()->compiled_target_name ==
                                                  *coordinate.mimic_source_compiled_joint_name,
-            "joint mimic reference disagrees with its coordinate");
+            "source_model.mimic", core::ProblemKind::mismatch);
     mimic = CanonicalValue(CanonicalValue::Object{
         {"multiplier", CanonicalValue(coordinate.mimic_multiplier)},
         {"offset", CanonicalValue(coordinate.mimic_offset)},
         {"source_joint_name", CanonicalValue(mimic_references.front()->source_target.source_name)},
     });
   } else {
-    Require(mimic_references.empty(), "non-mimic coordinate carries a mimic reference");
+    Require(mimic_references.empty(), "source_model.mimic",
+            core::ProblemKind::not_allowed);
   }
   return CanonicalValue(CanonicalValue::Object{
       {"coordinate_kind", CanonicalValue(CoordinateKind(coordinate.coordinate_kind))},
@@ -216,12 +229,13 @@ CanonicalValue SrdfGroupValue(const deployment::VerifiedRetainedModelMap& model_
   const auto tips =
       OwnerReferences(model_map, model_instance_id,
                       deployment::OccurrenceReferenceKind::kSrdfChainTipLink, {}, group_name);
-  Require(bases.size() == tips.size(), "SRDF group chain bases and tips disagree");
+  Require(bases.size() == tips.size(), "source_model.srdf_groups",
+          core::ProblemKind::cardinality);
   CanonicalValue::Array chains;
   chains.reserve(bases.size());
   for (std::size_t index = 0U; index < bases.size(); ++index) {
     Require(bases[index]->reference_ordinal == tips[index]->reference_ordinal,
-            "SRDF group chain ordinals disagree");
+            "source_model.srdf_groups", core::ProblemKind::mismatch);
     chains.emplace_back(CanonicalValue::Object{
         {"source_base_link_name", CanonicalValue(bases[index]->source_target.source_name)},
         {"source_tip_link_name", CanonicalValue(tips[index]->source_target.source_name)},
@@ -252,7 +266,7 @@ CanonicalValue SrdfGroupStateValue(const deployment::VerifiedRetainedModelMap& m
                             deployment::OccurrenceReferenceKind::kSrdfGroupStateGroup,
                             symbol.source.scope_name, symbol.source.source_name);
   Require(group.source_target.source_name == symbol.source.scope_name,
-          "SRDF group-state scope disagrees with its group reference");
+          "source_model.srdf_group_states", core::ProblemKind::mismatch);
   return CanonicalValue(CanonicalValue::Object{
       {"source_group_name", CanonicalValue(symbol.source.scope_name)},
       {"source_group_state_name", CanonicalValue(symbol.source.source_name)},
@@ -276,7 +290,8 @@ CanonicalValue SrdfEndEffectorValue(const deployment::VerifiedRetainedModelMap& 
       OwnerReferences(model_map, symbol.source.model_instance_id,
                       deployment::OccurrenceReferenceKind::kSrdfEndEffectorParentGroup, {},
                       symbol.source.source_name);
-  Require(parent_groups.size() <= 1U, "SRDF end-effector has duplicate parent-group references");
+  Require(parent_groups.size() <= 1U, "source_model.srdf_end_effectors",
+          core::ProblemKind::duplicate);
   return CanonicalValue(CanonicalValue::Object{
       {"source_end_effector_name", CanonicalValue(symbol.source.source_name)},
       {"source_group_name", CanonicalValue(group.source_target.source_name)},
@@ -524,7 +539,7 @@ CanonicalValue ActiveSourceModelProjection::Project(
   const auto& products = bundle.compiled_products.symbol_role_maps;
   Require(bundle.cell_graph.model_instances.empty() ? products.size() <= 1U
                                                     : products.size() == 1U,
-          "retained model-map cardinality disagrees with the active graph");
+          "compiled_products.symbol_role_maps", core::ProblemKind::cardinality);
 
   CanonicalValue::Array occurrences;
   CanonicalValue::Array targets;
@@ -536,10 +551,12 @@ CanonicalValue ActiveSourceModelProjection::Project(
     try {
       model_map = model_maps_.get_verified(deployment::RetainedModelMapQuery{
           active_bundle.retained_bundle_id(), product.product_id});
-    } catch (const std::exception& error) {
-      Fail("retained model map failed independent verification: " + std::string(error.what()));
+    } catch (const core::ProblemError& error) {
+      Fail(error.Within("model_map").problem());
+    } catch (const std::exception&) {
+      Fail("model_map", core::ProblemKind::integrity_failed);
     }
-    Require(model_map.has_value(), "retained model map is absent");
+    Require(model_map.has_value(), "model_map", core::ProblemKind::missing);
 
     occurrences.reserve(model_map->model_occurrences().size());
     for (const auto& occurrence : model_map->model_occurrences()) {
@@ -568,7 +585,7 @@ CanonicalValue ActiveSourceModelProjection::Project(
       {"targets", CanonicalValue(std::move(targets))},
   });
   Require(content_identity::canonical_json(result).size() <= kMaximumSourceModelProjectionBytes,
-          "projection exceeds its public byte bound");
+          "projection", core::ProblemKind::too_large);
   return result;
 }
 

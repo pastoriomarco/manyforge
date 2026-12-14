@@ -107,7 +107,7 @@ TEST(CommandClientCapacity, IsHalfTheDescriptorsLeftUnderTheCeiling) {
   // other descriptor users with the standing ones reach the ceiling).
   EXPECT_EQ(CommandClientCapacity(100U, 80U, 40U), 0U);
   EXPECT_EQ(CommandClientCapacity(4096U, 96U, 4000U), 0U);
-  EXPECT_THROW(CommandClientSlots(0U), std::invalid_argument);
+  EXPECT_THROW(CommandClientSlots(0U), core::ProblemError);
 }
 
 TEST_F(CommandClientsTest, OneBeyondTheSlotsIsAnsweredBusyAndAReleasedSlotAdmitsTheNext) {
@@ -185,9 +185,9 @@ TEST_F(CommandClientsTest, AFullDescriptorTablePausesAcceptingAndNeverEndsIt) {
   EXPECT_EQ(slots.held(), 0U);
   // OD-529: the Manager section's fault for it.
   EXPECT_EQ(content_identity::canonical_json(ManagerDescriptorsExhaustedFault(full.error)),
-            R"({"code":"manager_descriptors_exhausted","details":{"cause":"process_limit","listener":"manager_command"}})");
+            R"({"code":"manager_descriptors_exhausted","details":{},"producer":"","reason":"process_descriptor_limit"})");
   EXPECT_EQ(content_identity::canonical_json(ManagerDescriptorsExhaustedFault(ENFILE)),
-            R"({"code":"manager_descriptors_exhausted","details":{"cause":"system_limit","listener":"manager_command"}})");
+            R"({"code":"manager_descriptors_exhausted","details":{},"producer":"","reason":"system_descriptor_limit"})");
   // The connection waited in the backlog and is admitted once a descriptor
   // is free.
   const auto admitted = Accept(slots);
@@ -235,8 +235,9 @@ TEST_F(CommandClientsTest, TheGatewayReadsTheBusyAnswerSentBeforeTheReset) {
 
 // C21, BX-63: the gateway's exchange with an owner that answers and closes
 // with the request unread. A malformed answer ahead of the reset is reported
-// as the read's failure, never as the reset; an owner that closes without an
-// answer ends the call `manager_command_unavailable`, never a wait.
+// as itself (`manager_command_response_invalid`, reason `malformed_packet`:
+// OD-518 G-9), never as the reset; an owner that closes without an answer
+// ends the call `manager_command_unavailable`, never a wait.
 TEST_F(CommandClientsTest, TheGatewayNeverTakesAMalformedAnswerOrAClosedOwnerForAnAnswer) {
   ASSERT_EQ(::chmod(path_.c_str(), 0600), 0);
   const gateway::Gateway gateway(gateway::GatewayConfig{
@@ -265,7 +266,13 @@ TEST_F(CommandClientsTest, TheGatewayNeverTakesAMalformedAnswerOrAClosedOwnerFor
       }
       owner.join();
       ASSERT_TRUE(failure.has_value());
-      EXPECT_EQ(failure->code(), "manager_command_unavailable");
+      if (malformed) {
+        EXPECT_EQ(failure->code(), "manager_command_response_invalid");
+        ASSERT_TRUE(failure->error().reason.has_value());
+        EXPECT_EQ(*failure->error().reason, link::ErrorReason::malformed_packet);
+      } else {
+        EXPECT_EQ(failure->code(), "manager_command_unavailable");
+      }
       if (malformed) {
         EXPECT_EQ(std::string(failure->what()).find(reset_text), std::string::npos)
             << failure->what();

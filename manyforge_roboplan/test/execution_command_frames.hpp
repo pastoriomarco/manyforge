@@ -15,6 +15,7 @@
 #include <flatbuffers/flatbuffers.h>
 #include <gtest/gtest.h>
 #include <manyforge_content_identity/canonical_value.hpp>
+#include <manyforge_core/types/typed_error.hpp>
 #include <manyforge_link_schema/link_catalog.generated.hpp>
 
 #include <cstdint>
@@ -73,24 +74,29 @@ inline core::OperationIntentDTO DecodeOperationJson(const content_identity::Cano
                          attribution);
 }
 
-/// `decode()` is refused with exactly "Execution host: <message>" (a value
-/// refusal); a shape error (ViewError) or another message fails.
+/// `decode()` is refused with exactly the typed problem `path` / `kind` (a
+/// value refusal); a shape error (ViewError) or another problem fails.
 template <class Decode>
-::testing::AssertionResult RefusedWith(Decode &&decode, const std::string_view message) {
-  const std::string expected = "Execution host: " + std::string(message);
+::testing::AssertionResult RefusedWith(Decode &&decode, const std::string_view path,
+                                       const core::ProblemKind kind) {
+  const auto expected = [&] {
+    return std::string(path) + " " + link::EnumNameProblemKind(kind);
+  };
   try {
     static_cast<void>(decode());
-  } catch (const std::runtime_error &error) {
-    if (error.what() == expected) return ::testing::AssertionSuccess();
-    return ::testing::AssertionFailure() << "refused with \"" << error.what() << "\", expected \""
-                                         << expected << "\"";
+  } catch (const core::ProblemError &error) {
+    if (error.problem().path == path && error.problem().problem == kind)
+      return ::testing::AssertionSuccess();
+    return ::testing::AssertionFailure() << "refused with " << error.what() << ", expected "
+                                         << expected();
   }
-  return ::testing::AssertionFailure() << "decoded; expected \"" << expected << "\"";
+  return ::testing::AssertionFailure() << "decoded; expected " << expected();
 }
 
 inline ::testing::AssertionResult CommandRefusedWith(const std::string_view json,
-                                                     const std::string_view message) {
-  return RefusedWith([&] { return DecodeCommandJson(json); }, message);
+                                                     const std::string_view path,
+                                                     const core::ProblemKind kind) {
+  return RefusedWith([&] { return DecodeCommandJson(json); }, path, kind);
 }
 
 }  // namespace manyforge::roboplan_backend::host_detail

@@ -9,6 +9,7 @@ import {
   heldNodePreviewInputs,
   type HeldNodeGhostSource,
 } from '../state/heldNodePreview';
+import { typedErrorText } from '../state/componentPresentation';
 import { humanizeReasonCode } from '../state/structuredError';
 import { errorMessage } from '../state/structuralResource';
 import type {
@@ -45,7 +46,7 @@ export function heldNodePreviewText(preview: HeldNodePreviewState): string {
   if (preview.status === 'error') return `Preview unavailable: ${preview.message}`;
   const { result } = preview;
   if (result.unavailableReason !== null) {
-    return `Preview unavailable: ${result.unavailableReason.message || humanizeReasonCode(result.unavailableReason.code)}`;
+    return `Preview unavailable: ${typedErrorText(result.unavailableReason)}`;
   }
   if (result.preview?.ok === true) {
     return 'Reachable: trajectory planned and collision-checked from the current robot state (advisory; execution plans again).';

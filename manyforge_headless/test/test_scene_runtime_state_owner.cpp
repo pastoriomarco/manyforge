@@ -103,22 +103,26 @@ TEST(SceneRuntimeStateOwner, CarriedObjectLossEventsArePublishedAndBounded) {
   EXPECT_EQ(SceneRuntimeStateValue(owner.Snapshot())
                 .find_object_member("carried_object_losses"),
             nullptr);
+  auto loss_error = core::MakeError("carried_object_lost",
+                                    link::ErrorReason::carried_object_lost);
+  loss_error.producer = "component_manager";
   owner.RecordCarriedObjectLoss(
-      {"event-0", "box", "box moved", "attachment.1", "robot.1", "gripper",
+      {"event-0", "box", loss_error, "attachment.1", "robot.1", "gripper",
        core::GraspLostResponseDTO{false, true, "part_lost", false}});
-  EXPECT_NE(content_identity::canonical_json(
-                SceneRuntimeStateValue(owner.Snapshot()))
-                .find(R"("carried_object_losses":[{"carried_object_attachment_id":"attachment.1","code":"scene.carried_object_lost","command_target_id":"gripper","controllable_component_id":"robot.1","event_id":"event-0","full_text":"box moved","on_grasp_lost":{"detach":false,"raise_alarm":false,"set_key":"part_lost","stop_motion":true},"scene_resource_id":"box"}])"),
+  const auto serialized = content_identity::canonical_json(
+      SceneRuntimeStateValue(owner.Snapshot()));
+  EXPECT_NE(serialized.find(R"("event_id":"event-0")"), std::string::npos);
+  EXPECT_NE(serialized.find(R"("code":"carried_object_lost")"),
             std::string::npos);
   // An alarm without the Stop is refused.
   EXPECT_THROW(owner.RecordCarriedObjectLoss(
-                   {"event-x", "box", "box moved", "attachment.1", "robot.1",
+                   {"event-x", "box", loss_error, "attachment.1", "robot.1",
                     "gripper",
                     core::GraspLostResponseDTO{true, false, std::nullopt, true}}),
                SceneRuntimeStateError);
   for (std::size_t index = 1U; index <= kMaximumCarriedObjectLossEvents; ++index) {
     owner.RecordCarriedObjectLoss({"event-" + std::to_string(index), "box",
-                                   "box moved", "attachment.1", "robot.1",
+                                   loss_error, "attachment.1", "robot.1",
                                    "gripper", core::GraspLostResponseDTO{}});
   }
   const auto losses = owner.Snapshot().carried_object_losses;
@@ -135,7 +139,10 @@ TEST(SceneRuntimeStateOwner, ALossSettlesItsSignalAndStopFacts) {
   std::int64_t now = 10;
   SceneRuntimeStateOwner owner([&] { return now; }, [] { return "token"; });
   owner.EstablishOpenRuntime(RuntimeIdentity(4U), 4U, "bootstrap");
-  CarriedObjectLossEvent event{"event-0", "box", "box moved", "attachment.1",
+  auto loss_error = core::MakeError("carried_object_lost",
+                                    link::ErrorReason::carried_object_lost);
+  loss_error.producer = "component_manager";
+  CarriedObjectLossEvent event{"event-0", "box", loss_error, "attachment.1",
                                "robot.1", "gripper", core::GraspLostResponseDTO{}};
   event.signal = CarriedObjectLossSignal::kSent;
   owner.RecordCarriedObjectLoss(std::move(event));

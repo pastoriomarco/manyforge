@@ -9,10 +9,19 @@
 namespace manyforge::core {
 namespace {
 
-[[nodiscard]] Result<void> invalid(std::string message, std::string reason) {
-  return Result<void>::Err(ErrorDTO{std::string(to_string(ErrorCode::kInvalidRequest)),
-                                    std::move(message),
-                                    {{"reason", std::move(reason)}}});
+[[nodiscard]] Result<void> invalid(ErrorReason reason) {
+  return Result<void>::Err(MakeError(ErrorCode::kInvalidRequest, reason));
+}
+
+/// The reason of a `collision_rules_shape_violation` token.
+[[nodiscard]] ErrorReason collision_rules_violation_reason(const std::string_view violation) {
+  if (violation == "collision_rules_bound_exceeded") return ErrorReason::collision_rules_bound_exceeded;
+  if (violation == "collision_rule_id_invalid") return ErrorReason::collision_rule_id_invalid;
+  if (violation == "collision_rule_id_duplicate") return ErrorReason::collision_rule_id_duplicate;
+  if (violation == "collision_rule_selection_invalid") {
+    return ErrorReason::collision_rule_selection_invalid;
+  }
+  return ErrorReason::collision_rule_value_invalid;
 }
 
 [[nodiscard]] bool finite_pose(const Pose3DTO& pose) noexcept {
@@ -103,10 +112,10 @@ namespace {
 
 [[nodiscard]] Result<void> validate_motion_intent(const MotionParticipantIntentDTO& motion) {
   if (motion.move_id.empty() || (motion.base_frame.component_id.empty() || motion.base_frame.frame_id.empty())) {
-    return invalid("motion intent has an empty portable identity", "motion_identity_empty");
+    return invalid(ErrorReason::motion_identity_empty);
   }
   if (!valid_tcp_selector(motion.tcp_endpoint)) {
-    return invalid("motion TCP endpoint is incomplete", "motion_tcp_endpoint_invalid");
+    return invalid(ErrorReason::motion_tcp_endpoint_invalid);
   }
   if (!std::isfinite(motion.tolerances.joint_position_tol_rad) ||
       motion.tolerances.joint_position_tol_rad < 0.0 ||
@@ -114,7 +123,7 @@ namespace {
       motion.tolerances.translation_tol_m < 0.0 ||
       !std::isfinite(motion.tolerances.rotation_tol_rad) ||
       motion.tolerances.rotation_tol_rad < 0.0) {
-    return invalid("motion tolerances must be finite and nonnegative", "motion_tolerance_invalid");
+    return invalid(ErrorReason::motion_tolerance_invalid);
   }
   if (!std::isfinite(motion.speed_profile.velocity_scale) ||
       motion.speed_profile.velocity_scale <= 0.0 || motion.speed_profile.velocity_scale > 1.0 ||
@@ -124,11 +133,11 @@ namespace {
       (motion.speed_profile.max_tcp_linear_speed_mps.has_value() &&
        (!std::isfinite(*motion.speed_profile.max_tcp_linear_speed_mps) ||
         *motion.speed_profile.max_tcp_linear_speed_mps <= 0.0))) {
-    return invalid("motion speed profile is invalid", "motion_speed_profile_invalid");
+    return invalid(ErrorReason::motion_speed_profile_invalid);
   }
   if (const auto violation = collision_rules_shape_violation(motion.collision_rules);
       !violation.empty()) {
-    return invalid("motion collision rules are malformed", std::string(violation));
+    return invalid(collision_rules_violation_reason(violation));
   }
   if (!std::isfinite(motion.timeouts.planning_timeout_s) ||
       motion.timeouts.planning_timeout_s <= 0.0 ||
@@ -137,16 +146,16 @@ namespace {
       (motion.timeouts.zero_speed_hold_timeout_s.has_value() &&
        (!std::isfinite(*motion.timeouts.zero_speed_hold_timeout_s) ||
         *motion.timeouts.zero_speed_hold_timeout_s <= 0.0))) {
-    return invalid("motion timeouts must be finite and positive", "motion_timeout_invalid");
+    return invalid(ErrorReason::motion_timeout_invalid);
   }
   if (!valid_motion(motion.motion)) {
-    return invalid("motion payload is malformed", "motion_payload_invalid");
+    return invalid(ErrorReason::motion_payload_invalid);
   }
   if ((motion.target_reference.has_value() && !valid_reference(*motion.target_reference)) ||
       (motion.offset_reference.has_value() && !valid_reference(*motion.offset_reference)) ||
       (motion.goal_frame_reference.has_value() &&
        !valid_reference(*motion.goal_frame_reference))) {
-    return invalid("motion reference is malformed", "motion_reference_invalid");
+    return invalid(ErrorReason::motion_reference_invalid);
   }
   if (motion.runtime_object_bindings.size() > kMaxOperationRuntimeObjectBindings ||
       !std::is_sorted(motion.runtime_object_bindings.begin(), motion.runtime_object_bindings.end(),
@@ -162,34 +171,27 @@ namespace {
                   [](const auto& binding) {
                     return binding.runtime_object_id.empty() || binding.scene_resource_id.empty();
                   })) {
-    return invalid(
-        "motion runtime-object bindings are malformed, duplicate, "
-        "or unsorted",
-        "motion_runtime_object_binding_invalid");
+    return invalid(ErrorReason::motion_runtime_object_binding_invalid);
   }
   if (motion.target_mode == MotionTargetModeDTO::kAbsolute &&
       (motion.target_reference.has_value() || motion.offset_reference.has_value())) {
-    return invalid("absolute motion cannot carry relative references",
-                   "absolute_motion_has_reference");
+    return invalid(ErrorReason::absolute_motion_has_reference);
   }
   if (motion.goal_frame_reference.has_value()) {
     if (motion.target_mode != MotionTargetModeDTO::kAbsolute) {
-      return invalid("a goal frame is only valid for absolute motion",
-                     "goal_frame_requires_absolute_target");
+      return invalid(ErrorReason::goal_frame_requires_absolute_target);
     }
     if (!std::holds_alternative<PoseGoalDTO>(motion.motion) &&
         !std::holds_alternative<CartesianPathDTO>(motion.motion)) {
-      return invalid("a goal frame requires a pose or Cartesian goal",
-                     "goal_frame_motion_type_unsupported");
+      return invalid(ErrorReason::goal_frame_motion_type_unsupported);
     }
     if (motion.goal_frame_reference->type == ReferenceDTO::Type::kPose) {
-      return invalid("a goal frame must name a frame, not an inline pose",
-                     "goal_frame_inline_pose_unsupported");
+      return invalid(ErrorReason::goal_frame_inline_pose_unsupported);
     }
   }
   for (const auto& [joint_name, limit] : motion.per_joint_dynamics_limits) {
     if (joint_name.empty() || !valid_limit(limit)) {
-      return invalid("motion dynamics limit is malformed", "motion_dynamics_limit_invalid");
+      return invalid(ErrorReason::motion_dynamics_limit_invalid);
     }
   }
   return Result<void>::Ok();
@@ -200,7 +202,7 @@ namespace {
       !command.completion_timeout_s || !std::isfinite(*command.completion_timeout_s) ||
       *command.completion_timeout_s <= 0.0 ||
       command.caller_options.size() > kMaxOperationCommandOptions) {
-    return invalid("capability command envelope is malformed", "capability_command_invalid");
+    return invalid(ErrorReason::capability_command_invalid);
   }
   std::set<CommandOptionId> option_ids;
   for (const auto& option : command.caller_options) {
@@ -208,8 +210,7 @@ namespace {
     if (option.option_id.empty() ||
         (value_s != nullptr && (!std::isfinite(*value_s) || *value_s < 0.0)) ||
         !option_ids.insert(option.option_id).second) {
-      return invalid("capability command option is malformed or duplicated",
-                     "capability_command_option_invalid");
+      return invalid(ErrorReason::capability_command_option_invalid);
     }
   }
   const auto& value = command.command_value;
@@ -218,19 +219,17 @@ namespace {
                               ? std::get<AngularPositionDTO>(value.position).value_rad
                               : std::get<LinearPositionDTO>(value.position).value_m;
   if (!std::isfinite(position)) {
-    return invalid("gripper command position must be finite", "gripper_command_position_invalid");
+    return invalid(ErrorReason::gripper_command_position_invalid);
   }
   if (value.max_effort.has_value()) {
     if (coordinate_kind(*value.max_effort) != position_kind) {
-      return invalid("gripper command effort unit differs from position unit",
-                     "gripper_command_effort_unit_mismatch");
+      return invalid(ErrorReason::gripper_command_effort_unit_mismatch);
     }
     const double effort = position_kind == CoordinateKind::kAngular
                               ? std::get<AngularEffortDTO>(*value.max_effort).value_nm
                               : std::get<LinearEffortDTO>(*value.max_effort).value_n;
     if (!std::isfinite(effort) || effort < 0.0) {
-      return invalid("gripper command effort must be finite and nonnegative",
-                     "gripper_command_effort_invalid");
+      return invalid(ErrorReason::gripper_command_effort_invalid);
     }
   }
   return Result<void>::Ok();
@@ -244,19 +243,16 @@ Result<void> validate_operation_intent(const OperationIntentDTO& intent) {
       (intent.program_run_id && !intent.program_run_id->nonzero()) ||
       intent.expected_graph_revision.empty() ||
       intent.expected_retained_bundle_id.empty()) {
-    return invalid("operation intent has an empty required identity", "operation_identity_empty");
+    return invalid(ErrorReason::operation_identity_empty);
   }
   if (!intent.attribution.locally_valid()) {
-    return invalid("operation intent has invalid adapter attribution",
-                   "operation_attribution_invalid");
+    return invalid(ErrorReason::operation_attribution_invalid);
   }
   if (intent.expected_scene_revision.has_value() && !intent.expected_scene_revision->valid()) {
-    return invalid("operation expected scene revision is invalid",
-                   "operation_scene_revision_invalid");
+    return invalid(ErrorReason::operation_scene_revision_invalid);
   }
   if (intent.participants.size() != 1U) {
-    return invalid("an operation names exactly one participant",
-                   "operation_participant_count_invalid");
+    return invalid(ErrorReason::operation_participant_count_invalid);
   }
   if (intent.manual_handover) {
     const auto& context = *intent.manual_handover;
@@ -266,29 +262,26 @@ Result<void> validate_operation_intent(const OperationIntentDTO& intent) {
         context.claim_generation.value() > 9007199254740991ULL ||
         context.hold_revision > 9007199254740991ULL ||
         intent.program_run_id.has_value() || intent.participants.front().execution_scope) {
-      return invalid("manual handover context is invalid", "manual_handover_context_invalid");
+      return invalid(ErrorReason::manual_handover_context_invalid);
     }
   }
   for (const auto& participant : intent.participants) {
     if (participant.target.component_id.empty() || participant.target.command_target_id.empty() ||
         participant.required_capability_id.empty()) {
-      return invalid("operation participant has an empty role or capability",
-                     "operation_participant_identity_empty");
+      return invalid(ErrorReason::operation_participant_identity_empty);
     }
     if (participant.action_span.has_value() && !valid_action_span(*participant.action_span)) {
-      return invalid("operation action span is malformed", "operation_action_span_invalid");
+      return invalid(ErrorReason::operation_action_span_invalid);
     }
     if (participant.execution_scope.has_value()) {
       const auto& scope = *participant.execution_scope;
       if (!valid_program_node_execution_scope(scope)) {
-        return invalid("operation authored node scope is malformed",
-                       "operation_execution_scope_invalid");
+        return invalid(ErrorReason::operation_execution_scope_invalid);
       }
     }
     if (participant.action_span.has_value() && participant.action_span->program_run_id &&
         participant.action_span->program_run_id != intent.program_run_id) {
-      return invalid("operation action span names a different Program run",
-                     "operation_action_span_run_mismatch");
+      return invalid(ErrorReason::operation_action_span_run_mismatch);
     }
     const auto payload_result = std::visit(
         [](const auto& payload) -> Result<void> {
@@ -297,10 +290,10 @@ Result<void> validate_operation_intent(const OperationIntentDTO& intent) {
             return validate_motion_intent(payload);
           } else if constexpr (std::is_same_v<Payload, SetTcpParticipantIntentDTO>) {
             if (std::holds_alternative<CurrentTcpDTO>(payload.tcp)) {
-              return invalid("Set TCP needs a TCP, not Current", "set_tcp_current_invalid");
+              return invalid(ErrorReason::set_tcp_current_invalid);
             }
             if (!valid_tcp_selector(payload.tcp)) {
-              return invalid("Set TCP selector is incomplete", "motion_tcp_endpoint_invalid");
+              return invalid(ErrorReason::motion_tcp_endpoint_invalid);
             }
             return Result<void>::Ok();
           } else {

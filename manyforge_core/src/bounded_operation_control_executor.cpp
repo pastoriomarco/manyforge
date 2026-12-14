@@ -1,23 +1,23 @@
+#include <pthread.h>
+
 #include <algorithm>
 #include <atomic>
 #include <condition_variable>
 #include <limits>
 #include <manyforge_core/bounded_operation_control_executor.hpp>
 #include <manyforge_core/time/stuck_drain_wait.hpp>
+#include <manyforge_core/types/typed_error.hpp>
 #include <mutex>
 #include <shared_mutex>
 #include <stdexcept>
 #include <thread>
 #include <utility>
-#include <pthread.h>
 
 namespace manyforge::core {
 namespace {
 
 [[nodiscard]] ErrorDTO infrastructure_error() {
-  return ErrorDTO{std::string(to_string(ErrorCode::kInvariantViolation)),
-                  "subordinate operation-control effect threw",
-                  {{"reason", "operation_control_effect_threw"}}};
+  return MakeError(ErrorCode::kInvariantViolation, ErrorReason::operation_control_effect_threw);
 }
 
 }  // namespace
@@ -29,16 +29,16 @@ class BoundedOperationControlExecutor::Impl final {
        IOperationControlEffectCompletionReceiver& receiver)
       : owner_(owner), receiver_(receiver) {
     if (engines.empty() || engines.size() > kMaximumOperationControlLanes) {
-      throw std::invalid_argument("operation-control executor engine bound is invalid");
+      throw ProblemError("engines", ProblemKind::cardinality);
     }
     slots_.reserve(engines.size());
     for (auto* engine : engines) {
       if (engine == nullptr) {
-        throw std::invalid_argument("operation-control executor has a null engine");
+        throw ProblemError("engines[]", ProblemKind::missing);
       }
       for (const auto& existing : slots_) {
         if (existing->engine == engine) {
-          throw std::invalid_argument("operation-control executor engine is duplicated");
+          throw ProblemError("engines[]", ProblemKind::duplicate);
         }
       }
       auto slot = std::make_unique<Slot>();

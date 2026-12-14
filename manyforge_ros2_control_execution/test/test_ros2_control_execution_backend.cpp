@@ -441,9 +441,8 @@ public:
     }
     return false;
   }
-  void state(double factor = 0.25, std::uint32_t nanosecond = 0) {
-    EXPECT_TRUE(
-        wait_until([&] { return state_pub_->get_subscription_count() > 0; }));
+  // Publishes one controller state sample without waiting for any reader.
+  void publish_state(double factor, std::uint32_t nanosecond) {
     control_msgs::msg::JointTrajectoryControllerState sample;
     sample.header.stamp.sec = 10;
     sample.header.stamp.nanosec = nanosecond;
@@ -458,6 +457,11 @@ public:
     sample.error.positions = {0.01, 0.01};
     sample.speed_scaling_factor = factor;
     state_pub_->publish(sample);
+  }
+  void state(double factor = 0.25, std::uint32_t nanosecond = 0) {
+    EXPECT_TRUE(
+        wait_until([&] { return state_pub_->get_subscription_count() > 0; }));
+    publish_state(factor, nanosecond);
     EXPECT_TRUE(wait_until([&] {
       const auto observed = adapter->ReadSample();
       return observed &&
@@ -580,15 +584,22 @@ TEST(JtcExecutionPort, ScaleInputListeningFollowsTheMatchedSubscriber) {
   EXPECT_TRUE(wait_until([&] { return rig.adapter->ScaleInputListening() == std::optional(true); }));
 }
 
+
+// The endpoint diagnostic's typed members (the component_stream arm).
+const link::ErrorDetailsComponentStreamT &stream_of(const core::ErrorDTO &error) {
+  static const link::ErrorDetailsComponentStreamT none;
+  const auto *stream = core::DetailsOf<link::ErrorDetailsComponentStreamT>(error);
+  EXPECT_NE(stream, nullptr) << error.code;
+  return stream ? *stream : none;
+}
+
 TEST(JtcExecutionPort, EndpointFactsNameSecondPublisherAndRestartOverlap) {
   Rig rig;
   std::optional<ErrorDTO> observed;
   const auto describe = [&] {
     if (!observed) return std::string("clean");
     std::ostringstream out;
-    out << observed->code << ": " << observed->message;
-    for (const auto &[key, value] : observed->details)
-      out << " " << key << "=" << value;
+    out << core::ErrorJson(*observed);
     return out.str();
   };
   ASSERT_TRUE(wait_until([&] {
@@ -610,8 +621,8 @@ TEST(JtcExecutionPort, EndpointFactsNameSecondPublisherAndRestartOverlap) {
   })) << "second publisher: " << describe();
   const auto error = rig.adapter->ReadEndpointDiagnostic();
   ASSERT_TRUE(error);
-  EXPECT_EQ(error->details.at("topic"), topic);
-  EXPECT_EQ(error->details.at("endpoint_count"), "2");
+  EXPECT_EQ(stream_of(*error).topic, topic);
+  EXPECT_EQ(stream_of(*error).endpoint_count.value(), 2);
   second.reset();
   ASSERT_TRUE(wait_until([&] {
     rig.adapter->RefreshEndpointFacts();
@@ -635,7 +646,7 @@ TEST(JtcExecutionPort, EndpointGraphFindsIncompatibleQosPublisherWithoutMatchedC
     const auto error = rig.adapter->ReadEndpointDiagnostic();
     return error && error->code == "duplicate_component_instance";
   }));
-  EXPECT_EQ(rig.adapter->ReadEndpointDiagnostic()->details.at("endpoint_count"), "2");
+  EXPECT_EQ(stream_of(*rig.adapter->ReadEndpointDiagnostic()).endpoint_count.value(), 2);
   EXPECT_EQ(rig.goal_count(), 0U);
 }
 
@@ -659,7 +670,9 @@ TEST(JtcExecutionPort, EndpointFactsReportGraphReadFailureAsNotEstablished) {
   const auto error = invalid.ReadError();
   ASSERT_TRUE(error);
   EXPECT_EQ(error->code, "component_instance_graph_unsettled");
-  EXPECT_FALSE(error->details.at("cause").empty());
+  // The ROS graph query's own text, as outside text.
+  ASSERT_TRUE(error->external_text);
+  EXPECT_FALSE(error->external_text->text.empty());
   EXPECT_EQ(rig.goal_count(), 0U);
 }
 
@@ -680,7 +693,7 @@ TEST(JtcExecutionPort, EndpointFactsCountZeroOneAndTwoPublishers) {
   ASSERT_TRUE(facts.ReadError());
   EXPECT_EQ(facts.ReadError()->code, "component_instance_graph_unsettled");
   EXPECT_EQ(endpoint_code(facts), "component_instance_graph_unsettled");
-  EXPECT_EQ(facts.ReadError()->details.at("endpoint_count"), "0");
+  EXPECT_EQ(stream_of(*facts.ReadError()).endpoint_count.value(), 0);
   // The publishers live on another, unspun node: a publisher on the spinning
   // rig node stays in the graph until its executor wakes up again.
   auto peer_owner = Ros2TransportResources::create("endpoint_count_peer", "", 1);
@@ -690,8 +703,8 @@ TEST(JtcExecutionPort, EndpointFactsCountZeroOneAndTwoPublishers) {
   auto second = peer.node()->create_publisher<sensor_msgs::msg::JointState>(topic, 10);
   ASSERT_TRUE(wait_until(
       [&] { return endpoint_code(facts) == "duplicate_component_instance"; }));
-  EXPECT_EQ(facts.ReadError()->details.at("topic"), topic);
-  EXPECT_EQ(facts.ReadError()->details.at("endpoint_count"), "2");
+  EXPECT_EQ(stream_of(*facts.ReadError()).topic, topic);
+  EXPECT_EQ(stream_of(*facts.ReadError()).endpoint_count.value(), 2);
   second.reset();
   ASSERT_TRUE(wait_until([&] { return !endpoint_code(facts); }));
   first.reset();
@@ -842,7 +855,7 @@ TEST(JtcExecutionPort, StopGoalsKeepTheLaneArrivalCheckLikeMotionGoals) {
   // A Stop replacement.
   const auto stop_replace = rig.adapter->Replace(key(2), key(3), trajectory());
   ASSERT_EQ(stop_replace.dispatch, ExecutionPortDispatch::kDispatched)
-      << (stop_replace.error ? stop_replace.error->message : std::string("no error"));
+      << (stop_replace.error ? core::ErrorJson(*stop_replace.error) : std::string("no error"));
   ASSERT_TRUE(rig.accepted(key(3)));
   EXPECT_TRUE(lane_check(*rig.handle(2)->get_goal()));
   preempt(1, key(2));
@@ -1559,9 +1572,11 @@ TEST(JtcExecutionPort, DedicatedEpochStateArrivesWhileOwnerTaskBlocks) {
     return sample && sample->source_stamp_ns == 10'000'000'000 + nanosecond;
   };
   // Prove the epoch's subscription is matched before blocking its owner.
+  // Only this epoch's reader is awaited: the fixture's own adapter also
+  // subscribes, and its discovery is independent of this epoch's.
   bool matched = false;
   for (std::uint32_t attempt = 1; attempt <= 20 && !matched; ++attempt) {
-    rig.server.state(0.25, attempt);
+    rig.server.publish_state(0.25, attempt);
     matched = wait_until([&] { return received(attempt); });
   }
   ASSERT_TRUE(matched);
@@ -1573,7 +1588,7 @@ TEST(JtcExecutionPort, DedicatedEpochStateArrivesWhileOwnerTaskBlocks) {
     });
   });
   ASSERT_EQ(in_task.wait_for(2s), std::future_status::ready);
-  rig.server.state(0.25, 777U);
+  rig.server.publish_state(0.25, 777U);
   EXPECT_TRUE(wait_until([&] { return received(777U); }));
   EXPECT_FALSE(released.load());  // Arrived while the owner thread was blocked.
   released.store(true);
@@ -1586,14 +1601,17 @@ TEST(JtcExecutionPort, DedicatedEpochDefersCancelUntilAcceptance) {
   ASSERT_TRUE(wait_until([&] { return rig.adapter->ActionServerIsReady(); }));
   ExecutionPortCommandResultDTO sent;
   ExecutionPortCommandResultDTO pending;
-  // Both calls run in one owner callback. The goal response callback cannot
-  // run on that owner until this callback returns, without blocking any thread.
+  // The goal response arrives on the epoch's time-critical thread (OD-66),
+  // not on the owner: the server holds its answer until the cancel is
+  // recorded, so the cancel finds no accepted handle on any machine load.
+  rig.server.delay_next_response = true;
   rig.resources->invoke([&] {
     sent = rig.adapter->Submit(key(1), trajectory());
     pending = rig.adapter->Cancel(key(1));
   });
   ASSERT_EQ(sent.dispatch, ExecutionPortDispatch::kDispatched);
   ASSERT_EQ(pending.dispatch, ExecutionPortDispatch::kEffectUncertain);
+  rig.server.release_response();
   ASSERT_TRUE(wait_until([&] {
     const auto goal = rig.adapter->ReadGoal(key(1));
     return goal && goal->cancel_ack_local_receipt_stamp.has_value();

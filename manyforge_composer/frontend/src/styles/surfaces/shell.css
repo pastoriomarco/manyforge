@@ -478,6 +478,16 @@
   font-size: var(--mf-font-size-080);
 }
 
+.ros-discovery-badge {
+  max-width: clamp(5rem, 11vw, 13rem);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  border: 1px solid var(--mf-border-neutral-23);
+  border-radius: var(--mf-radius-md-sm);
+  padding: 0.18rem 0.35rem;
+  font-size: var(--mf-font-size-062);
+}
+
 .workspace-switcher {
   display: flex;
   min-width: 0;

@@ -36,6 +36,7 @@
 #include <manyforge_core/trajectory/trajectory_splice.hpp>
 #include <manyforge_core/types/error_code_mapping.hpp>
 #include <manyforge_core/types/reason_codes.hpp>
+#include <manyforge_core/types/typed_error.hpp>
 #include <manyforge_core/types/error_catalog.generated.hpp>
 #include <manyforge_core/time/stuck_drain_wait.hpp>
 #include <manyforge_core/time/received_sample_age.hpp>
@@ -115,15 +116,48 @@ void resolve_motion_execution_timeout(ExecuteRequestDTO& request, const Trajecto
       trajectory_execution_budget_s(duration, request.timeouts.execution_timeout_s);
   if (!std::isfinite(duration) || duration < 0.0 || !std::isfinite(budget) ||
       budget >= static_cast<double>(std::numeric_limits<std::int64_t>::max()) / 1e9) {
-    throw std::invalid_argument("Manual trajectory completion budget is not representable");
+    throw ProblemError("timeouts.execution_timeout_s", ProblemKind::out_of_range);
   }
   request.timeouts.execution_timeout_s = budget;
 }
 
 ErrorDTO stale_control_command_error() {
-  return ErrorDTO{kErrorInvalidRequest,
-                  "Control command was superseded",
-                  {{"reason_code", "stale_control_command"}}};
+  return MakeError(kErrorInvalidRequest, ErrorReason::stale_control_command);
+}
+
+// The error of a port call that threw: `code` with `reason`. A ManyForge
+// error (TypedError, ProblemError) becomes its typed cause (C18); any other
+// exception came from outside ManyForge and its text becomes external_text
+// (OD-516 (3.1)).
+[[nodiscard]] ErrorDTO caught_exception_error(const std::string_view code,
+                                              const ErrorReason reason,
+                                              const std::exception& error) {
+  auto out = MakeError(code, reason);
+  if (dynamic_cast<const TypedError*>(&error) != nullptr ||
+      dynamic_cast<const ProblemError*>(&error) != nullptr) {
+    SetCause(out, CauseOf(error, code, {}));
+  } else {
+    SetExternalText(out, error.what());
+  }
+  return out;
+}
+
+// The typed details of `error` as `Arm`, set empty first when the error has
+// no members yet (its code's arm).
+template <class Arm>
+[[nodiscard]] Arm& arm_of(ErrorDTO& error) {
+  if (auto* details = DetailsOf<Arm>(error)) return *details;
+  error.details.Set(Arm{});
+  return *DetailsOf<Arm>(error);
+}
+
+// The error of a port call that threw something other than a std::exception:
+// `code` with `reason`, caused by `unknown_non_std_exception`.
+[[nodiscard]] ErrorDTO caught_non_std_exception_error(const std::string_view code,
+                                                      const ErrorReason reason) {
+  auto out = MakeError(code, reason);
+  SetCause(out, MakeError(error_codes::kUnknownNonStdException));
+  return out;
 }
 
 // Per-attempt state: keeps terminal acknowledgement behind the complete
@@ -136,7 +170,8 @@ class CompletionPublicationGuard {
     std::uint64_t expected = 0;
     if (!owner_.compare_exchange_strong(expected, execution_id_, std::memory_order_acq_rel,
                                         std::memory_order_acquire)) {
-      throw std::logic_error("overlapping normal-completion publication attempts");
+      throw TypedError(
+          MakeError(kErrorInvariantViolation, ErrorReason::completion_publication_overlapping));
     }
   }
 
@@ -172,22 +207,19 @@ void update_atomic_max(std::atomic<std::uint64_t>& target, std::uint64_t value) 
 
 Result<ControlledStateDTO> controlled_state_for_binding(const ExecuteRequestDTO& request,
                                                         const RobotStateDTO& observed) {
-  const auto reject_state = [](std::string reason) {
-    return Result<ControlledStateDTO>::Err(
-        ErrorDTO{kErrorExecutionRejected,
-                 "Observed state does not match the resolved execution binding",
-                 {{"reason", std::move(reason)}}});
+  const auto reject_state = [](const ErrorReason reason) {
+    return Result<ControlledStateDTO>::Err(MakeError(kErrorExecutionRejected, reason));
   };
   if (observed.joint_names.empty() ||
       observed.joint_names.size() != observed.positions_rad.size() ||
       (!observed.velocities_rad_s.empty() &&
        observed.velocities_rad_s.size() != observed.joint_names.size())) {
-    return reject_state("observed_angular_state_shape_mismatch");
+    return reject_state(ErrorReason::observed_angular_state_shape_mismatch);
   }
   const auto& expected_names = request.binding.model_group_binding.compiled_joint_names;
   if (request.binding.resources.empty() ||
       request.binding.resources.size() != expected_names.size()) {
-    return reject_state("resolved_resource_projection_shape_mismatch");
+    return reject_state(ErrorReason::resolved_resource_projection_shape_mismatch);
   }
 
   std::unordered_map<std::string, std::size_t> observed_index;
@@ -195,7 +227,7 @@ Result<ControlledStateDTO> controlled_state_for_binding(const ExecuteRequestDTO&
   for (std::size_t index = 0U; index < observed.joint_names.size(); ++index) {
     if (observed.joint_names[index].empty() ||
         !observed_index.emplace(observed.joint_names[index], index).second) {
-      return reject_state("observed_angular_state_identity_invalid");
+      return reject_state(ErrorReason::observed_angular_state_identity_invalid);
     }
   }
 
@@ -209,7 +241,7 @@ Result<ControlledStateDTO> controlled_state_for_binding(const ExecuteRequestDTO&
   for (const auto& name : expected_names) {
     const auto found = observed_index.find(name);
     if (found == observed_index.end()) {
-      return reject_state("resolved_resource_missing_from_observed_state");
+      return reject_state(ErrorReason::resolved_resource_missing_from_observed_state);
     }
     positions.emplace_back(AngularPositionDTO{observed.positions_rad[found->second]});
     if (velocities.has_value()) {
@@ -241,12 +273,8 @@ Result<ControlledStateDTO> controlled_state_for_binding(const ExecuteRequestDTO&
 Result<ControlledStateDTO> controlled_state_for_publication(
     const ExecuteRequestDTO& request, const ObservedStatePublicationDTO& publication,
     const std::int64_t now_ns) {
-  const auto reject_state = [](std::string reason) {
-    return Result<ControlledStateDTO>::Err(
-        ErrorDTO{kErrorStartStateMismatch,
-                 "Addressed observed state does not match the resolved "
-                 "execution binding",
-                 {{"reason", std::move(reason)}}});
+  const auto reject_state = [](const ErrorReason reason) {
+    return Result<ControlledStateDTO>::Err(MakeError(kErrorStartStateMismatch, reason));
   };
   if (auto validation = validate_observed_state_publication(publication, now_ns);
       !validation.ok()) {
@@ -270,14 +298,14 @@ Result<ControlledStateDTO> controlled_state_for_publication(
       publication.provider_manifest_id != binding.provider_manifest_id ||
       publication.provider_manifest_revision != binding.provider_manifest_revision ||
       publication.runtime_epoch != binding.provider_runtime_epoch) {
-    return reject_state("addressed_observed_state_identity_mismatch");
+    return reject_state(ErrorReason::addressed_observed_state_identity_mismatch);
   }
   if (snapshot.resources != binding.resources ||
       snapshot.joint_names != binding.model_group_binding.compiled_joint_names ||
       snapshot.positions.size() != snapshot.resources.size() ||
       (snapshot.velocities.has_value() &&
        snapshot.velocities->size() != snapshot.resources.size())) {
-    return reject_state("addressed_observed_state_projection_mismatch");
+    return reject_state(ErrorReason::addressed_observed_state_projection_mismatch);
   }
   ControlledStateDTO state{binding.controllable_component_id,
                            binding.command_target_id,
@@ -311,9 +339,7 @@ Result<ControlledStateDTO> controlled_state_for_publication(
     if (request.collision_rules.empty()) {
       return Margins::Ok(nullptr);
     }
-    return Margins::Err(ErrorDTO{kErrorInvalidCollisionRule,
-                                 "Collision rules need a retained collision world and policy",
-                                 {{"reason", "collision_rules_world_unavailable"}}});
+    return Margins::Err(MakeError(kErrorInvalidCollisionRule, ErrorReason::collision_rules_world_unavailable));
   }
   auto resolved = resolve_collision_rules(*inventory.bundle.world, *inventory.bundle.policy,
                                           cell_rules, request.collision_rules);
@@ -325,23 +351,21 @@ Result<ControlledStateDTO> controlled_state_for_publication(
     CollisionPolicySnapshot effective = *inventory.bundle.policy;
     effective.contact_rules = std::move(table.contact_rules);
     if (tracked_contact_rule_count(effective) > RuntimeCollisionQuerySession::kMaxSupportContacts) {
-      return Margins::Err(ErrorDTO{
-          kErrorInvalidCollisionRule,
-          "Release and depth-limited whole-move contact rules hold more pairs than the runtime "
-          "monitor tracks",
-          {{"reason", "collision_rules_tracked_pair_capacity_exceeded"},
-           {"tracked_pair_count", std::to_string(tracked_contact_rule_count(effective))},
-           {"capacity", std::to_string(RuntimeCollisionQuerySession::kMaxSupportContacts)}}});
+      link::ErrorDetailsCollisionT details;
+      details.tracked_pair_count = tracked_contact_rule_count(effective);
+      details.capacity = RuntimeCollisionQuerySession::kMaxSupportContacts;
+      return Margins::Err(MakeError(kErrorInvalidCollisionRule,
+                                    ErrorReason::collision_rules_tracked_pair_capacity_exceeded,
+                                    std::move(details)));
     }
     effective.require_full_diagnostics = true;
     try {
       effective.revision.content_hash =
           logical_scene_identity::ComputeCollisionPolicyContentDigest(effective).value();
     } catch (const std::exception& error) {
-      return Margins::Err(ErrorDTO{
-          kErrorInvariantViolation,
-          "Resolved collision rules could not be identified",
-          {{"reason", "resolved_collision_rules_identity_failed"}, {"exception", error.what()}}});
+      // The content identity's typed problem (OD-516 (3.1)).
+      return Margins::Err(CauseOf(error, kErrorInvariantViolation, {},
+                                  ErrorReason::resolved_collision_rules_identity_failed));
     }
     inventory.bundle.policy = std::move(effective);
   }
@@ -469,12 +493,12 @@ Result<ControlledStateDTO> controlled_state_for_publication(
   CollisionPolicySnapshot overlay = base;
   const auto tracked_count = tracked_contact_rule_count(overlay);
   if (tracked_count + discovered.size() > RuntimeCollisionQuerySession::kMaxSupportContacts) {
+    link::ErrorDetailsCollisionT details;
+    details.configured_count = tracked_count;
+    details.discovered_count = discovered.size();
     return Result<CollisionPolicySnapshot>::Err(
-        ErrorDTO{kErrorValidationCollision,
-                 "Dynamic carried-object start contacts exceed the runtime bound",
-                 {{"reason", "dynamic_start_contact_capacity_exceeded"},
-                  {"configured_count", std::to_string(tracked_count)},
-                  {"discovered_count", std::to_string(discovered.size())}}});
+        MakeError(kErrorValidationCollision, ErrorReason::dynamic_start_contact_capacity_exceeded,
+                  std::move(details)));
   }
   for (const auto& pair : discovered) {
     // The default release is strict: touching at the start may release
@@ -492,89 +516,69 @@ Result<ControlledStateDTO> controlled_state_for_publication(
     overlay.revision.content_hash =
         logical_scene_identity::ComputeCollisionPolicyContentDigest(overlay).value();
   } catch (const std::exception& error) {
-    return Result<CollisionPolicySnapshot>::Err(ErrorDTO{
-        kErrorInvariantViolation,
-        "The automatic start release of the carried object could not be identified",
-        {{"reason", "dynamic_start_contact_rule_identity_failed"}, {"exception", error.what()}}});
+    // The content identity's typed problem (OD-516 (3.1)).
+    return Result<CollisionPolicySnapshot>::Err(
+        CauseOf(error, kErrorInvariantViolation, {},
+                ErrorReason::dynamic_start_contact_rule_identity_failed));
   }
   return Result<CollisionPolicySnapshot>::Ok(std::move(overlay));
 }
 
 [[nodiscard]] ErrorDTO dynamic_carried_start_contact_query_error(const CollisionResult& result) {
-  std::map<std::string, std::string> details{
-      {"reason", "dynamic_start_contact_query_inconclusive"},
-      {"engine_status", runtime_collision_engine_status_name(result.engine_status)}};
-  std::string message =
-      "Dynamic carried-object start-contact discovery was inconclusive "
-      "(engine_status=" +
-      std::string(runtime_collision_engine_status_name(result.engine_status)) + ")";
-  std::optional<std::pair<std::string, std::string>> displayed_diagnostic;
-  std::size_t diagnostic_index = 0U;
+  // The engine's own diagnostics (library text): the first 8, each cut, and
+  // their total (OD-516 (3.5)).
+  constexpr std::size_t kKeptEngineDiagnostics = 8U;
+  link::ErrorDetailsCollisionT details;
+  details.engine_status = runtime_collision_engine_status_name(result.engine_status);
+  details.engine_diagnostics.reserve(
+      std::min(result.raw_diagnostics.size(), kKeptEngineDiagnostics));
   for (const auto& [key, value] : result.raw_diagnostics) {
-    if (diagnostic_index >= 8U) {
-      details["engine_diagnostics_truncated"] = "true";
-      break;
-    }
-    const auto suffix = std::to_string(diagnostic_index++);
-    details["engine_diagnostic_" + suffix + "_key"] = key.substr(0U, 128U);
-    details["engine_diagnostic_" + suffix + "_value"] = value.substr(0U, 512U);
-    if (!displayed_diagnostic.has_value() && key != "snapshot_sync_duration_ns" &&
-        key != "total_call_duration_ns") {
-      displayed_diagnostic = std::pair{key.substr(0U, 128U), value.substr(0U, 512U)};
-    }
+    if (details.engine_diagnostics.size() >= kKeptEngineDiagnostics) break;
+    auto entry = std::make_unique<link::ErrorDetailsCollisionEngineDiagnosticsItemT>();
+    entry->key = std::string(link::CutToCeiling(key, 128U).text);
+    entry->value = std::string(link::CutToCeiling(value, 256U).text);
+    details.engine_diagnostics.push_back(std::move(entry));
   }
-  if (!displayed_diagnostic.has_value() && !result.raw_diagnostics.empty()) {
-    displayed_diagnostic = std::pair{result.raw_diagnostics.begin()->first.substr(0U, 128U),
-                                     result.raw_diagnostics.begin()->second.substr(0U, 512U)};
-  }
-  if (displayed_diagnostic.has_value()) {
-    message += ": " + displayed_diagnostic->first + "=" + displayed_diagnostic->second;
-  }
-  return ErrorDTO{kErrorValidationCollision, std::move(message), std::move(details)};
+  details.engine_diagnostics_total = result.raw_diagnostics.size();
+  return MakeError(kErrorValidationCollision, ErrorReason::dynamic_start_contact_query_inconclusive,
+                   std::move(details));
 }
 
-const char* collision_thread_safety_to_string(CollisionEngineThreadSafetyClass thread_safety) {
+using ThreadSafetyMember =
+    decltype(link::ErrorDetailsValidationDeferralT::runtime_engine_thread_safety)::value_type;
+
+ThreadSafetyMember collision_thread_safety_member(
+    CollisionEngineThreadSafetyClass thread_safety) noexcept {
   switch (thread_safety) {
     case CollisionEngineThreadSafetyClass::kSingleContextExclusive:
-      return "single_context_exclusive";
+      return ThreadSafetyMember::single_context_exclusive;
     case CollisionEngineThreadSafetyClass::kImmutableModelWorkerData:
-      return "immutable_model_worker_data";
+      return ThreadSafetyMember::immutable_model_worker_data;
     case CollisionEngineThreadSafetyClass::kProcessIsolated:
-      return "process_isolated";
+      break;
   }
-  return "unknown";
+  return ThreadSafetyMember::process_isolated;
 }
 
 ErrorDTO validation_deferred_runtime_monitor_active_error(
     ExecutionState state, const CollisionPipelineResources& resources,
     const CollisionValidationAdmission& admission,
     const RuntimeCollisionProtectionSnapshot& protection) {
-  std::map<std::string, std::string> details{
-      {"reason", "validation_deferred_runtime_monitor_active"},
-      {"reason_code", "validation_deferred_runtime_monitor_active"},
-      {"kernel_state", to_string(state)},
-      {"resource_policy", "role_owned_collision_resources"},
-      {"admission_status", "runtime_monitor_lease_active_shared_resource"},
-      {"resource_conflict_reason", admission.resource_conflict_reason},
-      {"runtime_protection_generation", std::to_string(protection.generation)},
-      {"runtime_protection_execution_id", std::to_string(protection.execution_id)},
-      {"runtime_protection_state_at_acquire", to_string(protection.state_at_acquire)},
-      {"runtime_protection_reason", protection.reason},
-      {"runtime_monitor_resource", resources.runtime_monitor_engine ? "configured" : "missing"},
-      {"validation_engine_count", std::to_string(resources.validation_engines.size())},
-      {"operator_guidance",
-       "retry validation after active motion/stop completes or configure an "
-       "independent validation collision resource"}};
+  link::ErrorDetailsValidationDeferralT details;
+  details.kernel_state = to_string(state);
+  details.resource_conflict_reason = admission.resource_conflict_reason;
+  details.runtime_protection_generation = protection.generation;
+  details.runtime_protection_execution_id = protection.execution_id;
+  details.runtime_protection_state_at_acquire = to_string(protection.state_at_acquire);
+  details.runtime_protection_reason = protection.reason;
+  details.validation_engine_count = resources.validation_engines.size();
   if (resources.runtime_monitor_engine) {
     const auto& capability = resources.runtime_monitor_engine->capability();
-    details["runtime_engine_id"] = capability.engine_id;
-    details["runtime_engine_thread_safety"] =
-        collision_thread_safety_to_string(capability.thread_safety);
+    details.runtime_engine_id = capability.engine_id;
+    details.runtime_engine_thread_safety = collision_thread_safety_member(capability.thread_safety);
   }
-  return ErrorDTO{kErrorValidationDeferred,
-                  "Collision validation deferred because runtime collision "
-                  "monitoring owns the collision resource",
-                  std::move(details)};
+  return MakeError(kErrorValidationDeferred,
+                   ErrorReason::validation_deferred_runtime_monitor_active, std::move(details));
 }
 
 ErrorDTO validation_admission_error(ExecutionState state,
@@ -586,28 +590,24 @@ ErrorDTO validation_admission_error(ExecutionState state,
       return validation_deferred_runtime_monitor_active_error(state, resources, admission,
                                                               protection);
     case CollisionValidationAdmissionStatus::kMissingSnapshotPublisher:
-      return authoritative_collision_validation_config_error(
-          "missing_collision_world_snapshot_publisher");
+      return MakeError(kErrorInvariantViolation,
+                       ErrorReason::missing_collision_world_snapshot_publisher);
     case CollisionValidationAdmissionStatus::kMissingRuntimeResource:
-      return authoritative_collision_validation_config_error(
-          "missing_runtime_collision_query_engine",
-          {{"runtime_protection_active", protection.active ? "true" : "false"},
-           {"runtime_protection_generation", std::to_string(protection.generation)}});
+      return MakeError(kErrorInvariantViolation,
+                       ErrorReason::missing_runtime_collision_query_engine);
     case CollisionValidationAdmissionStatus::kMissingValidationResource:
-      return authoritative_collision_validation_config_error("missing_collision_query_engines");
+      return MakeError(kErrorInvariantViolation, ErrorReason::missing_collision_query_engines);
     case CollisionValidationAdmissionStatus::kRuntimeQueryCapabilityUnsupported:
-      return authoritative_collision_validation_config_error(
-          "runtime_collision_query_capability_unsupported",
-          {{"resource_conflict_reason", admission.resource_conflict_reason}});
+      return MakeError(kErrorInvariantViolation,
+                       ErrorReason::runtime_collision_query_capability_unsupported);
     case CollisionValidationAdmissionStatus::kRuntimeLookaheadResourceConflict:
-      return authoritative_collision_validation_config_error(
-          "runtime_collision_lookahead_resource_conflict",
-          {{"resource_conflict_reason", admission.resource_conflict_reason}});
+      return MakeError(kErrorInvariantViolation,
+                       ErrorReason::runtime_collision_lookahead_resource_conflict);
     case CollisionValidationAdmissionStatus::kAdmitted:
       break;
   }
-  return authoritative_collision_validation_config_error(
-      "unknown_collision_validation_admission_failure");
+  return MakeError(kErrorInvariantViolation,
+                   ErrorReason::unknown_collision_validation_admission_failure);
 }
 
 bool runtime_lookahead_requires_authority(const RuntimeCollisionLookaheadResult& result) noexcept {
@@ -615,45 +615,99 @@ bool runtime_lookahead_requires_authority(const RuntimeCollisionLookaheadResult&
          result.status == RuntimeCollisionLookaheadResultStatus::kInconclusive;
 }
 
-std::map<std::string, std::string> runtime_lookahead_authority_details(
-    const RuntimeCollisionLookaheadResult& result) {
-  std::map<std::string, std::string> details{
-      {"surface", "observed_runtime_lookahead"},
-      {"reason_code", "runtime_collision_lookahead"},
-      {"reason", result.reason},
-      {"execution_generation", std::to_string(result.execution_generation)}};
-  details.insert(result.checked_input_details.begin(), result.checked_input_details.end());
+using AbortedSurface = decltype(link::ErrorDetailsExecutionAbortT::surface)::value_type;
+using RuntimeMonitorFacts = link::ErrorDetailsExecutionAbortRuntimeMonitorT;
+using ObservedStateFacts = link::ErrorDetailsExecutionAbortObservedStateT;
+
+decltype(ObservedStateFacts::source_kind)::value_type observed_state_source_kind_member(
+    ObservedRobotStateSourceKind kind) noexcept {
+  using Kind = decltype(ObservedStateFacts::source_kind)::value_type;
+  switch (kind) {
+    case ObservedRobotStateSourceKind::kActionFeedback:
+      return Kind::action_feedback;
+    case ObservedRobotStateSourceKind::kControllerState:
+      return Kind::controller_state;
+    case ObservedRobotStateSourceKind::kJointState:
+      return Kind::joint_state;
+    case ObservedRobotStateSourceKind::kCommandedState:
+      return Kind::commanded_state;
+    case ObservedRobotStateSourceKind::kPredictedState:
+      break;
+  }
+  return Kind::predicted_state;
+}
+
+decltype(link::ErrorDetailsExecutionAbortContactRuleT::distance_request_mode)::value_type
+distance_request_mode_member(CollisionDistanceRequestMode mode) noexcept {
+  using Mode =
+      decltype(link::ErrorDetailsExecutionAbortContactRuleT::distance_request_mode)::value_type;
+  switch (mode) {
+    case CollisionDistanceRequestMode::kNone:
+      return Mode::none;
+    case CollisionDistanceRequestMode::kSelectedCollidingPairs:
+      return Mode::selected_colliding_pairs;
+    case CollisionDistanceRequestMode::kAllCollidingPairs:
+      return Mode::all_colliding_pairs;
+    case CollisionDistanceRequestMode::kAllActivePairs:
+      break;
+  }
+  return Mode::all_active_pairs;
+}
+using LookaheadFacts = link::ErrorDetailsExecutionAbortLookaheadT;
+using LookaheadTermination = decltype(LookaheadFacts::termination)::value_type;
+
+LookaheadTermination lookahead_termination_member(
+    RuntimeCollisionLookaheadTermination termination) noexcept {
+  switch (termination) {
+    case RuntimeCollisionLookaheadTermination::kTrajectoryEnd:
+      return LookaheadTermination::trajectory_end;
+    case RuntimeCollisionLookaheadTermination::kTimeHorizon:
+      return LookaheadTermination::time_horizon;
+    case RuntimeCollisionLookaheadTermination::kNoFutureSamples:
+      return LookaheadTermination::no_future_samples;
+    case RuntimeCollisionLookaheadTermination::kInvalidInput:
+      break;
+  }
+  return LookaheadTermination::invalid_input;
+}
+
+// The typed error of a look-ahead collision or inconclusive result: its
+// reason, the inputs the job read and the result's fixed-size facts (built
+// before the Stop authority latches; no engine evidence).
+ErrorDTO runtime_lookahead_error(const RuntimeCollisionLookaheadResult& result,
+                                 AbortedSurface surface) {
+  link::ErrorDetailsExecutionAbortT details;
+  details.surface = surface;
+  details.in_collision = result.status == RuntimeCollisionLookaheadResultStatus::kCollision;
+  details.execution_generation = result.execution_generation;
+  details.lookahead = result.details.lookahead
+                          ? std::make_unique<LookaheadFacts>(*result.details.lookahead)
+                          : std::make_unique<LookaheadFacts>();
+  auto& lookahead = *details.lookahead;
   if (result.job_context_observed) {
-    details["lookahead_requested_at_ns"] = std::to_string(result.requested_at_ns);
-    details["lookahead_cycle_deadline_ns"] = std::to_string(result.cycle_deadline_ns);
-    details["lookahead_start_jitter_ns"] = std::to_string(result.start_jitter_ns);
-    details["lookahead_cycle_duration_ns"] = std::to_string(result.cycle_duration_ns);
-    details["lookahead_cycle_deadline_exceeded"] =
-        result.cycle_deadline_exceeded ? "true" : "false";
+    lookahead.requested_at_ns = result.requested_at_ns;
+    lookahead.cycle_deadline_ns = result.cycle_deadline_ns;
+    lookahead.start_jitter_ns = result.start_jitter_ns;
+    lookahead.cycle_duration_ns = result.cycle_duration_ns;
+    lookahead.cycle_deadline_exceeded = result.cycle_deadline_exceeded;
   }
   if (result.selection_computed) {
-    details["lookahead_covered_until_time_ns"] = std::to_string(result.covered_until_time_ns);
-    details["lookahead_checked_samples"] = std::to_string(result.checked_samples);
-    details["lookahead_termination"] =
-        runtime_collision_lookahead_termination_name(result.termination);
+    lookahead.covered_until_time_ns = result.covered_until_time_ns;
+    lookahead.checked_samples = result.checked_samples;
+    lookahead.termination = lookahead_termination_member(result.termination);
   }
-  if (result.first_failing_waypoint) {
-    details["collision_result_first_failure_waypoint"] =
-        std::to_string(*result.first_failing_waypoint);
-  }
-  if (result.first_failing_time_ns) {
-    details["collision_result_first_failure_time_ns"] =
-        std::to_string(*result.first_failing_time_ns);
-  }
+  if (result.first_failing_waypoint) lookahead.first_failure_waypoint = *result.first_failing_waypoint;
+  if (result.first_failing_time_ns) lookahead.first_failure_time_ns = *result.first_failing_time_ns;
   if (result.projection_revision.has_value()) {
-    details["retained_bundle_id"] = result.projection_revision->retained_bundle_id.value();
-    details["graph_revision"] = result.projection_revision->graph_revision.value();
-    details["scene_id"] = result.projection_revision->scene_revision.scene_id.value();
-    details["scene_revision_id"] =
-        std::to_string(result.projection_revision->scene_revision.revision_id);
-    details["scene_content_hash"] = result.projection_revision->scene_revision.content_hash.value();
+    details.retained_bundle_id = result.projection_revision->retained_bundle_id.value();
+    details.graph_revision = result.projection_revision->graph_revision.value();
+    details.scene_id = result.projection_revision->scene_revision.scene_id.value();
+    details.scene_revision_id = result.projection_revision->scene_revision.revision_id;
+    details.scene_content_hash = result.projection_revision->scene_revision.content_hash.value();
   }
-  return details;
+  auto error = MakeError(kErrorExecutionAborted, std::move(details));
+  if (result.reason) error.reason = *result.reason;
+  return error;
 }
 
 // Preview-only evidence. It never changes validation's decision or policy.
@@ -1055,10 +1109,10 @@ ExecutionKernel::ExecutionKernel(std::shared_ptr<IPlannerBackend> planner, Execu
   runtime_collision_monitor_.set_fail_closed_dump_hook(
       [this]() { (void)flight_recorder_.dump_now("runtime_monitor_drain_timeout"); });
   if (config_.collision_monitor_period_ns <= 0) {
-    throw std::invalid_argument("collision_monitor_period_ns must be > 0");
+    throw ProblemError("collision_monitor_period_ns", ProblemKind::out_of_range);
   }
   if (config_.validation_revision.empty()) {
-    throw std::invalid_argument("validation_revision must be non-empty");
+    throw ProblemError("validation_revision", ProblemKind::empty);
   }
   if (config_.runtime_collision_lookahead_cycle_budget_ns <= 0 ||
       config_.runtime_collision_lookahead_horizon_ns <= 0 ||
@@ -1067,58 +1121,53 @@ ExecutionKernel::ExecutionKernel(std::shared_ptr<IPlannerBackend> planner, Execu
       config_.runtime_collision_lookahead_workers < 1 ||
       config_.runtime_collision_lookahead_workers > 64 ||
       config_.runtime_collision_lookahead_min_waypoints_for_parallel < 1) {
-    throw std::invalid_argument("runtime collision lookahead configuration is invalid");
+    throw ProblemError("runtime_collision_lookahead", ProblemKind::out_of_range);
   }
   if (config_.runtime_collision_immediate_query_budget_ns <= 0) {
-    throw std::invalid_argument("runtime_collision_immediate_query_budget_ns must be > 0");
+    throw ProblemError("runtime_collision_immediate_query_budget_ns", ProblemKind::out_of_range);
   }
   if (config_.runtime_collision_immediate_query_budget_ns > config_.collision_monitor_period_ns) {
-    throw std::invalid_argument(
-        "runtime_collision_immediate_query_budget_ns must be <= "
-        "collision_monitor_period_ns");
+    throw ProblemError("runtime_collision_immediate_query_budget_ns", ProblemKind::out_of_range);
   }
   if (config_.runtime_collision_lookahead_query_budget_ns <= 0 ||
       config_.runtime_collision_lookahead_query_budget_ns >
           config_.runtime_collision_lookahead_cycle_budget_ns) {
-    throw std::invalid_argument(
-        "runtime_collision_lookahead_query_budget_ns must be > 0 and <= "
-        "runtime_collision_lookahead_cycle_budget_ns");
+    throw ProblemError("runtime_collision_lookahead_query_budget_ns", ProblemKind::out_of_range);
   }
   if (config_.validation_collision_query_timeout_ns <= 0) {
-    throw std::invalid_argument("validation_collision_query_timeout_ns must be > 0");
+    throw ProblemError("validation_collision_query_timeout_ns", ProblemKind::out_of_range);
   }
   if (config_.validation_collision_wall_timeout_ns <= 0) {
-    throw std::invalid_argument("validation_collision_wall_timeout_ns must be > 0");
+    throw ProblemError("validation_collision_wall_timeout_ns", ProblemKind::out_of_range);
   }
   if (config_.enable_collision_diagnostic_compare && collision_diagnostic_comparator_ == nullptr) {
-    throw std::invalid_argument("collision diagnostic compare requires a comparator port");
+    throw ProblemError("collision_diagnostic_comparator", ProblemKind::missing);
   }
   if (config_.recovery_ready_dwell_ns < 0) {
-    throw std::invalid_argument("recovery_ready_dwell_ns must be >= 0");
+    throw ProblemError("recovery_ready_dwell_ns", ProblemKind::out_of_range);
   }
   if (config_.recovery_ready_min_samples == 0) {
-    throw std::invalid_argument("recovery_ready_min_samples must be >= 1");
+    throw ProblemError("recovery_ready_min_samples", ProblemKind::out_of_range);
   }
   if (!std::isfinite(config_.recovery_at_rest_velocity_threshold_rad_s) ||
       config_.recovery_at_rest_velocity_threshold_rad_s < 0.0) {
-    throw std::invalid_argument(
-        "recovery_at_rest_velocity_threshold_rad_s must be finite and >= 0");
+    throw ProblemError("recovery_at_rest_velocity_threshold_rad_s", ProblemKind::out_of_range);
   }
   if (config_.recovery_observation_poll_period_ns <= 0) {
-    throw std::invalid_argument("recovery_observation_poll_period_ns must be > 0");
+    throw ProblemError("recovery_observation_poll_period_ns", ProblemKind::out_of_range);
   }
   if (config_.single_shot_ik_timeout_s <= 0.0 || !std::isfinite(config_.single_shot_ik_timeout_s)) {
-    throw std::invalid_argument("single_shot_ik_timeout_s must be finite and > 0");
+    throw ProblemError("single_shot_ik_timeout_s", ProblemKind::out_of_range);
   }
   if (config_.planner_max_planning_time_s <= 0.0 ||
       !std::isfinite(config_.planner_max_planning_time_s)) {
-    throw std::invalid_argument("planner_max_planning_time_s must be finite and > 0");
+    throw ProblemError("planner_max_planning_time_s", ProblemKind::out_of_range);
   }
   if (config_.authoritative_validation_collision_replan_attempts < 0) {
     config_.authoritative_validation_collision_replan_attempts = 0;
   }
   if (config_.validation_collision_workers < 1 || config_.validation_collision_workers > 64) {
-    throw std::invalid_argument("validation_collision_workers must be in [1, 64]");
+    throw ProblemError("validation_collision_workers", ProblemKind::out_of_range);
   }
   set_collision_rules(config_.collision_rules);
   collision_check_fresh_plans_.store(config_.collision_check_fresh_plans,
@@ -1218,8 +1267,7 @@ Result<void> ExecutionKernel::detach(std::chrono::steady_clock::time_point deadl
   if (current_execution_worker == this || current_engine_timer == this ||
       runtime_collision_monitor_.in_callback() ||
       RuntimeCollisionLookaheadSession::in_any_worker_thread())
-    return Result<void>::Err(ErrorDTO{kErrorExecutionRejected, "Cannot detach from an owned callback",
-                                      {{"reason", "scheduler_not_ready"}}});
+    return Result<void>::Err(MakeError(kErrorExecutionRejected, ErrorReason::scheduler_not_ready));
   std::lock_guard detach_lock(scheduler_detach_mutex_);
   if (scheduler_detach_complete_) return Result<void>::Ok();
   std::jthread replacement_worker;
@@ -1288,8 +1336,7 @@ Result<void> ExecutionKernel::detach(std::chrono::steady_clock::time_point deadl
   while (scheduler_calls_in_flight_.load(std::memory_order_seq_cst) != 0) {
     const auto now = std::chrono::steady_clock::now();
     if (now >= deadline)
-      return Result<void>::Err(ErrorDTO{kErrorExecutionRejected,
-          "Participant scheduler admission did not drain", {{"reason", "scheduler_detach_timeout"}}});
+      return Result<void>::Err(MakeError(kErrorExecutionRejected, ErrorReason::scheduler_detach_timeout));
     std::this_thread::sleep_for(std::min(std::chrono::milliseconds(1),
         std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now)));
   }
@@ -1449,11 +1496,6 @@ void ExecutionKernel::emit_event_immediate(KernelEvent event) {
 
 void ExecutionKernel::prepare_event(KernelEvent& event) const {
   stamp_active_request_correlation(event.details);
-  if (event.error.has_value()) {
-    for (const auto& [key, value] : event.error->details) {
-      event.details.emplace(key, value);
-    }
-  }
 }
 
 void ExecutionKernel::dispatch_prepared_event(KernelEvent& event_to_emit) {
@@ -1554,22 +1596,15 @@ Result<std::optional<ProjectionRevisionDTO>> ExecutionKernel::synchronize_scene_
     }
     if (!synchronized.value().valid()) {
       return Result<std::optional<ProjectionRevisionDTO>>::Err(
-          ErrorDTO{kErrorExecutionRejected,
-                   "Planning-scene synchronization returned an invalid projection",
-                   {{"reason", "planning_scene_synchronization_invalid"}}});
+          MakeError(kErrorExecutionRejected, ErrorReason::planning_scene_synchronization_invalid));
     }
     return Result<std::optional<ProjectionRevisionDTO>>::Ok(std::move(synchronized.value()));
   } catch (const std::exception& error) {
-    return Result<std::optional<ProjectionRevisionDTO>>::Err(ErrorDTO{
-        kErrorExecutionRejected,
-        "Planning-scene synchronization raised an exception",
-        {{"reason", "planning_scene_synchronization_exception"}, {"exception", error.what()}}});
+    return Result<std::optional<ProjectionRevisionDTO>>::Err(
+        caught_exception_error(kErrorExecutionRejected, ErrorReason::planning_scene_synchronization_exception, error));
   } catch (...) {
     return Result<std::optional<ProjectionRevisionDTO>>::Err(
-        ErrorDTO{kErrorExecutionRejected,
-                 "Planning-scene synchronization raised a non-standard exception",
-                 {{"reason", "planning_scene_synchronization_exception"},
-                  {"exception", reason_codes::kUnknownNonStdException}}});
+        caught_non_std_exception_error(kErrorExecutionRejected, ErrorReason::planning_scene_synchronization_exception));
   }
 }
 
@@ -1579,9 +1614,7 @@ ExecutionKernel::retain_current_scene_snapshot_lease_inventory(std::uint64_t exe
   ICollisionWorldSnapshotPublisher* publisher = collision_resources_.snapshot().snapshot_publisher;
   if (publisher == nullptr) {
     return Result<RetainedSceneSnapshotLease>::Err(
-        ErrorDTO{kErrorExecutionRejected,
-                 "Scene authority is unavailable for planning",
-                 {{"reason", "scene_projection_authority_unavailable"}}});
+        MakeError(kErrorExecutionRejected, ErrorReason::scene_projection_authority_unavailable));
   }
   std::string projection_lease_id = "execution_" + std::to_string(exec_id);
   if (!move_id.empty()) {
@@ -1599,23 +1632,16 @@ ExecutionKernel::retain_current_scene_snapshot_lease_inventory(std::uint64_t exe
             inventory->projection_binding.projection_lease_id);
       }
       return Result<RetainedSceneSnapshotLease>::Err(
-          ErrorDTO{kErrorExecutionRejected,
-                   "Scene authority could not retain an exact planner projection",
-                   {{"reason", "planner_projection_retention_failed"}}});
+          MakeError(kErrorExecutionRejected, ErrorReason::planner_projection_retention_failed));
     }
     return Result<RetainedSceneSnapshotLease>::Ok(
         RetainedSceneSnapshotLease{*publisher, std::move(*inventory)});
   } catch (const std::exception& error) {
-    return Result<RetainedSceneSnapshotLease>::Err(ErrorDTO{
-        kErrorExecutionRejected,
-        "Scene projection retention raised an exception",
-        {{"reason", "planner_projection_retention_exception"}, {"exception", error.what()}}});
+    return Result<RetainedSceneSnapshotLease>::Err(
+        caught_exception_error(kErrorExecutionRejected, ErrorReason::planner_projection_retention_exception, error));
   } catch (...) {
     return Result<RetainedSceneSnapshotLease>::Err(
-        ErrorDTO{kErrorExecutionRejected,
-                 "Scene projection retention raised a non-standard exception",
-                 {{"reason", "planner_projection_retention_exception"},
-                  {"exception", reason_codes::kUnknownNonStdException}}});
+        caught_non_std_exception_error(kErrorExecutionRejected, ErrorReason::planner_projection_retention_exception));
   }
 }
 
@@ -1762,48 +1788,49 @@ RuntimeCollisionProtectionSnapshot ExecutionKernel::runtime_collision_protection
 }
 
 bool ExecutionKernel::refresh_published_runtime_collision_snapshot(
-    std::map<std::string, std::string>* details, RuntimeCollisionQueryBundlePtr* published_bundle) {
-  const auto fail_refresh = [this, details,
-                             published_bundle](std::map<std::string, std::string> failure_details) {
+    std::optional<ErrorDTO>* failure, RuntimeCollisionQueryBundlePtr* published_bundle) {
+  const auto fail_refresh = [this, failure, published_bundle](
+                                const ErrorReason reason, std::optional<ErrorDTO> cause) {
     if (published_bundle != nullptr) {
       published_bundle->reset();
     }
-    failure_details["reason_code"] = "runtime_collision_snapshot_refresh_failed";
-    failure_details["surface"] = "runtime_collision_monitor";
     const auto cleared_epoch =
         runtime_collision_snapshot_invalidation_epoch_.fetch_add(1, std::memory_order_acq_rel) + 1;
-    failure_details["runtime_collision_snapshot_invalidation_epoch"] =
-        std::to_string(cleared_epoch);
     {
       std::lock_guard<std::mutex> lock(metrics_mutex_);
       metrics_.runtime_collision_snapshot_refresh_failures++;
     }
-    if (details) {
-      *details = failure_details;
+    if (failure != nullptr) {
+      link::ErrorDetailsCollisionT details;
+      details.runtime_collision_snapshot_invalidation_epoch = cleared_epoch;
+      *failure = MakeError(kErrorValidationCollision, reason, std::move(details));
+      if (cause.has_value()) SetCause(**failure, *cause);
     }
+    link::ErrorDetailsExecutionAbortT details;
+    details.runtime_collision_snapshot_invalidation_epoch = cleared_epoch;
+    auto error = MakeError(kErrorExecutionAborted, reason, std::move(details));
+    if (cause.has_value()) SetCause(error, std::move(*cause));
     emit_event({KernelEventType::kErrorRaised,
                 sm_.status().execution_id,
                 clock_.now(),
                 {},
                 {},
-                ErrorDTO{kErrorExecutionAborted,
-                         "runtime collision snapshot is unavailable for "
-                         "monitor admission",
-                         failure_details},
-                failure_details});
+                std::move(error),
+                {{"surface", "runtime_collision_monitor"}}});
     return false;
   };
 
   const auto resources = collision_resources_.snapshot();
   if (!resources.snapshot_publisher) {
-    return fail_refresh({{"reason", "missing_collision_world_snapshot_publisher"}});
+    return fail_refresh(ErrorReason::missing_collision_world_snapshot_publisher, std::nullopt);
   }
   auto bundle = load_published_runtime_collision_query_bundle(*resources.snapshot_publisher);
   if (!bundle.ok()) {
-    return fail_refresh(bundle.error().details);
+    return fail_refresh(ErrorReason::runtime_collision_snapshot_refresh_failed,
+                        std::move(bundle.error()));
   }
   if (!bundle.value() || !bundle.value()->world) {
-    return fail_refresh({{"reason", "runtime_collision_snapshot_not_published"}});
+    return fail_refresh(ErrorReason::runtime_collision_snapshot_not_published, std::nullopt);
   }
   if (published_bundle != nullptr) {
     *published_bundle = std::move(bundle.value());
@@ -1829,8 +1856,7 @@ ExecutionKernel::CollisionMonitoringStart ExecutionKernel::start_collision_monit
       runtime_collision_protection_epoch_.fetch_add(1, std::memory_order_acq_rel);
       reused_generation = runtime_collision_protection_.generation;
       if (!start_collision_monitor_if_attached())
-        return {reused_generation, ErrorDTO{kErrorExecutionRejected, "Participant scheduler is detached",
-                                             {{"reason", "scheduler_not_ready"}}}};
+        return {reused_generation, MakeError(kErrorExecutionRejected, ErrorReason::scheduler_not_ready)};
     }
   }
   if (reused_generation != 0) {
@@ -1848,10 +1874,9 @@ ExecutionKernel::CollisionMonitoringStart ExecutionKernel::start_collision_monit
   // touches them, and the monitor member outlives this call, so the
   // lane-wide drain (kept for detach and teardown) is not waited for here.
   if (!stop_collision_monitor_if_attached(RuntimeCollisionMonitor::StopWait::kOwnCallbacks))
-    return {0U, ErrorDTO{kErrorExecutionRejected, "Participant scheduler is detached",
-                         {{"reason", "scheduler_not_ready"}}}};
+    return {0U, MakeError(kErrorExecutionRejected, ErrorReason::scheduler_not_ready)};
 
-  std::map<std::string, std::string> refresh_details;
+  std::optional<ErrorDTO> refresh_failure;
   RuntimeCollisionQueryBundlePtr initial_bundle;
   bool snapshot_ready = false;
   if (admission_inventory != nullptr && admission_inventory->projection_binding.valid() &&
@@ -1862,13 +1887,15 @@ ExecutionKernel::CollisionMonitoringStart ExecutionKernel::start_collision_monit
                      initial_bundle->policy_index && initial_bundle->lookup_order_valid &&
                      initial_bundle->distance_selection_order_valid;
     if (!snapshot_ready) {
-      refresh_details["reason"] = "retained_runtime_collision_bundle_invalid";
+      refresh_failure = MakeError(kErrorValidationCollision,
+                                  ErrorReason::retained_runtime_collision_bundle_invalid);
     }
   } else if (admission_inventory != nullptr) {
-    refresh_details["reason"] = "retained_runtime_collision_inventory_invalid";
+    refresh_failure = MakeError(kErrorValidationCollision,
+                                ErrorReason::retained_runtime_collision_inventory_invalid);
   } else {
     snapshot_ready =
-        refresh_published_runtime_collision_snapshot(&refresh_details, &initial_bundle);
+        refresh_published_runtime_collision_snapshot(&refresh_failure, &initial_bundle);
   }
   std::shared_ptr<RuntimeCollisionQuerySession> query_session;
   std::optional<ErrorDTO> query_prepare_error;
@@ -1879,21 +1906,13 @@ ExecutionKernel::CollisionMonitoringStart ExecutionKernel::start_collision_monit
     projection = runtime_collision_state_projection_;
   }
   if (!snapshot_ready) {
-    query_prepare_error =
-        ErrorDTO{kErrorValidationCollision, "Runtime collision snapshot publication is unavailable",
-                 std::move(refresh_details)};
+    query_prepare_error = std::move(refresh_failure);
   } else if (!resources.snapshot_publisher) {
-    query_prepare_error = ErrorDTO{kErrorValidationCollision,
-                                   "Runtime collision snapshot publisher is missing",
-                                   {{"reason", "missing_collision_world_snapshot_publisher"}}};
+    query_prepare_error = MakeError(kErrorValidationCollision, ErrorReason::missing_collision_world_snapshot_publisher);
   } else if (!resources.runtime_monitor_engine) {
-    query_prepare_error = ErrorDTO{kErrorValidationCollision,
-                                   "Runtime collision query engine is missing",
-                                   {{"reason", "missing_runtime_collision_query_engine"}}};
+    query_prepare_error = MakeError(kErrorValidationCollision, ErrorReason::missing_runtime_collision_query_engine);
   } else if (!projection) {
-    query_prepare_error = ErrorDTO{kErrorValidationCollision,
-                                   "Runtime collision state projection is unavailable",
-                                   {{"reason", "runtime_collision_projection_unavailable"}}};
+    query_prepare_error = MakeError(kErrorValidationCollision, ErrorReason::runtime_collision_projection_unavailable);
   } else {
     query_session = std::make_shared<RuntimeCollisionQuerySession>(
         std::move(*projection), *resources.snapshot_publisher, resources.runtime_monitor_engine,
@@ -1927,8 +1946,7 @@ ExecutionKernel::CollisionMonitoringStart ExecutionKernel::start_collision_monit
     // generation fail-closed and does not dispatch.
     if (!query_prepare_error) {
       if (!start_collision_monitor_if_attached())
-        query_prepare_error = ErrorDTO{kErrorExecutionRejected, "Participant scheduler is detached",
-                                       {{"reason", "scheduler_not_ready"}}};
+        query_prepare_error = MakeError(kErrorExecutionRejected, ErrorReason::scheduler_not_ready);
     }
   }
   return {generation, std::move(query_prepare_error)};
@@ -1975,7 +1993,7 @@ void ExecutionKernel::stop_collision_monitoring(RuntimeCollisionMonitorRelease /
       const auto now_ns = clock_.now();
       if (auto summary = runtime_collision_stop_coverage_.complete(generation, now_ns)) {
         std::map<std::string, std::string> details{
-            {"reason", "runtime_collision_stop_coverage_summary"},
+            {"reason", std::string(event_codes::kRuntimeCollisionStopCoverageSummary.token)},
             {"monitor_generation", std::to_string(summary->generation)},
             {"ticks_attempted", std::to_string(summary->ticks_attempted)},
             {"collision_queries_executed", std::to_string(summary->queries_executed)},
@@ -2064,12 +2082,12 @@ void ExecutionKernel::arm_runtime_collision_lookahead(
   failure.execution_generation = execution_generation;
   failure.status = RuntimeCollisionLookaheadResultStatus::kInconclusive;
   failure.reason = execution_generation == 0
-                       ? "execution_progress_generation_unavailable"
+                       ? ErrorReason::execution_progress_generation_unavailable
                        : (!collision_trajectory || collision_trajectory->waypoints.empty()
-                              ? "runtime_lookahead_trajectory_unavailable"
+                              ? ErrorReason::runtime_lookahead_trajectory_unavailable
                               : live_sources_unbound
-                                    ? "runtime_collision_projection_unavailable"
-                                    : "runtime_lookahead_projection_revision_unavailable");
+                                    ? ErrorReason::runtime_collision_projection_unavailable
+                                    : ErrorReason::runtime_lookahead_projection_revision_unavailable);
   apply_runtime_collision_lookahead_result(std::move(failure));
 }
 
@@ -2090,19 +2108,11 @@ ExecutionKernel::apply_runtime_collision_lookahead_authority(
     return RuntimeCollisionLookaheadAuthorityDisposition::kAccepted;
   }
 
-  // Keep pre-authority metadata fixed-size. Exact sample lists and engine
+  // Keep the pre-authority error fixed-size. Exact sample lists and engine
   // diagnostics are observer evidence and may be large at the configured
   // sample cap; building them before latching the stop would delay authority.
-  auto authority_details = runtime_lookahead_authority_details(result);
-
-  CollisionCheckResultDTO check;
-  check.in_collision = result.status == RuntimeCollisionLookaheadResultStatus::kCollision;
-  if (result.first_failing_pair) {
-    check.contact_body_a = result.first_failing_pair->body_a;
-    check.contact_body_b = result.first_failing_pair->body_b;
-    authority_details["contact_a"] = result.first_failing_pair->body_a;
-    authority_details["contact_b"] = result.first_failing_pair->body_b;
-  }
+  auto authority_error =
+      runtime_lookahead_error(result, AbortedSurface::addressed_runtime_collision_authority);
 
   {
     EventDeferralScope event_scope(*this);
@@ -2134,15 +2144,12 @@ ExecutionKernel::apply_runtime_collision_lookahead_authority(
     // The collision is a participant fact. The addressed Kernel resolves and
     // accepts the containment Stop (or escalates an active one) from this
     // synchronous event; the participant keeps no local fault latch.
-    auto handoff_details = authority_details;
-    handoff_details["surface"] = "addressed_runtime_collision_authority";
-    handoff_details["addressed_stop_authority_handoff"] = "true";
-    handoff_details["in_collision"] = check.in_collision ? "true" : "false";
     KernelEvent handoff_event;
     handoff_event.type = KernelEventType::kCollisionDetected;
     handoff_event.execution_id = result.execution_id;
     handoff_event.timestamp_ns = clock_.now();
-    handoff_event.details = std::move(handoff_details);
+    handoff_event.error = std::move(authority_error);
+    handoff_event.details = {{"addressed_stop_authority_handoff", "true"}};
     emit_event(std::move(handoff_event));
     lock.unlock();
     event_scope.flush();
@@ -2156,7 +2163,7 @@ ExecutionKernel::apply_runtime_collision_lookahead_authority(
   }
   result.stop_authority_signalled = true;
   result.authority_rejected = false;
-  result.authority_rejection_reason.clear();
+  result.authority_rejection_reason.reset();
   return RuntimeCollisionLookaheadAuthorityDisposition::kAccepted;
 }
 
@@ -2166,118 +2173,82 @@ void ExecutionKernel::emit_runtime_collision_lookahead_evidence(
     return;
   }
 
-  auto authority_details = runtime_lookahead_authority_details(result);
-  CollisionCheckResultDTO check;
-  check.in_collision = result.status == RuntimeCollisionLookaheadResultStatus::kCollision;
-  if (result.first_failing_pair) {
-    check.contact_body_a = result.first_failing_pair->body_a;
-    check.contact_body_b = result.first_failing_pair->body_b;
-    authority_details["contact_a"] = result.first_failing_pair->body_a;
-    authority_details["contact_b"] = result.first_failing_pair->body_b;
-  }
-
-  std::string sampled_times_ns;
-  for (const auto time_ns : result.sample_times_ns) {
-    if (!sampled_times_ns.empty()) {
-      sampled_times_ns.push_back(',');
-    }
-    sampled_times_ns += std::to_string(time_ns);
-  }
-  auto details = authority_details;
-  details["stop_authority_signalled"] = result.stop_authority_signalled ? "true" : "false";
+  auto error = runtime_lookahead_error(result, AbortedSurface::observed_runtime_lookahead);
+  const bool in_collision =
+      result.status == RuntimeCollisionLookaheadResultStatus::kCollision;
+  auto& facts = *DetailsOf<link::ErrorDetailsExecutionAbortT>(error);
+  auto& lookahead = *facts.lookahead;
+  lookahead.stop_authority_signalled = result.stop_authority_signalled;
   if (result.selection_computed) {
-    details["lookahead_eligible_source_waypoints"] = std::to_string(result.eligible_source_waypoints);
-    details["lookahead_sampling_reduced"] = result.sampling_reduced ? "true" : "false";
-    details["lookahead_sample_times_ns"] = std::move(sampled_times_ns);
+    lookahead.eligible_source_waypoints = result.eligible_source_waypoints;
+    lookahead.sampling_reduced = result.sampling_reduced;
   }
-  if (result.validation_completed) {
-    details["lookahead_workers_used"] = std::to_string(result.workers_used);
-  }
+  if (result.validation_completed) lookahead.workers_used = result.workers_used;
   if (result.job_context_observed) {
-    details["lookahead_worker_active_duration_ns"] = std::to_string(result.worker_active_duration_ns);
+    lookahead.worker_active_duration_ns = result.worker_active_duration_ns;
   }
-  for (const auto& [key, value] : result.failure_details) {
-    if (key == "collision_result_waypoint_index") {
-      details["collision_result_lookahead_local_sample_index"] = value;
-      continue;
-    }
-    details.try_emplace(key, value);
+  // The engine's waypoint index counts the look-ahead's own samples.
+  if (auto& record = result.details.collision_result; record && record->waypoint_index) {
+    lookahead.local_sample_index = *record->waypoint_index;
+    record->waypoint_index.reset();
   }
+  facts.collision_result = std::move(result.details.collision_result);
+  facts.contact_rule = std::move(result.details.contact_rule);
+  facts.peer_component_id = std::move(result.details.peer_component_id);
+  if (result.cause) SetCause(error, *result.cause);
 
-  emit_contact_rule_violation_event(result.execution_id, details);
+  emit_contact_rule_violation_event(result.execution_id, error);
 
   KernelEvent event;
-  event.type =
-      check.in_collision ? KernelEventType::kCollisionDetected : KernelEventType::kErrorRaised;
+  event.type = in_collision ? KernelEventType::kCollisionDetected : KernelEventType::kErrorRaised;
   event.execution_id = result.execution_id;
   event.timestamp_ns = clock_.now();
-  event.details = details;
-  if (!check.in_collision) {
-    event.error = ErrorDTO{kErrorExecutionAborted,
-                           runtime_collision_lookahead_error_message(result.reason), details};
-  }
+  event.error = std::move(error);
   emit_event(std::move(event));
-  if (check.in_collision) {
+  if (in_collision) {
     std::lock_guard<std::mutex> collision_metrics_lock(metrics_mutex_);
     ++metrics_.collision_detections;
   }
   if (result.authority_rejected) {
+    auto rejection = MakeError(kErrorInvalidRequest);
+    if (result.authority_rejection_reason) rejection.reason = *result.authority_rejection_reason;
     emit_event({KernelEventType::kErrorRaised,
                 result.execution_id,
                 clock_.now(),
                 {},
                 {},
-                ErrorDTO{kErrorInvalidRequest,
-                         "Runtime lookahead interrupt signal rejected",
-                         {{"reason", result.authority_rejection_reason}}},
-                {{"reason", result.authority_rejection_reason},
-                 {"surface", "observed_runtime_lookahead"}}});
+                std::move(rejection),
+                {{"surface", "observed_runtime_lookahead"}}});
   }
 }
 
 void ExecutionKernel::emit_contact_rule_violation_event(
-    std::uint64_t execution_id, const std::map<std::string, std::string>& source_details,
-    std::optional<std::string_view> response_override) {
-  const auto violation = source_details.find("contact_rule_violation");
-  if (violation == source_details.end()) {
+    std::uint64_t execution_id, const ErrorDTO& error,
+    std::optional<ContactRuleResponse> response_override) {
+  const auto violated = [](const auto* facts) {
+    return facts != nullptr && facts->contact_rule && facts->contact_rule->contact_rule_violation;
+  };
+  const auto* validation = DetailsOf<ValidationCollisionDetails>(error);
+  const auto* aborted = DetailsOf<ExecutionAbortedDetails>(error);
+  if (!violated(validation) && !violated(aborted)) {
     return;
   }
-
-  static constexpr std::array<const char*, 18> kPayloadKeys{"collision_rule_id",
-                                                            "policy_mode",
-                                                            "end_from_fraction",
-                                                            "release_evidence_mode",
-                                                            "contact_body_a",
-                                                            "contact_body_b",
-                                                            "contact_present",
-                                                            "initial_contact_pair_count",
-                                                            "current_contact_pair_count",
-                                                            "distance_request_mode",
-                                                            "evaluated_distance_pair_count",
-                                                            "penetration_depth_m",
-                                                            "max_penetration_m",
-                                                            "max_compression_step_m",
-                                                            "response",
-                                                            "classification",
-                                                            "surface",
-                                                            "within_penetration_bound"};
-  std::map<std::string, std::string> details{{"violation_reason", violation->second}};
-  for (const auto key : kPayloadKeys) {
-    if (const auto found = source_details.find(key); found != source_details.end()) {
-      details.emplace(found->first, found->second);
+  // The violation's error, whose `contact_rule` member is the event's fact.
+  auto violation = error;
+  if (response_override.has_value()) {
+    if (auto* facts = DetailsOf<ValidationCollisionDetails>(violation); violated(facts)) {
+      facts->contact_rule->response = *response_override;
+    } else if (auto* facts = DetailsOf<ExecutionAbortedDetails>(violation); violated(facts)) {
+      facts->contact_rule->response = *response_override;
     }
   }
-  if (response_override.has_value()) {
-    details["response"] = std::string(*response_override);
-  }
-
   emit_event({KernelEventType::kContactRuleViolation,
               execution_id,
               clock_.now(),
               {},
               {},
-              std::nullopt,
-              std::move(details)});
+              std::move(violation),
+              {}});
 }
 
 void ExecutionKernel::revoke_runtime_collision_lookahead_clear_permits() noexcept {
@@ -2429,9 +2400,7 @@ bool ExecutionKernel::send_refused_by_addressed_stop(const std::uint64_t exec_id
   // only because a Stop stage of this participant came first; the stage
   // itself fenced the goal, so it never goes out. Only an addressed Stop of
   // this execution owns that outcome.
-  const auto reason = refusal.details.find("reason");
-  return reason != refusal.details.end() &&
-         reason->second == error_codes::kExecutionPortStopInFlight &&
+  return HasReason(refusal, ErrorReason::execution_port_stop_in_flight) &&
          addressed_stop_fence_execution_id_.load(std::memory_order_seq_cst) == exec_id;
 }
 
@@ -2595,7 +2564,7 @@ ExecutionKernel::ExecuteWorkerPlanPhaseResult ExecutionKernel::execute_worker_pl
     // `planning_timeout`, whichever timer noticed it first (this Kernel's
     // deadline or the planner backend); it is never a Stop.
     const ErrorDTO planning_error =
-        planning_timed_out ? ErrorDTO{kErrorPlanningTimeout, "Planning timed out", {}}
+        planning_timed_out ? MakeError(kErrorPlanningTimeout)
                            : plan_result.error();
     {
       std::lock_guard<std::mutex> lock(metrics_mutex_);
@@ -2622,7 +2591,7 @@ ExecutionKernel::ExecuteWorkerPlanPhaseResult ExecutionKernel::execute_worker_pl
   auto r2 = sm_.try_transition(ExecutionState::kValidating);
   if (!r2.ok()) {
     settle_local_failure(request, exec_id, motion_state,
-                         ErrorDTO{kErrorInternalError, "Failed to transition to Validating", {}},
+                         MakeError(kErrorInternalError),
                          ParticipantEffectKnowledge::kNoEffect, "validating_transition_rejected");
     result.status = ExecuteWorkerPhaseStatus::kTerminal;
     return result;
@@ -2734,20 +2703,20 @@ ExecutionKernel::execute_worker_validate_replan_phase(
       break;
     }
 
-    std::map<std::string, std::string> retry_details = validation_error.details;
+    std::map<std::string, std::string> retry_details;
     retry_details["reason"] = failed_cached_trajectory ? "cache_revalidation_failed_replan"
-                                                       : "authoritative_validation_replan";
+                                                       : std::string(event_codes::kAuthoritativeValidationReplan.token);
     retry_details["attempt_index"] = std::to_string(authoritative_validation_attempt);
     retry_details["next_attempt_index"] = std::to_string(authoritative_validation_attempt + 1);
     retry_details["max_attempts"] = std::to_string(max_authoritative_validation_attempts);
     retry_details["move_id"] = request.move_id;
-    emit_contact_rule_violation_event(exec_id, validation_error.details);
+    emit_contact_rule_violation_event(exec_id, validation_error);
     emit_event({KernelEventType::kValidationFailed,
                 exec_id,
                 clock_.now(),
                 {},
                 {},
-                std::nullopt,
+                validation_error,
                 std::move(retry_details)});
 
     const auto cache_key = trajectory_cache_key(request);
@@ -2761,7 +2730,7 @@ ExecutionKernel::execute_worker_validate_replan_phase(
                   std::nullopt,
                   {{"move_id", request.move_id},
                    {"reason", failed_cached_trajectory ? "cache_revalidation_failed"
-                                                       : "authoritative_validation_replan"}}});
+                                                       : std::string(event_codes::kAuthoritativeValidationReplan.token)}}});
       {
         std::lock_guard<std::mutex> lock(metrics_mutex_);
         metrics_.cache_invalidations++;
@@ -2779,7 +2748,7 @@ ExecutionKernel::execute_worker_validate_replan_phase(
                 retry_transition_from,
                 ExecutionState::kPlanning,
                 std::nullopt,
-                {{"reason", "authoritative_validation_replan"},
+                {{"reason", std::string(event_codes::kAuthoritativeValidationReplan.token)},
                  {"attempt_index", std::to_string(authoritative_validation_attempt + 1)}}});
     auto planning_retry_snapshot = get_execution_snapshot();
     planning_retry_snapshot.timestamp_ns = clock_.now();
@@ -2796,7 +2765,7 @@ ExecutionKernel::execute_worker_validate_replan_phase(
                 {},
                 {},
                 std::nullopt,
-                {{"reason", "authoritative_validation_replan"},
+                {{"reason", std::string(event_codes::kAuthoritativeValidationReplan.token)},
                  {"attempt_index", std::to_string(authoritative_validation_attempt)}}});
     ScheduleHandle replan_timeout_handle = 0;
     const auto replan_start_ns = clock_.now();
@@ -2839,7 +2808,7 @@ ExecutionKernel::execute_worker_validate_replan_phase(
       // An expired replan deadline is the same planning failure
       // `planning_timeout` as one the planner reports; never a Stop.
       const ErrorDTO replan_error =
-          replan_timed_out ? ErrorDTO{kErrorPlanningTimeout, "Planning timed out", {}}
+          replan_timed_out ? MakeError(kErrorPlanningTimeout)
                            : replan_result.error();
       {
         std::lock_guard<std::mutex> lock(metrics_mutex_);
@@ -2863,7 +2832,7 @@ ExecutionKernel::execute_worker_validate_replan_phase(
                 {},
                 {},
                 std::nullopt,
-                {{"reason", "authoritative_validation_replan"},
+                {{"reason", std::string(event_codes::kAuthoritativeValidationReplan.token)},
                  {"attempt_index", std::to_string(authoritative_validation_attempt)}}});
     {
       std::lock_guard<std::mutex> lock(metrics_mutex_);
@@ -2874,7 +2843,7 @@ ExecutionKernel::execute_worker_validate_replan_phase(
     if (!retry_validating_transition.ok()) {
       settle_local_failure(
           request, exec_id, motion_state,
-          ErrorDTO{kErrorInternalError, "Failed to transition retry to Validating", {}},
+          MakeError(kErrorInternalError),
           ParticipantEffectKnowledge::kNoEffect, "authoritative_replan_validating_failed");
       phase_result.status = ExecuteWorkerPhaseStatus::kTerminal;
       return phase_result;
@@ -2885,7 +2854,7 @@ ExecutionKernel::execute_worker_validate_replan_phase(
                 retry_validating_from,
                 ExecutionState::kValidating,
                 std::nullopt,
-                {{"reason", "authoritative_validation_replan"},
+                {{"reason", std::string(event_codes::kAuthoritativeValidationReplan.token)},
                  {"attempt_index", std::to_string(authoritative_validation_attempt)}}});
     auto retry_validating_snapshot = get_execution_snapshot();
     retry_validating_snapshot.timestamp_ns = clock_.now();
@@ -2911,7 +2880,7 @@ ExecutionKernel::execute_worker_validate_replan_phase(
       std::lock_guard lock(prepared_session->mutex);
       prepared_session->conclusive_collision_failure = conclusive_collision_failure;
     }
-    emit_contact_rule_violation_event(exec_id, val_result.error().details);
+    emit_contact_rule_violation_event(exec_id, val_result.error());
     emit_event({KernelEventType::kValidationFailed,
                 exec_id,
                 clock_.now(),
@@ -3035,7 +3004,7 @@ ExecutionKernel::ExecuteWorkerDispatchPhaseResult ExecutionKernel::execute_worke
   auto r3 = sm_.try_transition(ExecutionState::kExecuting);
   if (!r3.ok()) {
     settle_local_failure(request, exec_id, motion_state,
-                         ErrorDTO{kErrorInternalError, "Failed to transition to Executing", {}},
+                         MakeError(kErrorInternalError),
                          ParticipantEffectKnowledge::kNoEffect, "executing_transition_rejected");
     phase_result.status = ExecuteWorkerPhaseStatus::kTerminal;
     return phase_result;
@@ -3069,13 +3038,8 @@ ExecutionKernel::ExecuteWorkerDispatchPhaseResult ExecutionKernel::execute_worke
     // operating condition: a critical fault with no effect, recovered by Reset.
     stop_collision_monitoring(RuntimeCollisionMonitorRelease::kFailClosedTerminal,
                               monitoring.generation);
-    auto details = std::move(monitoring.prepare_error->details);
-    details["reason_code"] = kErrorRuntimeCollisionMonitorPrepareFailed;
-    details["prepare_error_code"] = std::move(monitoring.prepare_error->code);
-    ErrorDTO prepare_error{kErrorRuntimeCollisionMonitorPrepareFailed,
-                           "Runtime collision monitor preparation failed: " +
-                               monitoring.prepare_error->message,
-                           std::move(details)};
+    auto prepare_error = MakeError(kErrorRuntimeCollisionMonitorPrepareFailed);
+    SetCause(prepare_error, std::move(*monitoring.prepare_error));
     settle_local_failure(request, exec_id, motion_state, std::move(prepare_error),
                          ParticipantEffectKnowledge::kNoEffect, "execution_critical_fault",
                          std::nullopt, std::nullopt, /*raise_error=*/true);
@@ -3088,9 +3052,7 @@ ExecutionKernel::ExecuteWorkerDispatchPhaseResult ExecutionKernel::execute_worke
     if (const auto invalid = prepared_execution_handle_field_error(
             phase_result.execution_handle, *prepared_participant,
             request.binding.controller_goal_id)) {
-      ErrorDTO dispatch_error{std::string(to_string(ErrorCode::kInvariantViolation)),
-                              "Backend returned a handle outside the prepared dispatch authority",
-                              {{"reason", std::string(*invalid)}}};
+      auto dispatch_error = MakeError(ErrorCode::kInvariantViolation, *invalid);
       stop_collision_monitoring(RuntimeCollisionMonitorRelease::kFailClosedTerminal,
                                 motion_state.runtime_collision_protection_generation);
       settle_local_failure(request, exec_id, motion_state, dispatch_error,
@@ -3122,11 +3084,7 @@ ExecutionKernel::ExecuteWorkerDispatchPhaseResult ExecutionKernel::execute_worke
     }
     if (backend_rejected) {
       auto dispatch_error = rejected_snapshot.error.value_or(
-          ErrorDTO{kErrorExecutionRejected,
-                   "Execution backend rejected dispatch without an error",
-                   {{"reason", "backend_dispatch_rejected_without_error"}}});
-      dispatch_error.details.try_emplace("dispatch_boundary", "execution_backend_handle");
-      dispatch_error.details.try_emplace("execution_generation", "0");
+          MakeError(kErrorExecutionRejected, ErrorReason::backend_dispatch_rejected_without_error));
       stop_collision_monitoring(RuntimeCollisionMonitorRelease::kFailClosedTerminal,
                                 motion_state.runtime_collision_protection_generation);
       // A rejected dispatch has no effect unless the backend itself could not
@@ -3193,16 +3151,10 @@ void ExecutionKernel::execute_worker_finalize_phase(const ExecuteRequestDTO& req
       final_snapshot.state == ExecutionState::kStopped) {
     const bool uncertain = final_snapshot.state == ExecutionState::kInterventionRequired;
     auto error = final_snapshot.error.value_or(
-        uncertain ? ErrorDTO{kErrorStopFailed,
-                             "Execution required intervention without captured error",
-                             {{"reason", "missing_error_on_intervention"}}}
+        uncertain ? MakeError(kErrorStopFailed, ErrorReason::missing_error_on_intervention)
         : final_snapshot.state == ExecutionState::kStopped
-            ? ErrorDTO{kErrorExecutionAborted,
-                       "Execution backend stopped without an addressed Stop",
-                       {{"reason", "backend_stopped_without_addressed_stop"}}}
-            : ErrorDTO{kErrorInternalError,
-                       "Execution failed without captured error",
-                       {{"reason", "missing_error_on_failed"}}});
+            ? MakeError(kErrorExecutionAborted, ErrorReason::backend_stopped_without_addressed_stop)
+            : MakeError(kErrorInternalError, ErrorReason::missing_error_on_failed));
     settle_local_failure(request, exec_id, motion_state, std::move(error),
                          uncertain ? ParticipantEffectKnowledge::kEffectUncertain
                                    : ParticipantEffectKnowledge::kEffectSettled,
@@ -3246,14 +3198,13 @@ ExecutionKernel::assemble_prepared_motion_participant(
     const ExecuteRequestDTO& request, const TrajectoryDTO& trajectory,
     const PlanRequestDTO& plan_request, const PlanResultDTO& planning_result,
     const PreparedMotionValidationEvidenceDTO& validation_evidence) {
-  const auto reject = [](std::string reason, std::string message) {
+  const auto reject = [](const ErrorReason reason) {
     return Result<std::shared_ptr<const PreparedOperationParticipantDTO>>::Err(
-        ErrorDTO{kErrorExecutionRejected, std::move(message), {{"reason", std::move(reason)}}});
+        MakeError(kErrorExecutionRejected, reason));
   };
   const auto& binding = authority.binding.value();
   if (!binding.control_path) {
-    return reject("prepared_motion_control_path_missing",
-                  "Prepared motion requires one sealed control path");
+    return reject(ErrorReason::prepared_motion_control_path_missing);
   }
   const auto& path = *binding.control_path;
 
@@ -3265,8 +3216,7 @@ ExecutionKernel::assemble_prepared_motion_participant(
   std::vector<PreparedMotionInterruptScopeDTO> prepared_scopes;
   prepared_scopes.reserve(request.motion_interrupt_scopes.size());
   if (authority.interrupt_scope_actions.size() != request.motion_interrupt_scopes.size())
-    return reject("prepared_motion_interrupt_action_missing",
-                  "Every prepared interrupt scope requires its admitted sealed action");
+    return reject(ErrorReason::prepared_motion_interrupt_action_missing);
   for (const auto& scope : request.motion_interrupt_scopes) {
     const auto action = std::find_if(
         authority.interrupt_scope_actions.begin(), authority.interrupt_scope_actions.end(),
@@ -3275,15 +3225,13 @@ ExecutionKernel::assemble_prepared_motion_participant(
         std::count_if(
             authority.interrupt_scope_actions.begin(), authority.interrupt_scope_actions.end(),
             [&](const auto& value) { return value.scope_id.value() == scope.scope_id; }) != 1)
-      return reject("prepared_motion_interrupt_action_missing",
-                    "Interrupt action membership is invalid");
+      return reject(ErrorReason::prepared_motion_interrupt_action_missing);
     const bool desired =
         action->preemption_action == InterruptPreemptionAction::kCompleteMoveOnSignal;
     const bool fault = action->preemption_action == InterruptPreemptionAction::kPreemptTrajectory;
     if ((!desired && !fault) || (desired != scope.stop_profile.has_value()) ||
         (fault && action->success_through_stage_id))
-      return reject("prepared_motion_interrupt_stop_profile_invalid",
-                    "Interrupt profile does not match its admitted action");
+      return reject(ErrorReason::prepared_motion_interrupt_stop_profile_invalid);
     auto stop_plan = [&]() -> Result<VerifiedParticipantStopPlan> {
       if (fault) return Result<VerifiedParticipantStopPlan>::Ok(authority.ordinary_stop_plan);
       PreparedParticipantStopPlanContextDTO stop_context{
@@ -3323,8 +3271,7 @@ ExecutionKernel::assemble_prepared_motion_participant(
 
   // The rules the motion was validated under are the rules the owner admitted.
   if (authority.execution_request.collision_rules != request.collision_rules) {
-    return reject("prepared_motion_collision_rules_mismatch",
-                  "Collision rules differ from the admitted request");
+    return reject(ErrorReason::prepared_motion_collision_rules_mismatch);
   }
 
   PreparedMotionExecutionDTO payload{
@@ -3416,8 +3363,7 @@ ExecutionKernel::assemble_prepared_motion_participant(
   try {
     participant = std::make_shared<const PreparedOperationParticipantDTO>(std::move(made.value()));
   } catch (...) {
-    return reject("prepared_motion_product_allocation_failed",
-                  "Prepared participant allocation failed before backend Prepare");
+    return reject(ErrorReason::prepared_motion_product_allocation_failed);
   }
 
   return Result<std::shared_ptr<const PreparedOperationParticipantDTO>>::Ok(std::move(participant));
@@ -3429,14 +3375,13 @@ ExecutionKernel::make_and_prepare_motion_participant(
     const ExecuteWorkerPlanPhaseResult& plan_phase,
     const ExecuteWorkerValidationPhaseResult& validation_phase,
     const std::shared_ptr<PreparedMotionSession>& prepared_session) {
-  const auto reject = [](std::string reason, std::string message) {
+  const auto reject = [](const ErrorReason reason) {
     return Result<std::shared_ptr<const PreparedOperationParticipantDTO>>::Err(
-        ErrorDTO{kErrorExecutionRejected, std::move(message), {{"reason", std::move(reason)}}});
+        MakeError(kErrorExecutionRejected, reason));
   };
   if (!prepared_session || !plan_phase.plan_request || !plan_phase.planning_result ||
       !validation_phase.validation_evidence) {
-    return reject("prepared_motion_evidence_incomplete",
-                  "Prepared motion is missing planning or validation evidence");
+    return reject(ErrorReason::prepared_motion_evidence_incomplete);
   }
   const bool trace_preparation = prepared_session->authority.replacement &&
                                  !prepared_session->authority.replacement->spring_return;
@@ -3451,8 +3396,7 @@ ExecutionKernel::make_and_prepare_motion_participant(
                          prepared_session->authority.replacement->spring_return;
   if (cold_reuse && (!prepared_session->participant ||
       prepared_session->participant->prepared_contract_digest != participant->prepared_contract_digest))
-    return reject("spring_return_sealed_product_changed",
-                  "Cold activation changed its retained planning or validation evidence");
+    return reject(ErrorReason::spring_return_sealed_product_changed);
 
   const auto backend_started = trace_preparation ? clock_.now() : 0;
   Result<PrepareParticipantResultDTO> backend_result = [&]() {
@@ -3466,16 +3410,13 @@ ExecutionKernel::make_and_prepare_motion_participant(
     } catch (const std::exception& error) {
       return MakePrepareParticipantResult(
           *participant, PrepareParticipantResultStateDTO::kRejected,
-          ErrorDTO{kErrorExecutionRejected,
-                   "Execution backend threw during side-effect-free Prepare",
-                   {{"reason", "backend_prepare_exception"}, {"exception", error.what()}}});
+          caught_exception_error(kErrorExecutionRejected, ErrorReason::backend_prepare_exception,
+                                 error));
     } catch (...) {
       return MakePrepareParticipantResult(
           *participant, PrepareParticipantResultStateDTO::kRejected,
-          ErrorDTO{kErrorExecutionRejected,
-                   "Execution backend threw during side-effect-free Prepare",
-                   {{"reason", "backend_prepare_exception"},
-                    {"exception", reason_codes::kUnknownNonStdException}}});
+          caught_non_std_exception_error(kErrorExecutionRejected,
+                                         ErrorReason::backend_prepare_exception));
     }
   }();
   const auto backend_finished = trace_preparation ? clock_.now() : 0;
@@ -3501,15 +3442,11 @@ ExecutionKernel::make_and_prepare_motion_participant(
   }
   if (const auto invalid =
           prepare_participant_result_field_error(backend_result.value(), *participant)) {
-    return reject("backend_prepare_result_invalid",
-                  std::string("Execution backend returned an invalid Prepare result: ") +
-                      std::string(*invalid));
+    return reject(ErrorReason::backend_prepare_result_invalid);
   }
   if (backend_result.value().state != PrepareParticipantResultStateDTO::kPrepared) {
     return Result<std::shared_ptr<const PreparedOperationParticipantDTO>>::Err(
-        backend_result.value().error.value_or(ErrorDTO{kErrorExecutionRejected,
-                                                       "Execution backend rejected prepared motion",
-                                                       {{"reason", "backend_prepare_rejected"}}}));
+        backend_result.value().error.value_or(MakeError(kErrorExecutionRejected, ErrorReason::backend_prepare_rejected)));
   }
   return Result<std::shared_ptr<const PreparedOperationParticipantDTO>>::Ok(std::move(participant));
 }
@@ -3541,9 +3478,7 @@ void ExecutionKernel::async_execute_worker(
     ~WorkerCompletionGuard() {
       // Defensive: an unexpected return path missed the explicit terminal
       // record. Fail with a diagnostic reason rather than dropping the cause.
-      motion_state.record_terminal(ErrorDTO{kErrorInternalError,
-                                            "Worker exited without explicit motion terminal",
-                                            {{"reason", "worker_exit_without_outcome"}}});
+      motion_state.record_terminal(MakeError(kErrorInternalError, ErrorReason::worker_exit_without_outcome));
       if (prepared_session) {
         bool notify = false;
         {
@@ -3562,10 +3497,7 @@ void ExecutionKernel::async_execute_worker(
               prepared_session->error =
                   motion_state.terminal_error.has_value()
                       ? motion_state.terminal_error
-                      : std::optional<ErrorDTO>{ErrorDTO{
-                            kErrorInternalError,
-                            "Prepared motion worker exited before dispatch",
-                            {{"reason", "prepared_motion_worker_exited_before_dispatch"}}}};
+                      : std::optional<ErrorDTO>{MakeError(kErrorInternalError, ErrorReason::prepared_motion_worker_exited_before_dispatch)};
             }
             notify = true;
           }
@@ -3617,7 +3549,8 @@ void ExecutionKernel::async_execute_worker(
   try {
     const auto projection_binding = retained_scene.binding();
     if (!projection_binding.valid()) {
-      throw std::runtime_error("execute worker received an invalid retained projection binding");
+      throw TypedError(MakeError(kErrorInvariantViolation,
+                                 ErrorReason::retained_projection_binding_invalid));
     }
     auto plan_phase = execute_worker_plan_phase(
         st, request, retained_scene.inventory(), exec_id, std::move(cached_trajectory),
@@ -3923,31 +3856,26 @@ void ExecutionKernel::async_execute_worker(
           const auto check_finished_age_ns =
               now_ns - runtime_collision_monitor_.check_finished_time_ns();
           const bool checks_ran = check_finished_age_ns <= stale_after_ns;
-          const std::string reason =
-              checks_ran ? "stale_observed_robot_state"
-                         : std::string(error_codes::kRuntimeMonitorChecksStopped);
-          std::map<std::string, std::string> details{
-              {"reason_code", "runtime_collision_monitor"},
-              {"reason", reason},
-              {"verified_sample_age_ns", std::to_string(verified_age_ns)},
-              {"check_finished_age_ns", std::to_string(check_finished_age_ns)},
-              {"stale_after_ns", std::to_string(stale_after_ns)}};
-          if (checks_ran) {
-            details["cause"] = reason;
-            details["monitor_reason"] = reason;
-          }
+          auto fault = MakeError(kErrorExecutionAborted,
+                                 checks_ran ? ErrorReason::stale_observed_robot_state
+                                            : ErrorReason::runtime_monitor_checks_stopped);
+          auto& monitor = *(arm_of<ExecutionAbortedDetails>(fault).runtime_monitor =
+                                std::make_unique<RuntimeMonitorFacts>());
+          monitor.verified_sample_age_ns = verified_age_ns;
+          monitor.check_finished_age_ns = check_finished_age_ns;
+          monitor.stale_after_ns = stale_after_ns;
           revoke_runtime_collision_lookahead_clear_permits();
-          emit_runtime_monitor_fault(CollisionCheckResultDTO{}, std::move(details));
+          emit_runtime_monitor_fault(std::move(fault));
         }
       }
 
       if (!completed && exec_timeout_ns > 0 &&
           runtime_scaled_execution_ns >= static_cast<double>(exec_timeout_ns)) {
-        const ErrorDTO execution_error{
-            kErrorExecutionTimeout,
-            "Execution timeout exceeded",
-            {{"execution_budget_s", std::to_string(static_cast<double>(exec_timeout_ns) / 1e9)},
-             {"scaled_elapsed_s", std::to_string(runtime_scaled_execution_ns / 1e9)}}};
+        link::ErrorDetailsExecutionTimingT timeout_details;
+        timeout_details.execution_budget_s = static_cast<double>(exec_timeout_ns) / 1e9;
+        timeout_details.scaled_elapsed_s = runtime_scaled_execution_ns / 1e9;
+        const auto execution_error =
+            MakeError(kErrorExecutionTimeout, std::move(timeout_details));
         stop_collision_monitoring(RuntimeCollisionMonitorRelease::kFailClosedTerminal,
                                   motion_state.runtime_collision_protection_generation);
         // OD-470 (az), E12 (trust the controller): the execution ends when
@@ -3978,12 +3906,7 @@ void ExecutionKernel::async_execute_worker(
         settle_local_failure(request, exec_id, motion_state,
                              stop_observed
                                  ? execution_error
-                                 : operator_intervention_error(
-                                       ErrorCode::kStopFailed,
-                                       execution_error.message +
-                                           " and software stop completion was not observed",
-                                       "execution_timeout_stop_drain", loop_status.state, exec_id,
-                                       request.move_id),
+                                 : operator_intervention_error(execution_error),
                              known_result ? ParticipantEffectKnowledge::kEffectSettled
                                           : ParticipantEffectKnowledge::kEffectUncertain,
                              "execution_timeout", latest_backend_snapshot, std::nullopt,
@@ -4008,7 +3931,7 @@ void ExecutionKernel::async_execute_worker(
     const ErrorDTO exception_error =
         critical != nullptr
             ? critical->error()
-            : ErrorDTO{kErrorInternalError, e.what(), {{"reason", "worker_exception"}}};
+            : caught_exception_error(kErrorInternalError, ErrorReason::worker_exception, e);
     bool dispatched = false;
     if (prepared_session) {
       std::lock_guard lock(prepared_session->mutex);
@@ -4045,24 +3968,19 @@ Result<std::vector<Pose3DTO>> ExecutionKernel::resolve_preview_reference_poses(
     ExecuteRequestDTO request, std::vector<ReferenceDTO> references,
     const CollisionWorldLeaseInventory& projection_inventory, const RobotStateDTO& start_state) {
   std::unique_lock<std::mutex> lifecycle_lock(lifecycle_mutex_);
-  const auto reject = [](const ErrorCode code, std::string message, std::string reason) {
-    return Result<std::vector<Pose3DTO>>::Err(ErrorDTO{
-        std::string(to_string(code)), std::move(message), {{"reason", std::move(reason)}}});
+  const auto reject = [](const ErrorCode code, const ErrorReason reason) {
+    return Result<std::vector<Pose3DTO>>::Err(MakeError(code, reason));
   };
   if (const auto status = sm_.status();
       status.state != ExecutionState::kIdle || status.fact.has_value()) {
-    return reject(ErrorCode::kExecutionRejected,
-                  "Reference resolution requires an idle participant",
-                  "motion_preview_reference_participant_not_idle");
+    return reject(ErrorCode::kExecutionRejected, ErrorReason::motion_preview_reference_participant_not_idle);
   }
   if (references.empty() || references.size() > 2U ||
       std::any_of(references.begin(), references.end(), [](const auto& reference) {
         return !reference_identity_matches_type(reference) ||
                (reference.type == ReferenceDTO::Type::kPose) != reference.pose.has_value();
       })) {
-    return reject(ErrorCode::kInvalidRequest,
-                  "Reference resolution received an invalid portable reference",
-                  "motion_preview_reference_invalid");
+    return reject(ErrorCode::kInvalidRequest, ErrorReason::motion_preview_reference_invalid);
   }
   if (!projection_inventory.projection_binding.valid() || !projection_inventory.logical_scene ||
       !projection_inventory.logical_scene->locally_valid() ||
@@ -4072,9 +3990,7 @@ Result<std::vector<Pose3DTO>> ExecutionKernel::resolve_preview_reference_poses(
           request.binding.retained_bundle_id ||
       projection_inventory.projection_binding.projection_revision.graph_revision !=
           request.binding.graph_revision) {
-    return reject(ErrorCode::kExecutionRejected,
-                  "Reference resolution requires one exact retained scene projection",
-                  "motion_preview_reference_projection_invalid");
+    return reject(ErrorCode::kExecutionRejected, ErrorReason::motion_preview_reference_projection_invalid);
   }
 
   auto selected_start = controlled_state_for_binding(request, start_state);
@@ -4093,10 +4009,7 @@ Result<std::vector<Pose3DTO>> ExecutionKernel::resolve_preview_reference_poses(
     return Result<std::vector<Pose3DTO>>::Err(published_start.error());
   }
   if (published_start.value() != selected_start.value()) {
-    return reject(ErrorCode::kStartStateMismatch,
-                  "Reference state changed after the linked preview state was captured; "
-                  "preview again",
-                  "motion_preview_reference_start_state_changed");
+    return reject(ErrorCode::kStartStateMismatch, ErrorReason::motion_preview_reference_start_state_changed);
   }
 
   ProgramFrameResolutionCaptureDTO capture{request.binding,
@@ -4118,9 +4031,7 @@ Result<std::vector<Pose3DTO>> ExecutionKernel::resolve_preview_reference_poses(
       context.value().logical_scene != capture.logical_scene ||
       context.value().runtime_object_bindings != capture.runtime_object_bindings ||
       context.value().captured_at_ns != capture.captured_at_ns) {
-    return reject(ErrorCode::kExecutionRejected,
-                  "Reference context differs from its retained preview admission",
-                  "motion_preview_reference_context_invalid");
+    return reject(ErrorCode::kExecutionRejected, ErrorReason::motion_preview_reference_context_invalid);
   }
   std::vector<Pose3DTO> resolved;
   resolved.reserve(references.size());
@@ -4198,24 +4109,10 @@ Result<ExecutionKernel::ValidatedMotionPlan> ExecutionKernel::compute_validated_
     const std::optional<std::int64_t> suffix_planning_deadline_ns,
     std::optional<MotionPathPreview>* path_preview) {
   if (path_preview != nullptr) path_preview->reset();
-  const auto reject = [](const ErrorCode code, std::string message, std::string reason) {
-    return Result<ValidatedMotionPlan>::Err(ErrorDTO{
-        std::string(to_string(code)), std::move(message), {{"reason", std::move(reason)}}});
+  const auto reject = [](const ErrorCode code, const ErrorReason reason) {
+    return Result<ValidatedMotionPlan>::Err(MakeError(code, reason));
   };
-  const auto phase_failure = [&](ErrorDTO error, const char* phase) {
-    if (replacement) {
-      error.details.try_emplace("takeover_compute_phase", phase);
-      error.details.try_emplace("takeover_preparation_budget_ns",
-                                std::to_string(planning_timeout_ns));
-      error.details.try_emplace("takeover_preparation_started_ns",
-                                std::to_string(planning_start_ns));
-      if (suffix_planning_deadline_ns) {
-        error.details.try_emplace("takeover_suffix_planning_deadline_ns",
-                                  std::to_string(*suffix_planning_deadline_ns));
-        error.details.try_emplace("takeover_suffix_planning_budget_ns",
-                                  std::to_string(*suffix_planning_deadline_ns - planning_start_ns));
-      }
-    }
+  const auto phase_failure = [](ErrorDTO error) {
     return Result<ValidatedMotionPlan>::Err(std::move(error));
   };
   std::unique_ptr<PlanningSuccess> failed_planning;
@@ -4230,41 +4127,31 @@ Result<ExecutionKernel::ValidatedMotionPlan> ExecutionKernel::compute_validated_
       planning_finished_ns, planned.ok() && planned.value().result.trajectory
           ? planned.value().result.trajectory->waypoints.size() : 0U);
   if (planning_elapsed_ns >= planning_timeout_ns) {
-    ErrorDTO error{kErrorPlanningTimeout, "Motion preview planning timed out", {}};
-    if (!planned.ok()) {
-      const auto &underlying = planned.error();
-      error.details = underlying.details;
-      error.details.try_emplace("underlying_error_code", underlying.code);
-      error.details.try_emplace("underlying_error_message", underlying.message);
-      if (const auto reason = underlying.details.find("reason");
-          reason != underlying.details.end()) {
-        error.details.try_emplace("underlying_error_reason", reason->second);
-      }
-    }
-    error.details["reason"] = "motion_preview_planning_timeout";
-    error.details["planning_elapsed_ns"] =
-        std::to_string(std::max<std::int64_t>(0, planning_elapsed_ns));
-    error.details["planning_budget_ns"] = std::to_string(planning_timeout_ns);
-    return phase_failure(std::move(error), "candidate_compute");
+    link::ErrorDetailsCartesianPathT timeout_details;
+    timeout_details.planning_elapsed_ns = std::max<std::int64_t>(0, planning_elapsed_ns);
+    timeout_details.planning_budget_ns = planning_timeout_ns;
+    auto error = MakeError(kErrorPlanningTimeout, ErrorReason::motion_preview_planning_timeout,
+                           std::move(timeout_details));
+    // The planner's own failure, when it ended with one (C18).
+    if (!planned.ok()) SetCause(error, planned.error());
+    return phase_failure(std::move(error));
   }
   if (stop_token.stop_requested()) {
-    return reject(ErrorCode::kExecutionAborted, "Motion preview was cancelled during planning",
-                  "motion_preview_cancelled");
+    return reject(ErrorCode::kExecutionAborted, ErrorReason::motion_preview_cancelled);
   }
   if (!planned.ok()) {
     const auto original_error = planned.error();
     const auto deadline = planning_start_ns + planning_timeout_ns;
     const auto remaining = deadline - clock_.now();
-    if (!failed_planning) return phase_failure(original_error, "candidate_compute");
+    if (!failed_planning) return phase_failure(original_error);
     const auto& result = failed_planning->result;
-    const auto reason = original_error.details.find("reason");
     // A joint pose goal's IK failure previews its collision-disabled IK path;
     // a linear one is previewed as a Cartesian path below.
     const auto* pose = std::get_if<PoseGoalDTO>(&failed_planning->request.motion);
     if (pose != nullptr && pose->linear) pose = nullptr;
     if (path_preview != nullptr && replacement == nullptr && remaining > 0 && pose != nullptr &&
-        original_error.code == kErrorIkFailed && reason != original_error.details.end() &&
-        reason->second == "native_ik_no_solution") {
+        original_error.code == kErrorIkFailed &&
+        HasReason(original_error, ErrorReason::native_ik_no_solution)) {
       const auto& source = failed_planning->request;
       IkRequestDTO ik{source.controllable_component_id, source.command_target_id,
                       source.model_bindings, source.resources, pose->goal,
@@ -4274,15 +4161,14 @@ Result<ExecutionKernel::ValidatedMotionPlan> ExecutionKernel::compute_validated_
                       PlannerCollisionMode::kDiagnosticDisabled, source.tolerances};
       auto solved = planner_.solve_ik(ik);
       if (stop_token.stop_requested())
-        return reject(ErrorCode::kExecutionAborted, "Motion preview was cancelled during planning",
-                      "motion_preview_cancelled");
+        return reject(ErrorCode::kExecutionAborted, ErrorReason::motion_preview_cancelled);
       if (!solved.ok || clock_.now() >= deadline ||
           solved.resources != request.binding.resources ||
           solved.joint_names != request.binding.model_group_binding.compiled_joint_names ||
           solved.positions_rad.size() != solved.joint_names.size() ||
           !std::all_of(solved.positions_rad.begin(), solved.positions_rad.end(),
                        [](double value) { return std::isfinite(value); }))
-        return phase_failure(original_error, "candidate_compute");
+        return phase_failure(original_error);
 
       // This one-state projection is only input to the collision observer. It
       // is never admitted as an executable or validated motion trajectory.
@@ -4293,17 +4179,16 @@ Result<ExecutionKernel::ValidatedMotionPlan> ExecutionKernel::compute_validated_
       auto expanded = expand_for_collision_in_cell(state, start_state);
       const auto& world_policy = projection_inventory.bundle;
       if (!expanded.ok() || !world_policy.world || !world_policy.policy || clock_.now() >= deadline)
-        return phase_failure(original_error, "candidate_compute");
+        return phase_failure(original_error);
       const auto resources = collision_resources_.snapshot();
       const auto engine = std::find_if(resources.validation_engines.begin(), resources.validation_engines.end(),
                                        [](const auto& value) { return static_cast<bool>(value); });
-      if (engine == resources.validation_engines.end()) return phase_failure(original_error, "candidate_compute");
+      if (engine == resources.validation_engines.end()) return phase_failure(original_error);
       auto cancel = std::make_shared<CollisionCancellationToken>();
       std::stop_callback stop_collision(stop_token, [cancel]() { cancel->request_cancel("motion_preview_cancelled"); });
       const auto handle = schedule_scoped_deadline_if_attached(deadline,
           [cancel]() { cancel->request_cancel("motion_preview_deadline"); }, SchedulerPriority::Monitoring);
-      if (!handle) return phase_failure(ErrorDTO{kErrorExecutionRejected, "Participant scheduler is detached",
-                                                {{"reason", "scheduler_not_ready"}}}, "candidate_compute");
+      if (!handle) return phase_failure(MakeError(kErrorExecutionRejected, ErrorReason::scheduler_not_ready));
       struct PoseDeadlineGuard {
         ExecutionKernel& owner;
         ScheduleHandle handle;
@@ -4327,8 +4212,7 @@ Result<ExecutionKernel::ValidatedMotionPlan> ExecutionKernel::compute_validated_
       }
       if (stop_token.stop_requested()) {
         path_preview->reset();
-        return reject(ErrorCode::kExecutionAborted, "Motion preview was cancelled during validation",
-                      "motion_preview_cancelled");
+        return reject(ErrorCode::kExecutionAborted, ErrorReason::motion_preview_cancelled);
       }
       if (clock_.now() >= deadline || cancel->is_cancel_requested()) path_preview->reset();
       // Preserve the already observed pose if the optional path cannot be
@@ -4345,13 +4229,12 @@ Result<ExecutionKernel::ValidatedMotionPlan> ExecutionKernel::compute_validated_
           path_request.collision_mode = PlannerCollisionMode::kDiagnosticDisabled;
           path_request.diagnostic_qualified_target = target;
           const auto path_budget = deadline - clock_.now();
-          if (path_budget <= 0) return phase_failure(original_error, "candidate_compute");
+          if (path_budget <= 0) return phase_failure(original_error);
           path_request.planning_timeout_s = static_cast<double>(path_budget) / 1e9;
           auto path_result = planner_.plan(path_request);
           if (stop_token.stop_requested()) {
             path_preview->reset();
-            return reject(ErrorCode::kExecutionAborted, "Motion preview was cancelled during planning",
-                          "motion_preview_cancelled");
+            return reject(ErrorCode::kExecutionAborted, ErrorReason::motion_preview_cancelled);
           }
           if (clock_.now() < deadline && path_result.trajectory &&
               path_result.projection_revision == projection_inventory.projection_binding.projection_revision &&
@@ -4365,8 +4248,7 @@ Result<ExecutionKernel::ValidatedMotionPlan> ExecutionKernel::compute_validated_
                 nullptr, {}, nullptr, false, &path, true, deadline);
             if (stop_token.stop_requested()) {
               path_preview->reset();
-              return reject(ErrorCode::kExecutionAborted, "Motion preview was cancelled during validation",
-                            "motion_preview_cancelled");
+              return reject(ErrorCode::kExecutionAborted, ErrorReason::motion_preview_cancelled);
             }
             if (clock_.now() < deadline && path && path->samples.size() >= 2U &&
                 (checked.ok() || checked.error().code == kErrorValidationCollision)) {
@@ -4376,7 +4258,7 @@ Result<ExecutionKernel::ValidatedMotionPlan> ExecutionKernel::compute_validated_
           }
         }
       }
-      return phase_failure(original_error, "candidate_compute");
+      return phase_failure(original_error);
     }
     const bool cartesian = cartesian_planned(failed_planning->request.motion);
     const bool cartesian_failure = cartesian &&
@@ -4388,7 +4270,7 @@ Result<ExecutionKernel::ValidatedMotionPlan> ExecutionKernel::compute_validated_
         result.target_qualified && result.qualified_target.has_value();
     const bool eligible = path_preview != nullptr && replacement == nullptr && remaining > 0 &&
         (cartesian_failure || qualified_failure);
-    if (!eligible) return phase_failure(original_error, "candidate_compute");
+    if (!eligible) return phase_failure(original_error);
     auto fallback_request = failed_planning->request;
     if (!cartesian) {
       const auto& target = *result.qualified_target;
@@ -4397,70 +4279,74 @@ Result<ExecutionKernel::ValidatedMotionPlan> ExecutionKernel::compute_validated_
       identity.velocities = fallback_request.start_state.velocities;
       if (identity != fallback_request.start_state || !validate_controlled_state(target).ok() ||
           !angular_position_projection(target).ok())
-        return phase_failure(original_error, "candidate_compute");
+        return phase_failure(original_error);
       fallback_request.diagnostic_qualified_target = target;
     }
     fallback_request.collision_mode = PlannerCollisionMode::kDiagnosticDisabled;
     const auto fallback_budget = deadline - clock_.now();
-    if (fallback_budget <= 0) return phase_failure(original_error, "candidate_compute");
+    if (fallback_budget <= 0) return phase_failure(original_error);
     fallback_request.planning_timeout_s = static_cast<double>(fallback_budget) / 1e9;
     auto fallback = planner_.plan(fallback_request);
     if (stop_token.stop_requested())
-      return reject(ErrorCode::kExecutionAborted, "Motion preview was cancelled during planning",
-                    "motion_preview_cancelled");
-    if (clock_.now() >= deadline) return phase_failure(original_error, "candidate_compute");
+      return reject(ErrorCode::kExecutionAborted, ErrorReason::motion_preview_cancelled);
+    if (clock_.now() >= deadline) return phase_failure(original_error);
     if (!fallback.trajectory) {
-      if (!fallback.error) return phase_failure(original_error, "candidate_compute");
+      if (!fallback.error) return phase_failure(original_error);
       auto error = *fallback.error;
-      const auto diagnostic_reason = error.details.find("reason");
-      const auto planner_error = error.details.find("planner_error");
-      const bool solver_failure = diagnostic_reason != error.details.end() &&
-          ((error.code == kErrorCartesianIncomplete &&
-            diagnostic_reason->second == "cartesian_ik_failure") ||
-           (error.code == kErrorValidationLimitsViolation &&
-            diagnostic_reason->second == "cartesian_joint_limit_violation") ||
-           (error.code == kErrorCartesianIncomplete &&
-            diagnostic_reason->second == "cartesian_tracking_stalled" &&
-            planner_error != error.details.end() &&
-            planner_error->second.find("singularity") != std::string::npos));
-      if (cartesian && solver_failure)
-        error.details["cartesian_collision_disabled_diagnostic"] = "failed";
-      error.details["original_error_code"] = original_error.code;
-      error.details["original_error_message"] = original_error.message;
-      if (const auto reason = original_error.details.find("reason"); reason != original_error.details.end())
-        error.details["original_error_reason"] = reason->second;
-      return phase_failure(std::move(error), "candidate_compute");
+      // A stall is a solver failure only at a singularity: the planner's
+      // typed `stall_cause` (OD-518 C-2), never its text.
+      const auto* cartesian_details = DetailsOf<link::ErrorDetailsCartesianPathT>(error);
+      using StallCause = decltype(link::ErrorDetailsCartesianPathT::stall_cause)::value_type;
+      const bool singular_stall = cartesian_details != nullptr &&
+                                  cartesian_details->stall_cause == StallCause::singularity;
+      const bool solver_failure =
+          (error.code == kErrorCartesianIncomplete &&
+           HasReason(error, ErrorReason::cartesian_ik_failure)) ||
+          (error.code == kErrorValidationLimitsViolation &&
+           HasReason(error, ErrorReason::cartesian_joint_limit_violation)) ||
+          (error.code == kErrorCartesianIncomplete &&
+           HasReason(error, ErrorReason::cartesian_tracking_stalled) && singular_stall);
+      if (cartesian && solver_failure) {
+        if (error.code == kErrorCartesianIncomplete) {
+          auto& details = arm_of<link::ErrorDetailsCartesianPathT>(error);
+          details.cartesian_collision_disabled_diagnostic =
+              decltype(details.cartesian_collision_disabled_diagnostic)::value_type::failed;
+        } else {
+          auto& details = arm_of<link::ErrorDetailsTrajectoryLimitsT>(error);
+          details.cartesian_collision_disabled_diagnostic =
+              decltype(details.cartesian_collision_disabled_diagnostic)::value_type::failed;
+        }
+      }
+      SetCause(error, original_error);
+      return phase_failure(std::move(error));
     }
     if (fallback.projection_revision != projection_inventory.projection_binding.projection_revision ||
         fallback.trajectory->resources != request.binding.resources ||
         fallback.trajectory->joint_names != request.binding.model_group_binding.compiled_joint_names) {
-      return phase_failure(ErrorDTO{kErrorInvariantViolation,
-          "Diagnostic planner changed the retained projection or resources",
-          {{"reason", "diagnostic_planner_projection_mismatch"},
-           {"original_error_code", original_error.code},
-           {"original_error_message", original_error.message}}}, "candidate_compute");
+      auto mismatch = MakeError(kErrorInvariantViolation,
+                                ErrorReason::diagnostic_planner_projection_mismatch);
+      SetCause(mismatch, original_error);
+      return phase_failure(std::move(mismatch));
     }
     auto diagnostic_validation = validate_trajectory(
         *fallback.trajectory, request, projection_inventory, &start_state, stop_token,
         nullptr, {}, nullptr, false, path_preview, true, deadline);
     if (stop_token.stop_requested()) {
       path_preview->reset();
-      return reject(ErrorCode::kExecutionAborted, "Motion preview was cancelled during validation",
-                    "motion_preview_cancelled");
+      return reject(ErrorCode::kExecutionAborted, ErrorReason::motion_preview_cancelled);
     }
     if (clock_.now() >= deadline) {
       path_preview->reset();
-      return phase_failure(original_error, "candidate_compute");
+      return phase_failure(original_error);
     }
     if (*path_preview) (*path_preview)->diagnostic_kind = "collision_disabled_path";
     if (!diagnostic_validation.ok() && diagnostic_validation.error().code != kErrorValidationCollision) {
       path_preview->reset();
       auto error = diagnostic_validation.error();
-      error.details["original_error_code"] = original_error.code;
-      error.details["original_error_message"] = original_error.message;
-      return phase_failure(std::move(error), "candidate_compute");
+      SetCause(error, original_error);
+      return phase_failure(std::move(error));
     }
-    return phase_failure(original_error, "candidate_compute");
+    return phase_failure(original_error);
   }
 
   auto validated = validate_trajectory(
@@ -4468,10 +4354,9 @@ Result<ExecutionKernel::ValidatedMotionPlan> ExecutionKernel::compute_validated_
       nullptr, std::move(validation_cancellation), replacement, false, path_preview);
   if (stop_token.stop_requested()) {
     if (path_preview != nullptr) path_preview->reset();
-    return reject(ErrorCode::kExecutionAborted, "Motion preview was cancelled during validation",
-                  "motion_preview_cancelled");
+    return reject(ErrorCode::kExecutionAborted, ErrorReason::motion_preview_cancelled);
   }
-  if (!validated.ok()) return phase_failure(validated.error(), "core_validation");
+  if (!validated.ok()) return phase_failure(validated.error());
   return Result<ValidatedMotionPlan>::Ok(
       ValidatedMotionPlan{std::move(planned.value()), std::move(validated.value())});
 }
@@ -4482,13 +4367,11 @@ Result<MotionPreviewResultDTO> ExecutionKernel::preview_motion(
     const std::stop_token caller_stop_token,
     std::optional<MotionPathPreview>* path_preview) {
   if (scheduler_detach_started_.load(std::memory_order_seq_cst))
-    return Result<MotionPreviewResultDTO>::Err(ErrorDTO{kErrorExecutionRejected, "Participant scheduler is detached",
-                                      {{"reason", "scheduler_not_ready"}}});
+    return Result<MotionPreviewResultDTO>::Err(MakeError(kErrorExecutionRejected, ErrorReason::scheduler_not_ready));
   if (path_preview != nullptr) path_preview->reset();
   std::unique_lock<std::mutex> lifecycle_lock(lifecycle_mutex_);
   if (scheduler_detach_started_.load(std::memory_order_seq_cst))
-    return Result<MotionPreviewResultDTO>::Err(ErrorDTO{kErrorExecutionRejected, "Participant scheduler is detached",
-                                    {{"reason", "scheduler_not_ready"}}});
+    return Result<MotionPreviewResultDTO>::Err(MakeError(kErrorExecutionRejected, ErrorReason::scheduler_not_ready));
   // Exclusive planner access stays with lifecycle_mutex_; a waiting Stop,
   // Reset or recovery cancels this advisory preview instead of waiting for
   // its planning to finish or time out. Register before reading the waiter
@@ -4511,33 +4394,25 @@ Result<MotionPreviewResultDTO> ExecutionKernel::preview_motion(
     preview_cancellation.request_stop();
   }
   const auto stop_token = preview_cancellation.get_token();
-  const auto reject = [](const ErrorCode code, std::string message, std::string reason) {
-    return Result<MotionPreviewResultDTO>::Err(ErrorDTO{
-        std::string(to_string(code)), std::move(message), {{"reason", std::move(reason)}}});
+  const auto reject = [](const ErrorCode code, const ErrorReason reason) {
+    return Result<MotionPreviewResultDTO>::Err(MakeError(code, reason));
   };
   if (const auto status = sm_.status();
       (status.state != ExecutionState::kIdle || status.fact.has_value()) &&
       !failed_preparation_settled_locked()) {
-    return reject(ErrorCode::kExecutionRejected, "Motion preview requires an idle participant",
-                  "motion_preview_participant_not_idle");
+    return reject(ErrorCode::kExecutionRejected, ErrorReason::motion_preview_participant_not_idle);
   }
   if (auto admission_error = collision_validation_admission_error(); admission_error.has_value()) {
     return Result<MotionPreviewResultDTO>::Err(std::move(*admission_error));
   }
   if (!std::isfinite(request.timeouts.planning_timeout_s) ||
       request.timeouts.planning_timeout_s <= 0.0) {
-    return reject(ErrorCode::kInvalidRequest,
-                  "Motion preview planning timeout must be finite and "
-                  "strictly positive",
-                  "motion_preview_planning_timeout_invalid");
+    return reject(ErrorCode::kInvalidRequest, ErrorReason::motion_preview_planning_timeout_invalid);
   }
   if (request.target_mode != MotionTargetModeDTO::kAbsolute ||
       request.target_reference.has_value() || request.offset_reference.has_value() ||
       request.goal_frame_reference.has_value()) {
-    return reject(ErrorCode::kInvalidRequest,
-                  "Motion preview requires an already-resolved absolute "
-                  "motion target",
-                  "motion_preview_target_not_resolved");
+    return reject(ErrorCode::kInvalidRequest, ErrorReason::motion_preview_target_not_resolved);
   }
   if (!projection_inventory.projection_binding.valid() || !projection_inventory.logical_scene ||
       !projection_inventory.logical_scene->locally_valid() || !projection_inventory.bundle.world ||
@@ -4548,17 +4423,13 @@ Result<MotionPreviewResultDTO> ExecutionKernel::preview_motion(
           request.binding.retained_bundle_id ||
       projection_inventory.projection_binding.projection_revision.graph_revision !=
           request.binding.graph_revision) {
-    return reject(ErrorCode::kExecutionRejected,
-                  "Motion preview requires one exact retained scene "
-                  "projection",
-                  "motion_preview_projection_invalid");
+    return reject(ErrorCode::kExecutionRejected, ErrorReason::motion_preview_projection_invalid);
   }
   if (auto controlled = controlled_state_for_binding(request, start_state); !controlled.ok()) {
     return Result<MotionPreviewResultDTO>::Err(controlled.error());
   }
   if (stop_token.stop_requested()) {
-    return reject(ErrorCode::kExecutionAborted, "Motion preview was cancelled before planning",
-                  "motion_preview_cancelled");
+    return reject(ErrorCode::kExecutionAborted, ErrorReason::motion_preview_cancelled);
   }
 
   auto rule_margins =
@@ -4586,8 +4457,7 @@ Result<MotionPreviewResultDTO> ExecutionKernel::preview_motion(
       },
       SchedulerPriority::Monitoring);
   if (!planning_timeout_handle)
-    return Result<MotionPreviewResultDTO>::Err(ErrorDTO{kErrorExecutionRejected,
-        "Participant scheduler is detached", {{"reason", "scheduler_not_ready"}}});
+    return Result<MotionPreviewResultDTO>::Err(MakeError(kErrorExecutionRejected, ErrorReason::scheduler_not_ready));
   struct ScheduleCancelGuard final {
     ExecutionKernel& owner;
     ScheduleHandle handle;
@@ -4638,24 +4508,18 @@ Result<MotionPreviewResultDTO> ExecutionKernel::preview_motion(
   } catch (const std::exception& error) {
     if (path_preview != nullptr) path_preview->reset();
     return Result<MotionPreviewResultDTO>::Err(
-        ErrorDTO{kErrorPlanningFailed,
-                 "Motion preview raised while planning or validating",
-                 {{"reason", "motion_preview_exception"}, {"exception", error.what()}}});
+        caught_exception_error(kErrorPlanningFailed, ErrorReason::motion_preview_exception, error));
   } catch (...) {
     if (path_preview != nullptr) path_preview->reset();
     return Result<MotionPreviewResultDTO>::Err(
-        ErrorDTO{kErrorPlanningFailed,
-                 "Motion preview raised a non-standard exception",
-                 {{"reason", "motion_preview_exception"},
-                  {"exception", reason_codes::kUnknownNonStdException}}});
+        caught_non_std_exception_error(kErrorPlanningFailed, ErrorReason::motion_preview_exception));
   }
 }
 
 Result<std::uint64_t> ExecutionKernel::PrepareMotion(
     ResolvedPreparedMotionExecutionRequestDTO request) {
   if (scheduler_detach_started_.load(std::memory_order_seq_cst))
-    return Result<std::uint64_t>::Err(ErrorDTO{kErrorExecutionRejected, "Participant scheduler is detached",
-                                      {{"reason", "scheduler_not_ready"}}});
+    return Result<std::uint64_t>::Err(MakeError(kErrorExecutionRejected, ErrorReason::scheduler_not_ready));
   const auto& binding = request.binding.value();
   const auto& resolved = request.execution_request.binding;
   if (request.operation_revision.value() == 0U || !resolved.operation_id.nonzero() ||
@@ -4668,9 +4532,7 @@ Result<std::uint64_t> ExecutionKernel::PrepareMotion(
       resolved.command_target_id != binding.command_target_id ||
       resolved.capability_id != binding.capability_id) {
     return Result<std::uint64_t>::Err(
-        ErrorDTO{kErrorInvalidRequest,
-                 "Prepared motion authority differs from the resolved execution request",
-                 {{"reason", "prepared_motion_authority_mismatch"}}});
+        MakeError(kErrorInvalidRequest, ErrorReason::prepared_motion_authority_mismatch));
   }
   // OD-235: the plans are taken as handed over. The addressed Kernel built
   // them from these referents in the same admission; a caller that hands over
@@ -4680,9 +4542,7 @@ Result<std::uint64_t> ExecutionKernel::PrepareMotion(
       request.ordinary_stop_plan->participant_id != resolved.participant_id ||
       request.ordinary_stop_plan->program_run_id != resolved.program_run_id) {
     return Result<std::uint64_t>::Err(
-        ErrorDTO{kErrorInvalidRequest,
-                 "Prepared motion ordinary Stop plan crosses execution identity",
-                 {{"reason", "ordinary_stop_plan_identity_mismatch"}}});
+        MakeError(kErrorInvalidRequest, ErrorReason::ordinary_stop_plan_identity_mismatch));
   }
   if (request.fault_stop_plan &&
       ((*request.fault_stop_plan)->operation_id != resolved.operation_id ||
@@ -4693,9 +4553,7 @@ Result<std::uint64_t> ExecutionKernel::PrepareMotion(
            ParticipantStopProfilePurposeDTO::kFault ||
        (*request.fault_stop_plan)->motion_interrupt_scope_id.has_value())) {
     return Result<std::uint64_t>::Err(
-        ErrorDTO{kErrorInvalidRequest,
-                 "Prepared fault Stop plan crosses execution identity",
-                 {{"reason", "fault_stop_plan_identity_mismatch"}}});
+        MakeError(kErrorInvalidRequest, ErrorReason::fault_stop_plan_identity_mismatch));
   }
 
   if (request.replacement && request.replacement->spring_return &&
@@ -4707,9 +4565,7 @@ Result<std::uint64_t> ExecutionKernel::PrepareMotion(
     session = std::make_shared<PreparedMotionSession>(std::move(request));
   } catch (...) {
     return Result<std::uint64_t>::Err(
-        ErrorDTO{kErrorInternalError,
-                 "Prepared motion session allocation failed before admission",
-                 {{"reason", "prepared_motion_session_allocation_failed"}}});
+        MakeError(kErrorInternalError, ErrorReason::prepared_motion_session_allocation_failed));
   }
   if (session->authority.replacement) return prepare_motion_replacement(std::move(session));
   // OD-420 (A): the before-planning scene latch is the preparation's first
@@ -4741,17 +4597,14 @@ Result<std::uint64_t> ExecutionKernel::PrepareMotion(
 
 Result<void> ExecutionKernel::qualify_spring_motion_replacement(
     ResolvedPreparedMotionExecutionRequestDTO& candidate, const PreparedMotionSession& source) {
-  const auto refuse = [](const char* reason) {
-    return Result<void>::Err(
-        ErrorDTO{kErrorExecutionRejected,
-                 "Spring return source is not the exact resident Stop occurrence",
-                 {{"reason", reason}}});
+  const auto refuse = [](const ErrorReason reason) {
+    return Result<void>::Err(MakeError(kErrorExecutionRejected, reason));
   };
   auto& context = *candidate.replacement;
   if (!context.spring_return || !context.spring_return->stage || !context.spring_return->point ||
       !source.last_dispatched_participant || source.backend_execution_generation == 0U ||
       source.state != ResolvedPreparedMotionExecutionStateDTO::kDispatched)
-    return refuse("spring_return_source_unavailable");
+    return refuse(ErrorReason::spring_return_source_unavailable);
   const auto& stage = *context.spring_return->stage;
   const auto& point = *context.spring_return->point;
   const auto& binding = source.authority.execution_request.binding;
@@ -4773,11 +4626,11 @@ Result<void> ExecutionKernel::qualify_spring_motion_replacement(
       addressed_stop_fence_execution_id_.load(std::memory_order_acquire) != source.execution_id ||
       (!status.fact && status.state != ExecutionState::kExecuting &&
        status.state != ExecutionState::kStopping))
-    return refuse("spring_return_source_identity_mismatch");
+    return refuse(ErrorReason::spring_return_source_identity_mismatch);
   if (status.fact &&
       (status.fact->kind != ParticipantExecutionFactKind::kPreemptedByAddressedStop ||
        status.fact->effect != ParticipantEffectKnowledge::kEffectSettled))
-    return refuse("spring_return_source_effects_unqualified");
+    return refuse(ErrorReason::spring_return_source_effects_unqualified);
   const auto& initial = point.initial;
   const auto& rest = initial.spring_back_return_point;
   const auto joints = motion->trajectory.joint_names.size();
@@ -4798,7 +4651,7 @@ Result<void> ExecutionKernel::qualify_spring_motion_replacement(
                    [](double v) { return v == 0.0; }) ||
       !std::all_of(rest.accelerations_rad_s2.begin(), rest.accelerations_rad_s2.end(),
                    [](double a) { return a == 0.0; }))
-    return refuse("spring_return_point_invalid");
+    return refuse(ErrorReason::spring_return_point_invalid);
   context.source = PreparedMotionReplacementSourceDTO{
       source.execution_id,
       source.backend_execution_generation,
@@ -4813,9 +4666,8 @@ Result<void> ExecutionKernel::qualify_spring_motion_replacement(
 
 Result<void> ExecutionKernel::compute_spring_motion_replacement(
     const std::stop_token stop_token, const std::shared_ptr<PreparedMotionSession>& session) {
-  const auto refuse = [](const char* reason) {
-    return Result<void>::Err(ErrorDTO{
-        kErrorExecutionRejected, "Spring successor cold preparation failed", {{"reason", reason}}});
+  const auto refuse = [](const ErrorReason reason) {
+    return Result<void>::Err(MakeError(kErrorExecutionRejected, reason));
   };
   // Attachment is installed before this one shared task starts and is retained
   // until the task is joined; physical session fields stay untouched.
@@ -4824,14 +4676,14 @@ Result<void> ExecutionKernel::compute_spring_motion_replacement(
   const auto execution_id = attached ? attached->reserved_execution_id : session->execution_id;
   const auto& context = *authority.replacement;
   if (!context.spring_return || !context.spring_return->point || !context.spring_return->stage)
-    return refuse("spring_return_context_missing");
+    return refuse(ErrorReason::spring_return_context_missing);
   const auto& initial = context.spring_return->point->initial;
   auto staged = std::make_unique<ActiveMotionExecution>(authority.execution_request);
   staged->execution_id = execution_id;
   auto& request = staged->request;
   if (request.target_mode != MotionTargetModeDTO::kAbsolute || request.target_reference ||
       request.offset_reference || request.goal_frame_reference)
-    return refuse("spring_return_target_not_resolved");
+    return refuse(ErrorReason::spring_return_target_not_resolved);
   auto resolved = resolve_motion_target(request, nullptr, reference_resolver_);
   if (!resolved.ok()) return Result<void>::Err(resolved.error());
   request.motion = std::move(resolved.value());
@@ -4847,13 +4699,13 @@ Result<void> ExecutionKernel::compute_spring_motion_replacement(
           request.binding.retained_bundle_id ||
       inventory.projection_binding.projection_revision.graph_revision !=
           request.binding.graph_revision)
-    return refuse("spring_return_projection_mismatch");
+    return refuse(ErrorReason::spring_return_projection_mismatch);
   if (auto admission = collision_validation_admission_error()) return Result<void>::Err(*admission);
   // Contact and release rules only: this path keeps clearance 0.
   auto rules = install_contact_rules(request, *cell_collision_rules(), inventory);
   if (!rules.ok()) return Result<void>::Err(rules.error());
   if (clock_.now() >= session->preparation_deadline_ns || stop_token.stop_requested())
-    return refuse("spring_return_preparation_budget_expired");
+    return refuse(ErrorReason::spring_return_preparation_budget_expired);
   std::stop_callback cancellation(stop_token, [this, session] {
     session->replacement_validation_cancellation->request_cancel("spring_return_cancelled");
     planner_.request_cancel();
@@ -4870,8 +4722,7 @@ Result<void> ExecutionKernel::compute_spring_motion_replacement(
         planner_.request_cancel();
       },
       SchedulerPriority::Monitoring);
-  if (!deadline) return Result<void>::Err(ErrorDTO{kErrorExecutionRejected,
-      "Participant scheduler is detached", {{"reason", "scheduler_not_ready"}}});
+  if (!deadline) return Result<void>::Err(MakeError(kErrorExecutionRejected, ErrorReason::scheduler_not_ready));
   struct DeadlineGuard {
     ExecutionKernel& owner;
     ScheduleHandle handle;
@@ -4879,7 +4730,7 @@ Result<void> ExecutionKernel::compute_spring_motion_replacement(
   } guard{*this, *deadline};
   const auto remaining_ns = session->preparation_deadline_ns - clock_.now();
   if (remaining_ns <= 0 || stop_token.stop_requested())
-    return refuse("spring_return_preparation_budget_expired");
+    return refuse(ErrorReason::spring_return_preparation_budget_expired);
   // Bound the actual candidate's PlanRequest without rewriting the authored
   // execution request. The successor's existing full-B start and outer
   // watchdog remain the cancellation/containment authority.
@@ -4891,7 +4742,7 @@ Result<void> ExecutionKernel::compute_spring_motion_replacement(
       context.preparation_budget_ns, stop_token, session->replacement_validation_cancellation);
   if (!computed.ok()) return Result<void>::Err(computed.error());
   if (clock_.now() >= session->preparation_deadline_ns || stop_token.stop_requested())
-    return refuse("spring_return_preparation_budget_expired");
+    return refuse(ErrorReason::spring_return_preparation_budget_expired);
   auto& trajectory = *computed.value().planning.result.trajectory;
   resolve_motion_execution_timeout(request, trajectory);
   const auto& validation = computed.value().validation;
@@ -4907,9 +4758,9 @@ Result<void> ExecutionKernel::compute_spring_motion_replacement(
       std::move(computed.value().validation.collision_trajectory));
   std::lock_guard lock(session->mutex);
   if (session->cancel_requested || (attached && attached->cancelled) || stop_token.stop_requested())
-    return refuse("spring_return_cancelled");
+    return refuse(ErrorReason::spring_return_cancelled);
   if (clock_.now() >= session->preparation_deadline_ns)
-    return refuse("spring_return_preparation_budget_expired");
+    return refuse(ErrorReason::spring_return_preparation_budget_expired);
   if (attached) {
     attached->participant = std::move(product.value());
     attached->execution = std::move(staged);
@@ -4927,8 +4778,7 @@ Result<void> ExecutionKernel::compute_spring_motion_replacement(
 Result<bool> ExecutionKernel::PrepareColdMotionAfterStop(const std::uint64_t candidate_id,
                                                          const ParticipantStopOutcomeDTO& incumbent) {
   if (scheduler_detach_started_.load(std::memory_order_seq_cst))
-    return Result<bool>::Err(ErrorDTO{kErrorExecutionRejected, "Participant scheduler is detached",
-                                      {{"reason", "scheduler_not_ready"}}});
+    return Result<bool>::Err(MakeError(kErrorExecutionRejected, ErrorReason::scheduler_not_ready));
   std::unique_lock lifecycle_lock(lifecycle_mutex_);
   if (worker_retirement_in_progress_locked())
     return Result<bool>::Ok(false);
@@ -4950,26 +4800,24 @@ Result<bool> ExecutionKernel::PrepareColdMotionAfterStop(const std::uint64_t can
     if (source->spring_activation_stop_event == incumbent.stop_event_id)
       return Result<bool>::Ok(true);
   }
-  const auto refuse = [](const char* reason) {
-    return Result<bool>::Err(ErrorDTO{kErrorExecutionRejected,
-                                      "Spring successor activation lacks exact settled authority",
-                                      {{"reason", reason}}});
+  const auto refuse = [](const ErrorReason reason) {
+    return Result<bool>::Err(MakeError(kErrorExecutionRejected, reason));
   };
   if (!candidate || !source || candidate->execution_id != candidate_id)
-    return refuse("spring_return_candidate_stale");
+    return refuse(ErrorReason::spring_return_candidate_stale);
   std::optional<ExecuteRequestDTO> request;
   {
     std::lock_guard lock(candidate->mutex);
     if (!candidate->authority.replacement || !candidate->authority.replacement->spring_return ||
         !candidate->authority.replacement->spring_return->stage ||
         !candidate->authority.replacement->spring_return->point || candidate->cancel_requested)
-      return refuse("spring_return_context_missing");
+      return refuse(ErrorReason::spring_return_context_missing);
     if (candidate->state != ResolvedPreparedMotionExecutionStateDTO::kColdPrepared ||
         !candidate->preparation_completed)
       return Result<bool>::Ok(false);
     if (!candidate->participant || !candidate->replacement_execution ||
         candidate->backend_prepare_result)
-      return refuse("spring_return_cold_product_unavailable");
+      return refuse(ErrorReason::spring_return_cold_product_unavailable);
     const auto& stage = *candidate->authority.replacement->spring_return->stage;
     const auto& captured = candidate->authority.replacement->source;
     const auto status = sm_.status();
@@ -4987,7 +4835,7 @@ Result<bool> ExecutionKernel::PrepareColdMotionAfterStop(const std::uint64_t can
         recovery_execution_state_locked(status) != ExecutionState::kStopped || !status.fact ||
         status.fact->kind != ParticipantExecutionFactKind::kPreemptedByAddressedStop ||
         status.fact->effect != ParticipantEffectKnowledge::kEffectSettled)
-      return refuse("spring_return_stop_not_settled");
+      return refuse(ErrorReason::spring_return_stop_not_settled);
     // The containing stage the owner settled with is this exact spring stage,
     // dispatched and succeeded in the spring-back hold mode.
     const auto& contained = addressed_stop_containment_;
@@ -4997,14 +4845,14 @@ Result<bool> ExecutionKernel::PrepareColdMotionAfterStop(const std::uint64_t can
         contained->attempt_disposition == StopStageAttemptDispositionDTO::kDispatched &&
         !contained->error &&
         contained->actual_provider_contract_mode == MotionControlledStopMode::kSpringBackHold;
-    if (!returned) return refuse("spring_return_not_the_completed_stage");
+    if (!returned) return refuse(ErrorReason::spring_return_not_the_completed_stage);
     std::lock_guard source_lock(source->mutex);
     if (source->execution_id != captured.execution_id ||
         source->backend_execution_generation != captured.execution_generation ||
         !source->last_dispatched_participant ||
         source->last_dispatched_participant->prepared_contract_digest !=
             captured.prepared_contract_digest)
-      return refuse("spring_return_source_stale");
+      return refuse(ErrorReason::spring_return_source_stale);
     request = candidate->replacement_execution->request;
     candidate->spring_activation_stop_event = incumbent.stop_event_id;
   }
@@ -5024,30 +4872,26 @@ Result<bool> ExecutionKernel::PrepareColdMotionAfterStop(const std::uint64_t can
     return Result<bool>::Err(activated.error());
   }
   return activated.value() == candidate_id ? Result<bool>::Ok(true)
-                                           : refuse("spring_return_candidate_identity_changed");
+                                           : refuse(ErrorReason::spring_return_candidate_identity_changed);
 }
 Result<std::uint64_t> ExecutionKernel::prepare_motion_replacement(
     std::shared_ptr<PreparedMotionSession> session) {
   if (scheduler_detach_started_.load(std::memory_order_seq_cst))
-    return Result<std::uint64_t>::Err(ErrorDTO{kErrorExecutionRejected, "Participant scheduler is detached",
-                                      {{"reason", "scheduler_not_ready"}}});
-  const auto reject = [](const char* reason) {
-    return Result<std::uint64_t>::Err(ErrorDTO{kErrorExecutionRejected,
-                                               "Motion replacement preparation was refused",
-                                               {{"reason", reason}}});
+    return Result<std::uint64_t>::Err(MakeError(kErrorExecutionRejected, ErrorReason::scheduler_not_ready));
+  const auto reject = [](const ErrorReason reason) {
+    return Result<std::uint64_t>::Err(MakeError(kErrorExecutionRejected, reason));
   };
   std::unique_lock lifecycle_lock(lifecycle_mutex_);
   if (scheduler_detach_started_.load(std::memory_order_seq_cst))
-    return Result<std::uint64_t>::Err(ErrorDTO{kErrorExecutionRejected, "Participant scheduler is detached",
-                                    {{"reason", "scheduler_not_ready"}}});
+    return Result<std::uint64_t>::Err(MakeError(kErrorExecutionRejected, ErrorReason::scheduler_not_ready));
   if (worker_retirement_in_progress_locked())
-    return reject("worker_retirement_in_progress");
+    return reject(ErrorReason::worker_retirement_in_progress);
   const auto& context = *session->authority.replacement;
   if (context.preparation_budget_ns <= 0 || session->authority.continuation ||
       (context.planning_budget_ns &&
        (*context.planning_budget_ns <= 0 ||
         *context.planning_budget_ns >= context.preparation_budget_ns)))
-    return reject("motion_replacement_context_invalid");
+    return reject(ErrorReason::motion_replacement_context_invalid);
   const auto& timeouts = session->authority.execution_request.timeouts;
   const double maximum_timeout_s =
       static_cast<double>(std::numeric_limits<std::int64_t>::max()) / 1e9;
@@ -5057,14 +4901,14 @@ Result<std::uint64_t> ExecutionKernel::prepare_motion_replacement(
        (!std::isfinite(*timeouts.zero_speed_hold_timeout_s) ||
         *timeouts.zero_speed_hold_timeout_s <= 0.0 ||
         *timeouts.zero_speed_hold_timeout_s >= maximum_timeout_s)))
-    return reject("motion_replacement_timeout_invalid");
+    return reject(ErrorReason::motion_replacement_timeout_invalid);
   std::shared_ptr<PreparedMotionSession> source;
   {
     std::lock_guard lock(prepared_motion_session_mutex_);
     source = active_prepared_motion_session_;
-    if (pending_prepared_motion_session_) return reject("motion_replacement_already_pending");
+    if (pending_prepared_motion_session_) return reject(ErrorReason::motion_replacement_already_pending);
   }
-  if (!source) return reject("motion_replacement_source_missing");
+  if (!source) return reject(ErrorReason::motion_replacement_source_missing);
   {
     std::lock_guard lock(source->mutex);
     const auto status = sm_.status();
@@ -5086,7 +4930,7 @@ Result<std::uint64_t> ExecutionKernel::prepare_motion_replacement(
          status.state != ExecutionState::kExecuting ||
          addressed_stop_fence_execution_id_.load(std::memory_order_acquire) ==
              source->execution_id))
-      return reject("motion_replacement_source_stale");
+      return reject(ErrorReason::motion_replacement_source_stale);
     if (!incoming.action_span || !incumbent.action_span ||
         incoming.action_span->action_source != ActionSource::kProgramNode ||
         incumbent.action_span->action_source != ActionSource::kProgramNode ||
@@ -5095,11 +4939,11 @@ Result<std::uint64_t> ExecutionKernel::prepare_motion_replacement(
         incoming.binding.control_binding_id != incumbent.binding.control_binding_id ||
         incoming.binding.control_binding_revision != incumbent.binding.control_binding_revision ||
         incoming.binding.resources != incumbent.binding.resources)
-      return reject("motion_replacement_scope_mismatch");
+      return reject(ErrorReason::motion_replacement_scope_mismatch);
   }
   if (replacement_preparation_thread_.joinable()) {
     if (replacement_preparation_thread_.get_id() == std::this_thread::get_id())
-      return reject("motion_replacement_computation_retiring");
+      return reject(ErrorReason::motion_replacement_computation_retiring);
     replacement_worker_retiring_ = true;
     auto replacement_worker = std::move(replacement_preparation_thread_);
     lifecycle_lock.unlock();
@@ -5109,8 +4953,7 @@ Result<std::uint64_t> ExecutionKernel::prepare_motion_replacement(
     replacement_worker_retiring_ = false;
     lifecycle_worker_retirement_cv_.notify_all();
     if (scheduler_detach_started_.load(std::memory_order_seq_cst))
-      return Result<std::uint64_t>::Err(ErrorDTO{kErrorExecutionRejected, "Participant scheduler is detached",
-                                      {{"reason", "scheduler_not_ready"}}});
+      return Result<std::uint64_t>::Err(MakeError(kErrorExecutionRejected, ErrorReason::scheduler_not_ready));
     // Joining is never an admission fence; recheck the incumbent after it.
     if (context.spring_return) {
       std::lock_guard lock(source->mutex);
@@ -5120,22 +4963,22 @@ Result<std::uint64_t> ExecutionKernel::prepare_motion_replacement(
     const auto status = sm_.status();
     if (!context.spring_return && (status.execution_id != context.source.execution_id ||
                                    status.fact || status.state != ExecutionState::kExecuting))
-      return reject("motion_replacement_source_stale");
+      return reject(ErrorReason::motion_replacement_source_stale);
   }
   const auto id = next_execution_id_.load(std::memory_order_relaxed);
-  if (id == std::numeric_limits<std::uint64_t>::max()) return reject("execution_id_exhausted");
+  if (id == std::numeric_limits<std::uint64_t>::max()) return reject(ErrorReason::execution_id_exhausted);
   session->execution_id = id;
   session->preparation_started_ns = clock_.now();
   if (session->preparation_started_ns >
       std::numeric_limits<std::int64_t>::max() - context.preparation_budget_ns)
-    return reject("motion_replacement_budget_unrepresentable");
+    return reject(ErrorReason::motion_replacement_budget_unrepresentable);
   session->preparation_deadline_ns =
       session->preparation_started_ns + context.preparation_budget_ns;
   session->replacement_validation_cancellation = std::make_shared<CollisionCancellationToken>();
   {
     std::lock_guard lock(prepared_motion_session_mutex_);
     if (active_prepared_motion_session_ != source || pending_prepared_motion_session_)
-      return reject("motion_replacement_source_stale");
+      return reject(ErrorReason::motion_replacement_source_stale);
     next_execution_id_.store(id + 1U, std::memory_order_relaxed);
     pending_prepared_motion_session_ = session;
   }
@@ -5151,22 +4994,18 @@ Result<std::uint64_t> ExecutionKernel::prepare_motion_replacement(
 Result<std::uint64_t> ExecutionKernel::prepare_spring_motion_attachment(
     ResolvedPreparedMotionExecutionRequestDTO request) {
   if (scheduler_detach_started_.load(std::memory_order_seq_cst))
-    return Result<std::uint64_t>::Err(ErrorDTO{kErrorExecutionRejected, "Participant scheduler is detached",
-                                      {{"reason", "scheduler_not_ready"}}});
-  const auto reject = [](const char* reason) {
-    return Result<std::uint64_t>::Err(ErrorDTO{kErrorExecutionRejected,
-                                               "Sent replacement cold computation was refused",
-                                               {{"reason", reason}}});
+    return Result<std::uint64_t>::Err(MakeError(kErrorExecutionRejected, ErrorReason::scheduler_not_ready));
+  const auto reject = [](const ErrorReason reason) {
+    return Result<std::uint64_t>::Err(MakeError(kErrorExecutionRejected, reason));
   };
   std::unique_lock lifecycle_lock(lifecycle_mutex_);
   if (scheduler_detach_started_.load(std::memory_order_seq_cst))
-    return Result<std::uint64_t>::Err(ErrorDTO{kErrorExecutionRejected, "Participant scheduler is detached",
-                                    {{"reason", "scheduler_not_ready"}}});
+    return Result<std::uint64_t>::Err(MakeError(kErrorExecutionRejected, ErrorReason::scheduler_not_ready));
   if (worker_retirement_in_progress_locked())
-    return reject("worker_retirement_in_progress");
+    return reject(ErrorReason::worker_retirement_in_progress);
   const auto abandoned_id = request.replacement->spring_return->abandoned_preparation_id;
   const auto budget = request.replacement->preparation_budget_ns;
-  if (budget <= 0 || request.continuation) return reject("motion_replacement_context_invalid");
+  if (budget <= 0 || request.continuation) return reject(ErrorReason::motion_replacement_context_invalid);
   const auto& timeouts = request.execution_request.timeouts;
   const double maximum_timeout_s =
       static_cast<double>(std::numeric_limits<std::int64_t>::max()) / 1e9;
@@ -5176,7 +5015,7 @@ Result<std::uint64_t> ExecutionKernel::prepare_spring_motion_attachment(
        (!std::isfinite(*timeouts.zero_speed_hold_timeout_s) ||
         *timeouts.zero_speed_hold_timeout_s <= 0.0 ||
         *timeouts.zero_speed_hold_timeout_s >= maximum_timeout_s)))
-    return reject("motion_replacement_timeout_invalid");
+    return reject(ErrorReason::motion_replacement_timeout_invalid);
   std::shared_ptr<PreparedMotionSession> source;
   std::shared_ptr<PreparedMotionSession> pending;
   {
@@ -5184,7 +5023,7 @@ Result<std::uint64_t> ExecutionKernel::prepare_spring_motion_attachment(
     source = active_prepared_motion_session_;
     pending = pending_prepared_motion_session_;
   }
-  if (!source || !pending) return reject("spring_return_candidate_stale");
+  if (!source || !pending) return reject(ErrorReason::spring_return_candidate_stale);
   const auto qualify = [&]() -> Result<void> {
     std::scoped_lock lock(source->mutex, pending->mutex);
     if (pending->execution_id != abandoned_id || !pending->authority.replacement ||
@@ -5227,7 +5066,7 @@ Result<std::uint64_t> ExecutionKernel::prepare_spring_motion_attachment(
     return Result<std::uint64_t>::Err(qualified.error());
   if (replacement_preparation_thread_.joinable()) {
     if (replacement_preparation_thread_.get_id() == std::this_thread::get_id())
-      return reject("motion_replacement_computation_retiring");
+      return reject(ErrorReason::motion_replacement_computation_retiring);
     replacement_worker_retiring_ = true;
     auto replacement_worker = std::move(replacement_preparation_thread_);
     lifecycle_lock.unlock();
@@ -5237,16 +5076,15 @@ Result<std::uint64_t> ExecutionKernel::prepare_spring_motion_attachment(
     replacement_worker_retiring_ = false;
     lifecycle_worker_retirement_cv_.notify_all();
     if (scheduler_detach_started_.load(std::memory_order_seq_cst))
-      return Result<std::uint64_t>::Err(ErrorDTO{kErrorExecutionRejected, "Participant scheduler is detached",
-                                      {{"reason", "scheduler_not_ready"}}});
+      return Result<std::uint64_t>::Err(MakeError(kErrorExecutionRejected, ErrorReason::scheduler_not_ready));
     if (const auto qualified = qualify(); !qualified.ok())
       return Result<std::uint64_t>::Err(qualified.error());
   }
   const auto id = next_execution_id_.load(std::memory_order_relaxed);
   const auto started = clock_.now();
-  if (id == std::numeric_limits<std::uint64_t>::max()) return reject("execution_id_exhausted");
+  if (id == std::numeric_limits<std::uint64_t>::max()) return reject(ErrorReason::execution_id_exhausted);
   if (started > std::numeric_limits<std::int64_t>::max() - budget)
-    return reject("motion_replacement_budget_unrepresentable");
+    return reject(ErrorReason::motion_replacement_budget_unrepresentable);
   auto validation_cancellation = std::make_shared<CollisionCancellationToken>();
   PreparedMotionSession::SpringColdProduct cold{
       std::move(request), id,   ResolvedPreparedMotionExecutionStateDTO::kPreparing, {}, {}, {},
@@ -5254,7 +5092,7 @@ Result<std::uint64_t> ExecutionKernel::prepare_spring_motion_attachment(
   {
     std::lock_guard owner_lock(prepared_motion_session_mutex_);
     if (active_prepared_motion_session_ != source || pending_prepared_motion_session_ != pending)
-      return reject("spring_return_candidate_stale");
+      return reject(ErrorReason::spring_return_candidate_stale);
     std::lock_guard lock(pending->mutex);
     pending->spring_cold_product.emplace(std::move(cold));
     pending->preparation_started_ns = started;
@@ -5288,17 +5126,14 @@ Result<void> ExecutionKernel::launch_motion_replacement_preparation(
     });
     return Result<void>::Ok();
   } catch (...) {
-    return Result<void>::Err(ErrorDTO{kErrorExecutionRejected,
-                                      "Motion replacement computation could not start",
-                                      {{"reason", "motion_replacement_computation_start_failed"}}});
+    return Result<void>::Err(MakeError(kErrorExecutionRejected, ErrorReason::motion_replacement_computation_start_failed));
   }
 }
 
 void ExecutionKernel::compute_motion_replacement(const std::stop_token stop_token,
                                                  std::shared_ptr<PreparedMotionSession> session) {
-  const auto failed = [](const char* reason) {
-    return ErrorDTO{
-        kErrorExecutionRejected, "Moving replacement preparation failed", {{"reason", reason}}};
+  const auto failed = [](const ErrorReason reason) {
+    return MakeError(kErrorExecutionRejected, reason);
   };
   std::optional<std::int64_t> backend_prepared_at;
   auto compute = [&]() -> Result<void> {
@@ -5317,7 +5152,7 @@ void ExecutionKernel::compute_motion_replacement(const std::stop_token stop_toke
       if (!active_prepared_motion_session_ ||
           active_prepared_motion_session_->execution_id != captured.execution_id ||
           pending_prepared_motion_session_ != session)
-        return Result<void>::Err(failed("motion_replacement_source_stale"));
+        return Result<void>::Err(failed(ErrorReason::motion_replacement_source_stale));
       std::lock_guard source_lock(active_prepared_motion_session_->mutex);
       source_product = active_prepared_motion_session_->last_dispatched_participant;
     }
@@ -5338,7 +5173,7 @@ void ExecutionKernel::compute_motion_replacement(const std::stop_token stop_toke
         captured.progress.source_timestamp_ns != captured.controller_sample.source_stamp_ns ||
         !std::isfinite(captured.controller_sample.cursor_s) ||
         captured.controller_sample.cursor_s < 0.0)
-      return Result<void>::Err(failed("motion_replacement_source_sample_invalid"));
+      return Result<void>::Err(failed(ErrorReason::motion_replacement_source_sample_invalid));
     // Actual cursor and remaining lead are rechecked at send and adoption;
     // the backend owns the confirmed scale hold through the connector.
     // The controller commands one unscaled period P ahead of its cursor. With
@@ -5351,7 +5186,7 @@ void ExecutionKernel::compute_motion_replacement(const std::stop_token stop_toke
     if (!std::isfinite(divergence) || divergence <= cursor ||
         source->trajectory.waypoints.empty() ||
         divergence >= source->trajectory.waypoints.back().time_from_start_s)
-      return Result<void>::Err(failed("motion_replacement_future_lead_unavailable"));
+      return Result<void>::Err(failed(ErrorReason::motion_replacement_future_lead_unavailable));
     auto prefix = slice_future_trajectory(source->trajectory, cursor);
     auto cut = sample_trajectory(source->trajectory, divergence);
     auto start = sample_trajectory(source->trajectory, cursor);
@@ -5375,13 +5210,13 @@ void ExecutionKernel::compute_motion_replacement(const std::stop_token stop_toke
           source->trajectory.waypoints.begin(), source->trajectory.waypoints.end(), divergence,
           [](const auto& point, double time) { return point.time_from_start_s < time; });
       if (cut_knot == source->trajectory.waypoints.begin() || points.size() < 2U)
-        return Result<void>::Err(failed("trajectory_splice_time_precision_lost"));
+        return Result<void>::Err(failed(ErrorReason::trajectory_splice_time_precision_lost));
       const double old_span = divergence - std::max(cursor, std::prev(cut_knot)->time_from_start_s);
       const double new_span = lead - points[points.size() - 2U].time_from_start_s;
       if (!(old_span > 0.0) || !(new_span > 0.0) ||
           std::abs(old_span - new_span) >
               std::min(1e-9, std::sqrt(std::numeric_limits<double>::epsilon()) * old_span))
-        return Result<void>::Err(failed("trajectory_splice_time_precision_lost"));
+        return Result<void>::Err(failed(ErrorReason::trajectory_splice_time_precision_lost));
       prefix.value().runtime_scale_bounds = source->trajectory.runtime_scale_bounds;
     }
     // Source milestones are not successor-authored obligations. A Cartesian
@@ -5393,7 +5228,7 @@ void ExecutionKernel::compute_motion_replacement(const std::stop_token stop_toke
     auto& request = prepared->request;
     if (request.target_mode != MotionTargetModeDTO::kAbsolute || request.target_reference ||
         request.offset_reference || request.goal_frame_reference)
-      return Result<void>::Err(failed("motion_replacement_target_not_resolved"));
+      return Result<void>::Err(failed(ErrorReason::motion_replacement_target_not_resolved));
     auto resolved = resolve_motion_target(request, nullptr, reference_resolver_);
     if (!resolved.ok()) return Result<void>::Err(resolved.error());
     request.motion = std::move(resolved.value());
@@ -5406,7 +5241,7 @@ void ExecutionKernel::compute_motion_replacement(const std::stop_token stop_toke
     const auto elapsed =
         motion_replacement_elapsed_ns(clock_.now(), session->preparation_started_ns);
     if (!elapsed || *elapsed >= context.preparation_budget_ns || stop_token.stop_requested())
-      return Result<void>::Err(failed("motion_replacement_preparation_budget_expired"));
+      return Result<void>::Err(failed(ErrorReason::motion_replacement_preparation_budget_expired));
     MovingReplacementInputDTO moving{
         captured.goal,
         captured.binding_epoch,
@@ -5429,7 +5264,7 @@ void ExecutionKernel::compute_motion_replacement(const std::stop_token stop_toke
             request.binding.retained_bundle_id ||
         inventory.projection_binding.projection_revision.graph_revision !=
             request.binding.graph_revision)
-      return Result<void>::Err(failed("motion_replacement_projection_mismatch"));
+      return Result<void>::Err(failed(ErrorReason::motion_replacement_projection_mismatch));
     if (auto admission = collision_validation_admission_error(); admission)
       return Result<void>::Err(std::move(*admission));
     // Contact and release rules only: this path keeps clearance 0.
@@ -5441,7 +5276,7 @@ void ExecutionKernel::compute_motion_replacement(const std::stop_token stop_toke
     });
     const auto start_ns = session->preparation_started_ns;
     if (start_ns > std::numeric_limits<std::int64_t>::max() - context.preparation_budget_ns)
-      return Result<void>::Err(failed("motion_replacement_budget_unrepresentable"));
+      return Result<void>::Err(failed(ErrorReason::motion_replacement_budget_unrepresentable));
     const auto deadline = schedule_scoped_deadline_if_attached(
         session->preparation_deadline_ns,
         [this, session, cancellation = session->replacement_validation_cancellation]() {
@@ -5454,8 +5289,7 @@ void ExecutionKernel::compute_motion_replacement(const std::stop_token stop_toke
           planner_.request_cancel();
         },
         SchedulerPriority::Monitoring);
-    if (!deadline) return Result<void>::Err(ErrorDTO{kErrorExecutionRejected,
-        "Participant scheduler is detached", {{"reason", "scheduler_not_ready"}}});
+    if (!deadline) return Result<void>::Err(MakeError(kErrorExecutionRejected, ErrorReason::scheduler_not_ready));
     struct DeadlineGuard {
       ExecutionKernel& owner;
       ScheduleHandle handle;
@@ -5471,7 +5305,7 @@ void ExecutionKernel::compute_motion_replacement(const std::stop_token stop_toke
     const auto completion_elapsed = motion_replacement_elapsed_ns(clock_.now(), start_ns);
     if (!completion_elapsed || *completion_elapsed >= context.preparation_budget_ns ||
         stop_token.stop_requested())
-      return Result<void>::Err(failed("motion_replacement_preparation_budget_expired"));
+      return Result<void>::Err(failed(ErrorReason::motion_replacement_preparation_budget_expired));
     resolve_motion_execution_timeout(request, *computed.value().planning.result.trajectory);
     ExecuteWorkerPlanPhaseResult planning;
     planning.plan_request = std::move(computed.value().planning.request);
@@ -5500,7 +5334,7 @@ void ExecutionKernel::compute_motion_replacement(const std::stop_token stop_toke
         session->execution_id, 0U, collision_curve, projection.value().live_sources);
     std::lock_guard lock(session->mutex);
     if (session->cancel_requested || stop_token.stop_requested())
-      return Result<void>::Err(failed("motion_replacement_cancelled"));
+      return Result<void>::Err(failed(ErrorReason::motion_replacement_cancelled));
     session->participant = std::move(product.value());
     session->replacement_execution = std::move(prepared);
     session->replacement_correlation = std::move(correlation);
@@ -5514,10 +5348,10 @@ void ExecutionKernel::compute_motion_replacement(const std::stop_token stop_toke
     try {
       return compute();
     } catch (const std::exception& error) {
-      return Result<void>::Err(ErrorDTO{
-          kErrorPlanningFailed, "Replacement preparation raised", {{"exception", error.what()}}});
+      return Result<void>::Err(caught_exception_error(
+          kErrorPlanningFailed, ErrorReason::replacement_preparation_exception, error));
     } catch (...) {
-      return Result<void>::Err(failed("motion_replacement_preparation_exception"));
+      return Result<void>::Err(failed(ErrorReason::motion_replacement_preparation_exception));
     }
   }();
   {
@@ -5639,9 +5473,7 @@ bool ExecutionKernel::service_motion_replacement(const std::stop_token stop_toke
         pending->state = ResolvedPreparedMotionExecutionStateDTO::kPreparationFailed;
         pending->error = !scene.ok()
                              ? scene.error()
-                             : ErrorDTO{kErrorPlanningTimeout,
-                                        "Replacement preparation budget expired before send",
-                                        {}};
+                             : MakeError(kErrorPlanningTimeout);
         pending->replacement_observation = PreparedMotionReplacementObservationDTO{
             PreparedMotionReplacementPhaseDTO::kNoEffect, {}, {}, {}, pending->error};
         notify_owner = true;
@@ -5655,9 +5487,7 @@ bool ExecutionKernel::service_motion_replacement(const std::stop_token stop_toke
             runtime_collision_protection_.execution_id != source.execution_id || !hazard ||
             *hazard) {
           pending->state = ResolvedPreparedMotionExecutionStateDTO::kPreparationFailed;
-          pending->error = ErrorDTO{kErrorExecutionRejected,
-                                    "Source runtime protection already owns containment",
-                                    {{"reason", "motion_replacement_source_hazard_authority"}}};
+          pending->error = MakeError(kErrorExecutionRejected, ErrorReason::motion_replacement_source_hazard_authority);
           pending->replacement_observation = PreparedMotionReplacementObservationDTO{
               PreparedMotionReplacementPhaseDTO::kNoEffect, {}, {}, {}, pending->error};
           notify_owner = true;
@@ -5691,13 +5521,9 @@ bool ExecutionKernel::service_motion_replacement(const std::stop_token stop_toke
     const auto recheck = [this, stop_revocation,
                           epoch = *protection_epoch]() -> std::optional<ErrorDTO> {
       if (stop_revocation_generation_.load(std::memory_order_acquire) != stop_revocation)
-        return ErrorDTO{kErrorExecutionRejected,
-                        "A Stop revoked the motion replacement before its send",
-                        {{"reason", "motion_replacement_stop_revoked"}}};
+        return MakeError(kErrorExecutionRejected, ErrorReason::motion_replacement_stop_revoked);
       if (runtime_collision_protection_epoch_.load(std::memory_order_acquire) != epoch)
-        return ErrorDTO{kErrorExecutionRejected,
-                        "Source runtime protection changed before the replacement send",
-                        {{"reason", "motion_replacement_source_hazard_authority"}}};
+        return MakeError(kErrorExecutionRejected, ErrorReason::motion_replacement_source_hazard_authority);
       return std::nullopt;
     };
     auto receipt = execution_backend_.DispatchReplacement(source, pending->execution_id,
@@ -5713,7 +5539,7 @@ bool ExecutionKernel::service_motion_replacement(const std::stop_token stop_toke
             PreparedMotionReplacementPhaseDTO::kNoEffect, {}, {}, {}, receipt.command.error};
         pending->state = ResolvedPreparedMotionExecutionStateDTO::kPreparationFailed;
         pending->error = receipt.command.error.value_or(
-            ErrorDTO{kErrorExecutionRejected, "Replacement was not dispatched", {}});
+            MakeError(kErrorExecutionRejected));
         notify_owner = true;
       } else {
         pending->replacement_observation = PreparedMotionReplacementObservationDTO{
@@ -5725,15 +5551,12 @@ bool ExecutionKernel::service_motion_replacement(const std::stop_token stop_toke
           pending->replacement_execution->exec_start_ns = *receipt.submitted_at_ns;
           pending->replacement_execution->last_runtime_scale_sample_ns = *receipt.submitted_at_ns;
         } else {
-          pending->error = ErrorDTO{
-              kErrorInvariantViolation, "Replacement submission time is unavailable", {}};
+          pending->error = MakeError(kErrorInvariantViolation);
         }
         if (receipt.handle) {
           if (const auto invalid = prepared_execution_handle_field_error(
                   *receipt.handle, *pending->participant, binding.controller_goal_id)) {
-            pending->error = ErrorDTO{kErrorInvariantViolation,
-                                      "Replacement handle crosses dispatch identity",
-                                      {{"reason", std::string(*invalid)}}};
+            pending->error = MakeError(kErrorInvariantViolation, *invalid);
           } else {
             pending->replacement_execution->execution_handle = std::move(*receipt.handle);
             pending->backend_execution_generation =
@@ -5744,7 +5567,7 @@ bool ExecutionKernel::service_motion_replacement(const std::stop_token stop_toke
           }
         } else {
           pending->error = receipt.command.error.value_or(
-              ErrorDTO{kErrorExecutionRejected, "Replacement send outcome is unresolved", {}});
+              MakeError(kErrorExecutionRejected));
         }
         notify_owner = pending->error.has_value();
       }
@@ -5810,11 +5633,9 @@ Result<bool> ExecutionKernel::ProvePreparedMotionReplacement(
   // rest is today's engine order minus that lock. No submission lock: a speed
   // acceptance orders itself against "apply" by the scale lock.
   if (scheduler_detach_started_.load(std::memory_order_seq_cst))
-    return Result<bool>::Err(ErrorDTO{kErrorExecutionRejected, "Participant scheduler is detached",
-                                      {{"reason", "scheduler_not_ready"}}});
-  const auto reject = [](const char* reason) {
-    return Result<bool>::Err(ErrorDTO{
-        kErrorExecutionRejected, "Replacement adoption was refused", {{"reason", reason}}});
+    return Result<bool>::Err(MakeError(kErrorExecutionRejected, ErrorReason::scheduler_not_ready));
+  const auto reject = [](const ErrorReason reason) {
+    return Result<bool>::Err(MakeError(kErrorExecutionRejected, reason));
   };
   // No other writer changes these three pointers while the worker is between
   // "prove" and "apply": the worker is parked inside this call and "apply"
@@ -5831,7 +5652,7 @@ Result<bool> ExecutionKernel::ProvePreparedMotionReplacement(
   if (!pending || !incumbent || !current || pending->execution_id != candidate_id ||
       incumbent->execution_id != source.execution_id ||
       current->execution_id != source.execution_id)
-    return reject("motion_replacement_source_stale");
+    return reject(ErrorReason::motion_replacement_source_stale);
   std::scoped_lock session_lock(pending->mutex, incumbent->mutex);
   // Only this engine's motion worker, parked at its safe point.
   if (current_motion_worker != this || !pending->worker_parked) return Result<bool>::Ok(false);
@@ -5846,11 +5667,11 @@ Result<bool> ExecutionKernel::ProvePreparedMotionReplacement(
       pending->replacement_observation->phase !=
           PreparedMotionReplacementPhaseDTO::kReadyToCommit ||
       addressed_stop_fence_execution_id_.load(std::memory_order_acquire) == source.execution_id)
-    return reject("motion_replacement_adoption_proof_incomplete");
+    return reject(ErrorReason::motion_replacement_adoption_proof_incomplete);
   auto& next = *pending->replacement_execution;
   const auto* motion = std::get_if<PreparedMotionExecutionDTO>(&pending->participant->payload);
   if (!motion || !motion->plan_request.moving_replacement)
-    return reject("motion_replacement_prepared_context_missing");
+    return reject(ErrorReason::motion_replacement_prepared_context_missing);
   const auto scene = check_motion_replacement_scene(*pending);
   if (!scene.ok()) return Result<bool>::Err(scene.error());
   std::lock_guard protection_lock(runtime_collision_protection_mutex_);
@@ -5859,14 +5680,14 @@ Result<bool> ExecutionKernel::ProvePreparedMotionReplacement(
       status.state != ExecutionState::kExecuting || !runtime_collision_protection_.active ||
       runtime_collision_protection_.execution_id != source.execution_id ||
       !runtime_collision_query_session_.load(std::memory_order_acquire))
-    return reject("motion_replacement_runtime_protection_stale");
+    return reject(ErrorReason::motion_replacement_runtime_protection_stale);
   {
     std::lock_guard projection_lock(runtime_collision_state_projection_mutex_);
     if (!runtime_collision_state_projection_ ||
         !runtime_collision_projection_continues(*runtime_collision_state_projection_,
                                                 *pending->replacement_projection) ||
         !same_contact_rules(current->request, next.request))
-      return reject("motion_replacement_monitor_context_changed");
+      return reject(ErrorReason::motion_replacement_monitor_context_changed);
   }
   // The source's hazard authority is no longer read here: the Kernel's
   // "decide" step closes it (OD-175 D2, `CloseMotionReplacementHazard`).
@@ -5886,9 +5707,9 @@ Result<bool> ExecutionKernel::ProvePreparedMotionReplacement(
                                        current->request.binding) ||
         !resolved_scale_command_well_formed(*next.request.initial_runtime_scale) ||
         !resolved_scale_target_matches(*next.request.initial_runtime_scale, next.request.binding))
-      return reject("motion_replacement_scale_authority_stale");
+      return reject(ErrorReason::motion_replacement_scale_authority_stale);
     if (runtime_scale_acceptance_sequence_ == std::numeric_limits<std::uint64_t>::max())
-      return reject("runtime_scale_acceptance_sequence_exhausted");
+      return reject(ErrorReason::runtime_scale_acceptance_sequence_exhausted);
   }
   // The participant's proof reads (its own lock, the adapter's facts).
   const auto proven = execution_backend_.ProveReplacement(source, candidate_id);
@@ -5988,9 +5809,7 @@ Result<PreparedMotionReplacementSourceDTO> ExecutionKernel::CaptureMotionReplace
       !session->last_dispatched_participant || session->backend_execution_generation == 0U ||
       addressed_stop_fence_execution_id_.load(std::memory_order_acquire) == execution_id) {
     return Result<PreparedMotionReplacementSourceDTO>::Err(
-        ErrorDTO{kErrorExecutionRejected,
-                 "Motion replacement source is no longer executing",
-                 {{"reason", "motion_replacement_source_stale"}}});
+        MakeError(kErrorExecutionRejected, ErrorReason::motion_replacement_source_stale));
   }
   const auto& request = session->authority.execution_request;
   const ControllerGoalId goal = request.binding.controller_goal_id;
@@ -6010,9 +5829,7 @@ Result<PreparedMotionReplacementSourceDTO> ExecutionKernel::CaptureMotionReplace
       source.progress.source_timestamp_ns != source.controller_sample.source_stamp_ns ||
       source.progress.received_timestamp_ns != source.controller_sample.local_receipt_stamp_ns)
     return Result<PreparedMotionReplacementSourceDTO>::Err(
-        ErrorDTO{kErrorExecutionRejected,
-                 "Replacement source facts do not identify one sample",
-                 {{"reason", "motion_replacement_source_sample_mismatch"}}});
+        MakeError(kErrorExecutionRejected, ErrorReason::motion_replacement_source_sample_mismatch));
   return captured;
 }
 
@@ -6027,23 +5844,17 @@ Result<ResolvedPreparedMotionExecutionSnapshotDTO> ExecutionKernel::ObservePrepa
   }
   if (!session) {
     return Result<ResolvedPreparedMotionExecutionSnapshotDTO>::Err(
-        ErrorDTO{kErrorMissingReference,
-                 "Prepared motion session is not resident",
-                 {{"reason", "prepared_motion_session_missing"}}});
+        MakeError(kErrorMissingReference, ErrorReason::prepared_motion_session_missing));
   }
   std::lock_guard lock(session->mutex);
   if (session->execution_id != execution_id) {
     return Result<ResolvedPreparedMotionExecutionSnapshotDTO>::Err(
-        ErrorDTO{kErrorMissingReference,
-                 "Prepared motion execution identity is stale",
-                 {{"reason", "prepared_motion_execution_id_mismatch"}}});
+        MakeError(kErrorMissingReference, ErrorReason::prepared_motion_execution_id_mismatch));
   }
   if ((session->backend_execution_generation != 0U) !=
       static_cast<bool>(session->last_dispatched_participant))
     return Result<ResolvedPreparedMotionExecutionSnapshotDTO>::Err(
-        ErrorDTO{kErrorInvariantViolation,
-                 "Dispatched motion source is inconsistent",
-                 {{"reason", "prepared_motion_dispatch_source_invalid"}}});
+        MakeError(kErrorInvariantViolation, ErrorReason::prepared_motion_dispatch_source_invalid));
   // A committed send that the addressed Stop's stage refused ended cancelled
   // before dispatch (`end_send_refused_by_addressed_stop`): resolved.
   if (session->dispatch_gate.load(std::memory_order_acquire) ==
@@ -6053,9 +5864,7 @@ Result<ResolvedPreparedMotionExecutionSnapshotDTO> ExecutionKernel::ObservePrepa
         session->send_outcome_known.load(std::memory_order_acquire)) &&
       !session->authority.replacement)
     return Result<ResolvedPreparedMotionExecutionSnapshotDTO>::Err(
-        ErrorDTO{kErrorInvariantViolation,
-                 "A committed dispatch has not produced a verified motion source",
-                 {{"reason", "prepared_motion_dispatch_outcome_unresolved"}}});
+        MakeError(kErrorInvariantViolation, ErrorReason::prepared_motion_dispatch_outcome_unresolved));
   const auto cursor =
       session->last_dispatched_participant
           ? execution_backend_.stopped_trajectory_time_s(session->backend_execution_generation)
@@ -6069,9 +5878,7 @@ Result<ResolvedPreparedMotionExecutionSnapshotDTO> ExecutionKernel::ObservePrepa
         !motion || motion->trajectory.waypoints.empty() ||
         *cursor > motion->trajectory.waypoints.back().time_from_start_s)
       return Result<ResolvedPreparedMotionExecutionSnapshotDTO>::Err(
-          ErrorDTO{kErrorInvariantViolation,
-                   "Backend returned an invalid original trajectory cursor",
-                   {{"reason", "prepared_motion_cursor_invalid"}}});
+          MakeError(kErrorInvariantViolation, ErrorReason::prepared_motion_cursor_invalid));
   }
   std::optional<ResolvedPreparedMotionSpringColdResultDTO> cold;
   if (session->spring_cold_product) {
@@ -6092,8 +5899,7 @@ Result<ResolvedPreparedMotionExecutionSnapshotDTO> ExecutionKernel::ObservePrepa
 Result<void> ExecutionKernel::DispatchPreparedMotion(
     const std::uint64_t execution_id, const ContentDigest& prepared_contract_digest) {
   if (scheduler_detach_started_.load(std::memory_order_seq_cst))
-    return Result<void>::Err(ErrorDTO{kErrorExecutionRejected, "Participant scheduler is detached",
-                                      {{"reason", "scheduler_not_ready"}}});
+    return Result<void>::Err(MakeError(kErrorExecutionRejected, ErrorReason::scheduler_not_ready));
   std::shared_ptr<PreparedMotionSession> session;
   {
     std::lock_guard lock(prepared_motion_session_mutex_);
@@ -6102,24 +5908,18 @@ Result<void> ExecutionKernel::DispatchPreparedMotion(
       session = pending_prepared_motion_session_;
   }
   if (!session) {
-    return Result<void>::Err(ErrorDTO{kErrorMissingReference,
-                                      "Prepared motion session is not resident",
-                                      {{"reason", "prepared_motion_session_missing"}}});
+    return Result<void>::Err(MakeError(kErrorMissingReference, ErrorReason::prepared_motion_session_missing));
   }
   {
     std::lock_guard lock(session->mutex);
     if (session->execution_id != execution_id) {
-      return Result<void>::Err(ErrorDTO{kErrorMissingReference,
-                                        "Prepared motion execution identity is stale",
-                                        {{"reason", "prepared_motion_execution_id_mismatch"}}});
+      return Result<void>::Err(MakeError(kErrorMissingReference, ErrorReason::prepared_motion_execution_id_mismatch));
     }
     if (session->state != ResolvedPreparedMotionExecutionStateDTO::kPrepared ||
         !session->participant ||
         session->participant->prepared_contract_digest != prepared_contract_digest) {
       return Result<void>::Err(
-          ErrorDTO{kErrorInvalidRequest,
-                   "Prepared motion dispatch does not name the exact ready contract",
-                   {{"reason", "prepared_motion_dispatch_mismatch"}}});
+          MakeError(kErrorInvalidRequest, ErrorReason::prepared_motion_dispatch_mismatch));
     }
     session->dispatch_requested = true;
     session->state = ResolvedPreparedMotionExecutionStateDTO::kDispatchRequested;
@@ -6132,8 +5932,7 @@ Result<void> ExecutionKernel::DispatchPreparedMotion(
 
 Result<void> ExecutionKernel::CancelPreparedMotion(const std::uint64_t execution_id) {
   if (scheduler_detach_started_.load(std::memory_order_seq_cst))
-    return Result<void>::Err(ErrorDTO{kErrorExecutionRejected, "Participant scheduler is detached",
-                                      {{"reason", "scheduler_not_ready"}}});
+    return Result<void>::Err(MakeError(kErrorExecutionRejected, ErrorReason::scheduler_not_ready));
   std::shared_ptr<PreparedMotionSession> session;
   {
     std::lock_guard lock(prepared_motion_session_mutex_);
@@ -6142,9 +5941,7 @@ Result<void> ExecutionKernel::CancelPreparedMotion(const std::uint64_t execution
       session = pending_prepared_motion_session_;
   }
   if (!session) {
-    return Result<void>::Err(ErrorDTO{kErrorMissingReference,
-                                      "Prepared motion session is not resident",
-                                      {{"reason", "prepared_motion_session_missing"}}});
+    return Result<void>::Err(MakeError(kErrorMissingReference, ErrorReason::prepared_motion_session_missing));
   }
   if (session->authority.replacement) {
     bool sent_refusal = false;
@@ -6175,25 +5972,19 @@ Result<void> ExecutionKernel::CancelPreparedMotion(const std::uint64_t execution
     execution_backend_.WakeWaiters();
     if (sent_refusal)
       return Result<void>::Err(
-          ErrorDTO{kErrorExecutionRejected,
-                   "A possibly sent replacement requires the existing Stop owner",
-                   {}});
+          MakeError(kErrorExecutionRejected));
     return Result<void>::Ok();
   }
   {
     std::lock_guard lock(session->mutex);
     if (session->execution_id != execution_id) {
-      return Result<void>::Err(ErrorDTO{kErrorMissingReference,
-                                        "Prepared motion execution identity is stale",
-                                        {{"reason", "prepared_motion_execution_id_mismatch"}}});
+      return Result<void>::Err(MakeError(kErrorMissingReference, ErrorReason::prepared_motion_execution_id_mismatch));
     }
     if (session->state == ResolvedPreparedMotionExecutionStateDTO::kDispatched ||
         session->dispatch_gate.load(std::memory_order_acquire) ==
             PreparedMotionDispatchGate::kCommitted) {
       return Result<void>::Err(
-          ErrorDTO{std::string(to_string(ErrorCode::kInvalidStateTransition)),
-                   "A dispatched participant requires the prepared Stop-stage path",
-                   {{"reason", "prepared_motion_already_dispatched"}}});
+          MakeError(ErrorCode::kInvalidStateTransition, ErrorReason::prepared_motion_already_dispatched));
     }
     if (session->state == ResolvedPreparedMotionExecutionStateDTO::kPreparationFailed ||
         session->state == ResolvedPreparedMotionExecutionStateDTO::kCancelledPreDispatch) {
@@ -6212,16 +6003,14 @@ Result<void> ExecutionKernel::CancelPreparedMotion(const std::uint64_t execution
 
 Result<bool> ExecutionKernel::RetireCancelledPreparedMotion(const std::uint64_t candidate_id) {
   if (scheduler_detach_started_.load(std::memory_order_seq_cst))
-    return Result<bool>::Err(ErrorDTO{kErrorExecutionRejected, "Participant scheduler is detached",
-                                      {{"reason", "scheduler_not_ready"}}});
+    return Result<bool>::Err(MakeError(kErrorExecutionRejected, ErrorReason::scheduler_not_ready));
   return retire_prepared_motion_membership_for_recovery(candidate_id, 0U);
 }
 
 Result<bool> ExecutionKernel::RetireRebuiltUnknownPreparedMotion(
     const std::uint64_t source_id, const std::uint64_t candidate_id) {
   if (scheduler_detach_started_.load(std::memory_order_seq_cst))
-    return Result<bool>::Err(ErrorDTO{kErrorExecutionRejected, "Participant scheduler is detached",
-                                      {{"reason", "scheduler_not_ready"}}});
+    return Result<bool>::Err(MakeError(kErrorExecutionRejected, ErrorReason::scheduler_not_ready));
   if (source_id == 0U) return Result<bool>::Err(ErrorCode::kInvalidRequest);
   return retire_prepared_motion_membership_for_recovery(candidate_id, source_id);
 }
@@ -6408,8 +6197,7 @@ Result<uint64_t> ExecutionKernel::execute_impl(
   MANYFORGE_PRE_EXECUTE_TEST_POINT();
   std::unique_lock<std::mutex> lifecycle_lock(lifecycle_mutex_);
   if (scheduler_detach_started_.load(std::memory_order_seq_cst))
-    return Result<uint64_t>::Err(ErrorDTO{kErrorExecutionRejected, "Participant scheduler is detached",
-                                    {{"reason", "scheduler_not_ready"}}});
+    return Result<uint64_t>::Err(MakeError(kErrorExecutionRejected, ErrorReason::scheduler_not_ready));
   const bool cold_reuse = prepared_session && prepared_session->authority.replacement &&
                          prepared_session->authority.replacement->spring_return;
   std::shared_ptr<const PreparedOperationParticipantDTO> cold_product;
@@ -6420,16 +6208,13 @@ Result<uint64_t> ExecutionKernel::execute_impl(
         prepared_session->state != ResolvedPreparedMotionExecutionStateDTO::kColdPrepared ||
         !prepared_session->spring_activation_stop_event || prepared_session->cancel_requested ||
         !prepared_session->participant || !prepared_session->replacement_execution)
-      return Result<uint64_t>::Err(ErrorDTO{kErrorExecutionRejected,
-          "Cold activation no longer owns its exact prepared product",
-          {{"reason", "spring_return_activation_stale"}}});
+      return Result<uint64_t>::Err(MakeError(kErrorExecutionRejected, ErrorReason::spring_return_activation_stale));
     cold_product = prepared_session->participant;
   }
   clear_runtime_collision_state_projection();
   if (worker_retirement_in_progress_locked()) {
-    return Result<uint64_t>::Err(ErrorDTO{kErrorExecutionRejected,
-                                          "Execution worker retirement is in progress",
-                                          {{"reason_code", "worker_retirement_in_progress"}}});
+    return Result<uint64_t>::Err(
+        MakeError(kErrorExecutionRejected, ErrorReason::worker_retirement_in_progress));
   }
 
   const auto admission_status = sm_.status();
@@ -6438,13 +6223,10 @@ Result<uint64_t> ExecutionKernel::execute_impl(
   }
   if (!retire_execute_worker(lifecycle_lock, cold_reuse)) {
     return Result<uint64_t>::Err(
-        ErrorDTO{kErrorExecutionRejected,
-                 "Execution cannot be started from the active execution worker",
-                 {{"reason_code", "worker_retirement_self_thread"}}});
+        MakeError(kErrorExecutionRejected, ErrorReason::worker_retirement_self_thread));
   }
   if (scheduler_detach_started_.load(std::memory_order_seq_cst))
-    return Result<uint64_t>::Err(ErrorDTO{kErrorExecutionRejected, "Participant scheduler is detached",
-                                          {{"reason", "scheduler_not_ready"}}});
+    return Result<uint64_t>::Err(MakeError(kErrorExecutionRejected, ErrorReason::scheduler_not_ready));
   planning_reset_requested_.store(false, std::memory_order_release);
 
   if (const auto& fact = admission_status.fact; fact.has_value()) {
@@ -6456,12 +6238,10 @@ Result<uint64_t> ExecutionKernel::execute_impl(
       return Result<uint64_t>::Err(ErrorCode::kExecutionRejected);
     }
     if (fact->effect == ParticipantEffectKnowledge::kEffectUncertain) {
+      link::ErrorDetailsInvalidRequestT details;
+      details.participant_fact = to_string(fact->kind);
       return Result<uint64_t>::Err(
-          ErrorDTO{kErrorInvalidRequest,
-                   "Execution effect is uncertain; explicit recovery action required",
-                   {{"requires_operator_intervention", "true"},
-                    {"reason_code", "intervention_required"},
-                    {"participant_fact", to_string(fact->kind)}}});
+          MakeError(kErrorInvalidRequest, ErrorReason::intervention_required, std::move(details)));
     }
     // Motion-free retirement of the previous ended execution.
     if (const auto retired = retire_prepared_motion_membership(
@@ -6493,36 +6273,24 @@ Result<uint64_t> ExecutionKernel::execute_impl(
   if (!std::isfinite(request.timeouts.planning_timeout_s) ||
       request.timeouts.planning_timeout_s <= 0.0) {
     return Result<uint64_t>::Err(
-        ErrorDTO{kErrorInvalidRequest,
-                 "planning_timeout_s must be finite and strictly positive",
-                 {{"reason_code", "invalid_planning_timeout"},
-                  {"planning_timeout_s", std::to_string(request.timeouts.planning_timeout_s)}}});
+        MakeError(kErrorInvalidRequest, ErrorReason::invalid_planning_timeout));
   }
   if (!std::isfinite(request.timeouts.execution_timeout_s) ||
       request.timeouts.execution_timeout_s <= 0.0) {
     return Result<uint64_t>::Err(
-        ErrorDTO{kErrorInvalidRequest,
-                 "execution_timeout_s must be finite and strictly positive",
-                 {{"reason_code", "invalid_execution_timeout"},
-                  {"execution_timeout_s", std::to_string(request.timeouts.execution_timeout_s)}}});
+        MakeError(kErrorInvalidRequest, ErrorReason::invalid_execution_timeout));
   }
   if (request.timeouts.zero_speed_hold_timeout_s.has_value() &&
       (!std::isfinite(*request.timeouts.zero_speed_hold_timeout_s) ||
        *request.timeouts.zero_speed_hold_timeout_s <= 0.0)) {
     return Result<uint64_t>::Err(
-        ErrorDTO{kErrorInvalidRequest,
-                 "zero_speed_hold_timeout_s must be finite and strictly positive when set",
-                 {{"reason_code", "invalid_zero_speed_hold_timeout"},
-                  {"zero_speed_hold_timeout_s",
-                   std::to_string(*request.timeouts.zero_speed_hold_timeout_s)}}});
+        MakeError(kErrorInvalidRequest, ErrorReason::invalid_zero_speed_hold_timeout));
   }
 
   const uint64_t exec_id = cold_reuse ? prepared_session->execution_id
                                     : next_execution_id_.load(std::memory_order_relaxed);
   if (exec_id == std::numeric_limits<std::uint64_t>::max()) {
-    return Result<uint64_t>::Err(ErrorDTO{kErrorExecutionRejected,
-                                          "Execution identity space is exhausted",
-                                          {{"reason", "execution_id_exhausted"}}});
+    return Result<uint64_t>::Err(MakeError(kErrorExecutionRejected, ErrorReason::execution_id_exhausted));
   }
   // The previous prepared membership has retired. Its addressed Stop receipt
   // remains in the owner's history, but cannot own this new execution.
@@ -6624,17 +6392,13 @@ Result<uint64_t> ExecutionKernel::execute_impl(
   auto retained_scene = std::move(retained_scene_result.value());
   const auto projection_binding = retained_scene.binding();
   if (!projection_binding.valid()) {
-    return reject_admission(ErrorDTO{kErrorExecutionRejected,
-                                     "Retained planner projection binding is invalid",
-                                     {{"reason", "planner_projection_binding_invalid"}}});
+    return reject_admission(MakeError(kErrorExecutionRejected, ErrorReason::planner_projection_binding_invalid));
   }
   if (synchronized_scene.has_value() &&
       !ProjectionIsSameOrForwardInLineage(projection_binding.projection_revision,
                                            *synchronized_scene)) {
     return reject_admission(
-        ErrorDTO{kErrorExecutionRejected,
-                 "Retained planner projection does not include the synchronized scene",
-                 {{"reason", "planning_scene_synchronization_raced"}}});
+        MakeError(kErrorExecutionRejected, ErrorReason::planning_scene_synchronization_raced));
   }
   ExecuteRequestDTO resolved_request(request);
   std::shared_ptr<const CollisionClearanceMargins> rule_margins;
@@ -6660,11 +6424,9 @@ Result<uint64_t> ExecutionKernel::execute_impl(
                         request.goal_frame_reference.has_value())) {
     if (!synced_state.has_value()) {
       return reject_admission(
-          ErrorDTO{kErrorStartStateMismatch,
-                   "Referenced motion requires an authority-selected start state",
-                   {{"reason", request.target_mode == MotionTargetModeDTO::kRelative
-                                   ? "relative_start_state_unavailable"
-                                   : "goal_frame_start_state_unavailable"}}});
+          MakeError(kErrorStartStateMismatch, request.target_mode == MotionTargetModeDTO::kRelative
+                                                  ? ErrorReason::relative_start_state_unavailable
+                                                  : ErrorReason::goal_frame_start_state_unavailable));
     }
     const auto capture_time_ns = clock_.now();
     auto observed_publication = observed_state_.addressed_publication(
@@ -6708,9 +6470,7 @@ Result<uint64_t> ExecutionKernel::execute_impl(
         resolution_context->runtime_object_bindings != capture.runtime_object_bindings ||
         resolution_context->captured_at_ns != capture.captured_at_ns) {
       return reject_admission(
-          ErrorDTO{kErrorExecutionRejected,
-                   "Program reference context differs from the retained admission",
-                   {{"reason", "program_frame_resolution_context_invalid"}}});
+          MakeError(kErrorExecutionRejected, ErrorReason::program_frame_resolution_context_invalid));
     }
   }
   auto resolved_motion =
@@ -6738,9 +6498,7 @@ Result<uint64_t> ExecutionKernel::execute_impl(
   if (continuation) resolved_request.cache_mode = CacheMode::kDisable;
 
   if (!synced_state.has_value()) {
-    return reject_admission(ErrorDTO{kErrorStartStateMismatch,
-                                     "Planning requires an authority-selected observed start state",
-                                     {{"reason", "planning_start_state_unavailable"}}});
+    return reject_admission(MakeError(kErrorStartStateMismatch, ErrorReason::planning_start_state_unavailable));
   }
   if (!cold_reuse) {
     auto dynamic_start_contacts = discover_dynamic_carried_start_contacts(
@@ -6758,9 +6516,7 @@ Result<uint64_t> ExecutionKernel::execute_impl(
         motion.trajectory, *synced_state, request.tolerances.joint_position_tol_rad);
     const auto goal = cached_trajectory_matches_request_goal(kinematics_, motion.trajectory, resolved_request);
     if (!start.compatible || !goal.compatible)
-      return reject_admission(ErrorDTO{kErrorStartStateMismatch,
-          "Spring successor no longer matches the settled start or admitted target",
-          {{"reason", "spring_return_start_or_target_changed"}}});
+      return reject_admission(MakeError(kErrorStartStateMismatch, ErrorReason::spring_return_start_or_target_changed));
     prepared.trajectory = motion.trajectory;
   }
   // W12 (OD-470 (az)): a submit of the robot's previewed intent from an
@@ -7048,8 +6804,7 @@ void ExecutionKernel::complete_addressed_participant_stop_fence(
 Result<AddressedParticipantStopSettlementDTO> ExecutionKernel::settle_addressed_participant_stop(
     const AddressedParticipantStopSettlementRequestDTO& request) {
   if (scheduler_detach_started_.load(std::memory_order_seq_cst))
-    return Result<AddressedParticipantStopSettlementDTO>::Err(ErrorDTO{kErrorExecutionRejected, "Participant scheduler is detached",
-                                      {{"reason", "scheduler_not_ready"}}});
+    return Result<AddressedParticipantStopSettlementDTO>::Err(MakeError(kErrorExecutionRejected, ErrorReason::scheduler_not_ready));
   const auto& containment = request.containment;
   const auto stop_event_id = request.stop_event_id;
   const auto dispatched_containment_complete =
@@ -7074,9 +6829,7 @@ Result<AddressedParticipantStopSettlementDTO> ExecutionKernel::settle_addressed_
       (!dispatched_containment_complete && !no_effect_cancellation_complete) ||
       containment.request.stop_event_id != stop_event_id) {
     return Result<AddressedParticipantStopSettlementDTO>::Err(
-        ErrorDTO{kErrorInvalidRequest,
-                 "Addressed Stop settlement handoff is incomplete",
-                 {{"reason", "addressed_participant_stop_settlement_handoff_invalid"}}});
+        MakeError(kErrorInvalidRequest, ErrorReason::addressed_participant_stop_settlement_handoff_invalid));
   }
 
   if (request.payload_kind == OperationParticipantPayloadKind::kCapabilityCommand) {
@@ -7090,9 +6843,7 @@ Result<AddressedParticipantStopSettlementDTO> ExecutionKernel::settle_addressed_
   }
   if (!session) {
     return Result<AddressedParticipantStopSettlementDTO>::Err(
-        ErrorDTO{kErrorMissingReference,
-                 "Addressed Stop names no resident prepared motion",
-                 {{"reason", "addressed_motion_stop_session_missing"}}});
+        MakeError(kErrorMissingReference, ErrorReason::addressed_motion_stop_session_missing));
   }
 
   EventDeferralScope event_scope(*this);
@@ -7109,34 +6860,27 @@ Result<AddressedParticipantStopSettlementDTO> ExecutionKernel::settle_addressed_
         containment.request.participant_id != binding.participant_id ||
         containment.request.controller_goal_id != binding.controller_goal_id) {
       // Typed details name each field that did not match.
-      std::map<std::string, std::string> details{
-          {"reason", "addressed_motion_stop_execution_mismatch"},
-          {"requested_execution_id", std::to_string(request.execution_id)},
-          {"current_execution_id", std::to_string(session->execution_id)}};
-      std::string mismatched;
-      const auto mismatch = [&](const char* field) {
-        if (!mismatched.empty()) mismatched += ',';
-        mismatched += field;
-      };
+      link::ErrorDetailsStateMismatchT details;
+      details.current_execution_id = session->execution_id;
+      const auto mismatch = [&](const char* field) { details.mismatched_fields.emplace_back(field); };
       if (session->execution_id != request.execution_id) mismatch("execution_id");
       if (!expected_session_state) {
         mismatch("session_state");
-        details["session_state"] = prepared_motion_state_name(session->state);
-        details["expected_session_state"] = prepared_motion_state_name(
+        details.session_state = prepared_motion_state_name(session->state);
+        details.expected_session_state = prepared_motion_state_name(
             request.effect_prevented_before_dispatch
                 ? ResolvedPreparedMotionExecutionStateDTO::kCancelledPreDispatch
                 : ResolvedPreparedMotionExecutionStateDTO::kDispatched);
-        details["dispatch_gate"] = prepared_motion_dispatch_gate_name(
+        details.dispatch_gate = prepared_motion_dispatch_gate_name(
             session->dispatch_gate.load(std::memory_order_acquire));
       }
       if (containment.request.operation_id != binding.operation_id) mismatch("operation_id");
       if (containment.request.participant_id != binding.participant_id) mismatch("participant_id");
       if (containment.request.controller_goal_id != binding.controller_goal_id)
         mismatch("controller_goal_id");
-      details["mismatched_fields"] = std::move(mismatched);
       return Result<AddressedParticipantStopSettlementDTO>::Err(
-          ErrorDTO{kErrorMissingReference, "Addressed Stop names a stale prepared motion",
-                   std::move(details)});
+          MakeError(kErrorMissingReference, ErrorReason::addressed_motion_stop_execution_mismatch,
+                    std::move(details)));
     }
     if (!request.effect_prevented_before_dispatch) {
       const auto valid_containment = ValidateParticipantStopStageResult(
@@ -7150,12 +6894,11 @@ Result<AddressedParticipantStopSettlementDTO> ExecutionKernel::settle_addressed_
 
   const auto before = sm_.status();
   if (before.execution_id != request.execution_id) {
+    link::ErrorDetailsStateMismatchT details;
+    details.current_execution_id = before.execution_id;
     return Result<AddressedParticipantStopSettlementDTO>::Err(
-        ErrorDTO{kErrorMissingReference,
-                 "Addressed Stop does not match the current motion execution",
-                 {{"reason", "addressed_motion_stop_execution_mismatch"},
-                  {"requested_execution_id", std::to_string(request.execution_id)},
-                  {"current_execution_id", std::to_string(before.execution_id)}}});
+        MakeError(kErrorMissingReference, ErrorReason::addressed_motion_stop_execution_mismatch,
+                  std::move(details)));
   }
   if (addressed_participant_stop_settlement_.has_value()) {
     if (addressed_participant_stop_settlement_->execution_id == request.execution_id &&
@@ -7164,9 +6907,7 @@ Result<AddressedParticipantStopSettlementDTO> ExecutionKernel::settle_addressed_
           *addressed_participant_stop_settlement_);
     }
     return Result<AddressedParticipantStopSettlementDTO>::Err(
-        ErrorDTO{kErrorInvalidRequest,
-                 "A different Stop already owns the current motion execution",
-                 {{"reason", "addressed_motion_stop_identity_conflict"}}});
+        MakeError(kErrorInvalidRequest, ErrorReason::addressed_motion_stop_identity_conflict));
   }
   // The participant only records the addressed owner's containment for its
   // ended execution; the owner commits the operation outcome. A pre-dispatch
@@ -7178,26 +6919,27 @@ Result<AddressedParticipantStopSettlementDTO> ExecutionKernel::settle_addressed_
   const bool contained_failure = fact && is_settled_execution_failure(*fact);
   if (request.effect_prevented_before_dispatch) {
     if (!fact.has_value() || fact->kind != ParticipantExecutionFactKind::kCancelledBeforeDispatch) {
+      link::ErrorDetailsInvalidRequestT details;
+      if (fact.has_value()) details.participant_fact = to_string(fact->kind);
       return Result<AddressedParticipantStopSettlementDTO>::Err(
-          ErrorDTO{kErrorInvalidRequest,
-                   "Pre-dispatch cancellation has not reported its fact",
-                   {{"reason", "addressed_participant_stop_settlement_not_ready"},
-                    {"participant_fact", fact.has_value() ? to_string(fact->kind) : "none"}}});
+          MakeError(kErrorInvalidRequest,
+                    ErrorReason::addressed_participant_stop_settlement_not_ready,
+                    std::move(details)));
     }
   } else if (before.state != ExecutionState::kExecuting ||
              (fact.has_value() &&
               fact->kind != ParticipantExecutionFactKind::kComputedCompletion &&
               fact->kind != ParticipantExecutionFactKind::kPreemptedByAddressedStop &&
               !contained_failure)) {
-    std::map<std::string, std::string> details{{"reason", "addressed_motion_stop_state_invalid"},
-                                               {"state", to_string(before.state)}};
+    link::ErrorDetailsInvalidRequestT details;
+    details.state = to_string(before.state);
     if (fact.has_value()) {
-      details["participant_fact"] = to_string(fact->kind);
-      details["participant_effect"] = to_string(fact->effect);
+      details.participant_fact = to_string(fact->kind);
+      details.participant_effect = to_string(fact->effect);
     }
     return Result<AddressedParticipantStopSettlementDTO>::Err(
-        ErrorDTO{kErrorInvalidRequest, "Addressed Stop cannot settle the current motion execution",
-                 std::move(details)});
+        MakeError(kErrorInvalidRequest, ErrorReason::addressed_motion_stop_state_invalid,
+                  std::move(details)));
   }
 
   control_command_epoch_.fetch_add(1, std::memory_order_acq_rel);
@@ -7233,9 +6975,7 @@ Result<AddressedParticipantStopSettlementDTO> ExecutionKernel::settle_addressed_
     addressed_motion_stop_recovery_evidence_.reset();
     (void)refresh_recovery_assessment_locked("addressed_stopped_settlement_rejected");
     return Result<AddressedParticipantStopSettlementDTO>::Err(
-        ErrorDTO{kErrorInvariantViolation,
-                 "Addressed Stop local recovery settlement is incomplete",
-                 {{"reason", "addressed_motion_stop_recovery_settlement_invalid"}}});
+        MakeError(kErrorInvariantViolation, ErrorReason::addressed_motion_stop_recovery_settlement_invalid));
   }
   addressed_stop_containment_ = containment;
   addressed_participant_stop_settlement_ = AddressedParticipantStopSettlementDTO{
@@ -7257,8 +6997,7 @@ bool ExecutionKernel::control_command_epoch_matches(
 ResetResultDTO ExecutionKernel::reset_after_certified_containment(
     const std::uint64_t execution_id, std::optional<std::uint64_t> expected_epoch) {
   if (scheduler_detach_started_.load(std::memory_order_seq_cst))
-    return ResetResultDTO{false, ErrorDTO{kErrorExecutionRejected, "Participant scheduler is detached",
-                                      {{"reason", "scheduler_not_ready"}}}};
+    return ResetResultDTO{false, MakeError(kErrorExecutionRejected, ErrorReason::scheduler_not_ready)};
   EventDeferralScope event_scope(*this);
   const LifecyclePreemption preemption(*this);
   std::unique_lock<std::mutex> lifecycle_lock(lifecycle_mutex_);
@@ -7268,17 +7007,15 @@ ResetResultDTO ExecutionKernel::reset_after_certified_containment(
   const auto before = sm_.status();
   if (execution_id == 0U || before.execution_id != execution_id ||
       before.state == ExecutionState::kIdle) {
+    link::ErrorDetailsInvalidRequestT details;
+    details.current_execution_id = before.execution_id;
     return ResetResultDTO{
-        false, ErrorDTO{kErrorInvalidRequest,
-                        "Certified-containment reset names a stale subordinate execution",
-                        {{"reason_code", "certified_containment_execution_mismatch"},
-                         {"current_execution_id", std::to_string(before.execution_id)},
-                         {"requested_execution_id", std::to_string(execution_id)}}}};
+        false, MakeError(kErrorInvalidRequest, ErrorReason::certified_containment_execution_mismatch,
+                         std::move(details))};
   }
   if (worker_retirement_in_progress_locked()) {
-    return ResetResultDTO{false, ErrorDTO{kErrorInvalidRequest,
-                                          "Execution worker retirement is already in progress",
-                                          {{"reason_code", "worker_retirement_in_progress"}}}};
+    return ResetResultDTO{
+        false, MakeError(kErrorInvalidRequest, ErrorReason::worker_retirement_in_progress)};
   }
 
   // The addressed owner has already certified containment. This path only
@@ -7303,16 +7040,15 @@ ResetResultDTO ExecutionKernel::reset_after_certified_containment(
     return ResetResultDTO{false, stale_control_command_error()};
   }
   if (!retire_execute_worker(lifecycle_lock, /*containment_already_certified=*/true)) {
-    return ResetResultDTO{false, ErrorDTO{kErrorInvalidRequest,
-                                          "Execution worker cannot retire from its own callback",
-                                          {{"reason_code", "worker_retirement_self_thread"}}}};
+    return ResetResultDTO{
+        false, MakeError(kErrorInvalidRequest, ErrorReason::worker_retirement_self_thread)};
   }
   if (!control_command_epoch_matches(expected_epoch)) {
     return ResetResultDTO{false, stale_control_command_error()};
   }
   auto retired = retire_prepared_motion_membership();
-  if (!retired.ok() && retired.error().details.contains("reason") &&
-      retired.error().details.at("reason") == "prepared_execution_not_quiescent") {
+  if (!retired.ok() &&
+      HasReason(retired.error(), ErrorReason::prepared_execution_not_quiescent)) {
     // Reset issues the lane's hard stop and completes once the backend is
     // quiescent (OD-524 (1)): the wait wakes on the controller's reports, a
     // Stop stage's end or the binding's loss, never on a period, and holds
@@ -7326,7 +7062,7 @@ ResetResultDTO ExecutionKernel::reset_after_certified_containment(
       // not confirmed has no end to wait for: retirement below reports the
       // still running execution. Teardown ends the wait.
       const auto stopped = execution_backend_.stop();
-      if (stopped.accepted || stopped.nothing_in_flight)
+      if (stopped.accepted || stopped.not_in_flight())
         execution_backend_.WaitUntilQuiescent(reset_wait_teardown_.get_token());
     } catch (...) {
       // Retirement below reports whether the backend became quiescent.
@@ -7378,8 +7114,7 @@ ResetResultDTO ExecutionKernel::reset_after_certified_containment(
 AcknowledgeCompletedResultDTO ExecutionKernel::acknowledge_completed(
     uint64_t execution_id, std::optional<std::uint64_t> expected_epoch) {
   if (scheduler_detach_started_.load(std::memory_order_seq_cst))
-    return AcknowledgeCompletedResultDTO{false, ErrorDTO{kErrorExecutionRejected, "Participant scheduler is detached",
-                                      {{"reason", "scheduler_not_ready"}}}};
+    return AcknowledgeCompletedResultDTO{false, MakeError(kErrorExecutionRejected, ErrorReason::scheduler_not_ready)};
   EventDeferralScope event_scope(*this);
   std::unique_lock<std::mutex> lifecycle_lock(lifecycle_mutex_);
 
@@ -7389,37 +7124,34 @@ AcknowledgeCompletedResultDTO ExecutionKernel::acknowledge_completed(
   const auto status = sm_.status();
   if (!status.fact.has_value() ||
       status.fact->kind != ParticipantExecutionFactKind::kComputedCompletion) {
+    link::ErrorDetailsInvalidRequestT details;
+    details.state = to_string(status.state);
+    if (status.fact.has_value()) details.participant_fact = to_string(status.fact->kind);
     return AcknowledgeCompletedResultDTO{
-        false, ErrorDTO{kErrorInvalidRequest,
-                        "Can only acknowledge a computed completion",
-                        {{"reason_code", "wrong_state"},
-                         {"state", to_string(status.state)},
-                         {"participant_fact",
-                          status.fact.has_value() ? to_string(status.fact->kind) : "none"}}}};
+        false, MakeError(kErrorInvalidRequest, ErrorReason::wrong_state, std::move(details))};
   }
   if (status.execution_id != execution_id) {
+    link::ErrorDetailsInvalidRequestT details;
+    details.current_execution_id = status.execution_id;
     return AcknowledgeCompletedResultDTO{
-        false, ErrorDTO{kErrorInvalidRequest,
-                        "Execution acknowledgement id mismatch",
-                        {{"reason_code", "mismatched_execution_id"},
-                         {"current_execution_id", std::to_string(status.execution_id)},
-                         {"requested_execution_id", std::to_string(execution_id)}}}};
+        false,
+        MakeError(kErrorInvalidRequest, ErrorReason::mismatched_execution_id, std::move(details))};
   }
   if (completion_publication_execution_id_.load(std::memory_order_acquire) == execution_id) {
+    link::ErrorDetailsKernelRefusalT details;
+    details.retryable = decltype(details.retryable)::value_type::v_true;
+    details.execution_id = execution_id;
     return AcknowledgeCompletedResultDTO{
-        false, ErrorDTO{kErrorExecutionRejected,
-                        "Completed execution evidence is still being published",
-                        {{"reason_code", reason_codes::kTerminalPublicationInProgress},
-                         {"retryable", "true"},
-                         {"execution_id", std::to_string(execution_id)}}}};
+        false, MakeError(kErrorExecutionRejected, ErrorReason::terminal_publication_in_progress,
+                         std::move(details))};
   }
 
   if (!retire_execute_worker(lifecycle_lock)) {
+    link::ErrorDetailsKernelRefusalT details;
+    details.retryable = decltype(details.retryable)::value_type::v_true;
     return AcknowledgeCompletedResultDTO{
-        false, ErrorDTO{kErrorExecutionRejected,
-                        "Completed worker has not retired",
-                        {{"reason_code", reason_codes::kTerminalPublicationInProgress},
-                         {"retryable", "true"}}}};
+        false, MakeError(kErrorExecutionRejected, ErrorReason::terminal_publication_in_progress,
+                         std::move(details))};
   }
   if (!control_command_epoch_matches(expected_epoch)) {
     return AcknowledgeCompletedResultDTO{false, stale_control_command_error()};
@@ -7470,15 +7202,16 @@ Result<void> ExecutionKernel::apply_acknowledge_and_continue_locked(const std::s
   const auto status = sm_.status();
   const auto recovery_state = recovery_execution_state_locked(status);
   if (principal_id.empty()) {
-    return Result<void>::Err(ErrorDTO{kErrorInvalidRequest,
-                                      "acknowledge_and_continue requires principal_id",
-                                      {{"state", to_string(recovery_state)}}});
+    link::ErrorDetailsInvalidRequestT details;
+    details.state = to_string(recovery_state);
+    return Result<void>::Err(MakeError(kErrorInvalidRequest, ErrorReason::recovery_principal_missing,
+                                       std::move(details)));
   }
   if (recovery_state != ExecutionState::kInterventionRequired) {
-    return Result<void>::Err(ErrorDTO{kErrorInvalidRequest,
-                                      "acknowledge_and_continue is valid only from "
-                                      "InterventionRequired",
-                                      {{"state", to_string(recovery_state)}}});
+    link::ErrorDetailsInvalidRequestT details;
+    details.state = to_string(recovery_state);
+    return Result<void>::Err(MakeError(kErrorInvalidRequest, ErrorReason::recovery_state_invalid,
+                                       std::move(details)));
   }
 
   // apply_recovery_action_impl is the sole caller. Its coherent assessment
@@ -7537,12 +7270,7 @@ bool is_retryable_failed_validation_error(const ErrorDTO& error) {
       error.code == kErrorContactRuleViolation) {
     return true;
   }
-  const auto reason_it = error.details.find("reason");
-  const std::string reason = reason_it != error.details.end() ? reason_it->second : std::string{};
-  const auto reason_code_it = error.details.find("reason_code");
-  const std::string reason_code =
-      reason_code_it != error.details.end() ? reason_code_it->second : std::string{};
-  return reason == "validation_failed" || reason_code == "validation_failed";
+  return HasReason(error, ErrorReason::validation_failed);
 }
 
 }  // namespace
@@ -7552,14 +7280,16 @@ Result<void> ExecutionKernel::apply_retry_after_scene_repair_locked(const std::s
   const auto status = sm_.status();
   const auto recovery_state = recovery_execution_state_locked(status);
   if (principal_id.empty()) {
-    return Result<void>::Err(ErrorDTO{kErrorInvalidRequest,
-                                      "retry_after_scene_repair requires principal_id",
-                                      {{"state", to_string(recovery_state)}}});
+    link::ErrorDetailsInvalidRequestT details;
+    details.state = to_string(recovery_state);
+    return Result<void>::Err(MakeError(kErrorInvalidRequest, ErrorReason::recovery_principal_missing,
+                                       std::move(details)));
   }
   if (recovery_state != ExecutionState::kFailed) {
-    return Result<void>::Err(ErrorDTO{kErrorInvalidRequest,
-                                      "retry_after_scene_repair is valid only from Failed",
-                                      {{"state", to_string(recovery_state)}}});
+    link::ErrorDetailsInvalidRequestT details;
+    details.state = to_string(recovery_state);
+    return Result<void>::Err(MakeError(kErrorInvalidRequest, ErrorReason::recovery_state_invalid,
+                                       std::move(details)));
   }
 
   // The assessment transaction already classified the published failure as a
@@ -7568,18 +7298,13 @@ Result<void> ExecutionKernel::apply_retry_after_scene_repair_locked(const std::s
   // under lifecycle_mutex_.
   const auto failed_snapshot = sm_.latest_snapshot();
   if (!failed_snapshot.error.has_value()) {
-    return Result<void>::Err(ErrorDTO{kErrorInvalidRequest,
-                                      "Cannot retry after scene repair: missing classified "
-                                      "validation error",
-                                      {{"reason", "failed_validation_error_missing"}}});
+    return Result<void>::Err(MakeError(kErrorInvalidRequest, ErrorReason::failed_validation_error_missing));
   }
   if (!is_retryable_failed_validation_error(*failed_snapshot.error) &&
       !failed_preparation_never_dispatched_locked()) {
-    return Result<void>::Err(ErrorDTO{kErrorInvalidRequest,
-                                      "Cannot retry after scene repair: failure is not a retryable "
-                                      "pre-dispatch validation boundary",
-                                      {{"reason", "failed_validation_not_retryable"},
-                                       {"error_code", failed_snapshot.error->code}}});
+    auto error = MakeError(kErrorInvalidRequest, ErrorReason::failed_validation_not_retryable);
+    SetCause(error, *failed_snapshot.error);
+    return Result<void>::Err(std::move(error));
   }
 
   auto backend_snapshot = failed_snapshot;
@@ -7672,9 +7397,8 @@ RecoveryAuthorityCapture ExecutionKernel::capture_recovery_authority_locked() {
         capture.failed_preparation_never_dispatched;
     if (fact_error.has_value()) {
       capture.failed_validation_code = fact_error->code;
-      auto it = fact_error->details.find("reason");
-      if (it != fact_error->details.end()) {
-        capture.failed_validation_reason = it->second;
+      if (fact_error->reason.has_value()) {
+        capture.failed_validation_reason = link::EnumNameErrorReason(*fact_error->reason);
       }
     }
   }
@@ -7930,8 +7654,7 @@ KernelRecoveryActionResultDTO ExecutionKernel::apply_recovery_action(
     const KernelRecoveryActionRequestDTO& request) {
   if (scheduler_detach_started_.load(std::memory_order_seq_cst))
     return {request.request_key, request.action, false, get_recovery_assessment(),
-            ErrorDTO{kErrorExecutionRejected, "Participant scheduler is detached",
-                     {{"reason", "scheduler_not_ready"}}}};
+            MakeError(kErrorExecutionRejected, ErrorReason::scheduler_not_ready)};
   return apply_recovery_action_impl(request);
 }
 
@@ -7957,9 +7680,8 @@ KernelRecoveryActionResultDTO ExecutionKernel::apply_recovery_action_impl(
     event.execution_id = rejected_assessment.execution_id;
     event.timestamp_ns = clock_.now();
     event.error = error;
-    event.details = error.details;
-    event.details["request_key"] = RequestKeyText(request.request_key);
-    event.details["principal_id"] = request.principal_id;
+    event.details = {{"request_key", RequestKeyText(request.request_key)},
+                     {"principal_id", request.principal_id}};
     emit_event(std::move(event));
     return KernelRecoveryActionResultDTO{request.request_key, request.action, false,
                                          rejected_assessment, std::move(error)};
@@ -8025,9 +7747,9 @@ KernelRecoveryActionResultDTO ExecutionKernel::apply_recovery_action_impl(
     case RecoveryAction::kAcknowledgeAndContinue: {
       auto result = apply_acknowledge_and_continue_locked(request.principal_id, request.reason);
       if (!result.ok()) {
-        return reject(result.error().details.count("reason")
-                          ? result.error().details.at("reason")
-                          : std::string("intervention_ack_rejected"));
+        return reject(result.error().reason.has_value()
+                          ? std::string_view(link::EnumNameErrorReason(*result.error().reason))
+                          : std::string_view("intervention_ack_rejected"));
       }
       accepted_from_state = ExecutionState::kInterventionRequired;
       break;
@@ -8035,9 +7757,9 @@ KernelRecoveryActionResultDTO ExecutionKernel::apply_recovery_action_impl(
     case RecoveryAction::kRetryAfterSceneRepair: {
       auto result = apply_retry_after_scene_repair_locked(request.principal_id, request.reason);
       if (!result.ok()) {
-        return reject(result.error().details.count("reason")
-                          ? result.error().details.at("reason")
-                          : std::string("failed_validation_ack_rejected"));
+        return reject(result.error().reason.has_value()
+                          ? std::string_view(link::EnumNameErrorReason(*result.error().reason))
+                          : std::string_view("failed_validation_ack_rejected"));
       }
       accepted_from_state = ExecutionState::kFailed;
       break;
@@ -8045,7 +7767,7 @@ KernelRecoveryActionResultDTO ExecutionKernel::apply_recovery_action_impl(
     case RecoveryAction::kResetCycle:
       return reject(reason_codes::kRecoveryActionNotAllowed);
   }
-  auto final_assessment = refresh_recovery_assessment_locked("recovery_action_accepted");
+  auto final_assessment = refresh_recovery_assessment_locked(event_codes::kRecoveryActionAccepted.token.data());
   lifecycle_lock.unlock();
   KernelEvent accepted_event;
   accepted_event.type = KernelEventType::kRecoveryActionAccepted;
@@ -8060,7 +7782,7 @@ KernelRecoveryActionResultDTO ExecutionKernel::apply_recovery_action_impl(
       {"assessment_revision", std::to_string(assessment.assessment_revision)},
       {"stop_event_id", std::to_string(assessment.stop_event_id)},
       {"backend_reset_performed", "false"},
-      {"reason_code", "recovery_action_accepted"},
+      {"reason_code", std::string(event_codes::kRecoveryActionAccepted.token)},
   };
   emit_event(std::move(accepted_event));
   return KernelRecoveryActionResultDTO{request.request_key, request.action, true, final_assessment,
@@ -8298,26 +8020,25 @@ MetricsSnapshot ExecutionKernel::get_metrics() const {
   return snapshot;
 }
 
-void ExecutionKernel::emit_runtime_monitor_fault(const CollisionCheckResultDTO& check,
-                                                 std::map<std::string, std::string> details) {
-  details["surface"] = "observed_runtime_monitor";
-  // Contact versus monitor unavailability: the addressed Kernel escalates
-  // an active Stop only on contact.
-  details["in_collision"] = check.in_collision ? "true" : "false";
-  emit_contact_rule_violation_event(sm_.status().execution_id, details, "preempt_trajectory");
+void ExecutionKernel::emit_runtime_monitor_fault(ErrorDTO error) {
+  // Contact versus monitor unavailability (`in_collision`): the addressed
+  // Kernel escalates an active Stop only on contact.
+  auto& facts = arm_of<ExecutionAbortedDetails>(error);
+  facts.surface = AbortedSurface::observed_runtime_monitor;
+  // One `surface` fact, as before: the contact rule's own surface too.
+  if (facts.contact_rule)
+    facts.contact_rule->surface =
+        decltype(facts.contact_rule->surface)::value_type::observed_runtime_monitor;
+  if (!facts.in_collision) facts.in_collision = false;
+  emit_contact_rule_violation_event(sm_.status().execution_id, error,
+                                    ContactRuleResponse::preempt_trajectory);
 
   KernelEvent collision_event;
   collision_event.type = KernelEventType::kCollisionDetected;
   collision_event.execution_id = sm_.status().execution_id;
   collision_event.timestamp_ns = clock_.now();
-  collision_event.details = details;
-  if (check.contact_body_a) {
-    collision_event.details["contact_a"] = *check.contact_body_a;
-  }
-  if (check.contact_body_b) {
-    collision_event.details["contact_b"] = *check.contact_body_b;
-  }
-  emit_event(collision_event);
+  collision_event.error = std::move(error);
+  emit_event(std::move(collision_event));
   {
     std::lock_guard<std::mutex> collision_metrics_lock(metrics_mutex_);
     metrics_.collision_detections++;
@@ -8378,94 +8099,90 @@ Result<void> ExecutionKernel::collision_check_tick() {
     return now_ns;
   };
 
-  auto publish_runtime_monitor_fault =
-      [this, &record_tick_metric](CollisionCheckResultDTO check,
-                                  std::map<std::string, std::string> details) -> Result<void> {
+  auto publish_runtime_monitor_fault = [this, &record_tick_metric](ErrorDTO fault) -> Result<void> {
     // A future check is authorized only by the most recent clear immediate
     // tick. Withdraw that authority before any fault/stop evidence is
     // emitted; permit generations make queued and in-flight work stale.
     revoke_runtime_collision_lookahead_clear_permits();
     record_tick_metric(true);
-    emit_runtime_monitor_fault(check, std::move(details));
+    emit_runtime_monitor_fault(std::move(fault));
     return Result<void>::Ok();
+  };
+  const auto monitor_fault = [](ErrorReason reason) {
+    return MakeError(kErrorExecutionAborted, reason, ExecutionAbortedDetails{});
+  };
+  const auto monitor_facts = [](ErrorDTO& fault) -> RuntimeMonitorFacts& {
+    auto& facts = *DetailsOf<ExecutionAbortedDetails>(fault);
+    if (!facts.runtime_monitor) facts.runtime_monitor = std::make_unique<RuntimeMonitorFacts>();
+    return *facts.runtime_monitor;
   };
 
   const auto query_session = runtime_collision_query_session_.load(std::memory_order_acquire);
   if (!query_session) {
     // Dispatch requires a prepared session, so an armed tick without one is
     // an invariant violation. It still fails closed through the monitor fault.
-    std::map<std::string, std::string> details{
-        {"reason_code", "runtime_collision_monitor"},
-        {"reason", "runtime_collision_query_session_unavailable"},
-        {"error_code", kErrorInvariantViolation}};
-    return publish_runtime_monitor_fault(CollisionCheckResultDTO{}, std::move(details));
+    auto fault = monitor_fault(ErrorReason::runtime_collision_query_session_unavailable);
+    SetCause(fault, MakeError(kErrorInvariantViolation));
+    return publish_runtime_monitor_fault(std::move(fault));
   }
 
   RuntimeCollisionQueryBundlePtr published_bundle;
   try {
     published_bundle = query_session->acquire_bundle();
   } catch (const std::exception& e) {
-    std::map<std::string, std::string> details{
-        {"reason_code", "runtime_collision_monitor"},
-        {"reason", "published_runtime_collision_snapshot_exception"},
-        {"exception", e.what()}};
+    auto fault = caught_exception_error(
+        kErrorExecutionAborted, ErrorReason::published_runtime_collision_snapshot_exception, e);
+    fault.details.Set(ExecutionAbortedDetails{});
     {
       std::lock_guard<std::mutex> lock(metrics_mutex_);
       metrics_.runtime_collision_snapshot_refresh_failures++;
     }
-    return publish_runtime_monitor_fault(CollisionCheckResultDTO{}, std::move(details));
+    return publish_runtime_monitor_fault(std::move(fault));
   } catch (...) {
-    std::map<std::string, std::string> details{
-        {"reason_code", "runtime_collision_monitor"},
-        {"reason", "published_runtime_collision_snapshot_exception"},
-        {"exception", reason_codes::kUnknownNonStdException}};
+    auto fault = caught_non_std_exception_error(
+        kErrorExecutionAborted, ErrorReason::published_runtime_collision_snapshot_exception);
+    fault.details.Set(ExecutionAbortedDetails{});
     {
       std::lock_guard<std::mutex> lock(metrics_mutex_);
       metrics_.runtime_collision_snapshot_refresh_failures++;
     }
-    return publish_runtime_monitor_fault(CollisionCheckResultDTO{}, std::move(details));
+    return publish_runtime_monitor_fault(std::move(fault));
   }
   if (!published_bundle || !published_bundle->world || !published_bundle->policy ||
       !published_bundle->policy_index) {
-    std::map<std::string, std::string> details{
-        {"reason_code", "runtime_collision_monitor"},
-        {"reason", "runtime_collision_snapshot_not_published"}};
-    return publish_runtime_monitor_fault(CollisionCheckResultDTO{}, std::move(details));
+    return publish_runtime_monitor_fault(
+        monitor_fault(ErrorReason::runtime_collision_snapshot_not_published));
   }
   const auto& world_snapshot = published_bundle->world;
   const auto& policy_snapshot = published_bundle->policy;
   const auto& runtime_capability = query_session->engine_capability();
   if (world_snapshot->bodies.size() > runtime_capability.runtime_query_max_world_bodies) {
-    std::map<std::string, std::string> details{
-        {"reason_code", "runtime_collision_monitor"},
-        {"reason", "runtime_collision_bundle_capacity_exceeded"},
-        {"body_count", std::to_string(world_snapshot->bodies.size())},
-        {"body_bound", std::to_string(runtime_capability.runtime_query_max_world_bodies)}};
-    return publish_runtime_monitor_fault(CollisionCheckResultDTO{}, std::move(details));
+    auto fault = monitor_fault(ErrorReason::runtime_collision_bundle_capacity_exceeded);
+    auto& monitor = monitor_facts(fault);
+    monitor.body_count = world_snapshot->bodies.size();
+    monitor.body_bound = runtime_capability.runtime_query_max_world_bodies;
+    return publish_runtime_monitor_fault(std::move(fault));
   }
   if (!published_bundle->lookup_order_valid) {
-    std::map<std::string, std::string> details{
-        {"reason_code", "runtime_collision_monitor"},
-        {"reason", "runtime_collision_bundle_lookup_order_invalid"}};
-    return publish_runtime_monitor_fault(CollisionCheckResultDTO{}, std::move(details));
+    return publish_runtime_monitor_fault(
+        monitor_fault(ErrorReason::runtime_collision_bundle_lookup_order_invalid));
   }
 
+  using UnavailableReason = decltype(RuntimeMonitorFacts::observed_state_unavailable_reason)::value_type;
   const auto* observed_publication = execution_backend_.observed_robot_state_publication();
   if (observed_publication == nullptr) {
-    std::map<std::string, std::string> monitor_details{
-        {"reason_code", "runtime_collision_monitor"},
-        {"reason", "observed_state_unavailable"},
-        {"observed_state_unavailable_reason", "backend_observed_state_publication_unconfigured"}};
-    return publish_runtime_monitor_fault(CollisionCheckResultDTO{}, std::move(monitor_details));
+    auto fault = monitor_fault(ErrorReason::observed_state_unavailable);
+    monitor_facts(fault).observed_state_unavailable_reason =
+        UnavailableReason::backend_observed_state_publication_unconfigured;
+    return publish_runtime_monitor_fault(std::move(fault));
   }
   const auto observed_now_ns = clock_.now();
   auto observed_view = observed_publication->acquire(observed_now_ns);
   if (!observed_view) {
-    std::map<std::string, std::string> monitor_details{
-        {"reason_code", "runtime_collision_monitor"},
-        {"reason", "observed_state_unavailable"},
-        {"observed_state_unavailable_reason", "no_observed_state_sample_published"}};
-    return publish_runtime_monitor_fault(CollisionCheckResultDTO{}, std::move(monitor_details));
+    auto fault = monitor_fault(ErrorReason::observed_state_unavailable);
+    monitor_facts(fault).observed_state_unavailable_reason =
+        UnavailableReason::no_observed_state_sample_published;
+    return publish_runtime_monitor_fault(std::move(fault));
   }
   const auto publication_budget_ns = observed_view.freshness_budget_ns();
   const auto observed_age_ns = static_cast<std::uint64_t>(
@@ -8484,35 +8201,28 @@ Result<void> ExecutionKernel::collision_check_tick() {
       effective_budget_ns > 0 && !observed_timestamp_invalid &&
       !received_sample_current(observed_view.received_timestamp_ns(), observed_now_ns,
                                effective_budget_ns);
-  auto append_observed_details = [&](auto& details) {
-    details["observed_state_source_id"] = std::string(observed_view.source_id());
-    details["observed_state_source_kind"] =
-        observed_robot_state_source_kind_name(observed_view.source_kind());
-    details["observed_state_authority_profile"] = std::string(observed_view.authority_profile_id());
-    details["observed_state_sequence"] = std::to_string(observed_view.sequence());
-    details["observed_state_source_timestamp_ns"] =
-        std::to_string(observed_view.source_timestamp_ns());
-    details["observed_state_received_timestamp_ns"] =
-        std::to_string(observed_view.received_timestamp_ns());
-    details["observed_state_age_ns"] = std::to_string(observed_age_ns);
-    details["observed_state_freshness_budget_ns"] = std::to_string(effective_budget_ns);
+  const auto append_observed_state = [&](ErrorDTO& fault) {
+    auto& observed = *(DetailsOf<ExecutionAbortedDetails>(fault)->observed_state =
+                           std::make_unique<ObservedStateFacts>());
+    observed.source_id = std::string(observed_view.source_id());
+    observed.source_kind = observed_state_source_kind_member(observed_view.source_kind());
+    observed.authority_profile = std::string(observed_view.authority_profile_id());
+    observed.sequence = observed_view.sequence();
+    observed.source_timestamp_ns = observed_view.source_timestamp_ns();
+    observed.received_timestamp_ns = observed_view.received_timestamp_ns();
+    observed.age_ns = observed_age_ns;
+    observed.freshness_budget_ns = effective_budget_ns;
   };
   if (observed_timestamp_invalid || observed_timestamp_stale) {
-    std::map<std::string, std::string> monitor_details{{"reason_code", "runtime_collision_monitor"},
-                                                       {"reason", "stale_observed_robot_state"},
-                                                       {"cause", "stale_observed_robot_state"},
-                                                       {"monitor_reason", observed_timestamp_invalid ?
-                                                           "invalid_observed_robot_timestamp" : "stale_observed_robot_state"},
-                                                       {"sample_age_ns", observed_timestamp_invalid ?
-                                                           "unknown" : std::to_string(observed_age_ns)}};
-    append_observed_details(monitor_details);
-    return publish_runtime_monitor_fault(CollisionCheckResultDTO{}, std::move(monitor_details));
+    auto fault = monitor_fault(ErrorReason::stale_observed_robot_state);
+    monitor_facts(fault).observed_timestamp_invalid = observed_timestamp_invalid;
+    append_observed_state(fault);
+    return publish_runtime_monitor_fault(std::move(fault));
   }
   if (!observed_view.complete() || observed_view.positions_rad().empty()) {
-    std::map<std::string, std::string> monitor_details{{"reason_code", "runtime_collision_monitor"},
-                                                       {"reason", "observed_state_incomplete"}};
-    append_observed_details(monitor_details);
-    return publish_runtime_monitor_fault(CollisionCheckResultDTO{}, std::move(monitor_details));
+    auto fault = monitor_fault(ErrorReason::observed_state_incomplete);
+    append_observed_state(fault);
+    return publish_runtime_monitor_fault(std::move(fault));
   }
 
   const auto outcome = query_session->tick(published_bundle, observed_view.positions_rad(),
@@ -8544,146 +8254,156 @@ Result<void> ExecutionKernel::collision_check_tick() {
     return Result<void>::Ok();
   }
 
-  std::map<std::string, std::string> monitor_details{
-      {"reason_code", "runtime_collision_monitor"},
-      {"reason", runtime_collision_tick_reason_name(outcome.reason)},
-      {"collision_world_revision_id", std::to_string(world_snapshot->revision.revision_id)},
-      {"collision_world_content_hash", world_snapshot->revision.content_hash},
-      {"published_collision_policy_revision_id",
-       std::to_string(policy_snapshot->revision.revision_id)},
-      {"published_collision_policy_content_hash", policy_snapshot->revision.content_hash},
-      {"runtime_query_engine_id", query_session->engine_capability().engine_id},
-      {"runtime_query_engine_version", query_session->engine_capability().engine_version},
-      {"runtime_query_duration_ns", std::to_string(outcome.query_duration_ns)}};
-  append_observed_details(monitor_details);
+  auto fault = MakeError(kErrorExecutionAborted, ExecutionAbortedDetails{});
+  if (const auto reason = runtime_collision_tick_error_reason(outcome.reason)) {
+    fault.reason = *reason;
+  }
+  append_observed_state(fault);
+  auto& facts = *DetailsOf<ExecutionAbortedDetails>(fault);
+  auto& monitor = monitor_facts(fault);
+  monitor.collision_world_revision_id = world_snapshot->revision.revision_id;
+  monitor.collision_world_content_hash = world_snapshot->revision.content_hash;
+  monitor.policy_revision_id = policy_snapshot->revision.revision_id;
+  monitor.policy_content_hash = policy_snapshot->revision.content_hash;
+  monitor.engine_id = query_session->engine_capability().engine_id;
+  monitor.engine_version = query_session->engine_capability().engine_version;
+  monitor.query_duration_ns = outcome.query_duration_ns;
   if (outcome.other_component != nullptr) {
-    monitor_details["peer_component_id"] = outcome.other_component->value();
+    facts.peer_component_id = outcome.other_component->value();
   }
-  if (outcome.engine_failure_reason != RuntimeCollisionQueryFailureReason::kNone) {
-    monitor_details["runtime_query_failure_reason"] =
-        runtime_collision_query_failure_reason_name(outcome.engine_failure_reason);
+  if (const auto failure = runtime_collision_query_failure_error_reason(outcome.engine_failure_reason)) {
+    facts.runtime_query_failure_reason = *failure;
   }
-  monitor_details["runtime_query_engine_status"] =
-      runtime_collision_engine_status_name(outcome.engine_status);
-  CollisionCheckResultDTO check;
-  check.in_collision = outcome.status == RuntimeCollisionTickStatus::kCollision;
+  facts.runtime_query_engine_status = collision_engine_status_member(outcome.engine_status);
+  facts.in_collision = outcome.status == RuntimeCollisionTickStatus::kCollision;
+  const auto record = [&]() -> link::ErrorDetailsExecutionAbortCollisionResultT& {
+    if (!facts.collision_result) {
+      facts.collision_result = std::make_unique<link::ErrorDetailsExecutionAbortCollisionResultT>();
+    }
+    return *facts.collision_result;
+  };
+  const auto contact_rule = [&]() -> link::ErrorDetailsExecutionAbortContactRuleT& {
+    if (!facts.contact_rule) {
+      facts.contact_rule = std::make_unique<link::ErrorDetailsExecutionAbortContactRuleT>();
+    }
+    return *facts.contact_rule;
+  };
   if (outcome.pair != nullptr) {
-    check.contact_body_a = outcome.pair->body_a;
-    check.contact_body_b = outcome.pair->body_b;
-    monitor_details["contact_a"] = outcome.pair->body_a;
-    monitor_details["contact_b"] = outcome.pair->body_b;
-    monitor_details["collision_result_first_pair"] =
-        outcome.pair->body_a + " <-> " + outcome.pair->body_b;
-    monitor_details["collision_result_first_failure_pair"] =
-        monitor_details["collision_result_first_pair"];
-    monitor_details["collision_result_first_failure_classification"] =
+    auto& result = record();
+    result.first_pair = {outcome.pair->body_a, outcome.pair->body_b};
+    result.first_failure_pair = result.first_pair;
+    result.first_failure_classification =
         outcome.pair_classification == CollisionPairClassification::kBlockingCollision
-            ? "blocking_collision"
-            : "diagnostic_incomplete";
+            ? CollisionPairClassificationMember::blocking_collision
+            : CollisionPairClassificationMember::diagnostic_incomplete;
   }
   const auto* rule = outcome.contact_rule;
   const auto* rule_contact = rule != nullptr ? rule->contact() : nullptr;
   const auto* rule_release = rule != nullptr ? rule->release() : nullptr;
   if (outcome.contact_rule_violation != RuntimeContactRuleViolation::kNone) {
-    if (rule != nullptr) {
-      monitor_details["collision_result_raw_contact_rule_id"] = rule->rule_id;
-    }
-    monitor_details["collision_result_raw_contact_rule_violation"] =
+    // The query's own violation record, as the validation engine reports it.
+    auto& result = record();
+    const auto raw = [&](std::string_view key, std::string_view value) {
+      auto item = std::make_unique<link::ErrorDetailsExecutionAbortCollisionResultRawDiagnosticsItemT>();
+      item->key = std::string(key);
+      item->value = std::string(value);
+      result.raw_diagnostics.push_back(std::move(item));
+    };
+    if (rule != nullptr) raw("contact_rule_id", rule->rule_id);
+    raw("contact_rule_violation",
         outcome.contact_rule_violation == RuntimeContactRuleViolation::kMissingClearance
             ? reason_codes::kMissingGraspContactClearance
-            : reason_codes::kContactPenetrationExceeded;
+            : reason_codes::kContactPenetrationExceeded);
+    result.raw_diagnostics_total = result.raw_diagnostics.size();
   }
-  if (outcome.signed_clearance_m) {
-    monitor_details["runtime_signed_clearance_m"] = format_double(*outcome.signed_clearance_m);
-  }
+  if (outcome.signed_clearance_m) monitor.signed_clearance_m = *outcome.signed_clearance_m;
   if (outcome.initial_penetration_m) {
-    monitor_details["contact_release_initial_penetration_m"] =
-        format_double(*outcome.initial_penetration_m);
+    monitor.contact_release_initial_penetration_m = *outcome.initial_penetration_m;
   }
   if (outcome.previous_penetration_m) {
-    monitor_details["contact_release_previous_penetration_m"] =
-        format_double(*outcome.previous_penetration_m);
+    monitor.contact_release_previous_penetration_m = *outcome.previous_penetration_m;
   }
   // A whole-move contact rule with a depth limit.
   const bool whole_move_limit = rule_contact != nullptr && rule_contact->whole_move() &&
                                 rule_contact->max_penetration_m.has_value();
   if (outcome.current_penetration_m) {
-    const auto current = format_double(*outcome.current_penetration_m);
     if (whole_move_limit) {
-      monitor_details["current_penetration_m"] = current;
-      monitor_details["max_penetration_m"] = format_double(*rule_contact->max_penetration_m);
+      auto& violation = contact_rule();
+      violation.current_penetration_m = *outcome.current_penetration_m;
+      violation.max_penetration_m = *rule_contact->max_penetration_m;
       if (outcome.reason == RuntimeCollisionTickReason::kContactPenetrationExceeded &&
           std::isfinite(*outcome.current_penetration_m)) {
-        monitor_details["within_penetration_bound"] = "false";
+        violation.within_penetration_bound = false;
       }
     } else {
-      monitor_details["contact_release_current_penetration_m"] = current;
+      monitor.contact_release_current_penetration_m = *outcome.current_penetration_m;
     }
   }
-  const auto contact_violation_reason = [&]() -> const char* {
+  const auto contact_violation_reason = [&]() -> std::optional<ErrorReason> {
     switch (outcome.reason) {
       case RuntimeCollisionTickReason::kContactReleaseMissingClearance:
-        return "missing_contact_release_clearance";
+        return ErrorReason::missing_contact_release_clearance;
       case RuntimeCollisionTickReason::kContactReleaseNewContact:
-        return "new_active_contact_after_clear_start";
+        return ErrorReason::new_active_contact_after_clear_start;
       case RuntimeCollisionTickReason::kContactReleaseInitialPenetrationExceeded:
-        return "initial_penetration_exceeds_policy";
+        return ErrorReason::initial_penetration_exceeds_policy;
       case RuntimeCollisionTickReason::kContactReleaseRecontact:
-        return "recontact_after_release";
+        return ErrorReason::recontact_after_release;
       case RuntimeCollisionTickReason::kContactReleaseRecontactPenetrationExceeded:
-        return "recontact_penetration_exceeds_policy";
+        return ErrorReason::recontact_penetration_exceeds_policy;
       case RuntimeCollisionTickReason::kContactReleasePenetrationIncreased:
-        return "penetration_increased";
+        return ErrorReason::penetration_increased;
       case RuntimeCollisionTickReason::kContactPenetrationExceeded:
-        return reason_codes::kContactPenetrationExceeded;
+        return ErrorReason::contact_penetration_exceeded;
       case RuntimeCollisionTickReason::kContactCompressionStepExceeded:
-        return reason_codes::kContactCompressionStepExceeded;
+        return ErrorReason::contact_compression_step_exceeded;
       default:
-        return nullptr;
+        return std::nullopt;
     }
   }();
+  using PolicyMode = decltype(link::ErrorDetailsExecutionAbortContactRuleT::policy_mode)::value_type;
   const auto stamp_rule_violation = [&](const CollisionPairId& pair) {
-    monitor_details["collision_rule_id"] = rule->rule_id;
-    monitor_details["policy_mode"] = rule_release != nullptr ? "release" : "contact";
-    monitor_details["contact_body_a"] = pair.body_a;
-    monitor_details["contact_body_b"] = pair.body_b;
-    monitor_details["contact_present"] = outcome.contact_present ? "true" : "false";
-    monitor_details["distance_request_mode"] =
-        collision_distance_request_mode_name(outcome.distance_request_mode);
-    monitor_details["evaluated_distance_pair_count"] =
-        std::to_string(outcome.evaluated_distance_pair_count);
-    monitor_details["response"] = "preempt_trajectory";
-    monitor_details["classification"] =
+    auto& violation = contact_rule();
+    violation.collision_rule_id = rule->rule_id;
+    violation.policy_mode = rule_release != nullptr ? PolicyMode::release : PolicyMode::contact;
+    violation.contact_body_a = pair.body_a;
+    violation.contact_body_b = pair.body_b;
+    violation.contact_present = outcome.contact_present;
+    violation.distance_request_mode = distance_request_mode_member(outcome.distance_request_mode);
+    violation.evaluated_distance_pair_count = outcome.evaluated_distance_pair_count;
+    violation.response = ContactRuleResponse::preempt_trajectory;
+    violation.classification =
         outcome.pair_classification == CollisionPairClassification::kDiagnosticIncomplete
-            ? "diagnostic_incomplete"
-            : "blocking_collision";
+            ? CollisionPairClassificationMember::diagnostic_incomplete
+            : CollisionPairClassificationMember::blocking_collision;
   };
   // A tracked pair: a release rule or a whole-move contact rule with a limit.
-  if (contact_violation_reason != nullptr && outcome.pair != nullptr && rule != nullptr &&
+  if (contact_violation_reason && outcome.pair != nullptr && rule != nullptr &&
       (rule_release != nullptr || whole_move_limit)) {
-    monitor_details["contact_rule_violation"] = contact_violation_reason;
     stamp_rule_violation(*outcome.pair);
-    monitor_details["initial_contact_pair_count"] =
-        std::to_string(outcome.initial_contact_pair_count);
-    monitor_details["current_contact_pair_count"] =
-        std::to_string(outcome.current_contact_pair_count);
+    auto& violation = contact_rule();
+    violation.contact_rule_violation = *contact_violation_reason;
+    violation.initial_contact_pair_count = outcome.initial_contact_pair_count;
+    violation.current_contact_pair_count = outcome.current_contact_pair_count;
     if (rule_release != nullptr) {
-      monitor_details["release_evidence_mode"] =
+      using EvidenceMode =
+          decltype(link::ErrorDetailsExecutionAbortContactRuleT::release_evidence_mode)::value_type;
+      violation.release_evidence_mode =
           rule_release->release_evidence_mode == ContactReleaseEvidenceMode::kBinaryContact
-              ? "binary_contact"
-              : "signed_penetration";
+              ? EvidenceMode::binary_contact
+              : EvidenceMode::signed_penetration;
     }
     if (outcome.contact_present && outcome.current_penetration_m &&
         (whole_move_limit ||
          rule_release->release_evidence_mode == ContactReleaseEvidenceMode::kSignedPenetration)) {
-      monitor_details["penetration_depth_m"] = format_double(*outcome.current_penetration_m);
+      violation.penetration_depth_m = *outcome.current_penetration_m;
     }
     if (whole_move_limit) {
-      monitor_details["max_penetration_m"] = format_double(*rule_contact->max_penetration_m);
+      violation.max_penetration_m = *rule_contact->max_penetration_m;
     }
     if (outcome.reason == RuntimeCollisionTickReason::kContactReleaseInitialPenetrationExceeded &&
         rule_release != nullptr && rule_release->enforce_max_start_penetration) {
-      monitor_details["max_penetration_m"] = format_double(rule_release->max_start_penetration_m);
+      violation.max_penetration_m = rule_release->max_start_penetration_m;
     }
   }
   // A pair under a contact rule with an end window: the monitor checks
@@ -8696,20 +8416,20 @@ Result<void> ExecutionKernel::collision_check_tick() {
     }
     const bool missing_clearance =
         outcome.contact_rule_violation == RuntimeContactRuleViolation::kMissingClearance;
-    monitor_details["contact_rule_violation"] =
-        missing_clearance ? reason_codes::kMissingGraspContactClearance
-                          : reason_codes::kContactPenetrationExceeded;
     stamp_rule_violation(pair);
+    auto& violation = contact_rule();
+    violation.contact_rule_violation = missing_clearance
+                                           ? ErrorReason::missing_grasp_contact_clearance
+                                           : ErrorReason::contact_penetration_exceeded;
     if (rule_contact->max_penetration_m) {
-      monitor_details["max_penetration_m"] = format_double(*rule_contact->max_penetration_m);
+      violation.max_penetration_m = *rule_contact->max_penetration_m;
     }
     if (!missing_clearance && outcome.signed_clearance_m.has_value() &&
         std::isfinite(*outcome.signed_clearance_m) && *outcome.signed_clearance_m <= 0.0) {
-      monitor_details["penetration_depth_m"] =
-          format_double(std::max(0.0, -*outcome.signed_clearance_m));
+      violation.penetration_depth_m = std::max(0.0, -*outcome.signed_clearance_m);
     }
   }
-  return publish_runtime_monitor_fault(check, std::move(monitor_details));
+  return publish_runtime_monitor_fault(std::move(fault));
 }
 
 Result<std::size_t> ExecutionKernel::discover_dynamic_carried_start_contacts(
@@ -8718,8 +8438,9 @@ Result<std::size_t> ExecutionKernel::discover_dynamic_carried_start_contacts(
   const auto& world = projection_inventory.bundle.world;
   const auto& policy = projection_inventory.bundle.policy;
   if (!world || !policy.has_value()) {
-    return Result<std::size_t>::Err(authoritative_collision_validation_config_error(
-        !world ? "snapshot_unavailable" : "missing_collision_policy_snapshot"));
+    return Result<std::size_t>::Err(MakeError(
+        kErrorInvariantViolation, !world ? ErrorReason::collision_world_snapshot_unavailable
+                                         : ErrorReason::missing_collision_policy_snapshot));
   }
 
   bool has_carried_scene_body = false;
@@ -8748,7 +8469,7 @@ Result<std::size_t> ExecutionKernel::discover_dynamic_carried_start_contacts(
                                    [](const auto& candidate) { return candidate != nullptr; });
   if (engine == collision_resources.validation_engines.end()) {
     return Result<std::size_t>::Err(
-        authoritative_collision_validation_config_error("missing_collision_query_engines"));
+        MakeError(kErrorInvariantViolation, ErrorReason::missing_collision_query_engines));
   }
 
   CollisionQuery query;
@@ -8863,9 +8584,7 @@ Result<PlanRequestDTO> ExecutionKernel::make_plan_request(
   const auto& projection_binding = projection_inventory.projection_binding;
   if (!projection_binding.valid()) {
     return Result<PlanRequestDTO>::Err(
-        ErrorDTO{kErrorInvalidRequest,
-                 "Planning requires a valid retained scene projection binding",
-                 {{"reason", "planner_projection_binding_invalid"}}});
+        MakeError(kErrorInvalidRequest, ErrorReason::planner_projection_binding_invalid));
   }
   RobotStateDTO current_state;
   if (start_state_override != nullptr) {
@@ -8956,9 +8675,7 @@ Result<ExecutionKernel::PlanningSuccess> ExecutionKernel::plan_trajectory_with_e
     const auto remaining = *suffix_planning_deadline_ns - clock_.now();
     if (remaining <= 0 || !plan_request.value().moving_replacement)
       return Result<PlanningSuccess>::Err(
-          ErrorDTO{kErrorPlanningTimeout,
-                   "Moving suffix planning budget expired",
-                   {{"reason", "motion_replacement_planning_budget_expired"}}});
+          MakeError(kErrorPlanningTimeout, ErrorReason::motion_replacement_planning_budget_expired));
     plan_request.value().moving_replacement->remaining_planning_budget_s =
         static_cast<double>(remaining) / 1e9;
   }
@@ -8968,21 +8685,13 @@ Result<ExecutionKernel::PlanningSuccess> ExecutionKernel::plan_trajectory_with_e
     const auto& projection_binding = projection_inventory.projection_binding;
     const auto& binding = request.binding;
     if (result.projection_revision != projection_binding.projection_revision) {
-      return Result<PlanningSuccess>::Err(ErrorDTO{
-          kErrorInvariantViolation,
-          "Planner result did not acknowledge the retained projection revision",
-          {{"reason", "planner_result_projection_revision_mismatch"},
-           {"requested_revision_id",
-            std::to_string(projection_binding.projection_revision.scene_revision.revision_id)},
-           {"returned_revision_id",
-            std::to_string(result.projection_revision.scene_revision.revision_id)}}});
+      return Result<PlanningSuccess>::Err(MakeError(
+          kErrorInvariantViolation, ErrorReason::planner_result_projection_revision_mismatch));
     }
     if (result.trajectory->resources != binding.resources ||
         result.trajectory->joint_names != binding.model_group_binding.compiled_joint_names) {
       return Result<PlanningSuccess>::Err(
-          ErrorDTO{kErrorInvariantViolation,
-                   "Planner result changed the exact resolved resource projection",
-                   {{"reason", "planner_result_resource_projection_mismatch"}}});
+          MakeError(kErrorInvariantViolation, ErrorReason::planner_result_resource_projection_mismatch));
     }
     return Result<PlanningSuccess>::Ok(
         PlanningSuccess{std::move(plan_request.value()), std::move(result)});
@@ -9004,9 +8713,7 @@ Result<ExecutionKernel::PlanningSuccess> ExecutionKernel::plan_motion_continuati
     const detail::MotionResumeIntent& continuation) {
   auto sync_result = execution_backend_.sync_observed_state_before_planning();
   if (!sync_result.ok()) {
-    auto error = sync_result.error();
-    error.details["resume_phase"] = "state_sync";
-    return Result<PlanningSuccess>::Err(std::move(error));
+    return Result<PlanningSuccess>::Err(sync_result.error());
   }
 
   try {
@@ -9022,26 +8729,13 @@ Result<ExecutionKernel::PlanningSuccess> ExecutionKernel::plan_motion_continuati
     }
     auto planned =
         plan_trajectory_with_evidence(request, projection_inventory, 0U, &fresh_start.value());
-    if (!planned.ok()) {
-      auto error = planned.error();
-      error.details["resume_phase"] = "planning";
-      return Result<PlanningSuccess>::Err(std::move(error));
-    }
     return planned;
   } catch (const std::exception& e) {
-    return Result<PlanningSuccess>::Err(
-        ErrorDTO{kErrorPlanningFailed,
-                 "Resume planning could not read the fresh current state",
-                 {{"reason", "resume_current_state_unavailable"},
-                  {"resume_phase", "current_state"},
-                  {"exception", e.what()}}});
+    return Result<PlanningSuccess>::Err(caught_exception_error(
+        kErrorPlanningFailed, ErrorReason::resume_current_state_unavailable, e));
   } catch (...) {
-    return Result<PlanningSuccess>::Err(
-        ErrorDTO{kErrorPlanningFailed,
-                 "Resume planning could not read the fresh current state",
-                 {{"reason", "resume_current_state_unavailable"},
-                  {"resume_phase", "current_state"},
-                  {"exception", reason_codes::kUnknownNonStdException}}});
+    return Result<PlanningSuccess>::Err(caught_non_std_exception_error(
+        kErrorPlanningFailed, ErrorReason::resume_current_state_unavailable));
   }
 }
 
@@ -9063,7 +8757,7 @@ Result<TrajectoryDTO> ExecutionKernel::expand_for_collision_in_cell(
       bind_cell_model_state(*sources, expanded.value().joint_names, trajectory.joint_names);
   if (const auto unavailable = overlay_cell_model_state(bound, clock_.now(), expanded.value())) {
     return Result<TrajectoryDTO>::Err(
-        peer_state_unavailable_error(unavailable, kErrorValidationCollision));
+        peer_state_unavailable_error<ValidationCollisionDetails>(unavailable, kErrorValidationCollision));
   }
   return expanded;
 }
@@ -9096,8 +8790,9 @@ Result<ExecutionKernel::CollisionValidationSuccess> ExecutionKernel::validate_tr
     const auto start_match = cached_trajectory_matches_current_start(
         trajectory, current_state, request.tolerances.joint_position_tol_rad);
     if (!start_match.compatible) {
-      return Result<CollisionValidationSuccess>::Err(ErrorDTO{
-          kErrorStartStateMismatch, "Start state mismatch", {{"reason", start_match.reason}}});
+      // A trajectory with waypoints mismatches only by its start state.
+      return Result<CollisionValidationSuccess>::Err(
+          MakeError(kErrorStartStateMismatch, ErrorReason::start_state_changed));
     }
   }
 
@@ -9137,8 +8832,7 @@ Result<ExecutionKernel::CollisionValidationSuccess> ExecutionKernel::validate_tr
         SchedulerPriority::Monitoring);
     if (!deadline_handle) {
       if (registers_active_cancellation) clear_validation_cancel_token(cancel);
-      return Result<CollisionValidationSuccess>::Err(ErrorDTO{
-          kErrorExecutionRejected, "Participant scheduler is detached", {{"reason", "scheduler_not_ready"}}});
+      return Result<CollisionValidationSuccess>::Err(MakeError(kErrorExecutionRejected, ErrorReason::scheduler_not_ready));
     }
   }
   struct DiagnosticDeadlineGuard {
@@ -9211,11 +8905,11 @@ Result<ExecutionKernel::CollisionValidationSuccess> ExecutionKernel::validate_tr
     const auto& planned_scene = scene_snapshot_lease_inventory.bundle;
     if (!planned_scene.world) {
       return Result<CollisionValidationSuccess>::Err(
-          authoritative_collision_validation_config_error("snapshot_unavailable"));
+          MakeError(kErrorInvariantViolation, ErrorReason::collision_world_snapshot_unavailable));
     }
     if (!planned_scene.policy && !snapshot) {
       return Result<CollisionValidationSuccess>::Err(
-          authoritative_collision_validation_config_error("missing_collision_policy_snapshot"));
+          MakeError(kErrorInvariantViolation, ErrorReason::missing_collision_policy_snapshot));
     }
     CollisionDecision decision;
     decision.collision_world_revision = planned_scene.world->revision;
@@ -9278,7 +8972,7 @@ Result<ExecutionKernel::CollisionValidationSuccess> ExecutionKernel::validate_tr
   }
   if (available_validation_engines == 0) {
     return Result<CollisionValidationSuccess>::Err(
-        authoritative_collision_validation_config_error("missing_collision_query_engines"));
+        MakeError(kErrorInvariantViolation, ErrorReason::missing_collision_query_engines));
   }
 
   struct AuthoritativeValidationAttempt {
@@ -9286,7 +8980,6 @@ Result<ExecutionKernel::CollisionValidationSuccess> ExecutionKernel::validate_tr
     std::shared_ptr<const CollisionPolicySnapshot> policy;
     CollisionValidationDecisionBundle bundle;
     ParallelValidationTelemetry telemetry;
-    std::optional<std::map<std::string, std::string>> contact_rule_violation;
   };
 
   auto run_authoritative_validation_once = [&]() -> Result<AuthoritativeValidationAttempt> {
@@ -9295,7 +8988,7 @@ Result<ExecutionKernel::CollisionValidationSuccess> ExecutionKernel::validate_tr
     CollisionWorldSnapshotPtr world_snapshot = world_policy_bundle.world;
     if (!world_snapshot) {
       return Result<AuthoritativeValidationAttempt>::Err(
-          authoritative_collision_validation_config_error("snapshot_unavailable"));
+          MakeError(kErrorInvariantViolation, ErrorReason::collision_world_snapshot_unavailable));
     }
 
     auto active_policy = snapshot;
@@ -9307,7 +9000,7 @@ Result<ExecutionKernel::CollisionValidationSuccess> ExecutionKernel::validate_tr
     }
     if (!active_policy) {
       return Result<AuthoritativeValidationAttempt>::Err(
-          authoritative_collision_validation_config_error("missing_collision_policy_snapshot"));
+          MakeError(kErrorInvariantViolation, ErrorReason::missing_collision_policy_snapshot));
     }
     if (!active_policy_index) {
       active_policy_index = build_collision_policy_index(*active_policy);
@@ -9334,8 +9027,6 @@ Result<ExecutionKernel::CollisionValidationSuccess> ExecutionKernel::validate_tr
         world_snapshot, validation_engines, validation_trajectory, cancel, cfg,
         diagnostic_deadline_ns);
     attempt.telemetry = collision_validation_worker_pool_->last_telemetry();
-    attempt.contact_rule_violation =
-        contact_rule_violation_details(attempt.bundle, *active_policy, "block_dispatch");
     return Result<AuthoritativeValidationAttempt>::Ok(std::move(attempt));
   };
 
@@ -9392,7 +9083,6 @@ Result<ExecutionKernel::CollisionValidationSuccess> ExecutionKernel::validate_tr
   }
   auto bundle = std::move(attempt.bundle);
   auto telemetry = attempt.telemetry;
-  auto contact_rule_violation = std::move(attempt.contact_rule_violation);
 
   if (bundle.decision.accepted) {
     return Result<CollisionValidationSuccess>::Ok(CollisionValidationSuccess{
@@ -9400,76 +9090,70 @@ Result<ExecutionKernel::CollisionValidationSuccess> ExecutionKernel::validate_tr
         std::move(bundle.decision), std::move(collision_trajectory), telemetry,
         dynamically_discovered_start_contact_count});
   }
-  std::map<std::string, std::string> details;
+  ValidationCollisionDetails details;
   if (bundle.decision.first_failing_waypoint) {
-    details["first_failing_waypoint"] = std::to_string(*bundle.decision.first_failing_waypoint);
+    details.first_failing_waypoint = *bundle.decision.first_failing_waypoint;
     if (*bundle.decision.first_failing_waypoint >= 0 &&
         static_cast<std::size_t>(*bundle.decision.first_failing_waypoint) <
             validation_trajectory.waypoints.size()) {
       const auto first_failure_index =
           static_cast<std::size_t>(*bundle.decision.first_failing_waypoint);
       const auto& waypoint = validation_trajectory.waypoints[first_failure_index];
-      details["collision_result_first_failure_joint_names"] =
-          comma_join_strings(validation_trajectory.joint_names);
-      details["collision_result_first_failure_positions_rad"] =
-          comma_join_doubles(waypoint.positions_rad);
-      details["collision_result_first_failure_time_from_start_s"] =
-          std::to_string(waypoint.time_from_start_s);
+      details.first_failure_joint_names = validation_trajectory.joint_names;
+      details.first_failure_positions_rad = waypoint.positions_rad;
+      details.first_failure_time_from_start_s = waypoint.time_from_start_s;
     }
   }
   if (bundle.decision.first_failing_time_ns) {
-    details["first_failing_time_ns"] = std::to_string(*bundle.decision.first_failing_time_ns);
+    details.first_failing_time_ns = *bundle.decision.first_failing_time_ns;
   }
-  details["collision_world_revision_id"] =
-      std::to_string(bundle.borrowed_world_revision.revision_id);
-  details["collision_world_content_hash"] = bundle.borrowed_world_revision.content_hash;
-  details["workers_used"] = std::to_string(telemetry.workers_actually_used);
-  details["workers_requested"] = std::to_string(telemetry.workers_requested);
-  details["workers_effective"] = std::to_string(telemetry.workers_effective);
-  details["ordered_contact_summary_used"] =
-      telemetry.ordered_contact_summary_used ? "true" : "false";
-  details["dynamically_discovered_start_contact_count"] =
-      std::to_string(dynamically_discovered_start_contact_count);
+  details.collision_world_revision_id = bundle.borrowed_world_revision.revision_id;
+  details.collision_world_content_hash = bundle.borrowed_world_revision.content_hash;
+  details.workers_used = telemetry.workers_actually_used;
+  details.workers_requested = telemetry.workers_requested;
+  details.workers_effective = telemetry.workers_effective;
+  details.ordered_contact_summary_used = telemetry.ordered_contact_summary_used;
+  details.dynamically_discovered_start_contact_count = dynamically_discovered_start_contact_count;
   if (!telemetry.fallback_reason.empty()) {
-    details["parallel_fallback_reason"] = telemetry.fallback_reason;
+    details.parallel_fallback_reason = telemetry.fallback_reason;
   }
   append_collision_failure_diagnostics(details, bundle, admitted_margins.get());
-  if (contact_rule_violation.has_value()) {
-    contact_rule_violation->emplace("surface", "pre_dispatch_validation");
-    for (auto& [key, value] : *contact_rule_violation) {
-      details[key] = std::move(value);
-    }
+  const bool contact_rule_violation = append_contact_rule_violation(
+      details, bundle, *attempt.policy, ContactRuleResponse::block_dispatch);
+  if (contact_rule_violation) {
+    details.contact_rule->surface = CollisionSurfaceMember::pre_dispatch_validation;
   }
-  const char* rejection_error_code = contact_rule_violation.has_value()
-                                         ? kErrorContactRuleViolation
-                                         : kErrorValidationCollision;
+  const char* rejection_error_code =
+      contact_rule_violation ? kErrorContactRuleViolation : kErrorValidationCollision;
   if (bundle.cancelled) {
     if (bundle.cancelled_at_waypoint_index) {
-      details["cancelled_at_waypoint_index"] = std::to_string(*bundle.cancelled_at_waypoint_index);
+      details.cancelled_at_waypoint_index = *bundle.cancelled_at_waypoint_index;
     }
     if (bundle.cancellation_reason) {
-      details["cancellation_reason"] = *bundle.cancellation_reason;
+      details.cancellation_reason = *bundle.cancellation_reason;
     }
-    details["reason"] = bundle.cancellation_reason &&
-                                *bundle.cancellation_reason == "collision_validation_wall_timeout"
-                            ? "collision_validation_wall_timeout"
-                            : "collision_validation_cancelled";
-    return Result<CollisionValidationSuccess>::Err(ErrorDTO{
-        kErrorValidationCollision,
-        pre_dispatch_collision_validation_message(details, CollisionDecisionAction::kInconclusive),
-        std::move(details)});
+    auto error = MakeError(kErrorValidationCollision,
+                           bundle.cancellation_reason &&
+                                   *bundle.cancellation_reason == "collision_validation_wall_timeout"
+                               ? ErrorReason::collision_validation_wall_timeout
+                               : ErrorReason::collision_validation_cancelled,
+                           std::move(details));
+    if (bundle.cause) SetCause(error, *bundle.cause);
+    return Result<CollisionValidationSuccess>::Err(std::move(error));
   }
   if (bundle.decision.action == CollisionDecisionAction::kInconclusive) {
-    return Result<CollisionValidationSuccess>::Err(
-        ErrorDTO{rejection_error_code,
-                 pre_dispatch_collision_validation_message(details, bundle.decision.action),
-                 std::move(details)});
+    auto error = MakeError(rejection_error_code, ErrorReason::collision_validation_inconclusive,
+                           std::move(details));
+    if (bundle.cause) SetCause(error, *bundle.cause);
+    return Result<CollisionValidationSuccess>::Err(std::move(error));
   }
+  auto error = MakeError(rejection_error_code, std::move(details));
+  if (bundle.cause) SetCause(error, *bundle.cause);
   if (config_.enable_collision_diagnostic_compare && collision_diagnostic_comparator_ != nullptr) {
-    append_collision_compare_diagnostics(details, bundle, *checked_trajectory,
+    append_collision_compare_diagnostics(error, bundle, *checked_trajectory,
                                          *collision_diagnostic_comparator_);
   }
-  if (conclusive_collision_failure != nullptr && !contact_rule_violation.has_value() &&
+  if (conclusive_collision_failure != nullptr && !contact_rule_violation &&
       bundle.decision.action == CollisionDecisionAction::kReject &&
       bundle.decision.first_failing_waypoint.has_value()) {
     const auto failed_waypoint = std::find_if(
@@ -9488,18 +9172,19 @@ Result<ExecutionKernel::CollisionValidationSuccess> ExecutionKernel::validate_tr
                       });
     }
   }
-  return Result<CollisionValidationSuccess>::Err(
-      ErrorDTO{rejection_error_code,
-               pre_dispatch_collision_validation_message(details, bundle.decision.action),
-               std::move(details)});
+  return Result<CollisionValidationSuccess>::Err(std::move(error));
 }
 
 void ExecutionKernel::set_collision_rules(std::vector<CollisionRule> rules) {
   if (const auto violation = collision_rules_shape_violation(rules); !violation.empty()) {
-    throw std::invalid_argument("collision_rules are malformed: " + std::string(violation));
+    throw ProblemError("collision_rules",
+                       violation == "collision_rules_bound_exceeded" ? ProblemKind::too_large
+                       : violation == "collision_rule_id_invalid"    ? ProblemKind::invalid_identifier
+                       : violation == "collision_rule_id_duplicate"  ? ProblemKind::duplicate
+                                                                     : ProblemKind::invalid_value);
   }
   if (rules.empty() || rules.front().has_selections()) {
-    throw std::invalid_argument("collision_rules must start with the row without selections");
+    throw ProblemError("collision_rules[0]", ProblemKind::not_allowed);
   }
   const auto selects_one_scene_object = [](const std::vector<CollisionRuleSelection>& side) {
     return std::any_of(side.begin(), side.end(), [](const CollisionRuleSelection& selection) {
@@ -9509,7 +9194,7 @@ void ExecutionKernel::set_collision_rules(std::vector<CollisionRule> rules) {
   if (std::any_of(rules.begin(), rules.end(), [&](const CollisionRule& rule) {
         return selects_one_scene_object(rule.a) || selects_one_scene_object(rule.b);
       })) {
-    throw std::invalid_argument("cell collision_rules cannot select one Scene object");
+    throw ProblemError("collision_rules", ProblemKind::not_allowed);
   }
   auto installed = std::make_shared<const std::vector<CollisionRule>>(std::move(rules));
   std::lock_guard<std::mutex> lock(collision_rules_mutex_);
@@ -9539,44 +9224,36 @@ void ExecutionKernel::set_collision_validation_policy_snapshot(
 }
 
 std::optional<ErrorDTO> ExecutionKernel::collision_resource_replacement_refusal_locked() {
-  const auto reject = [](std::string reason, std::string message) {
-    return std::optional<ErrorDTO>{ErrorDTO{
-        std::string(to_string(ErrorCode::kInvalidStateTransition)), std::move(message),
-        {{"reason", std::move(reason)}}}};
+  const auto reject = [](ErrorReason reason) {
+    return std::optional<ErrorDTO>{MakeError(ErrorCode::kInvalidStateTransition, reason)};
   };
   if (sm_.status().state != ExecutionState::kIdle) {
-    return reject("collision_resource_kernel_not_idle",
-                  "Collision resources can change only while the Kernel is Idle");
+    return reject(ErrorReason::collision_resource_kernel_not_idle);
   }
   if (runtime_collision_protection_snapshot().active ||
       runtime_collision_query_session_.load(std::memory_order_acquire) != nullptr) {
-    return reject("collision_resource_runtime_monitor_active",
-                  "Collision resources cannot change while runtime monitoring is active");
+    return reject(ErrorReason::collision_resource_runtime_monitor_active);
   }
   if (worker_retirement_in_progress_locked() ||
       planning_reset_requested_.load(std::memory_order_acquire)) {
-    return reject("collision_resource_kernel_transition_active",
-                  "Collision resources cannot change during Kernel retirement or Reset");
+    return reject(ErrorReason::collision_resource_kernel_transition_active);
   }
   {
     std::lock_guard lock(validation_cancel_mutex_);
     if (!active_validation_cancel_token_.expired()) {
-      return reject("collision_resource_validation_active",
-                    "Collision resources cannot change while validation work is active");
+      return reject(ErrorReason::collision_resource_validation_active);
     }
   }
   {
     std::lock_guard lock(prepared_motion_session_mutex_);
     if (active_prepared_motion_session_ != nullptr) {
-      return reject("collision_resource_prepared_operation_active",
-                    "Collision resources cannot change while a prepared operation is retained");
+      return reject(ErrorReason::collision_resource_prepared_operation_active);
     }
   }
   if (const auto lookahead =
           runtime_collision_lookahead_session_.load(std::memory_order_acquire);
       lookahead && !lookahead->quiescent_for_resource_replacement()) {
-    return reject("collision_resource_lookahead_active",
-                  "Collision resources cannot change while lookahead work is active");
+    return reject(ErrorReason::collision_resource_lookahead_active);
   }
   return std::nullopt;
 }
@@ -9597,15 +9274,16 @@ void ExecutionKernel::set_collision_resources(
   std::unique_lock lifecycle_lock(lifecycle_mutex_);
   if (scheduler_detach_started_.load(std::memory_order_seq_cst)) return;
   if (const auto refusal = collision_resource_replacement_refusal_locked()) {
-    throw std::logic_error(refusal->message + ": " + refusal->details.at("reason"));
+    throw TypedError(*refusal);
   }
   std::unique_lock resource_set_lock(collision_resource_set_mutex_);
   if (collision_resource_set_generation_ != 0U) {
-    throw std::logic_error(
-        "collision resources are already installed; retained replacement requires an Apply fence");
+    throw TypedError(MakeError(ErrorCode::kInvalidStateTransition,
+                               ErrorReason::collision_resources_already_installed));
   }
   if (runtime_collision_lookahead_session_.load(std::memory_order_acquire) != nullptr) {
-    throw std::logic_error("initial collision resource install found an existing lookahead session");
+    throw TypedError(MakeError(ErrorCode::kInvalidStateTransition,
+                               ErrorReason::collision_resource_lookahead_session_present));
   }
 
   const auto capacity =
@@ -9614,12 +9292,7 @@ void ExecutionKernel::set_collision_resources(
       (capacity.mismatch_reason ||
        capacity.effective_contexts !=
            static_cast<std::size_t>(config_.validation_collision_workers))) {
-    throw std::invalid_argument(
-        "declared validation collision worker capacity is not backed by "
-        "independent contexts: requested=" +
-        std::to_string(config_.validation_collision_workers) +
-        " effective=" + std::to_string(capacity.effective_contexts) +
-        " reason=" + capacity.mismatch_reason.value_or("count_mismatch"));
+    throw ProblemError("validation_collision_workers", ProblemKind::mismatch);
   }
   const auto lookahead_capacity =
       CollisionResourceManager::inspect_validation_worker_capacity(runtime_lookahead_engines);
@@ -9628,13 +9301,7 @@ void ExecutionKernel::set_collision_resources(
         lookahead_capacity.effective_contexts !=
             static_cast<std::size_t>(config_.runtime_collision_lookahead_workers))) ||
       (config_.runtime_collision_lookahead_workers_declared && runtime_lookahead_engines.empty())) {
-    throw std::invalid_argument(
-        "declared runtime collision lookahead capacity is not backed by "
-        "independent contexts: requested=" +
-        std::to_string(config_.runtime_collision_lookahead_workers) +
-        " effective=" + std::to_string(lookahead_capacity.effective_contexts) + " reason=" +
-        lookahead_capacity.mismatch_reason.value_or(
-            runtime_lookahead_engines.empty() ? "missing_contexts" : "count_mismatch"));
+    throw ProblemError("runtime_collision_lookahead_workers", ProblemKind::mismatch);
   }
 
   CollisionPipelineResources candidate;
@@ -9645,16 +9312,14 @@ void ExecutionKernel::set_collision_resources(
   candidate.runtime_lookahead_engines = runtime_lookahead_engines;
   if (const auto conflict =
           CollisionResourceManager::runtime_lookahead_resource_conflict(candidate)) {
-    throw std::invalid_argument("runtime collision lookahead resource ownership conflict: " +
-                                *conflict);
+    throw ProblemError("runtime_lookahead_engines", ProblemKind::not_allowed);
   }
 
   std::shared_ptr<RuntimeCollisionLookaheadSession> next_lookahead;
   if (!runtime_lookahead_engines.empty()) {
     const auto* progress = execution_backend_.execution_progress_publication();
     if (progress == nullptr) {
-      throw std::invalid_argument(
-          "runtime collision lookahead requires backend progress authority");
+      throw ProblemError("execution_backend.execution_progress_publication", ProblemKind::missing);
     }
     RuntimeCollisionLookaheadSession::Config lookahead_config;
     lookahead_config.cycle_budget_ns = config_.runtime_collision_lookahead_cycle_budget_ns;
@@ -9685,8 +9350,7 @@ void ExecutionKernel::set_collision_resources(
   ++collision_resource_set_generation_;
   resource_set_lock.unlock();
   lifecycle_lock.unlock();
-  std::map<std::string, std::string> ignored_details;
-  (void)refresh_published_runtime_collision_snapshot(&ignored_details);
+  (void)refresh_published_runtime_collision_snapshot(nullptr);
 }
 
 Result<CollisionPipelineResourceReadbackDTO>
@@ -9695,9 +9359,7 @@ ExecutionKernel::collision_resource_set_readback() const {
   const auto installed = collision_resources_.snapshot();
   if (collision_resource_set_generation_ == 0U) {
     return Result<CollisionPipelineResourceReadbackDTO>::Err(
-        ErrorDTO{std::string(to_string(ErrorCode::kInvalidStateTransition)),
-                 "Collision resources have not been installed",
-                 {{"reason", "collision_resource_set_not_installed"}}});
+        MakeError(ErrorCode::kInvalidStateTransition, ErrorReason::collision_resource_set_not_installed));
   }
   CollisionPipelineResourceOwners owners;
   owners.snapshot_publisher = installed.snapshot_publisher_owner;
@@ -9725,78 +9387,70 @@ ExecutionKernel::replace_collision_resources_under_apply_fence(
     const IResourceOperationAdmissionGate& admission_gate,
     CollisionPipelineResourceOwners candidate) {
   if (scheduler_detach_started_.load(std::memory_order_seq_cst))
-    return Result<CollisionPipelineResourceReadbackDTO>::Err(ErrorDTO{kErrorExecutionRejected, "Participant scheduler is detached",
-                                      {{"reason", "scheduler_not_ready"}}});
-  const auto refuse = [](ErrorCode code, std::string reason, std::string message,
-                         std::map<std::string, std::string> additional = {}) {
-    additional["reason"] = std::move(reason);
+    return Result<CollisionPipelineResourceReadbackDTO>::Err(MakeError(kErrorExecutionRejected, ErrorReason::scheduler_not_ready));
+  const auto refuse = [](ErrorCode code, ErrorReason reason) {
+    return Result<CollisionPipelineResourceReadbackDTO>::Err(MakeError(code, reason));
+  };
+  const auto refuse_error = [](ErrorDTO error) {
+    return Result<CollisionPipelineResourceReadbackDTO>::Err(std::move(error));
+  };
+  using CandidateRole = decltype(link::ErrorDetailsInvalidRequestT::candidate_role)::value_type;
+  const auto refuse_engine_missing = [](CandidateRole role) {
+    link::ErrorDetailsInvalidRequestT details;
+    details.candidate_role = role;
     return Result<CollisionPipelineResourceReadbackDTO>::Err(
-        ErrorDTO{std::string(to_string(code)), std::move(message), std::move(additional)});
+        MakeError(ErrorCode::kInvalidRequest,
+                  ErrorReason::collision_resource_candidate_engine_missing, std::move(details)));
   };
   if (apply_fence_id.empty() || !apply_fence_scope.valid()) {
-    return refuse(ErrorCode::kInvalidRequest, "configuration_fence_identity_invalid",
-                  "Collision resource replacement requires a valid Apply fence identity");
+    return refuse(ErrorCode::kInvalidRequest, ErrorReason::configuration_fence_identity_invalid);
   }
   std::shared_ptr<std::recursive_mutex> admission_mutex;
   try {
     admission_mutex = admission_gate.shared_admission_mutex();
   } catch (...) {
-    return refuse(ErrorCode::kInvalidRequest, "configuration_fence_mutex_unavailable",
-                  "Apply fence admission mutex is unavailable");
+    return refuse(ErrorCode::kInvalidRequest, ErrorReason::configuration_fence_mutex_unavailable);
   }
   if (!admission_mutex) {
-    return refuse(ErrorCode::kInvalidRequest, "configuration_fence_mutex_unavailable",
-                  "Apply fence admission mutex is unavailable");
+    return refuse(ErrorCode::kInvalidRequest, ErrorReason::configuration_fence_mutex_unavailable);
   }
   std::unique_lock admission_lock(*admission_mutex);
   try {
     if (!admission_gate.exact_fence_is_held(apply_fence_id, apply_fence_scope)) {
-      return refuse(ErrorCode::kInvalidStateTransition, "configuration_fence_not_held",
-                    "The exact Apply fence is not held for collision resource replacement");
+      return refuse(ErrorCode::kInvalidStateTransition, ErrorReason::configuration_fence_not_held);
     }
   } catch (...) {
-    return refuse(ErrorCode::kInvalidStateTransition, "configuration_fence_verification_failed",
-                  "The exact Apply fence could not be verified");
+    return refuse(ErrorCode::kInvalidStateTransition, ErrorReason::configuration_fence_verification_failed);
   }
 
   std::unique_lock lifecycle_lock(lifecycle_mutex_);
   if (scheduler_detach_started_.load(std::memory_order_seq_cst))
-    return refuse(ErrorCode::kExecutionRejected, "scheduler_not_ready", "Participant scheduler is detached");
+    return refuse(ErrorCode::kExecutionRejected, ErrorReason::scheduler_not_ready);
   if (const auto refusal = collision_resource_replacement_refusal_locked()) {
     return Result<CollisionPipelineResourceReadbackDTO>::Err(*refusal);
   }
   std::unique_lock resource_set_lock(collision_resource_set_mutex_);
   if (collision_resource_set_generation_ == std::numeric_limits<std::uint64_t>::max()) {
-    return refuse(ErrorCode::kInvariantViolation, "collision_resource_generation_exhausted",
-                  "Collision resource publication generation is exhausted");
+    return refuse(ErrorCode::kInvariantViolation, ErrorReason::collision_resource_generation_exhausted);
   }
   if (!candidate.snapshot_publisher) {
-    return refuse(ErrorCode::kInvalidRequest, "collision_resource_publisher_missing",
-                  "Candidate collision resources require an owned snapshot publisher");
+    return refuse(ErrorCode::kInvalidRequest, ErrorReason::collision_resource_publisher_missing);
   }
   if (!candidate.runtime_monitor_engine) {
-    return refuse(ErrorCode::kInvalidRequest, "collision_resource_candidate_engine_missing",
-                  "Candidate collision resources require a runtime monitor engine",
-                  {{"candidate_role", "runtime_monitor"}});
+    return refuse_engine_missing(CandidateRole::runtime_monitor);
   }
   if (candidate.validation_engines.empty()) {
-    return refuse(ErrorCode::kInvalidRequest, "collision_resource_candidate_engine_missing",
-                  "Candidate collision resources require at least one validation engine",
-                  {{"candidate_role", "validation"}});
+    return refuse_engine_missing(CandidateRole::validation);
   }
   const auto contains_null_engine = [](const auto& engines) {
     return std::any_of(engines.begin(), engines.end(),
                        [](const auto& engine) { return !engine; });
   };
   if (contains_null_engine(candidate.validation_engines)) {
-    return refuse(ErrorCode::kInvalidRequest, "collision_resource_candidate_engine_missing",
-                  "Candidate validation engine inventory contains a missing entry",
-                  {{"candidate_role", "validation"}});
+    return refuse_engine_missing(CandidateRole::validation);
   }
   if (contains_null_engine(candidate.runtime_lookahead_engines)) {
-    return refuse(ErrorCode::kInvalidRequest, "collision_resource_candidate_engine_missing",
-                  "Candidate lookahead engine inventory contains a missing entry",
-                  {{"candidate_role", "runtime_lookahead"}});
+    return refuse_engine_missing(CandidateRole::runtime_lookahead);
   }
 
   CollisionPipelineResources prepared_resources;
@@ -9815,29 +9469,31 @@ ExecutionKernel::replace_collision_resources_under_apply_fence(
     lookahead_capacity = CollisionResourceManager::inspect_validation_worker_capacity(
         candidate.runtime_lookahead_engines);
   } catch (const std::exception& error) {
-    return refuse(ErrorCode::kInvalidRequest, "collision_resource_candidate_inspection_failed",
-                  "Candidate collision engine capabilities could not be verified",
-                  {{"exception", error.what()}});
+    return refuse_error(caught_exception_error(
+        kErrorInvalidRequest, ErrorReason::collision_resource_candidate_inspection_failed, error));
   } catch (...) {
-    return refuse(ErrorCode::kInvalidRequest, "collision_resource_candidate_inspection_failed",
-                  "Candidate collision engine capabilities could not be verified");
+    return refuse_error(caught_non_std_exception_error(
+        kErrorInvalidRequest, ErrorReason::collision_resource_candidate_inspection_failed));
   }
   if (!admission.admitted()) {
-    return refuse(ErrorCode::kInvalidRequest, "collision_resource_candidate_invalid",
-                  "Candidate collision resource roles are not independently usable",
-                  {{"candidate_reason", admission.resource_conflict_reason}});
+    link::ErrorDetailsInvalidRequestT details;
+    details.candidate_reason = admission.resource_conflict_reason;
+    return refuse_error(MakeError(ErrorCode::kInvalidRequest,
+                                  ErrorReason::collision_resource_candidate_invalid,
+                                  std::move(details)));
   }
 
   if (config_.validation_collision_workers_declared &&
       (validation_capacity.mismatch_reason ||
        validation_capacity.effective_contexts !=
            static_cast<std::size_t>(config_.validation_collision_workers))) {
-    return refuse(
-        ErrorCode::kInvalidRequest, "collision_resource_validation_capacity_mismatch",
-        "Candidate validation engines do not satisfy the declared worker capacity",
-        {{"requested", std::to_string(config_.validation_collision_workers)},
-         {"effective", std::to_string(validation_capacity.effective_contexts)},
-         {"capacity_reason", validation_capacity.mismatch_reason.value_or("count_mismatch")}});
+    link::ErrorDetailsInvalidRequestT details;
+    details.requested_workers = config_.validation_collision_workers;
+    details.effective_workers = validation_capacity.effective_contexts;
+    details.capacity_reason = validation_capacity.mismatch_reason.value_or("count_mismatch");
+    return refuse_error(MakeError(ErrorCode::kInvalidRequest,
+                                  ErrorReason::collision_resource_validation_capacity_mismatch,
+                                  std::move(details)));
   }
   if ((!candidate.runtime_lookahead_engines.empty() &&
        (lookahead_capacity.mismatch_reason ||
@@ -9845,31 +9501,28 @@ ExecutionKernel::replace_collision_resources_under_apply_fence(
             static_cast<std::size_t>(config_.runtime_collision_lookahead_workers))) ||
       (config_.runtime_collision_lookahead_workers_declared &&
        candidate.runtime_lookahead_engines.empty())) {
-    return refuse(
-        ErrorCode::kInvalidRequest, "collision_resource_lookahead_capacity_mismatch",
-        "Candidate lookahead engines do not satisfy the declared worker capacity",
-        {{"requested", std::to_string(config_.runtime_collision_lookahead_workers)},
-         {"effective", std::to_string(lookahead_capacity.effective_contexts)},
-         {"capacity_reason", lookahead_capacity.mismatch_reason.value_or(
-                                 candidate.runtime_lookahead_engines.empty()
-                                     ? "missing_contexts"
-                                     : "count_mismatch")}});
+    link::ErrorDetailsInvalidRequestT details;
+    details.requested_workers = config_.runtime_collision_lookahead_workers;
+    details.effective_workers = lookahead_capacity.effective_contexts;
+    details.capacity_reason = lookahead_capacity.mismatch_reason.value_or(
+        candidate.runtime_lookahead_engines.empty() ? "missing_contexts" : "count_mismatch");
+    return refuse_error(MakeError(ErrorCode::kInvalidRequest,
+                                  ErrorReason::collision_resource_lookahead_capacity_mismatch,
+                                  std::move(details)));
   }
 
   auto published_bundle =
       load_published_runtime_collision_query_bundle(*candidate.snapshot_publisher);
   if (!published_bundle.ok()) {
-    auto details = published_bundle.error().details;
-    details["candidate_phase"] = "collision_resource_preflight";
-    details["reason"] = "collision_resource_candidate_snapshot_unavailable";
-    return Result<CollisionPipelineResourceReadbackDTO>::Err(ErrorDTO{
-        published_bundle.error().code, published_bundle.error().message, std::move(details)});
+    auto error = MakeError(published_bundle.error().code,
+                           ErrorReason::collision_resource_candidate_snapshot_unavailable);
+    SetCause(error, published_bundle.error());
+    return refuse_error(std::move(error));
   }
   const auto& bundle = published_bundle.value();
   if (!bundle || !bundle->world || !bundle->policy || !bundle->policy_index ||
       !bundle->lookup_order_valid || !bundle->distance_selection_order_valid) {
-    return refuse(ErrorCode::kInvalidRequest, "collision_resource_candidate_snapshot_invalid",
-                  "Candidate collision publisher did not provide a complete runtime snapshot");
+    return refuse(ErrorCode::kInvalidRequest, ErrorReason::collision_resource_candidate_snapshot_invalid);
   }
 
   // Prepare the complete readback before mutating Kernel state. The policy and
@@ -9883,8 +9536,7 @@ ExecutionKernel::replace_collision_resources_under_apply_fence(
   if (!candidate.runtime_lookahead_engines.empty()) {
     const auto* progress = execution_backend_.execution_progress_publication();
     if (progress == nullptr) {
-      return refuse(ErrorCode::kInvalidRequest, "collision_resource_progress_authority_missing",
-                    "Candidate lookahead resources require backend progress authority");
+      return refuse(ErrorCode::kInvalidRequest, ErrorReason::collision_resource_progress_authority_missing);
     }
     RuntimeCollisionLookaheadSession::Config lookahead_config;
     lookahead_config.cycle_budget_ns = config_.runtime_collision_lookahead_cycle_budget_ns;
@@ -9908,12 +9560,11 @@ ExecutionKernel::replace_collision_resources_under_apply_fence(
             return apply_runtime_collision_lookahead_authority(result, source_session);
           });
     } catch (const std::exception& error) {
-      return refuse(ErrorCode::kInvalidRequest, "collision_resource_lookahead_prepare_failed",
-                    "Candidate lookahead session could not be prepared",
-                    {{"exception", error.what()}});
+      return refuse_error(caught_exception_error(
+          kErrorInvalidRequest, ErrorReason::collision_resource_lookahead_prepare_failed, error));
     } catch (...) {
-      return refuse(ErrorCode::kInvalidRequest, "collision_resource_lookahead_prepare_failed",
-                    "Candidate lookahead session could not be prepared");
+      return refuse_error(caught_non_std_exception_error(
+          kErrorInvalidRequest, ErrorReason::collision_resource_lookahead_prepare_failed));
     }
   }
 
@@ -10037,8 +9688,7 @@ namespace {
 Result<ResolvedRuntimeScaleAcceptedDTO> ExecutionKernel::set_runtime_scale(
     const ResolvedRuntimeScaleCommandDTO& command) {
   if (scheduler_detach_started_.load(std::memory_order_seq_cst))
-    return Result<ResolvedRuntimeScaleAcceptedDTO>::Err(ErrorDTO{kErrorExecutionRejected, "Participant scheduler is detached",
-                                      {{"reason", "scheduler_not_ready"}}});
+    return Result<ResolvedRuntimeScaleAcceptedDTO>::Err(MakeError(kErrorExecutionRejected, ErrorReason::scheduler_not_ready));
   // Orders acceptances among themselves: checks and bookkeeping only.
   // Released before the backend call and the synchronous event, which use
   // the values captured here. Replacement adoption does not take it: the
@@ -10046,31 +9696,25 @@ Result<ResolvedRuntimeScaleAcceptedDTO> ExecutionKernel::set_runtime_scale(
   std::unique_lock submission_lock(resolved_runtime_scale_submission_mutex_);
   if (!resolved_scale_command_well_formed(command)) {
     return Result<ResolvedRuntimeScaleAcceptedDTO>::Err(
-        ErrorDTO{std::string(to_string(ErrorCode::kInvalidRequest)),
-                 "resolved runtime-scale command is malformed",
-                 {{"reason", "resolved_runtime_scale_command_invalid"}}});
+        MakeError(ErrorCode::kInvalidRequest, ErrorReason::resolved_runtime_scale_command_invalid));
   }
   const auto binding = active_correlation_.resolved_binding();
   if (!binding.has_value() || !resolved_scale_target_matches(command, *binding)) {
     return Result<ResolvedRuntimeScaleAcceptedDTO>::Err(
-        ErrorDTO{std::string(to_string(ErrorCode::kExecutionRejected)),
-                 "resolved runtime-scale command does not match the active binding",
-                 {{"reason", "resolved_runtime_scale_binding_mismatch"}}});
+        MakeError(ErrorCode::kExecutionRejected, ErrorReason::resolved_runtime_scale_binding_mismatch));
   }
   if (const auto status = sm_.status(); status.fact.has_value()) {
+    link::ErrorDetailsStateMismatchT details;
+    details.state = to_string(status.state);
+    details.participant_fact = to_string(status.fact->kind);
     return Result<ResolvedRuntimeScaleAcceptedDTO>::Err(
-        ErrorDTO{std::string(to_string(ErrorCode::kInvalidStateTransition)),
-                 "runtime scale is not admissible for an ended execution",
-                 {{"reason", "runtime_scale_state_invalid"},
-                  {"state", to_string(status.state)},
-                  {"participant_fact", to_string(status.fact->kind)}}});
+        MakeError(ErrorCode::kInvalidStateTransition, ErrorReason::runtime_scale_state_invalid,
+                  std::move(details)));
   }
   const auto mechanism = execution_backend_.runtime_velocity_scale_status();
   if (!mechanism.supported) {
     return Result<ResolvedRuntimeScaleAcceptedDTO>::Err(
-        ErrorDTO{std::string(to_string(ErrorCode::kUnsupportedCapability)),
-                 "execution mechanism has no qualified runtime-scale status",
-                 {{"reason", "runtime_scale_mechanism_unsupported"}}});
+        MakeError(ErrorCode::kUnsupportedCapability, ErrorReason::runtime_scale_mechanism_unsupported));
   }
   if (mechanism.error.has_value()) {
     return Result<ResolvedRuntimeScaleAcceptedDTO>::Err(*mechanism.error);
@@ -10087,9 +9731,7 @@ Result<ResolvedRuntimeScaleAcceptedDTO> ExecutionKernel::set_runtime_scale(
     if (const auto current = active_correlation_.resolved_binding();
         !current.has_value() || !resolved_scale_target_matches(command, *current)) {
       return Result<ResolvedRuntimeScaleAcceptedDTO>::Err(
-          ErrorDTO{std::string(to_string(ErrorCode::kExecutionRejected)),
-                   "resolved runtime-scale command does not match the active binding",
-                   {{"reason", "resolved_runtime_scale_binding_mismatch"}}});
+          MakeError(ErrorCode::kExecutionRejected, ErrorReason::resolved_runtime_scale_binding_mismatch));
     }
     // The event names the execution this acceptance applied to, read in the
     // same section (adoption sets the id inside it).
@@ -10117,15 +9759,11 @@ Result<ResolvedRuntimeScaleAcceptedDTO> ExecutionKernel::set_runtime_scale(
     } else if (command.expected_runtime_scale_generation.value() != 0U ||
                command.requested_runtime_scale_generation.value() != 0U) {
       return Result<ResolvedRuntimeScaleAcceptedDTO>::Err(
-          ErrorDTO{std::string(to_string(ErrorCode::kExecutionRejected)),
-                   "a new operation must initialize runtime scale at generation zero",
-                   {{"reason", "resolved_runtime_scale_initial_generation_invalid"}}});
+          MakeError(ErrorCode::kExecutionRejected, ErrorReason::resolved_runtime_scale_initial_generation_invalid));
     }
     if (runtime_scale_acceptance_sequence_ == std::numeric_limits<std::uint64_t>::max()) {
       return Result<ResolvedRuntimeScaleAcceptedDTO>::Err(
-          ErrorDTO{std::string(to_string(ErrorCode::kInternalError)),
-                   "runtime-scale acceptance sequence is exhausted",
-                   {{"reason", "runtime_scale_acceptance_sequence_exhausted"}}});
+          MakeError(ErrorCode::kInternalError, ErrorReason::runtime_scale_acceptance_sequence_exhausted));
     }
     accepted = make_scale_acceptance(command, ++runtime_scale_acceptance_sequence_, clock_.now());
     accepted_resolved_runtime_scale_command_ = command;
@@ -10164,9 +9802,7 @@ Result<ResolvedRuntimeScaleStatusDTO> ExecutionKernel::runtime_scale_status(
     const OperationNumber& operation_id, const ControlBindingId& control_binding_id) const {
   if (!operation_id.nonzero() || control_binding_id.empty()) {
     return Result<ResolvedRuntimeScaleStatusDTO>::Err(
-        ErrorDTO{std::string(to_string(ErrorCode::kInvalidRequest)),
-                 "runtime-scale status query has an empty exact identity",
-                 {{"reason", "runtime_scale_status_query_invalid"}}});
+        MakeError(ErrorCode::kInvalidRequest, ErrorReason::runtime_scale_status_query_invalid));
   }
   std::optional<ResolvedExecutionBindingDTO> binding;
   std::optional<ResolvedRuntimeScaleCommandDTO> command;
@@ -10176,17 +9812,13 @@ Result<ResolvedRuntimeScaleStatusDTO> ExecutionKernel::runtime_scale_status(
     if (!binding.has_value() || binding->operation_id != operation_id ||
         binding->control_binding_id != control_binding_id) {
       return Result<ResolvedRuntimeScaleStatusDTO>::Err(
-          ErrorDTO{std::string(to_string(ErrorCode::kMissingReference)),
-                   "runtime-scale status query does not name the active binding",
-                   {{"reason", "runtime_scale_status_binding_not_active"}}});
+          MakeError(ErrorCode::kMissingReference, ErrorReason::runtime_scale_status_binding_not_active));
     }
     if (!accepted_resolved_runtime_scale_command_.has_value() ||
         accepted_resolved_runtime_scale_command_->operation_id != operation_id ||
         accepted_resolved_runtime_scale_command_->control_binding_id != control_binding_id) {
       return Result<ResolvedRuntimeScaleStatusDTO>::Err(
-          ErrorDTO{std::string(to_string(ErrorCode::kMissingReference)),
-                   "active binding has no accepted runtime-scale generation",
-                   {{"reason", "runtime_scale_status_not_initialized"}}});
+          MakeError(ErrorCode::kMissingReference, ErrorReason::runtime_scale_status_not_initialized));
     }
     command = *accepted_resolved_runtime_scale_command_;
   }
@@ -10196,9 +9828,7 @@ Result<ResolvedRuntimeScaleStatusDTO> ExecutionKernel::runtime_scale_status(
   if (!mechanism.supported) {
     application_state = RuntimeScaleApplicationState::kRejected;
     if (!mechanism.error.has_value()) {
-      mechanism.error = ErrorDTO{std::string(to_string(ErrorCode::kUnsupportedCapability)),
-                                 "execution mechanism no longer reports runtime-scale support",
-                                 {{"reason", "runtime_scale_mechanism_unsupported"}}};
+      mechanism.error = MakeError(ErrorCode::kUnsupportedCapability, ErrorReason::runtime_scale_mechanism_unsupported);
     }
   } else if (mechanism.error.has_value()) {
     application_state = RuntimeScaleApplicationState::kFailed;

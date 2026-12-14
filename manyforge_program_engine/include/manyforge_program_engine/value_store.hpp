@@ -115,7 +115,7 @@ class PersistentValues {
       const KeyDeclaration &declaration, const WriteOrigin &origin) = 0;
   /// A restored value the committed Program refuses: forgotten with a notice.
   virtual void Drop(const KeyDeclaration &declaration, std::string_view reason,
-                    std::string detail) = 0;
+                    const TypedError &error) = 0;
 };
 
 /// Where a met watch is pushed: S2.4 binds it to the run (Run::DeliverLocal).
@@ -198,7 +198,6 @@ enum class ReadProblem : std::uint8_t {
 struct ReadFailure {
   ReadProblem problem{ReadProblem::kNoValue};
   std::string key;
-  std::string message;
   std::optional<ExpressionFailure> expression;
 };
 
@@ -444,16 +443,16 @@ class ValueStore {
 /// The common diagnostic of one node input that could not be resolved
 /// (orchestration_values.py `input_failure_details`, `describe_input_failure`):
 /// code `node_input_unavailable`, details {input_problem, path, source_kind,
-/// source_reference} (and a captured-frame refusal's `frame` members), the
-/// message bounded to 4 KiB.
-[[nodiscard]] NodeFailure InputFailure(std::string_view cause, bool missing,
+/// source_reference, problem} (and a captured-frame refusal's `frame`
+/// members). `problem` is the finding on the input value.
+[[nodiscard]] NodeFailure InputFailure(ProblemKind problem, bool missing,
                                        const std::optional<std::string> &path,
                                        std::string_view source_kind,
                                        const std::optional<std::string> &reference,
                                        const FrameRefusal *frame = nullptr);
 /// The same invalid input under `motion_value_above_program_limit` (a sourced
 /// speed scale above the Program parameter of the same name).
-[[nodiscard]] NodeFailure LimitFailure(std::string_view cause, const std::optional<std::string> &path,
+[[nodiscard]] NodeFailure LimitFailure(double value, double limit, const std::optional<std::string> &path,
                                        std::string_view source_kind,
                                        const std::optional<std::string> &reference);
 /// An expression failure attributed to the node input it was read for
@@ -465,8 +464,7 @@ class ValueStore {
 /// computed key which could not be computed reports that key's own failure,
 /// not merely "has no value".
 [[nodiscard]] ExpressionFailure WithDependency(
-    ExpressionFailure failure, std::string_view label, std::string_view text,
-    const std::map<std::string, ExpressionFailure, std::less<>> &failures);
+    ExpressionFailure failure, const std::map<std::string, ExpressionFailure, std::less<>> &failures);
 /// A read failure as a node's failure: `expression_evaluation_failed` for a
 /// computed key's formula, else `blackboard_read_failed`.
 [[nodiscard]] NodeFailure ReadFailureOf(const ReadFailure &failure);

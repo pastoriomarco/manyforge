@@ -14,6 +14,7 @@ namespace manyforge::headless {
 namespace {
 
 using content_identity::CanonicalValue;
+namespace core = manyforge::core;
 
 constexpr std::uint64_t kMaximumSafeInteger = 9007199254740991ULL;
 constexpr std::size_t kMaximumIdentifierBytes = 256U;
@@ -21,13 +22,21 @@ constexpr std::size_t kMaximumReasonBytes = 1024U;
 constexpr std::size_t kMaximumErrorBytes = 32U * 1024U;
 constexpr std::size_t kMaximumPosePayloadBytes = 64U * 1024U;
 
-[[noreturn]] void Fail(const std::string &detail) {
-  throw SceneRuntimeStateError("scene runtime state owner: " + detail);
+/// One owner refusal: the state/document path and what was wrong with it.
+[[noreturn]] void Fail(std::string path, const core::ProblemKind kind) {
+  throw SceneRuntimeStateError(
+      core::ProblemError::Problem(std::move(path), kind));
 }
 
-void Require(const bool condition, const std::string &detail) {
+[[noreturn]] void Conflict(std::string path, const core::ProblemKind kind) {
+  throw SceneRuntimeStateConflictError(
+      core::ProblemError::Problem(std::move(path), kind));
+}
+
+void Require(const bool condition, const std::string_view path,
+             const core::ProblemKind kind) {
   if (!condition) {
-    Fail(detail);
+    Fail(std::string(path), kind);
   }
 }
 
@@ -39,26 +48,31 @@ bool IsBoundedText(const std::string &value, const std::size_t maximum_bytes,
 void ValidateText(const std::string &value, const std::string_view label,
                   const std::size_t maximum_bytes,
                   const bool allow_empty = false) {
-  Require(IsBoundedText(value, maximum_bytes, allow_empty),
-          std::string(label) + " violates its byte bound");
-  Require(content_identity::is_utf8_nfc(value),
-          std::string(label) + " must be valid NFC UTF-8");
+  if (!allow_empty && value.empty())
+    Fail(std::string(label), core::ProblemKind::empty);
+  if (value.size() > maximum_bytes)
+    Fail(std::string(label), core::ProblemKind::too_large);
+  if (!content_identity::is_utf8_nfc(value))
+    Fail(std::string(label), core::ProblemKind::not_canonical);
 }
 
 void ValidateSafeInteger(const std::uint64_t value,
                          const std::string_view label,
                          const bool nonzero = false) {
-  Require(value <= kMaximumSafeInteger && (!nonzero || value != 0U),
-          std::string(label) + " must be an I-JSON safe integer");
+  if (value > kMaximumSafeInteger)
+    Fail(std::string(label), core::ProblemKind::out_of_range);
+  if (nonzero && value == 0U)
+    Fail(std::string(label), core::ProblemKind::invalid_value);
 }
 
 void ValidateSafeInteger(const std::int64_t value,
                          const std::string_view label) {
-  Require(value >= 0, std::string(label) + " must be a nonnegative int64");
+  if (value < 0) Fail(std::string(label), core::ProblemKind::invalid_value);
 }
 
 void ValidateIdentity(const SceneRuntimeIdentity &identity) {
-  Require(identity.valid(), "runtime identity is invalid");
+  Require(identity.valid(), "runtime_identity",
+          core::ProblemKind::invalid_value);
   ValidateText(identity.retained_bundle_id, "retained_bundle_id",
                kMaximumIdentifierBytes);
   ValidateText(identity.graph_revision, "graph_revision",
@@ -69,7 +83,8 @@ void ValidateIdentity(const SceneRuntimeIdentity &identity) {
 }
 
 void ValidateObservation(const PoseSourceObservation &observation) {
-  Require(observation.valid(), "pose observation is invalid");
+  Require(observation.valid(), "pose_observation",
+          core::ProblemKind::invalid_value);
   ValidateText(observation.key.source_id, "pose source_id",
                kMaximumIdentifierBytes);
   ValidateText(observation.key.object_id, "pose object_id",
@@ -84,10 +99,10 @@ void ValidateObservation(const PoseSourceObservation &observation) {
   ValidateSafeInteger(observation.observed_at_ns, "pose observed_at_ns");
   ValidateSafeInteger(observation.expires_at_ns, "pose expires_at_ns");
   Require(observation.expires_at_ns >= observation.observed_at_ns,
-          "pose observation expiry precedes observation time");
+          "pose_observation.expires_at_ns", core::ProblemKind::out_of_range);
   Require(content_identity::canonical_json(observation.payload).size() <=
               kMaximumPosePayloadBytes,
-          "pose observation payload exceeds its byte bound");
+          "pose_observation.payload", core::ProblemKind::too_large);
 }
 
 bool IsPending(const SceneInitializationState state) noexcept {
@@ -295,10 +310,11 @@ SceneRuntimeStateOwner::SceneRuntimeStateOwner(
     const std::size_t maximum_pose_observation_keys)
     : clock_(std::move(clock)), token_factory_(std::move(token_factory)),
       maximum_pose_observation_keys_(maximum_pose_observation_keys) {
-  Require(static_cast<bool>(clock_), "a clock is required");
-  Require(static_cast<bool>(token_factory_), "a token factory is required");
+  Require(static_cast<bool>(clock_), "clock", core::ProblemKind::missing);
+  Require(static_cast<bool>(token_factory_), "token_factory",
+          core::ProblemKind::missing);
   Require(maximum_pose_observation_keys_ != 0U,
-          "pose observation capacity must be positive");
+          "maximum_pose_observation_keys", core::ProblemKind::invalid_value);
   started_at_ns_ = Now();
   updated_at_ns_ = started_at_ns_;
 }
@@ -329,8 +345,7 @@ void SceneRuntimeStateOwner::EstablishOpenRuntimeLocked(
     const std::int64_t now) {
   if (initialization_generation_ != 0U || runtime_identity_.has_value() ||
       initialization_token_.has_value()) {
-    throw SceneRuntimeStateConflictError(
-        "scene runtime state owner: open runtime is already established");
+    Conflict("state", core::ProblemKind::not_allowed);
   }
   initialization_generation_ = initialization_generation;
   state_ = SceneInitializationState::kOpen;
@@ -362,21 +377,16 @@ bool SceneRuntimeStateOwner::AdoptFinalizedOpenRuntimeLocked(
     const std::int64_t now) {
   if (state_ != SceneInitializationState::kOpen ||
       initialization_token_.has_value() || !runtime_identity_.has_value()) {
-    throw SceneRuntimeStateConflictError(
-        "scene runtime state owner: finalized runtime adoption requires one "
-        "already-open runtime");
+    Conflict("state", core::ProblemKind::not_allowed);
   }
   if (initialization_generation == initialization_generation_) {
     if (identity != *runtime_identity_) {
-      throw SceneRuntimeStateConflictError(
-          "scene runtime state owner: finalized runtime generation "
-          "conflicts");
+      Conflict("runtime_identity", core::ProblemKind::mismatch);
     }
     return false;
   }
   if (initialization_generation < initialization_generation_) {
-    throw SceneRuntimeStateConflictError(
-        "scene runtime state owner: finalized runtime generation is stale");
+    Conflict("initialization_generation", core::ProblemKind::stale);
   }
   initialization_generation_ = initialization_generation;
   runtime_identity_ = std::move(identity);
@@ -431,9 +441,7 @@ void SceneRuntimeStateOwner::RetirePoseSource(
       initialization_token_.has_value() || !runtime_identity_.has_value() ||
       *runtime_identity_ != expected_runtime_identity ||
       active_replay_id_.has_value() || active_replay_digest_.has_value()) {
-    throw SceneRuntimeStateConflictError(
-        "scene runtime state owner: pose source retirement requires the exact "
-        "already-open runtime without initialization or active replay");
+    Conflict("state", core::ProblemKind::not_allowed);
   }
   std::erase_if(pose_records_, [&](const auto &entry) {
     return entry.first.source_id == source_id;
@@ -450,12 +458,10 @@ std::string SceneRuntimeStateOwner::BeginInitialization(
   std::lock_guard lock(mutex_);
   ++change_revision_;
   if (initialization_token_.has_value() && token == *initialization_token_) {
-    throw SceneRuntimeStateConflictError(
-        "scene runtime state owner: token factory reused an initialization "
-        "token");
+    Conflict("initialization_token", core::ProblemKind::duplicate);
   }
   if (initialization_generation_ >= kMaximumSafeInteger) {
-    Fail("initialization generation is exhausted");
+    Fail("initialization_generation", core::ProblemKind::out_of_range);
   }
   ++initialization_generation_;
   initialization_token_ = token;
@@ -481,15 +487,15 @@ void SceneRuntimeStateOwner::RecordCarriedObjectLoss(
   ValidateText(event.event_id, "event_id", kMaximumIdentifierBytes);
   ValidateText(event.scene_resource_id, "scene_resource_id",
                kMaximumIdentifierBytes);
-  ValidateText(event.full_text, "full_text", kMaximumErrorBytes);
+  ValidateText(event.error.code, "error.code", kMaximumErrorBytes);
   ValidateText(event.carried_object_attachment_id,
                "carried_object_attachment_id", kMaximumIdentifierBytes);
   ValidateText(event.controllable_component_id, "controllable_component_id",
                kMaximumIdentifierBytes);
   ValidateText(event.command_target_id, "command_target_id",
                kMaximumIdentifierBytes);
-  Require(event.on_grasp_lost.valid(),
-          "carried-object loss on_grasp_lost is invalid");
+  Require(event.on_grasp_lost.valid(), "on_grasp_lost",
+          core::ProblemKind::invalid_value);
   if (event.on_grasp_lost.set_key) {
     ValidateText(*event.on_grasp_lost.set_key, "set_key",
                  kMaximumIdentifierBytes);
@@ -557,8 +563,7 @@ void SceneRuntimeStateOwner::RequireCurrentTokenLocked(
   if (token.empty() || !initialization_token_.has_value() ||
       token != *initialization_token_) {
     ++counters_.stale_completion_rejected;
-    throw SceneRuntimeStateConflictError(
-        "scene runtime state owner: stale initialization token");
+    Conflict("initialization_token", core::ProblemKind::stale);
   }
 }
 
@@ -571,8 +576,7 @@ void SceneRuntimeStateOwner::PrepareReset(const std::string_view token,
   RequireCurrentTokenLocked(token);
   if (state_ != SceneInitializationState::kClosed &&
       state_ != SceneInitializationState::kFailed) {
-    throw SceneRuntimeStateConflictError(
-        "scene runtime state owner: initialization is not resettable");
+    Conflict("state", core::ProblemKind::not_allowed);
   }
   state_ = SceneInitializationState::kResetting;
   reason_ = std::move(reason);
@@ -589,8 +593,7 @@ void SceneRuntimeStateOwner::MarkSeeded(const std::string_view token) {
   RequireCurrentTokenLocked(token);
   if (state_ != SceneInitializationState::kResetting &&
       state_ != SceneInitializationState::kSeeding) {
-    throw SceneRuntimeStateConflictError(
-        "scene runtime state owner: reset has not reached scene seeding");
+    Conflict("state", core::ProblemKind::not_allowed);
   }
   state_ = SceneInitializationState::kSeeding;
   updated_at_ns_ = now;
@@ -605,11 +608,10 @@ SceneRuntimeStateOwner::BeginReplay(const std::string_view token) {
   if ((state_ != SceneInitializationState::kSeeding &&
        state_ != SceneInitializationState::kReplaying) ||
       active_replay_id_.has_value()) {
-    throw SceneRuntimeStateConflictError(
-        "scene runtime state owner: replay is not ready");
+    Conflict("state", core::ProblemKind::not_allowed);
   }
   if (next_replay_id_ >= kMaximumSafeInteger) {
-    Fail("replay identity is exhausted");
+    Fail("replay_id", core::ProblemKind::out_of_range);
   }
   ++next_replay_id_;
   active_replay_id_ = next_replay_id_;
@@ -652,12 +654,10 @@ void SceneRuntimeStateOwner::CompleteReplay(const SceneReplayBatch &batch,
       !active_replay_digest_.has_value() ||
       ReplayBatchDigest(batch) != *active_replay_digest_) {
     ++counters_.stale_completion_rejected;
-    throw SceneRuntimeStateConflictError(
-        "scene runtime state owner: stale replay completion");
+    Conflict("replay_id", core::ProblemKind::stale);
   }
   if (applied_count != batch.observations.size()) {
-    throw SceneRuntimeStateConflictError(
-        "scene runtime state owner: partial replay cannot report success");
+    Conflict("applied_count", core::ProblemKind::mismatch);
   }
   counters_.replayed += static_cast<std::uint64_t>(applied_count);
   active_replay_id_.reset();
@@ -708,8 +708,7 @@ void SceneRuntimeStateOwner::FailReplay(const SceneReplayBatch &batch,
       !active_replay_digest_.has_value() ||
       ReplayBatchDigest(batch) != *active_replay_digest_) {
     ++counters_.stale_completion_rejected;
-    throw SceneRuntimeStateConflictError(
-        "scene runtime state owner: stale replay failure");
+    Conflict("replay_id", core::ProblemKind::stale);
   }
   RestoreReplayLocked(batch);
   active_replay_id_.reset();
@@ -730,8 +729,7 @@ void SceneRuntimeStateOwner::FailInitialization(const std::string_view token,
   if (state_ == SceneInitializationState::kOpen ||
       state_ == SceneInitializationState::kRetired ||
       state_ == SceneInitializationState::kReplaying) {
-    throw SceneRuntimeStateConflictError(
-        "scene runtime state owner: initialization cannot fail in this state");
+    Conflict("state", core::ProblemKind::not_allowed);
   }
   state_ = SceneInitializationState::kFailed;
   error_ = std::move(error);
@@ -778,17 +776,14 @@ PoseObservationAcceptance SceneRuntimeStateOwner::ObservePoseLocked(
   if (found != pose_records_.end()) {
     const auto &current = found->second.observation;
     if (observation.source_epoch_order < current.source_epoch_order) {
-      throw SceneRuntimeStateConflictError(
-          "scene runtime state owner: stale pose-source epoch");
+      Conflict("pose.source_epoch_order", core::ProblemKind::stale);
     }
     if (observation.source_epoch_order == current.source_epoch_order) {
       if (observation.source_epoch != current.source_epoch) {
-        throw SceneRuntimeStateConflictError(
-            "scene runtime state owner: pose-source epoch order conflict");
+        Conflict("pose.source_epoch", core::ProblemKind::mismatch);
       }
       if (observation.source_sequence < current.source_sequence) {
-        throw SceneRuntimeStateConflictError(
-            "scene runtime state owner: stale pose-source sequence");
+        Conflict("pose.source_sequence", core::ProblemKind::stale);
       }
       if (observation.source_sequence == current.source_sequence) {
         if (observation == current) {
@@ -797,13 +792,12 @@ PoseObservationAcceptance SceneRuntimeStateOwner::ObservePoseLocked(
                   observation.payload_quality == PoseSourceQuality::kGood &&
                       observation.expires_at_ns >= now};
         }
-        throw SceneRuntimeStateConflictError(
-            "scene runtime state owner: pose-source sequence conflict");
+        Conflict("pose.source_sequence", core::ProblemKind::mismatch);
       }
     }
   } else if (pose_records_.size() >= maximum_pose_observation_keys_) {
-    throw SceneRuntimeStateCapacityError(
-        "scene runtime state owner: pose observation capacity is exhausted");
+    throw SceneRuntimeStateCapacityError(core::ProblemError::Problem(
+        "pose_observations", core::ProblemKind::too_large));
   }
 
   const bool fresh = observation.payload_quality == PoseSourceQuality::kGood &&
@@ -1165,7 +1159,7 @@ SceneRuntimeStateValue(const SceneRuntimeStateSnapshot &snapshot) {
           {"controllable_component_id",
            CanonicalValue(loss.controllable_component_id)},
           {"event_id", CanonicalValue(loss.event_id)},
-          {"full_text", CanonicalValue(loss.full_text)},
+          {"error", core::ErrorCanonicalValue(loss.error)},
           {"on_grasp_lost",
            CanonicalValue(CanonicalValue::Object{
                {"detach", CanonicalValue(response.detach)},

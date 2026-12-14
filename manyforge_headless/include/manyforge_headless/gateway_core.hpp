@@ -44,29 +44,43 @@
 
 #include <manyforge_content_identity/canonical_value.hpp>
 
+namespace manyforge::link {
+struct LinkErrorT;
+enum class ErrorReason : std::uint16_t;
+}  // namespace manyforge::link
+
 namespace manyforge::headless::gateway {
 
 using content_identity::CanonicalValue;
 
 /// A typed failure of the core itself (transport, envelope, a refused local
-/// precondition). Owner refusals are replies, not errors.
+/// precondition). Owner refusals are replies, not errors. It carries the one
+/// typed error whole (OD-516 (3.2), C19): code, reason, typed details,
+/// producer, a typed cause (C18) and `external_text` (text from outside
+/// ManyForge only: the operating system's, a parser's). No rendered text:
+/// `what()` is the error's compact JSON (developer-facing, log lines); the
+/// Python edge renders the catalog's text (gateway_bindings.cpp).
 class GatewayError : public std::runtime_error {
  public:
-  GatewayError(std::string code, std::string message,
-               CanonicalValue::Object details = {},
-               std::string producer = "headless_api");
-  [[nodiscard]] const std::string &code() const noexcept { return code_; }
-  [[nodiscard]] const CanonicalValue::Object &details() const noexcept {
-    return details_;
+  /// The typed error whole; an empty producer becomes `headless_api`.
+  explicit GatewayError(link::LinkErrorT error);
+  /// `code` without members or reason, produced by `headless_api`.
+  explicit GatewayError(std::string_view code);
+  /// `code` with its `reason`, produced by `headless_api`.
+  GatewayError(std::string_view code, link::ErrorReason reason);
+
+  [[nodiscard]] const link::LinkErrorT &error() const noexcept {
+    return *error_;
   }
-  [[nodiscard]] const std::string &producer() const noexcept {
-    return producer_;
-  }
+  [[nodiscard]] const std::string &code() const noexcept;
+  [[nodiscard]] const std::string &producer() const noexcept;
 
  private:
-  std::string code_;
-  CanonicalValue::Object details_;
-  std::string producer_;
+  explicit GatewayError(std::shared_ptr<const link::LinkErrorT> error);
+  // Shared and immutable, so the exception copies cheaply; the object-API
+  // type stays out of this header's users (the engine's main.cpp includes it
+  // with the plain readers).
+  std::shared_ptr<const link::LinkErrorT> error_;
 };
 
 // ---------------------------------------------------------------------------

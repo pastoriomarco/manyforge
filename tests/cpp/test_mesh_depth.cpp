@@ -414,7 +414,7 @@ class MeshDepthEngine : public ::testing::Test {
          core::ModelRevision("r1"), core::FrameRoleId("base"), "base"}};
     const auto projection = manyforge::collision::ManyForgeCollisionEngine::
         project_retained_component_collision(shared, "base", bodies, frames);
-    EXPECT_TRUE(projection.ok()) << projection.error().message;
+    EXPECT_TRUE(projection.ok()) << projection.error().code;
     core::CollisionWorldSnapshot out;
     out.publisher_id = "mesh-depth-test";
     out.revision.revision_id = revision;

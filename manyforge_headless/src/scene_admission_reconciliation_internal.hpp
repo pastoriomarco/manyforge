@@ -15,6 +15,13 @@
 
 namespace manyforge::headless::detail {
 
+/// The owner's refusal while the projection gate is closed (no active
+/// projection yet, maintenance initialising, desynchronized after an
+/// uncertain commit), and the producer of the Manager's own errors here.
+inline constexpr std::string_view kActiveProjectionPendingCode =
+    "active_native_projection_initialization_pending";
+inline constexpr std::string_view kSceneOwnerProducer = "component_manager";
+
 // A normal pre-acceptance refusal has no retained transaction and leaves the
 // Scene's existing gates open. It cannot create a new admission settlement.
 // A not-attempted projection alone is insufficient: acquisition may have lost
@@ -63,11 +70,11 @@ std::pair<core::ProjectionRevisionDTO,
           std::shared_ptr<const core::LogicalSceneSnapshotDTO>>
 ReadSceneOwnerView(const SceneOwner &owner) {
   const auto read = owner.ReadPublication();
-  if (!read.access.projection_leases_open)
-    throw core::TypedError(
-        "active_native_projection_initialization_pending",
-        "logical-scene projection is closed while its initialization or a "
-        "scene transaction is incomplete");
+  if (!read.access.projection_leases_open) {
+    auto pending = core::MakeError(kActiveProjectionPendingCode);
+    pending.producer = std::string(kSceneOwnerProducer);
+    throw core::TypedError(std::move(pending));
+  }
   if (!read.access.active_projection.has_value() || !read.snapshot.has_value())
     throw scene::LogicalSceneOwnerConflictError(
         "live logical-scene snapshot is unavailable");

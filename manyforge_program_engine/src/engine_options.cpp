@@ -12,8 +12,19 @@ namespace {
 
 namespace codes = core::error_codes;
 
-[[nodiscard]] TypedError Invalid(const std::string &message) {
-  return TypedError::Plain(codes::kProgramRunnerConfigurationInvalid, message);
+[[nodiscard]] TypedError InvalidOption(const ErrorReason reason, const std::string_view option) {
+  link::ErrorDetailsProgramArtifactIn details;
+  details.option = option;
+  return TypedError::Encode(codes::kProgramRunnerConfigurationInvalid, reason, details);
+}
+
+[[nodiscard]] TypedError InvalidValue(const std::string_view path, const ProblemKind kind) {
+  link::ValidationProblemIn problem;
+  problem.path = path;
+  problem.problem = kind;
+  link::ErrorDetailsProgramArtifactIn details;
+  details.problem = &problem;
+  return TypedError::Encode(codes::kProgramRunnerConfigurationInvalid, details);
 }
 
 }  // namespace
@@ -43,11 +54,11 @@ std::variant<EngineOptions, TypedError> ParseEngineOptions(
   for (std::size_t i = 0; i < arguments.size(); ++i) {
     const std::string &name = arguments[i];
     if (!kKnown.contains(name))
-      return Invalid("unknown option " + name);
+      return InvalidOption(ErrorReason::option_unknown, name);
     if (i + 1U >= arguments.size())
-      return Invalid("option " + name + " needs a value");
+      return InvalidOption(ErrorReason::option_value_missing, name);
     if (!given.emplace(name, arguments[++i]).second)
-      return Invalid("option " + name + " is given twice");
+      return InvalidOption(ErrorReason::option_repeated, name);
   }
   const auto value = [&given](const std::string_view name) -> std::optional<std::string> {
     const auto found = given.find(name);
@@ -58,8 +69,7 @@ std::variant<EngineOptions, TypedError> ParseEngineOptions(
   EngineOptions options;
   const auto start = value("--application-start-id");
   if (!start.has_value() || !IsApplicationStartId(*start))
-    return Invalid(
-        "--application-start-id must be 16 lowercase hex characters, not all zeros");
+    return InvalidValue("--application-start-id", ProblemKind::invalid_value);
   options.application_start_id = *start;
   const std::array<std::pair<std::string_view, std::filesystem::path *>, 2U> required{{
       {"--execution-run-root", &options.execution_run_root},
@@ -68,28 +78,28 @@ std::variant<EngineOptions, TypedError> ParseEngineOptions(
   for (const auto &[name, target] : required) {
     const auto text = value(name);
     if (!text.has_value() || text->empty())
-      return Invalid(std::string(name) + " is required");
+      return InvalidValue(name, ProblemKind::missing);
     *target = *text;
     if (!target->is_absolute())
-      return Invalid(std::string(name) + " must be an absolute path");
+      return InvalidValue(name, ProblemKind::invalid_value);
   }
   const auto liveness = value("--manager-liveness-socket");
   const auto cell = value("--cell-id");
   if (liveness.has_value() != cell.has_value())
-    return Invalid("Manager liveness socket and cell identity must be configured together");
+    return InvalidValue(liveness.has_value() ? "--cell-id" : "--manager-liveness-socket", ProblemKind::missing);
   if (liveness.has_value()) {
     const std::filesystem::path path(*liveness);
     if (!path.is_absolute() || !path.has_filename())
-      return Invalid("Manager liveness socket must be a stable absolute path");
+      return InvalidValue("--manager-liveness-socket", ProblemKind::invalid_value);
     if (cell->empty())
-      return Invalid("--cell-id must not be empty");
+      return InvalidValue("--cell-id", ProblemKind::empty);
     options.manager_liveness_socket = path;
     options.cell_id = *cell;
   }
   if (const auto directory = value("--persistent-key-register-directory")) {
     const std::filesystem::path path(*directory);
     if (!path.is_absolute())
-      return Invalid("persistent-key register directory must be a stable absolute path");
+      return InvalidValue("--persistent-key-register-directory", ProblemKind::invalid_value);
     options.persistent_key_register_directory = path;
   }
   return options;

@@ -259,11 +259,15 @@ TEST_F(RealHostFixture, AStreamFailureEndsTheLinkWithItsHistoryRecordAndItResume
   const auto lost = Next(*subscription);
   ASSERT_EQ(Type(lost), "disconnected");
   EXPECT_EQ(lost->find_object_member("code")->as_string(), "execution_event_stream_failed");
-  EXPECT_EQ(lost->find_object_member("message")->as_string(), std::string(1024U, 'h'));
-  ASSERT_NE(lost->find_object_member("truncated"), nullptr);
-  EXPECT_TRUE(lost->find_object_member("truncated")->as_bool());
-  ASSERT_NE(lost->find_object_member("history_event_id"), nullptr);
-  EXPECT_FALSE(lost->find_object_member("history_event_id")->as_string().empty());
+  // The outside text cut at its 1 KiB ceiling, marked, and the History
+  // record that keeps it whole named.
+  const auto *text = lost->find_object_member("external_text");
+  ASSERT_NE(text, nullptr);
+  EXPECT_EQ(text->find_object_member("text")->as_string(), std::string(1024U, 'h'));
+  ASSERT_NE(text->find_object_member("cut"), nullptr);
+  EXPECT_TRUE(text->find_object_member("cut")->as_bool());
+  ASSERT_NE(text->find_object_member("history_event_id"), nullptr);
+  EXPECT_FALSE(text->find_object_member("history_event_id")->as_string().empty());
   EXPECT_FALSE(events_->Connected());
   {
     std::lock_guard lock(owner_.mutex);

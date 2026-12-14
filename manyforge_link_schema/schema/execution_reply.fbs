@@ -118,7 +118,7 @@ table RuntimeScaleControlStatus {
   control_generation:ulong;
   effective_scale:double = null (nullable);
   frozen:bool;
-  reason:ExecutionError (nullable);
+  reason:LinkError (nullable);
   requested_scale:double;
   scaling_domain_id:string (nullable);
   selector:RuntimeScaleControlSelector (required);
@@ -319,8 +319,8 @@ table SignalSample {
 table ReadComponentModelReply {
   cell_latch:CellLatch (required);
   component_states:[ComponentState] (required);
-  rule_holds:[ExecutionError] (required);
-  execution_blocks:[ExecutionError] (required);
+  rule_holds:[LinkError] (required);
+  execution_blocks:[LinkError] (required);
   required_signal_ids:[string] (required);
   program_motion_component_ids:[string] (required);
   signal_samples:[SignalSample] (required);
@@ -410,7 +410,7 @@ table GlobalRuleState {
   rule_id:string (required);
   state:GlobalRuleStateKind;
   triggering_acquisition:RuleTriggeringAcquisition (nullable);
-  unavailable_reason:ExecutionError (omittable);
+  unavailable_reason:LinkError (omittable);
 }
 
 /// R:2259.
@@ -442,14 +442,14 @@ table EventsReply {
   cell_latch:CellLatch (required);
   component_states:[ComponentState] (required);
   event_page:OperationEventPage (required);
-  execution_blocks:[ExecutionError] (required);
+  execution_blocks:[LinkError] (required);
   execution_owner_ready:bool;
   interrupt_rule_catalog:InterruptRuleCatalog (nullable);
   interrupt_rule_state_baseline:InterruptRuleStateBaseline (nullable);
   last_stop_event_id:ulong = null (nullable);
   operation_progress:[OperationProgress] (required);
   program_run_hold:ProgramRunHold (nullable);
-  rule_holds:[ExecutionError] (required);
+  rule_holds:[LinkError] (required);
   runtime_faults:RuntimeFaults (required);
   signal_samples:[SignalSample] (required);
   stop_progress_sequence:ulong;
@@ -954,16 +954,17 @@ table IoWatchResult {
   matched_sample:IoMatchedSample (nullable);
 }
 
-/// The preflight cause (execution_host_surface.cpp:984-1000); consumer
-/// models.py:3637 RecoveryCause.
+/// The preflight cause (execution_host_surface.cpp:984-1000, written
+/// :3337-3360); consumer models.py:3637 RecoveryCause. The component's Fault
+/// or Stop copied typed: no `message`; its one outside text (controller text
+/// or process output tail) is `external_text` (OD-516 (3.2), (3.5); OD-518 C-5).
 table RecoveryCause {
   code:RecoveryCauseCode;
-  message:string (required);
   clearable:bool;
   operator_action:FaultOperatorAction;
   concerns:[string] (required);
   vendor_code:string (omittable);
-  vendor_text:string (omittable);
+  external_text:ExternalText (omittable);
 }
 
 /// One preflight component row (execution_host_surface.cpp:978); consumer
@@ -1028,7 +1029,7 @@ table SetMockIoInputReply {
   target_observation:IoTargetObservation (required, json_tag: "kind");
   model_value:bool;
   published_cursor:IoSourceCursor (nullable);
-  publication_error:ExecutionError (omittable);
+  publication_error:LinkError (omittable);
 }
 
 /// set_carried_object_lost: CarriedObjectLostResponse
@@ -1036,7 +1037,7 @@ table SetMockIoInputReply {
 /// manyforge_headless/src/manager_daemon.cpp:6819-6840.
 table SetCarriedObjectLostReply {
   level:bool;
-  publication_error:ExecutionError (nullable);
+  publication_error:LinkError (nullable);
 }
 
 /// register_io_watch: IoWatchResponse (execution_host_surface.cpp:1079-1098).
@@ -1135,13 +1136,13 @@ table EventsRefusalFacts {
   carried_object_lost_signals:[CarriedObjectLostSignal] (required);
   cell_latch:CellLatch (required);
   component_states:[ComponentState] (required);
-  execution_blocks:[ExecutionError] (required);
+  execution_blocks:[LinkError] (required);
   execution_owner_ready:bool;
   interrupt_rule_catalog:InterruptRuleCatalog (omittable);
   interrupt_rule_state_baseline:InterruptRuleStateBaseline (omittable);
   last_stop_event_id:ulong = null (nullable);
   program_run_hold:ProgramRunHold (nullable);
-  rule_holds:[ExecutionError] (required);
+  rule_holds:[LinkError] (required);
   runtime_faults:RuntimeFaults (required);
   signal_samples:[SignalSample] (required);
   stop_progress_sequence:ulong;
@@ -1239,7 +1240,7 @@ union Reply {
 /// cell_admission.py:152, manyforge_headless/src/gateway_core.cpp:31-101.
 /// ok:false: the refusal and the members some refusals keep beside it.
 table ExecutionRefusal {
-  error:ExecutionError (required);
+  error:LinkError (required);
   /// The refusals that keep `command`.
   refused_command:RefusedCommand = null (omittable, json: "command");
   /// identity with no product (ExecutionOwnerNotReadyIdentityResponse R:64).

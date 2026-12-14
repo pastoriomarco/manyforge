@@ -7,6 +7,8 @@
 #endif
 #include <limits>
 #include <manyforge_content_identity/content_identity.hpp>
+#include <manyforge_core/types/error_catalog.generated.hpp>
+#include <manyforge_core/types/typed_error.hpp>
 #include <manyforge_core/logical_scene_identity.hpp>
 #include <manyforge_core/logical_scene_projection.hpp>
 #include <manyforge_core/execution_event_change_signal.hpp>
@@ -24,17 +26,22 @@ namespace manyforge::roboplan_backend {
 namespace {
 
 template <typename T>
-core::Result<T> projection_error(std::string message, std::string reason) {
-  return core::Result<T>::Err(core::ErrorDTO{
-      std::string(core::to_string(core::ErrorCode::kInvariantViolation)),
-      std::move(message),
-      {{"reason", std::move(reason)}},
-  });
+core::Result<T> projection_error(const core::ErrorReason reason) {
+  return core::Result<T>::Err(
+      core::MakeError(core::error_codes::kInvariantViolation, reason));
 }
 
-core::ErrorDTO error(std::string code, std::string message,
-                     std::string reason) {
-  return {std::move(code), std::move(message), {{"reason", std::move(reason)}}};
+/// The refusal with a peer's typed error as its cause (C18).
+template <typename T>
+core::Result<T> projection_cause_error(const core::ErrorReason reason,
+                                       core::ErrorDTO cause) {
+  auto error = core::MakeError(core::error_codes::kInvariantViolation, reason);
+  core::SetCause(error, std::move(cause));
+  return core::Result<T>::Err(std::move(error));
+}
+
+core::ErrorDTO error(const std::string_view code, const core::ErrorReason reason) {
+  return core::MakeError(code, reason);
 }
 
 bool exact_scene_content(const core::LogicalSceneSnapshotDTO &scene) {
@@ -227,25 +234,29 @@ void RetainedPlannerSceneProjection::BuildCollisionWorldLocked() {
   if (!publisher) {
     return;
   }
-  std::optional<std::string> failure;
+  std::optional<core::ErrorDTO> cause;
+  bool failed = false;
   try {
     const auto observed_at = clock_();
     const auto published =
         publisher->publish(*logical_snapshot_, std::max<std::int64_t>(observed_at, 0));
     if (!published.ok()) {
-      failure = published.error().message;
+      failed = true;
+      cause = published.error();
     }
   } catch (const std::exception &exception) {
-    failure = exception.what();
+    failed = true;
+    cause = core::CauseOf(exception, core::error_codes::kInvariantViolation, "kernel");
   } catch (...) {
-    failure = "collision-world build ended without a result";
+    failed = true;
   }
-  if (failure.has_value()) {
+  if (failed) {
+    auto failure = error(
+        "projection_state_uncertain",
+        core::ErrorReason::native_projection_collision_world_build_failed);
+    if (cause.has_value()) core::SetCause(failure, std::move(*cause));
     static_cast<void>(Desynchronize(
-        std::nullopt, *health_.active_projection_revision,
-        error("projection_state_uncertain",
-              "collision-world build failed: " + *failure,
-              "native_projection_collision_world_build_failed")));
+        std::nullopt, *health_.active_projection_revision, std::move(failure)));
     return;
   }
   built_change_.store(change, std::memory_order_release);
@@ -290,9 +301,7 @@ RetainedPlannerSceneProjection::CreateUninitialized(
       config.transaction_replay_capacity == 0U ||
       config.transaction_replay_capacity > 4096U || !clock) {
     return projection_error<std::shared_ptr<RetainedPlannerSceneProjection>>(
-        "retained planner projection configuration is incomplete or "
-        "unbounded",
-        "native_projection_configuration_invalid");
+        core::ErrorReason::native_projection_configuration_invalid);
   }
   try {
     return core::Result<std::shared_ptr<RetainedPlannerSceneProjection>>::Ok(
@@ -302,10 +311,9 @@ RetainedPlannerSceneProjection::CreateUninitialized(
                 std::move(execution_host_binding), std::move(config),
                 std::move(clock), std::move(frame_resolver))));
   } catch (const std::exception &exception) {
-    return projection_error<std::shared_ptr<RetainedPlannerSceneProjection>>(
-        "retained planner projection construction failed: " +
-            std::string(exception.what()),
-        "native_projection_construction_failed");
+    return projection_cause_error<std::shared_ptr<RetainedPlannerSceneProjection>>(
+        core::ErrorReason::native_projection_construction_failed,
+        core::CauseOf(exception, core::error_codes::kInvariantViolation, "kernel"));
   }
 }
 
@@ -331,15 +339,14 @@ RetainedPlannerSceneProjection::CreateInitialized(
   if (!initial_scene.locally_valid() || !exact_scene_content(initial_scene) ||
       initial_scene.cell_id != map.cell_id) {
     return projection_error<std::shared_ptr<RetainedPlannerSceneProjection>>(
-        "initial logical scene does not match the exact retained projection",
-        "native_projection_initial_scene_mismatch");
+        core::ErrorReason::native_projection_initial_scene_mismatch);
   }
   auto publisher =
       projection->BuildPublisher(projection->projector_, initial_scene);
   if (!publisher.ok()) {
-    return projection_error<std::shared_ptr<RetainedPlannerSceneProjection>>(
-        publisher.error().message,
-        "native_projection_initial_publication_failed");
+    return projection_cause_error<std::shared_ptr<RetainedPlannerSceneProjection>>(
+        core::ErrorReason::native_projection_initial_publication_failed,
+        publisher.error());
   }
   const auto digest = projection_digest(initial_scene);
   auto snapshot = std::make_shared<const core::LogicalSceneSnapshotDTO>(
@@ -369,18 +376,12 @@ core::Result<void> RetainedPlannerSceneProjection::InstallActiveFrameResolver(
       !frame_resolver->matches_structural_revision(
           expected_active_revision.retained_bundle_id,
           expected_active_revision.graph_revision)) {
-    return projection_error<void>(
-        "active native frame resolver is absent or belongs to another "
-        "retained product",
-        "native_projection_active_frame_resolver_invalid");
+    return projection_error<void>(core::ErrorReason::native_projection_active_frame_resolver_invalid);
   }
   // The resolver is structural; any revision of the same Scene is current.
   if (!health_.healthy_for_identity(expected_active_revision) ||
       !logical_snapshot_) {
-    return projection_error<void>(
-        "active native frame resolver does not name the exact active "
-        "projection revision",
-        "native_projection_active_frame_resolver_stale");
+    return projection_error<void>(core::ErrorReason::native_projection_active_frame_resolver_stale);
   }
   frame_resolver_ = std::move(frame_resolver);
   return core::Result<void>::Ok();
@@ -394,23 +395,21 @@ RetainedPlannerSceneProjection::BuildPublisher(
   try {
     observed_at = clock_();
   } catch (const std::exception &exception) {
-    return projection_error<std::shared_ptr<RetainedCollisionWorldPublisher>>(
-        "native projection clock failed: " + std::string(exception.what()),
-        "native_projection_clock_failed");
+    return projection_cause_error<std::shared_ptr<RetainedCollisionWorldPublisher>>(
+        core::ErrorReason::native_projection_clock_failed,
+        core::CauseOf(exception, core::error_codes::kInvariantViolation, "kernel"));
   } catch (...) {
     return projection_error<std::shared_ptr<RetainedCollisionWorldPublisher>>(
-        "native projection clock failed", "native_projection_clock_failed");
+        core::ErrorReason::native_projection_clock_failed);
   }
   if (observed_at < 0) {
     return projection_error<std::shared_ptr<RetainedCollisionWorldPublisher>>(
-        "native projection clock returned a negative timestamp",
-        "native_projection_clock_invalid");
+        core::ErrorReason::native_projection_clock_invalid);
   }
   if (next_publisher_incarnation_ ==
       std::numeric_limits<std::uint64_t>::max()) {
     return projection_error<std::shared_ptr<RetainedCollisionWorldPublisher>>(
-        "native projection publisher incarnations are exhausted",
-        "native_projection_publisher_incarnation_exhausted");
+        core::ErrorReason::native_projection_publisher_incarnation_exhausted);
   }
   const auto publisher_id = config_.publisher_id + ".incarnation." +
                             std::to_string(next_publisher_incarnation_++);
@@ -466,16 +465,14 @@ core::ProjectionCommitResultDTO
 RetainedPlannerSceneProjection::ApplyTransaction(
     const core::SceneTransactionDTO &transaction) {
   std::lock_guard lock(mutex_);
-  const auto invalid = [&](std::string message, std::string reason) {
+  const auto invalid = [&](const core::ErrorReason reason) {
     return RollbackProven(transaction.transaction_sequence,
                           transaction.proposed_projection_revision,
-                          error(std::string(core::to_string(
-                                    core::ErrorCode::kInvariantViolation)),
-                                std::move(message), std::move(reason)));
+                          core::MakeError(core::error_codes::kInvariantViolation,
+                                          reason));
   };
   if (!transaction.proposed_projection_revision.valid()) {
-    return invalid("native projection received an invalid proposed revision",
-                   "native_projection_transaction_invalid");
+    return invalid(core::ErrorReason::native_projection_transaction_invalid);
   }
   if (const auto replay =
           transaction_records_.find(transaction.transaction_sequence);
@@ -483,20 +480,21 @@ RetainedPlannerSceneProjection::ApplyTransaction(
     if (replay->second.transaction == transaction) {
       return replay->second.result;
     }
-    return invalid("native projection transaction sequence was reused with "
-                   "different normalized intent",
-                   "native_projection_transaction_conflict");
+    return invalid(core::ErrorReason::native_projection_transaction_conflict);
   }
   if (!HealthyAt(transaction.prior_projection_revision)) {
-    return invalid("native projection is not healthy at the exact "
-                   "transaction predecessor",
-                   "native_projection_predecessor_unavailable");
+    return invalid(core::ErrorReason::native_projection_predecessor_unavailable);
   }
   auto candidate =
       core::ApplyResolvedSceneTransaction(*logical_snapshot_, transaction);
   if (!candidate.ok()) {
-    return invalid(candidate.error().message,
-                   "native_projection_resolved_delta_mismatch");
+    auto failure =
+        core::MakeError(core::error_codes::kInvariantViolation,
+                        core::ErrorReason::native_projection_resolved_delta_mismatch);
+    core::SetCause(failure, candidate.error());
+    return RollbackProven(transaction.transaction_sequence,
+                          transaction.proposed_projection_revision,
+                          std::move(failure));
   }
 
   // The owner resolved any effective policy through this projection's
@@ -506,8 +504,7 @@ RetainedPlannerSceneProjection::ApplyTransaction(
   auto next_health = health_;
   if (next_health.source_sequence ==
       std::numeric_limits<std::uint64_t>::max()) {
-    return invalid("native projection health sequence is exhausted",
-                   "native_projection_sequence_exhausted");
+    return invalid(core::ErrorReason::native_projection_sequence_exhausted);
   }
   ++next_health.source_sequence;
   next_health.active_projection_revision =
@@ -518,16 +515,14 @@ RetainedPlannerSceneProjection::ApplyTransaction(
                                 transaction.prior_projection_revision;
   auto publisher = active_publisher_.load(std::memory_order_acquire);
   if (!publisher) {
-    return invalid("native projection publisher became unavailable",
-                   "native_projection_publisher_unavailable");
+    return invalid(core::ErrorReason::native_projection_publisher_unavailable);
   }
 
   if (!no_native_change) {
     if (!next_health.native_projection_generation.has_value() ||
         *next_health.native_projection_generation ==
             std::numeric_limits<std::uint64_t>::max()) {
-      return invalid("native projection generation is exhausted",
-                     "native_projection_generation_exhausted");
+      return invalid(core::ErrorReason::native_projection_generation_exhausted);
     }
     ++*next_health.native_projection_generation;
   }
@@ -577,81 +572,61 @@ RetainedPlannerSceneProjection::RetainProjectionLocked(
     const core::ProjectionRevisionDTO &projection_revision,
     core::ProjectionLeaseId projection_lease_id) {
   if (projection_lease_id.empty()) {
-    return projection_error<core::CollisionWorldLeaseInventory>(
-        "native projection lease does not name the exact healthy active "
-        "revision",
-        "native_projection_lease_unavailable");
+    return projection_error<core::CollisionWorldLeaseInventory>(core::ErrorReason::native_projection_lease_unavailable);
   }
   if (const auto retained =
           retained_lease_publishers_.find(projection_lease_id);
       retained != retained_lease_publishers_.end()) {
     if (health_.state != core::ProjectionHealthState::kHealthy) {
       return projection_error<core::CollisionWorldLeaseInventory>(
-          "native projection lease retry is unavailable while projection "
-          "health is closed",
-          "native_projection_lease_unavailable");
+          core::ErrorReason::native_projection_lease_unavailable);
     }
     if (retained->second.projection_binding.projection_revision ==
         projection_revision) {
       return core::Result<core::CollisionWorldLeaseInventory>::Ok(
           retained->second);
     }
-    return projection_error<core::CollisionWorldLeaseInventory>(
-        "native projection lease ID is already bound to another revision",
-        "native_projection_lease_conflict");
+    return projection_error<core::CollisionWorldLeaseInventory>(core::ErrorReason::native_projection_lease_conflict);
   }
   if (!HealthyAt(projection_revision)) {
-    return projection_error<core::CollisionWorldLeaseInventory>(
-        "native projection lease does not name the exact healthy active "
-        "revision",
-        "native_projection_lease_unavailable");
+    return projection_error<core::CollisionWorldLeaseInventory>(core::ErrorReason::native_projection_lease_unavailable);
   }
   if (retained_lease_publishers_.size() >= kMaxRetainedProjectionLeases) {
     return projection_error<core::CollisionWorldLeaseInventory>(
-        "native projection lease retention reached its fixed capacity",
-        "native_projection_lease_capacity_exhausted");
+        core::ErrorReason::native_projection_lease_capacity_exhausted);
   }
   BuildCollisionWorldLocked();
   auto publisher = active_publisher_.load(std::memory_order_acquire);
   if (!publisher) {
-    return projection_error<core::CollisionWorldLeaseInventory>(
-        "native projection publisher is unavailable",
-        "native_projection_lease_unavailable");
+    return projection_error<core::CollisionWorldLeaseInventory>(core::ErrorReason::native_projection_lease_unavailable);
   }
   std::int64_t captured_at_ns = 0;
   try {
     captured_at_ns = clock_();
   } catch (const std::exception &exception) {
-    return projection_error<core::CollisionWorldLeaseInventory>(
-        "native projection lease clock failed: " +
-            std::string(exception.what()),
-        "native_projection_lease_clock_failed");
+    return projection_cause_error<core::CollisionWorldLeaseInventory>(
+        core::ErrorReason::native_projection_lease_clock_failed,
+        core::CauseOf(exception, core::error_codes::kInvariantViolation, "kernel"));
   } catch (...) {
     return projection_error<core::CollisionWorldLeaseInventory>(
-        "native projection lease clock failed",
-        "native_projection_lease_clock_failed");
+        core::ErrorReason::native_projection_lease_clock_failed);
   }
   if (captured_at_ns < 0) {
     return projection_error<core::CollisionWorldLeaseInventory>(
-        "native projection lease clock returned a negative timestamp",
-        "native_projection_lease_clock_invalid");
+        core::ErrorReason::native_projection_lease_clock_invalid);
   }
   auto inventory = publisher->current_scene_snapshot_lease_inventory();
   if (!inventory.has_value() || !inventory->logical_scene ||
       inventory->projection_binding.projection_revision !=
           projection_revision) {
-    return projection_error<core::CollisionWorldLeaseInventory>(
-        "native projection publisher could not retain the exact revision",
-        "native_projection_lease_unavailable");
+    return projection_error<core::CollisionWorldLeaseInventory>(core::ErrorReason::native_projection_lease_unavailable);
   }
   inventory->projection_binding.projection_lease_id = projection_lease_id;
   inventory->captured_at_ns = captured_at_ns;
   const auto [inserted, was_inserted] =
       retained_lease_publishers_.emplace(projection_lease_id, *inventory);
   if (!was_inserted) {
-    return projection_error<core::CollisionWorldLeaseInventory>(
-        "native projection lease ID could not be retained uniquely",
-        "native_projection_lease_conflict");
+    return projection_error<core::CollisionWorldLeaseInventory>(core::ErrorReason::native_projection_lease_conflict);
   }
   try {
     retained_lease_order_.push_back(projection_lease_id);
@@ -667,8 +642,7 @@ core::Result<core::CollisionWorldLeaseInventory>
 RetainedPlannerSceneProjection::RetainCurrentProjection(core::ProjectionLeaseId lease_id) {
   std::lock_guard lock(mutex_);
   if (!health_.active_projection_revision) {
-    return projection_error<core::CollisionWorldLeaseInventory>(
-        "current native planning projection is unavailable", "native_projection_lease_unavailable");
+    return projection_error<core::CollisionWorldLeaseInventory>(core::ErrorReason::native_projection_lease_unavailable);
   }
   return RetainProjectionLocked(*health_.active_projection_revision, std::move(lease_id));
 }
@@ -719,11 +693,10 @@ core::ProjectionCommitResultDTO
 RetainedPlannerSceneProjection::RebuildProjectionLocked(
     const core::NativeProjectionRebuildDTO &request,
     [[maybe_unused]] const RebuildConstructionContext construction_context) {
-  const auto invalid = [&](std::string message, std::string reason) {
+  const auto invalid = [&](const core::ErrorReason reason) {
     return RollbackProven(std::nullopt, request.target_projection_revision,
-                          error(std::string(core::to_string(
-                                    core::ErrorCode::kInvariantViolation)),
-                                std::move(message), std::move(reason)));
+                          core::MakeError(core::error_codes::kInvariantViolation,
+                                          reason));
   };
   if (!request.valid() ||
       request.expected_execution_host_binding != execution_host_binding_ ||
@@ -734,17 +707,14 @@ RetainedPlannerSceneProjection::RebuildProjectionLocked(
           projector_.model_map().graph_revision ||
       request.logical_scene->cell_id != projector_.model_map().cell_id ||
       !exact_scene_content(*request.logical_scene)) {
-    return invalid("native projection rebuild input does not match its exact "
-                   "verified retained product and logical snapshot",
-                   "native_projection_rebuild_mismatch");
+    return invalid(core::ErrorReason::native_projection_rebuild_mismatch);
   }
   if (HealthyAt(request.target_projection_revision) &&
       *logical_snapshot_ == *request.logical_scene) {
     if (request.maintenance_successor.has_value() &&
         (!maintenance_successor_.has_value() ||
          *maintenance_successor_ != request)) {
-      return invalid("maintenance successor replay changed its exact Apply "
-                     "identity", "native_projection_maintenance_conflict");
+      return invalid(core::ErrorReason::native_projection_maintenance_conflict);
     }
     return {std::nullopt,
             request.target_projection_revision,
@@ -764,27 +734,26 @@ RetainedPlannerSceneProjection::RebuildProjectionLocked(
         (health_.native_projection_generation.has_value() &&
          *health_.native_projection_generation ==
              std::numeric_limits<std::uint64_t>::max())) {
-      return invalid("maintenance successor has no exact healthy fenced "
-                     "predecessor", "native_projection_maintenance_stale");
+      return invalid(core::ErrorReason::native_projection_maintenance_stale);
     }
     auto publisher = active_publisher_.load(std::memory_order_acquire);
     if (!publisher) {
-      return invalid("maintenance publisher is unavailable",
-                     "native_projection_maintenance_unavailable");
+      return invalid(core::ErrorReason::native_projection_maintenance_unavailable);
     }
     try {
       const auto observed_at = clock_();
       if (observed_at < 0) {
-        return invalid("maintenance clock returned a negative timestamp",
-                       "native_projection_maintenance_clock_invalid");
+        return invalid(core::ErrorReason::native_projection_maintenance_clock_invalid);
       }
       const auto published =
           publisher->publish(*request.logical_scene, observed_at);
       if (!published.ok()) {
-        return Desynchronize(
-            std::nullopt, request.target_projection_revision,
-            error("projection_state_uncertain", published.error().message,
-                  "native_projection_maintenance_publication_uncertain"));
+        auto failure = error(
+            "projection_state_uncertain",
+            core::ErrorReason::native_projection_maintenance_publication_uncertain);
+        core::SetCause(failure, published.error());
+        return Desynchronize(std::nullopt, request.target_projection_revision,
+                             std::move(failure));
       }
       const auto before = health_;
       ++health_.source_sequence;
@@ -805,30 +774,29 @@ RetainedPlannerSceneProjection::RebuildProjectionLocked(
               health_.native_projection_generation, false, health_,
               std::nullopt};
     } catch (const std::exception &exception) {
-      return Desynchronize(
-          std::nullopt, request.target_projection_revision,
-          error("projection_state_uncertain", exception.what(),
-                "native_projection_maintenance_effect_uncertain"));
+      auto failure = error(
+          "projection_state_uncertain",
+          core::ErrorReason::native_projection_maintenance_effect_uncertain);
+      core::SetCause(failure, core::CauseOf(
+          exception, core::error_codes::kInvariantViolation, "kernel"));
+      return Desynchronize(std::nullopt, request.target_projection_revision,
+                           std::move(failure));
     } catch (...) {
       return Desynchronize(
           std::nullopt, request.target_projection_revision,
           error("projection_state_uncertain",
-                "maintenance publication ended without a result",
-                "native_projection_maintenance_effect_uncertain"));
+                core::ErrorReason::native_projection_maintenance_effect_uncertain));
     }
   }
   if (health_.state == core::ProjectionHealthState::kHealthy) {
-    return invalid("recovery cannot replace a healthy native projection at "
-                   "a different target",
-                   "native_projection_rebuild_not_required");
+    return invalid(core::ErrorReason::native_projection_rebuild_not_required);
   }
   if (health_.source_sequence >
           std::numeric_limits<std::uint64_t>::max() - 2U ||
       (health_.native_projection_generation.has_value() &&
        *health_.native_projection_generation ==
            std::numeric_limits<std::uint64_t>::max())) {
-    return invalid("native projection rebuild counters are exhausted",
-                   "native_projection_rebuild_counter_exhausted");
+    return invalid(core::ErrorReason::native_projection_rebuild_counter_exhausted);
   }
 
   const auto before_rebuild = health_;
@@ -847,10 +815,12 @@ RetainedPlannerSceneProjection::RebuildProjectionLocked(
 #endif
   auto rebuilt = BuildPublisher(projector_, *request.logical_scene);
   if (!rebuilt.ok()) {
+    auto failure =
+        error("projection_state_uncertain",
+              core::ErrorReason::native_projection_rebuild_failed);
+    core::SetCause(failure, rebuilt.error());
     return Desynchronize(std::nullopt, request.target_projection_revision,
-                         error("projection_state_uncertain",
-                               rebuilt.error().message,
-                               "native_projection_rebuild_failed"));
+                         std::move(failure));
   }
   auto next_snapshot = request.logical_scene;
   auto next_health = health_;
@@ -893,8 +863,8 @@ RetainedPlannerSceneProjection::RebuildBootstrapProjection(
   if (!request.valid() ||
       request.execution_host_binding != execution_host_binding_ ||
       request.planning_collision_model != planning_collision_model_) {
-    throw std::invalid_argument(
-        "native bootstrap rebuild request is invalid for this runtime");
+    throw core::ProblemError("native_bootstrap_rebuild.request",
+                             core::ProblemKind::mismatch);
   }
   const bool already_exact =
       HealthyAt(request.canonical_empty_target) && logical_snapshot_ &&
@@ -950,10 +920,9 @@ RetainedPlannerSceneProjection::RebuildBootstrapProjection(
       result.resulting_health,
       result.error.has_value()
           ? result.error
-          : std::optional<core::ErrorDTO>{error(
-                "projection_state_uncertain",
-                "native bootstrap rebuild did not acknowledge its target",
-                "native_projection_bootstrap_rebuild_unacknowledged")},
+          : std::optional<core::ErrorDTO>{
+                error("projection_state_uncertain",
+                      core::ErrorReason::native_projection_bootstrap_rebuild_unacknowledged)},
   };
   if (!failed.presence_valid()) {
     throw std::logic_error(
@@ -968,8 +937,8 @@ RetainedPlannerSceneProjection::BootstrapProjectionStatus(
   std::lock_guard lock(mutex_);
   if (!query.valid() ||
       query.execution_host_binding != execution_host_binding_) {
-    throw std::invalid_argument(
-        "native bootstrap status query does not match this runtime binding");
+    throw core::ProblemError("native_bootstrap_status.query",
+                             core::ProblemKind::mismatch);
   }
   if (bootstrap_record_.has_value() &&
       bootstrap_record_->bootstrap_id == query.bootstrap_id &&
@@ -1037,8 +1006,7 @@ RetainedPlannerSceneProjection::BootstrapProjectionStatus(
   }
   const auto status_error =
       error("projection_state_uncertain",
-            "native bootstrap status cannot prove the exact requested state",
-            "native_projection_bootstrap_status_uncertain");
+            core::ErrorReason::native_projection_bootstrap_status_uncertain);
   auto failed_health = health_;
   if (failed_health.state != core::ProjectionHealthState::kDesynchronized &&
       failed_health.state != core::ProjectionHealthState::kUnavailable) {
@@ -1071,21 +1039,18 @@ RetainedPlannerSceneProjection::ResolveSceneFrame(
   const auto retained_scene = RetainedScene(query.projection_binding);
   if (!query.valid() || !frame_resolver_ || !retained_scene) {
     return projection_error<core::SceneFrameResolutionReceiptDTO>(
-        "scene-frame query does not name one retained healthy native "
-        "projection",
-        "native_scene_frame_lease_unavailable");
+        core::ErrorReason::native_scene_frame_lease_unavailable);
   }
   std::int64_t now_ns = 0;
   try {
     now_ns = clock_();
   } catch (const std::exception &exception) {
-    return projection_error<core::SceneFrameResolutionReceiptDTO>(
-        "scene-frame resolution clock failed: " + std::string(exception.what()),
-        "native_scene_frame_clock_failed");
+    return projection_cause_error<core::SceneFrameResolutionReceiptDTO>(
+        core::ErrorReason::native_scene_frame_clock_failed,
+        core::CauseOf(exception, core::error_codes::kInvariantViolation, "kernel"));
   } catch (...) {
     return projection_error<core::SceneFrameResolutionReceiptDTO>(
-        "scene-frame resolution clock failed",
-        "native_scene_frame_clock_failed");
+        core::ErrorReason::native_scene_frame_clock_failed);
   }
   auto resolved = frame_resolver_->Resolve(query, retained_scene, now_ns);
   if (!resolved.ok()) {
@@ -1097,16 +1062,14 @@ RetainedPlannerSceneProjection::ResolveSceneFrame(
     if (!receipt.valid() ||
         receipt.projection_binding != query.projection_binding) {
       return projection_error<core::SceneFrameResolutionReceiptDTO>(
-          "scene-frame resolver returned a foreign or invalid receipt",
-          "native_scene_frame_receipt_invalid");
+          core::ErrorReason::native_scene_frame_receipt_invalid);
     }
     return core::Result<core::SceneFrameResolutionReceiptDTO>::Ok(
         std::move(receipt));
   } catch (const std::exception &exception) {
-    return projection_error<core::SceneFrameResolutionReceiptDTO>(
-        "scene-frame receipt construction failed: " +
-            std::string(exception.what()),
-        "native_scene_frame_receipt_invalid");
+    return projection_cause_error<core::SceneFrameResolutionReceiptDTO>(
+        core::ErrorReason::native_scene_frame_receipt_invalid,
+        core::CauseOf(exception, core::error_codes::kInvariantViolation, "kernel"));
   }
 }
 
@@ -1117,22 +1080,18 @@ RetainedPlannerSceneProjection::ResolveCandidateSceneFrame(
   const auto retained_scene = RetainedScene(query.projection_binding);
   if (!query.valid() || !frame_resolver_ || !retained_scene) {
     return projection_error<core::SceneFrameResolutionReceiptDTO>(
-        "candidate scene-frame query does not name one retained healthy "
-        "native projection",
-        "native_candidate_scene_frame_lease_unavailable");
+        core::ErrorReason::native_candidate_scene_frame_lease_unavailable);
   }
   std::int64_t now_ns = 0;
   try {
     now_ns = clock_();
   } catch (const std::exception &exception) {
-    return projection_error<core::SceneFrameResolutionReceiptDTO>(
-        "candidate scene-frame resolution clock failed: " +
-            std::string(exception.what()),
-        "native_candidate_scene_frame_clock_failed");
+    return projection_cause_error<core::SceneFrameResolutionReceiptDTO>(
+        core::ErrorReason::native_candidate_scene_frame_clock_failed,
+        core::CauseOf(exception, core::error_codes::kInvariantViolation, "kernel"));
   } catch (...) {
     return projection_error<core::SceneFrameResolutionReceiptDTO>(
-        "candidate scene-frame resolution clock failed",
-        "native_candidate_scene_frame_clock_failed");
+        core::ErrorReason::native_candidate_scene_frame_clock_failed);
   }
   auto resolved =
       frame_resolver_->ResolveCandidate(query, retained_scene, now_ns);
@@ -1146,17 +1105,14 @@ RetainedPlannerSceneProjection::ResolveCandidateSceneFrame(
         receipt.projection_binding != query.projection_binding ||
         !receipt.predicted_state_digest.has_value()) {
       return projection_error<core::SceneFrameResolutionReceiptDTO>(
-          "candidate scene-frame resolver returned foreign, observed, or "
-          "invalid evidence",
-          "native_candidate_scene_frame_receipt_invalid");
+          core::ErrorReason::native_candidate_scene_frame_receipt_invalid);
     }
     return core::Result<core::SceneFrameResolutionReceiptDTO>::Ok(
         std::move(receipt));
   } catch (const std::exception &exception) {
-    return projection_error<core::SceneFrameResolutionReceiptDTO>(
-        "candidate scene-frame receipt construction failed: " +
-            std::string(exception.what()),
-        "native_candidate_scene_frame_receipt_invalid");
+    return projection_cause_error<core::SceneFrameResolutionReceiptDTO>(
+        core::ErrorReason::native_candidate_scene_frame_receipt_invalid,
+        core::CauseOf(exception, core::error_codes::kInvariantViolation, "kernel"));
   }
 }
 
@@ -1172,23 +1128,19 @@ RetainedPlannerSceneProjection::ProjectSceneCandidate(
           predecessor_binding.projection_revision ||
       !RetainedScene(predecessor_binding)) {
     return projection_error<core::CollisionWorldLeaseInventory>(
-        "scene candidate does not descend from one retained healthy native "
-        "projection",
-        "native_scene_candidate_predecessor_unavailable");
+        core::ErrorReason::native_scene_candidate_predecessor_unavailable);
   }
 
   std::int64_t now_ns = 0;
   try {
     now_ns = clock_();
   } catch (const std::exception &exception) {
-    return projection_error<core::CollisionWorldLeaseInventory>(
-        "scene-candidate projection clock failed: " +
-            std::string(exception.what()),
-        "native_scene_candidate_clock_failed");
+    return projection_cause_error<core::CollisionWorldLeaseInventory>(
+        core::ErrorReason::native_scene_candidate_clock_failed,
+        core::CauseOf(exception, core::error_codes::kInvariantViolation, "kernel"));
   } catch (...) {
     return projection_error<core::CollisionWorldLeaseInventory>(
-        "scene-candidate projection clock failed",
-        "native_scene_candidate_clock_failed");
+        core::ErrorReason::native_scene_candidate_clock_failed);
   }
 
   auto policy = projector_.project_effective_policy(
@@ -1196,9 +1148,7 @@ RetainedPlannerSceneProjection::ProjectSceneCandidate(
       candidate.effective_collision_policy.revision.revision_id);
   if (!policy.ok() || policy.value() != candidate.effective_collision_policy) {
     return projection_error<core::CollisionWorldLeaseInventory>(
-        "scene candidate effective policy differs from the exact retained "
-        "projector",
-        "native_scene_candidate_policy_mismatch");
+        core::ErrorReason::native_scene_candidate_policy_mismatch);
   }
   const std::string publisher_id =
       "candidate-" +
@@ -1208,25 +1158,23 @@ RetainedPlannerSceneProjection::ProjectSceneCandidate(
   auto publisher = active_publisher_.load(std::memory_order_acquire);
   if (!publisher) {
     return projection_error<core::CollisionWorldLeaseInventory>(
-        "scene-candidate collision revision owner became unavailable",
-        "native_scene_candidate_revision_owner_unavailable");
+        core::ErrorReason::native_scene_candidate_revision_owner_unavailable);
   }
   auto collision_world_revision =
       publisher->reserve_private_collision_world_revision();
   if (!collision_world_revision.ok()) {
-    return projection_error<core::CollisionWorldLeaseInventory>(
-        "scene-candidate collision revision reservation failed: " +
-            collision_world_revision.error().message,
-        "native_scene_candidate_revision_reservation_failed");
+    return projection_cause_error<core::CollisionWorldLeaseInventory>(
+        core::ErrorReason::native_scene_candidate_revision_reservation_failed,
+        collision_world_revision.error());
   }
   auto world = projector_.project(
       *candidate.logical_scene,
       collision_world_revision.value(), now_ns,
       publisher_id);
   if (!world.ok()) {
-    return projection_error<core::CollisionWorldLeaseInventory>(
-        "scene-candidate collision projection failed: " + world.error().message,
-        "native_scene_candidate_projection_failed");
+    return projection_cause_error<core::CollisionWorldLeaseInventory>(
+        core::ErrorReason::native_scene_candidate_projection_failed,
+        world.error());
   }
   auto world_snapshot = std::make_shared<const core::CollisionWorldSnapshot>(
       std::move(world.value()));
@@ -1253,8 +1201,7 @@ RetainedPlannerSceneProjection::ProjectEffectiveCollisionPolicy(
           projector_.model_map().graph_revision ||
       logical_scene.cell_id != projector_.model_map().cell_id) {
     return projection_error<core::CollisionPolicySnapshot>(
-        "effective policy requires one healthy exact retained projection",
-        "native_collision_policy_projection_unavailable");
+        core::ErrorReason::native_collision_policy_projection_unavailable);
   }
   return projector_.project_effective_policy(logical_scene,
                                              effective_policy_revision_id);
@@ -1291,9 +1238,9 @@ RetainedPlannerSceneProjection::CommitCandidatePolicy(
   const auto candidate =
       core::ApplyResolvedSceneTransaction(*predecessor, transaction);
   if (!candidate.ok()) {
-    return projection_error<core::CollisionPolicySnapshot>(
-        candidate.error().message,
-        "native_projection_resolved_delta_mismatch");
+    return projection_cause_error<core::CollisionPolicySnapshot>(
+        core::ErrorReason::native_projection_resolved_delta_mismatch,
+        candidate.error());
   }
   return projector_.project_effective_policy(
       candidate.value(),

@@ -164,6 +164,9 @@ public:
   [[nodiscard]] core::ActionResult Run(core::ComponentAction action,
                                        std::stop_token stop) override;
   [[nodiscard]] std::vector<core::Capability> capabilities() const override;
+  /// OD-499 (57) F11: the lane's next change, a fresh report going stale,
+  /// and the end of its own operation's settle window.
+  [[nodiscard]] std::optional<std::int64_t> NextStateChangeAt(std::int64_t now_ns) const override;
 
   /// The vendor joint-sample gate.
   [[nodiscard]] XArmJointSampleUse JointSampleUse(std::int64_t now_ns,

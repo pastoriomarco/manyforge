@@ -1,5 +1,5 @@
 import {
-  useEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties, type RefObject,
+  memo, useDeferredValue, useEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties, type RefObject,
 } from 'react';
 
 import {
@@ -12,6 +12,7 @@ import {
 } from '../hooks/useProgramRuntime';
 import { busyLabel, busyReason, type BusyOperation } from '../state/busyOperation';
 import { RELOAD_INITIAL_SCENE_NOTE } from '../state/initialSceneApplied';
+import { ruleHoldsMessage } from '../state/commandRefusal';
 import type { RobotControlController } from '../hooks/useRobotControl';
 import type {
   AutomaticRetryAuditEvent,
@@ -52,8 +53,7 @@ import {
   latchSummary,
   runEndPresentation,
   type PresentationTone,
-  ruleHoldMeeting,
-} from '../state/componentPresentation';
+  ruleHoldMeeting, typedErrorText } from '../state/componentPresentation';
 import { PendingApplyNote, SettingsSubheading } from './SettingsScope';
 import { ProgramRunSetup, type AdmittedSpeedsView } from './ProgramRunSetup';
 import { api } from '../api/client';
@@ -82,7 +82,9 @@ import {
 import {
   formatStructuredError,
   humanizeReasonCode,
+  runReason,
   structuredErrorText,
+  typedErrorDisplay,
 } from '../state/structuredError';
 
 
@@ -277,6 +279,13 @@ function nodeActivitySummary(statuses: Record<string, string>): string {
   const running = values.filter((status) => status === 'running').length;
   const stopped = values.filter((status) => status === 'held').length;
   return `${running} node${running === 1 ? '' : 's'} running · ${stopped} stopped`;
+}
+
+// Defer only the progress count. Warnings and command availability use the
+// current run, including the current held and unavailable node statuses.
+function NodeActivity({ statuses }: { statuses: Record<string, string> }) {
+  const displayed = useDeferredValue(statuses);
+  return useMemo(() => nodeActivitySummary(displayed), [displayed]);
 }
 
 const AUTOMATIC_RETRY_CAUSE_LABELS: Readonly<Record<string, string>> = {
@@ -630,7 +639,7 @@ export function recoveryClassLabel(
 ): string {
   if (offer.recoveryClass === 'runtime_collision') {
     const reason = RUNTIME_MONITOR_NON_CONTACT_REASONS.find(
-      (code) => offer.reason.code === code || offer.reason.details?.reason === code,
+      (code) => offer.reason.code === code || offer.reason.reason === code,
     );
     if (reason !== undefined) return ERROR_CATALOG[reason][0];
   }
@@ -961,7 +970,8 @@ export function ProgramRuntimePanel({
   const simulationHeld = state.run === null || controls === null
     ? []
     : simulationHeldNodes(controls.audit, state.run.nodeStatuses);
-  const runReason = state.run?.reason ? formatStructuredError(state.run.reason) : null;
+  const runReasonStructured = state.run === null ? null : runReason(state.run);
+  const runReasonShown = runReasonStructured === null ? null : formatStructuredError(runReasonStructured);
   const runEnd = state.run?.runEnd == null ? null : runEndPresentation(state.run.runEnd);
   // Present only while the run is halting or halted (its `halt` is null otherwise).
   const haltCause = haltCauseText(state.run?.halt ?? null);
@@ -970,12 +980,12 @@ export function ProgramRuntimePanel({
     .filter((reason) => reason.code !== 'run_in_progress' && reason.code !== 'program_motion_running');
   // A Close whose required grasp confirmation saw no evidence: the run's
   // reason reads as a failure.
-  const graspNotConfirmed = state.run?.reason?.code === 'grasp_not_confirmed';
+  const graspNotConfirmed = runReasonStructured?.code === 'grasp_not_confirmed';
   // A held failure carries its cause on the offer; the run's failure is set
   // only once the cycle itself requires recovery.
   const failureHold = recoveryOffer !== null && !ordinaryMotionHeld;
   const recoveryCause = cycleFailureMessage(cycleFailure)
-    ?? (failureHold ? recoveryOffer.reason.message || humanizeReasonCode(recoveryOffer.reason.code) : null);
+    ?? (failureHold ? typedErrorDisplay(recoveryOffer.reason, recoveryOffer.reason.origin).message : null);
   // Live motion of the whole Program, from the owner's group projection
   // (the Kernel's active-operation count is only set while a Stop settles).
   const allMotion = state.controls?.executionSelections.groups
@@ -1117,7 +1127,10 @@ export function ProgramRuntimePanel({
             <strong>{motionSummary}</strong>
             <small>
               {state.run
-                ? nodeActivitySummary(state.run.nodeStatuses)
+                ? <NodeActivity
+                    key={state.run.capture.programRunId}
+                    statuses={state.run.nodeStatuses}
+                  />
                 : state.runnerAvailable
                   ? 'No run is active.'
                   : 'Runner unavailable: this never proves that robot work stopped.'}
@@ -1143,12 +1156,12 @@ export function ProgramRuntimePanel({
         <div className="program-feedback" role="status">
           <span>Program motion stopped and held. Resume Motion replans from current state.</span>
         </div>
-      ) : runReason !== null && (
+      ) : runReasonShown !== null && (
         <div className={`program-feedback${failureHold || graspNotConfirmed ? ' error-state' : ''}`} role="status">
           <span>
-            {graspNotConfirmed ? <strong>{runReason.title}</strong> : runReason.title}
-            {runReason.message ? `: ${runReason.message}` : ''}
-            {runReason.rows.map((row) => (
+            {graspNotConfirmed ? <strong>{runReasonShown.title}</strong> : runReasonShown.title}
+            {runReasonShown.message ? `: ${runReasonShown.message}` : ''}
+            {runReasonShown.rows.map((row) => (
               <small key={row.label}>{` · ${row.label}: ${row.value}`}</small>
             ))}
           </span>
@@ -1340,11 +1353,12 @@ function transportRecoveryFacts(
   // The backend's cell latch, derived from component states.
   const cellLatch = program.cellLatch?.latched === true ? program.cellLatch : null;
   const recoveryOffer = state.controls?.recoveryOffer;
+  const runReasonStructured = state.run == null ? null : runReason(state.run);
   // The held node's own failure first: parallel branches can hold several
   // nodes, and the run status names only the run's reason.
   const programRecoveryMessage = cycleFailureMessage(cycleFailure)
-    ?? (recoveryOffer == null ? null : structuredErrorText(recoveryOffer.reason))
-    ?? (state.run?.reason ? structuredErrorText(state.run.reason) : state.run?.message)
+    ?? (recoveryOffer == null ? null : structuredErrorText(typedErrorDisplay(recoveryOffer.reason, recoveryOffer.reason.origin)))
+    ?? (runReasonStructured === null ? null : structuredErrorText(runReasonStructured))
     ?? 'Review the backend recovery requirements before continuing.';
   const programRecovery = state.run?.state === 'intervention_required'
     && recoveryOffer != null && recoveryOffer.recoveryClass !== 'ordinary_operator_stop';
@@ -1521,7 +1535,8 @@ export function deriveTransportGuidance({
       domain: 'recovery',
       title: `Manual ${gripper ? 'gripper' : 'motion'} recovery required`,
       message: `${target?.controllableComponentId} / ${target?.commandTargetId}. ${
-        operation.terminalError ?? operation.state.replaceAll('_', ' ')
+        (operation.terminalError === null ? null : typedErrorText(operation.terminalError))
+          ?? operation.state.replaceAll('_', ' ')
       }. Program Run remains blocked. Use Robot control → Reset operation.`,
       actions: onOpenManualRecovery === undefined ? undefined : [{
         id: 'open-recovery',
@@ -1889,7 +1904,9 @@ const ACTIVE_OPERATION_STATES: ReadonlySet<OperationStateName> = new Set([
 ]);
 const TERMINAL_RUN_STATES: ReadonlySet<ProgramRunStateName> = new Set(['stopped', 'succeeded', 'failed']);
 
-export function ProgramTransportControls({
+// Memoized: the viewer renders it on every viewer render; it renders again
+// only when one of its own inputs changes.
+export const ProgramTransportControls = memo(function ProgramTransportControls({
   enabled,
   program,
   robot,
@@ -2533,7 +2550,7 @@ export function ProgramTransportControls({
             const scaleReason = (program.applyInProgress ? APPLY_IN_PROGRESS : null)
               ?? scale?.error
               ?? group.runtimeScaleUnavailableReason
-              ?? scale?.status?.reason
+              ?? (scale?.status?.reason ? typedErrorText(scale.status.reason) : null)
               ?? 'The group has no qualified runtime velocity control.';
             const requestedScale = scale?.draft ?? scale?.status?.requestedScale ?? 1;
             const effectiveScale = scale?.status?.effectiveScale ?? null;
@@ -2561,7 +2578,7 @@ export function ProgramTransportControls({
                   title={noProgramColumn
                     ? NO_PROGRAM_RUNNING
                     : ruleHold !== null
-                    ? ruleHold.message
+                    ? ruleHoldsMessage(ruleHold.rule_id ?? null)
                     : retry !== null && retryTarget !== null
                     ? retryTitle(retryTarget)
                     : waitsForHold
@@ -2591,7 +2608,7 @@ export function ProgramTransportControls({
                     type="button"
                     className="danger-button transport-group-stop"
                     disabled={!owner.canContinue || ruleHold !== null}
-                    title={ruleHold?.message ?? runnerBusy ?? 'Continuing fails the node'}
+                    title={(ruleHold === null ? undefined : ruleHoldsMessage(ruleHold.rule_id ?? null)) ?? runnerBusy ?? 'Continuing fails the node'}
                     aria-label={`Continue ${group.groupId}: fail held node ${owner.offer.nodeInstanceId}`}
                     onClick={() => requestContinue(owner)}
                   >{owner.continuePending ? 'Continuing' : 'Continue'}</button>
@@ -3182,4 +3199,4 @@ export function ProgramTransportControls({
       </OverlayPanel>
     </>
   );
-}
+});

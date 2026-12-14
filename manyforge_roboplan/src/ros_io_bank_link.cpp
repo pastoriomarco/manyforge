@@ -4,10 +4,9 @@
 #include "ros_io_bank_link.hpp"
 
 #include <manyforge_ros2_control_execution/ros2_transport_resources.hpp>
-
+#include <manyforge_core/types/typed_error.hpp>
 #include <array>
 #include <cstdint>
-#include <stdexcept>
 #include <utility>
 
 namespace manyforge::roboplan_backend {
@@ -18,6 +17,13 @@ namespace {
   std::uint64_t made = 0U;
   for (std::size_t index = 0U; index < bits.size(); ++index)
     if (bits[index]) made |= std::uint64_t{1} << index;
+  return made;
+}
+
+[[nodiscard]] std::array<bool, 64> bits(const std::uint64_t word) {
+  std::array<bool, 64> made{};
+  for (std::size_t index = 0U; index < made.size(); ++index)
+    made[index] = ((word >> index) & 1U) != 0U;
   return made;
 }
 
@@ -48,7 +54,7 @@ RosIoBankLink::RosIoBankLink(
       clock_(std::move(clock)), on_state_(std::move(on_state)),
       logger_(node ? node->get_logger().get_child("io_bank") : rclcpp::get_logger("io_bank")) {
   if (!node || !clock_ || !on_state_)
-    throw std::invalid_argument("the I/O bank link needs a node, a clock and its component");
+    throw core::ProblemError("io_bank_link", core::ProblemKind::missing);
   state_ = CreateState(std::move(node), std::move(owner),
                        std::make_shared<std::atomic<bool>>(true));
 }
@@ -73,10 +79,10 @@ std::shared_ptr<RosIoBankLink::State> RosIoBankLink::CreateState(
         [clock = clock_, on_state = on_state_, gate = state->active](
             const manyforge_io_interfaces::msg::IoBankState::ConstSharedPtr message) {
           if (!gate->load(std::memory_order_acquire)) return;
-          on_state(IoBankStateSample{message->cycle, message->applied_seq,
-                                     message->applied_result, message->device_code,
+          on_state(IoBankStateSample{message->cycle, message->applied_seq, message->seq_errors,
+                                     message->seq_error_expected, message->seq_error_received,
                                      mask(message->inputs), mask(message->outputs),
-                                     mask(message->refused), clock->now()});
+                                     mask(message->refused), message->device_code, clock->now()});
         },
         options);
     state->command = state->node->create_publisher<manyforge_io_interfaces::msg::IoBankCommand>(
@@ -99,19 +105,21 @@ bool RosIoBankLink::Send(const IoBankCommandMessage &command) {
   }
   manyforge_io_interfaces::msg::IoBankCommand message;
   message.seq = command.seq;
-  message.values = command.values;
+  message.value = bits(command.value);
+  message.mask = bits(command.mask);
+  // Only the device tick publishes: no lock is held across the publish.
   if (const auto owner = state->owner.lock())
     return owner->try_sdk_send([&] { state->command->publish(message); });
   state->command->publish(message);
   return true;
 }
 
-void RosIoBankLink::Record(const IoBankWriteRecord &record) {
+void RosIoBankLink::Record(const IoCommandRecord &record) {
   // For latency measurement on the device: one line per command.
   RCLCPP_DEBUG(logger_,
                "io_bank command component=%s seq=%u outputs=%zu sent_at_ns=%lld "
                "decided_at_ns=%lld latency_ms=%.3f outcome=%s",
-               component_id_.c_str(), record.seq, record.outputs,
+               component_id_.c_str(), static_cast<unsigned>(record.seq), record.outputs,
                static_cast<long long>(record.sent_at_ns),
                static_cast<long long>(record.decided_at_ns.value_or(-1)),
                record.decided_at_ns
@@ -123,14 +131,14 @@ void RosIoBankLink::Record(const IoBankWriteRecord &record) {
 std::shared_ptr<void> RosIoBankLink::Stage(const std::shared_ptr<Owner> &expected,
                                            const std::shared_ptr<Owner> &owner, Gate active) {
   if (!expected || !owner || !active || active->load(std::memory_order_acquire))
-    throw std::invalid_argument("I/O bank ROS rebind requires an inactive gate and owner");
+    throw core::ProblemError("io_bank_link.rebind_gate", core::ProblemKind::not_allowed);
   std::shared_ptr<State> old;
   {
     std::lock_guard lock(state_mutex_);
     old = state_;
   }
   if (old->owner.lock() != expected)
-    throw std::invalid_argument("I/O bank ROS rebind owner changed");
+    throw core::ProblemError("io_bank_link.rebind_owner", core::ProblemKind::mismatch);
   return std::make_shared<Rebind>(
       Rebind{std::move(old), CreateState(owner->node(), owner, std::move(active))});
 }

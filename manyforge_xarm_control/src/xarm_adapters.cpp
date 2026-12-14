@@ -69,7 +69,7 @@ XArmRobotController make_xarm_robot_controller(rclcpp::Node &node, core::IClock 
         return xarm_controller_reachable(address, probe);
       },
       [](const std::chrono::nanoseconds duration) { std::this_thread::sleep_for(duration); },
-      &clock, std::move(inputs.io_sink), inputs.settings.reboot_wait,
+      &clock, inputs.settings.reboot_wait,
       inputs.settings.reboot_probe_interval, inputs.lifecycle_command_timeout,
       std::move(inputs.launch_settling)});
   made.io_states =

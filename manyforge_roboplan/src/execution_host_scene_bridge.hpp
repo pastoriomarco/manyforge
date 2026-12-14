@@ -1,5 +1,7 @@
 #pragma once
 
+#include <manyforge_core/types/error_code.hpp>
+#include <exception>
 #include "execution_host_config.hpp"
 #include <manyforge_core/ports/iscene_authority.hpp>
 #include <manyforge_core/ports/iscene_candidate_preview.hpp>
@@ -80,8 +82,12 @@ private:
   [[nodiscard]] core::Result<core::ProjectionRevisionDTO>
   Latch(std::span<const core::SceneResourceId> between_nodes_resources);
 
+  /// The scene synchronization refusal `code` with `reason` and, when the
+  /// Manager exchange raised one (`caught`, null: none), the failure that
+  /// caused it typed: a validator's problem, a peer's error as the cause, or
+  /// any other exception's text as outside text.
   [[nodiscard]] core::Result<core::ProjectionRevisionDTO>
-  Failure(std::string code, std::string message) const;
+  Failure(std::string code, core::ErrorReason reason, const std::exception *caught) const;
 
   [[nodiscard]] CanonicalValue RuntimeIdentityValue() const;
 

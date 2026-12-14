@@ -2,6 +2,7 @@
 // manager_program_state_internal.hpp.
 
 #include "manager_program_state_internal.hpp"
+#include <manyforge_core/types/typed_error.hpp>
 
 #include <manyforge_core/types/error_catalog.generated.hpp>
 #include <manyforge_link_schema/link_catalog.generated.hpp>
@@ -22,8 +23,6 @@ namespace catalog = link::catalog;
 using flatbuffers::FlatBufferBuilder;
 using flatbuffers::Offset;
 
-/// 0.4.1's refusal texts (engine_surface.cpp:26-31, 61-65).
-constexpr std::string_view kMalformedMessage = "the Program engine refused a malformed request";
 /// p2.fbs P2RuntimeControls.audit `capacity: 256`: a delta appends, the
 /// receiver keeps the newest 256.
 constexpr std::size_t kAuditCapacity = 256U;
@@ -36,7 +35,7 @@ constexpr double kMaximumSafeInteger = 9007199254740991.0;
 // --- LinkError ---------------------------------------------------------------
 
 Offset<link::LinkError> EncodeLinkError(FlatBufferBuilder &fbb, const LinkError &error) {
-  return link::CreateLinkError(fbb, &error);
+  return link::LinkError::Pack(fbb, &error);
 }
 
 Offset<link::Hello> EncodeHello(FlatBufferBuilder &fbb, const std::string_view application_start_id,
@@ -136,7 +135,8 @@ void Erase(std::vector<std::unique_ptr<Entry>> &entries, const std::string &id) 
     case S::resetting: return D::kResetting;
     case S::recovery_required: return D::kRecoveryRequired;
   }
-  throw std::runtime_error("Program Runner cycle status has an unsupported state");
+  throw core::TypedError(ProgramError(codes::kProgramRunnerResponseInvalid,
+                                      link::ErrorReason::program_cycle_status_state));
 }
 
 }  // namespace
@@ -145,10 +145,21 @@ void Erase(std::vector<std::unique_ptr<Entry>> &entries, const std::string &id) 
 // Frames
 // ---------------------------------------------------------------------------
 
-LinkError ProgramError(const std::string_view code, std::string message,
-                       const std::string_view transport_error, const std::string_view producer) {
-  if (transport_error.empty()) return TextError(code, std::move(message), producer);
-  return TextError(code, std::move(message), producer, {{"transport_error", transport_error}});
+LinkError ProgramError(const std::string_view code,
+                       const std::optional<link::ErrorReason> reason,
+                       const std::string_view producer) {
+  return detail::ErrorOf(code, reason, producer);
+}
+
+/// The refusal of a status read for a run the held state does not show now:
+/// `program_run_not_found` with the run's id.
+[[nodiscard]] LinkError ProgramRunNotFound(const std::uint64_t run,
+                                           const link::ErrorReason reason) {
+  link::ErrorDetailsProgramRunT details;
+  details.program_run_id = run;
+  auto error = core::MakeError(codes::kProgramRunNotFound, reason, std::move(details));
+  error.producer = std::string(kRunnerProducer);
+  return error;
 }
 
 std::string EncodeP1RequestHello(const std::string_view application_start_id) {
@@ -440,9 +451,10 @@ struct ProgramStatus::State {
   }
 
   [[nodiscard]] std::string Malformed(const std::string_view name) const {
-    return Refuse(ProgramError(codes::kProgramEngineRequestInvalid,
-                               std::string(kMalformedMessage) + ": invalid `" + std::string(name) +
-                                   "` request members"));
+    return Refuse(core::ProblemError(std::string(name), core::ProblemKind::out_of_range)
+                      .AsError<link::ErrorDetailsProgramArtifactT>(
+                          codes::kProgramEngineRequestInvalid,
+                          link::ErrorReason::request_malformed, kRunnerProducer));
   }
 
   /// `value` as the reply's answer `arm`; a reply over the P1 reply bound is
@@ -456,8 +468,7 @@ struct ProgramStatus::State {
     frame.add_value(value);
     std::string bytes = FinishReply(fbb, frame.Finish());
     if (bytes.size() > catalog::kP1ReplyAnswerBytes)
-      return Refuse(ProgramError(codes::kProgramRunnerResponseOversized,
-                                 "Program-runner response exceeds its byte bound"));
+      return Refuse(ProgramError(codes::kProgramRunnerResponseOversized));
     return bytes;
   }
 
@@ -466,7 +477,7 @@ struct ProgramStatus::State {
     if (lost.has_value()) return Refuse(*lost);
     if (cycle == nullptr)
       return Refuse(ProgramError(codes::kProgramRunnerUnavailable,
-                                 "the Program engine has published no cycle yet"));
+                                 link::ErrorReason::no_cycle_published));
     FlatBufferBuilder fbb;
     switch (request.request_type()) {
       case link::P1Command::cycle_status: {
@@ -487,8 +498,7 @@ struct ProgramStatus::State {
         const std::uint64_t run = request.request_as_read_runtime_controls()->program_run_id();
         if (!SafeRun(run)) return Malformed(name);
         if (cycle->runtime_controls == nullptr || cycle->runtime_controls->program_run_id != run)
-          return Refuse(ProgramError(codes::kProgramRunNotFound,
-                                     "Program run " + std::to_string(run) + " has no runtime controls now"));
+          return Refuse(ProgramRunNotFound(run, link::ErrorReason::not_current_run));
         return Reply(fbb, link::P1Answer::runtime_controls,
                      link::P2RuntimeControlsProjection::Pack(fbb, cycle->runtime_controls.get()).Union());
       }
@@ -497,8 +507,7 @@ struct ProgramStatus::State {
         if (!SafeRun(run)) return Malformed(name);
         const link::P2RunStatusT *status = Run(run);
         if (status == nullptr)
-          return Refuse(ProgramError(codes::kProgramRunNotFound,
-                                     "Program run " + std::to_string(run) + " is not known"));
+          return Refuse(ProgramRunNotFound(run, link::ErrorReason::run_unknown));
         return Reply(fbb, link::P1Answer::run_status, link::P2RunStatus::Pack(fbb, status).Union());
       }
       case link::P1Command::runs: {
@@ -623,7 +632,12 @@ std::optional<core::ProgramCycleStatusDTO> ProgramStatus::KernelCycleStatus() co
     status.terminal_or_settlement_reference = core::ContentDigest(cycle.terminal_or_settlement_reference);
   if (const auto *reset = cycle.accepted_reset.get()) {
     const auto key = core::ParseRequestKey(reset->request_key);
-    if (!key.has_value()) throw std::runtime_error("accepted Program Reset has no request key");
+    if (!key.has_value())
+      throw core::TypedError(
+          core::ProblemError("accepted_reset.request_key", core::ProblemKind::invalid_identifier)
+              .AsError<link::ErrorDetailsValidationProblemT>(
+                  codes::kProgramRunnerResponseInvalid,
+                  link::ErrorReason::program_cycle_status_state, kRunnerProducer));
     status.accepted_reset = core::AcceptedProgramResetDTO{
         *key, core::ContentDigest(reset->request_payload_digest), reset->reload_initial_scene,
         reset->reset_robot_position,
@@ -633,7 +647,10 @@ std::optional<core::ProgramCycleStatusDTO> ProgramStatus::KernelCycleStatus() co
             : std::nullopt};
   }
   if (!core::ValidateProgramCycleStatus(status).ok())
-    throw std::runtime_error("Program Runner cycle status is malformed");
+    throw core::TypedError(core::ProblemError("program_cycle_status", core::ProblemKind::invalid_value)
+                               .AsError<link::ErrorDetailsValidationProblemT>(
+                                   codes::kProgramRunnerResponseInvalid,
+                                   link::ErrorReason::program_cycle_status_state, kRunnerProducer));
   return status;
 }
 

@@ -1,4 +1,5 @@
 #include <manyforge_core/io_rule_stop_response.hpp>
+#include <manyforge_core/types/typed_error.hpp>
 #include "manyforge_deployment/cell_applicability.hpp"
 #include <manyforge_deployment/io_provider_domain.hpp>
 #include <manyforge_deployment/io_signal_catalog.hpp>
@@ -32,8 +33,35 @@ namespace {
 
 using PairKey = std::pair<std::string, std::string>;
 
-[[noreturn]] void fail(std::string message) {
-  throw CellApplicabilityError(std::move(message));
+[[noreturn]] void fail(std::string_view path,
+                       const core::ProblemKind kind) {
+  throw core::ProblemError(std::string(path), kind);
+}
+
+// `collection[id]`: the input row a problem is about, keyed by its identifier.
+[[nodiscard]] std::string keyed(std::string_view collection,
+                                std::string_view id) {
+  std::string result(collection);
+  result.push_back('[');
+  result.append(id);
+  result.push_back(']');
+  return result;
+}
+
+template <typename Id>
+  requires requires(const Id &id) { id.value(); }
+[[nodiscard]] std::string keyed(std::string_view collection, const Id &id) {
+  return keyed(collection, std::string_view(id.value()));
+}
+
+[[nodiscard]] std::string binding_path(const core::ControlBindingDTO &binding) {
+  return keyed("control_bindings", binding.control_binding_id);
+}
+
+[[nodiscard]] std::string
+binding_path(const core::CapabilityProviderBindingDTO &binding) {
+  return keyed("capability_provider_bindings",
+               binding.capability_provider_binding_id);
 }
 
 template <typename Id, typename Revision>
@@ -44,7 +72,7 @@ template <typename Id, typename Revision>
 void checked_add(std::size_t &total, std::size_t added, std::size_t maximum,
                  std::string_view family) {
   if (added > maximum || total > maximum - added) {
-    fail(std::string(family) + " exceeds its aggregate bound");
+    fail(family, core::ProblemKind::too_large);
   }
   total += added;
 }
@@ -53,7 +81,7 @@ void checked_add(std::size_t &total, std::size_t added, std::size_t maximum,
                                           std::size_t maximum,
                                           std::string_view family) {
   if (left != 0U && right > maximum / left) {
-    fail(std::string(family) + " overflows or exceeds its bound");
+    fail(family, core::ProblemKind::too_large);
   }
   return left * right;
 }
@@ -67,8 +95,7 @@ template <typename Qualified, typename KeyFunction>
   for (const auto &value : values) {
     const Key key = key_function(value);
     if (!result.emplace(key, &value).second) {
-      fail(std::string(family) +
-           " contains a duplicate exact qualified referent");
+      fail(keyed(family, key.first), core::ProblemKind::duplicate);
     }
   }
   return result;
@@ -79,16 +106,13 @@ void require_exact_closure(const Map &supplied, const Set &required,
                            std::string_view family) {
   for (const auto &key : required) {
     if (!supplied.contains(key)) {
-      fail(std::string(family) +
-           " is missing selected exact qualified referent '" + key.first +
-           "' at revision '" + key.second + "'");
+      fail(keyed(family, key.first), core::ProblemKind::missing);
     }
   }
   for (const auto &[key, unused] : supplied) {
     (void)unused;
     if (!required.contains(key)) {
-      fail(std::string(family) + " contains unused exact qualified referent '" +
-           key.first + "' at revision '" + key.second + "'");
+      fail(keyed(family, key.first), core::ProblemKind::invalid_value);
     }
   }
 }
@@ -243,7 +267,7 @@ granularity_rank(core::ContainmentGranularity granularity) {
   case core::ContainmentGranularity::kControlDomain:
     return 2U;
   }
-  fail("unknown containment granularity");
+  fail("containment_granularity", core::ProblemKind::unsupported);
 }
 
 class LogicalNameRegistry final {
@@ -314,11 +338,10 @@ public:
     const auto [existing, inserted] =
         generated_names_.try_emplace(name, semantic_key);
     if (!inserted && existing->second != semantic_key) {
-      fail("generated mf1 logical-name collision for '" + name + "'");
+      fail(keyed("logical_names", name), core::ProblemKind::duplicate);
     }
     if (names_.contains(name) && inserted) {
-      fail("generated mf1 logical name collides with a structural name for '" +
-           name + "'");
+      fail(keyed("logical_names", name), core::ProblemKind::duplicate);
     }
     names_.insert(name);
     return name;
@@ -369,49 +392,49 @@ struct QualifiedIndexes final {
             return pair_key(value.value().runtime_profile_id,
                             value.value().runtime_profile_revision);
           },
-          "runtime-profile closure"),
+          "runtime_profiles"),
       index_exact_span(
           command_schemas,
           [](const auto &value) {
             return pair_key(value.value().command_schema_id,
                             value.value().command_schema_revision);
           },
-          "command-schema closure"),
+          "command_schemas"),
       index_exact_span(
           capability_definitions,
           [](const auto &value) {
             return pair_key(value.value().capability_id,
                             value.value().capability_definition_revision);
           },
-          "capability-definition closure"),
+          "capability_definitions"),
       index_exact_span(
           contracts,
           [](const auto &value) {
             return pair_key(value.value().control_interface_contract_id,
                             value.value().control_interface_revision);
           },
-          "control-interface-contract closure"),
+          "control_interface_contracts"),
       index_exact_span(
           topologies,
           [](const auto &value) {
             return pair_key(value.value().controller_topology_id,
                             value.value().topology_revision);
           },
-          "controller-topology closure"),
+          "controller_topologies"),
       index_exact_span(
           manifests,
           [](const auto &value) {
             return pair_key(value.value().provider_manifest_id,
                             value.value().provider_manifest_revision);
           },
-          "provider-manifest closure"),
+          "provider_manifests"),
       index_exact_span(
           stop_policies,
           [](const auto &value) {
             return pair_key(value.value().stop_evidence_policy_id,
                             value.value().stop_evidence_policy_revision);
           },
-          "Stop-policy closure"),
+          "stop_evidence_policies"),
       {},
       {},
       {},
@@ -438,8 +461,7 @@ struct QualifiedIndexes final {
             const auto selected = result.stop_policies.find(key);
             if (selected == result.stop_policies.end() ||
                 selected->second->reference() != typed_reference) {
-              fail("retained Stop-evidence-policy reference is absent or "
-                   "differs from the exact qualified referent");
+              fail(keyed("retained_policy_records", key.first), core::ProblemKind::stale);
             }
             result.required_stop_policies.insert(key);
           }
@@ -502,11 +524,11 @@ struct QualifiedIndexes final {
 
   require_exact_closure(result.runtime_profiles,
                         result.required_runtime_profiles,
-                        "runtime-profile closure");
+                        "runtime_profiles");
   require_exact_closure(result.topologies, result.required_topologies,
-                        "controller-topology closure");
+                        "controller_topologies");
   require_exact_closure(result.manifests, result.required_manifests,
-                        "provider-manifest closure");
+                        "provider_manifests");
 
   // Complete selected topology declarations are retained. Their exact
   // contract selectors therefore belong to the required closure even when a
@@ -536,11 +558,11 @@ struct QualifiedIndexes final {
 
   require_exact_closure(result.capability_definitions,
                         result.required_capability_definitions,
-                        "capability-definition closure");
+                        "capability_definitions");
   require_exact_closure(result.contracts, result.required_contracts,
-                        "control-interface-contract closure");
+                        "control_interface_contracts");
   require_exact_closure(result.stop_policies, result.required_stop_policies,
-                        "Stop-policy closure");
+                        "stop_evidence_policies");
   return result;
 }
 
@@ -551,7 +573,7 @@ require_runtime_unit(const core::CellGraphDTO &graph,
     return value.runtime_unit_id == id;
   });
   if (result == nullptr) {
-    fail("capability-provider endpoint references an unknown runtime unit");
+    fail(keyed("runtime_units", id), core::ProblemKind::unknown_reference);
   }
   return *result;
 }
@@ -564,7 +586,7 @@ require_domain(const core::CellGraphDTO &graph,
         return value.control_domain_id == id;
       });
   if (result == nullptr) {
-    fail("applicability references an unknown control domain");
+    fail(keyed("control_domains", id), core::ProblemKind::unknown_reference);
   }
   return *result;
 }
@@ -577,7 +599,7 @@ require_binding(const core::CellGraphDTO &graph,
         return value.control_binding_id == id;
       });
   if (result == nullptr) {
-    fail("applicability references an unknown control binding");
+    fail(keyed("control_bindings", id), core::ProblemKind::unknown_reference);
   }
   return *result;
 }
@@ -590,7 +612,7 @@ require_component(const core::CellGraphDTO &graph,
         return value.controllable_component_id == id;
       });
   if (result == nullptr) {
-    fail("control applicability references an unknown component");
+    fail(keyed("controllable_components", id), core::ProblemKind::unknown_reference);
   }
   return *result;
 }
@@ -606,14 +628,14 @@ require_type_target(const CompositionQualifiedCellIr &composition,
                    component.component_type_revision;
       });
   if (type == nullptr) {
-    fail("structural component lost its exact component-type referent");
+    fail(keyed("controllable_components", component.controllable_component_id) + ".component_type_id", core::ProblemKind::missing);
   }
   const auto *target =
       find_one(type->value().command_targets, [&id](const auto &value) {
         return value.command_target_id == id;
       });
   if (target == nullptr) {
-    fail("structural component lost its exact command-target declaration");
+    fail(keyed("controllable_components", component.controllable_component_id) + keyed(".command_targets", id), core::ProblemKind::missing);
   }
   return *target;
 }
@@ -630,7 +652,7 @@ require_coordinate_map(const CompositionQualifiedCellIr &composition,
                value.command_target_id == binding.command_target_id;
       });
   if (result == nullptr) {
-    fail("control binding has no exact coordinate map");
+    fail(binding_path(binding) + ".coordinate_map", core::ProblemKind::missing);
   }
   return *result;
 }
@@ -644,7 +666,7 @@ require_manifest_offer(const core::ProviderManifestDTO &manifest,
                                  return value.capability_id == capability_id;
                                });
   if (offer == nullptr || offer->capability_definition_revision != revision) {
-    fail("provider manifest does not offer the exact selected capability");
+    fail(keyed("provider_manifests", manifest.provider_manifest_id) + keyed(".offered_capabilities", capability_id), core::ProblemKind::missing);
   }
   return *offer;
 }
@@ -659,7 +681,7 @@ require_provider_contract(const core::ProviderManifestDTO &manifest,
       });
   if (declaration == nullptr ||
       declaration->provider_contract_ref != reference) {
-    fail("Stop policy selects a missing or stale provider contract");
+    fail(keyed("provider_manifests", manifest.provider_manifest_id) + keyed(".provider_contracts", reference.provider_contract_role_id), core::ProblemKind::stale);
   }
   return *declaration;
 }
@@ -672,7 +694,7 @@ require_controller(const core::ControllerTopologyDTO &topology,
         return value.controller_role_id == role;
       });
   if (controller == nullptr) {
-    fail("route or activation set references an unknown controller role");
+    fail(keyed("controller_topologies", topology.controller_topology_id) + keyed(".controllers", role), core::ProblemKind::unknown_reference);
   }
   return *controller;
 }
@@ -685,8 +707,7 @@ require_activation_set(const core::ControllerTopologyDTO &topology,
         return value.activation_set_id == id;
       });
   if (activation == nullptr) {
-    fail("desired or route applicability references an unknown activation "
-         "set");
+    fail(keyed("controller_topologies", topology.controller_topology_id) + keyed(".activation_sets", id), core::ProblemKind::unknown_reference);
   }
   return *activation;
 }
@@ -698,7 +719,7 @@ require_route(const core::ControllerTopologyDTO &topology,
     return value.control_route_id == id;
   });
   if (route == nullptr) {
-    fail("control binding references an unknown topology route");
+    fail(keyed("controller_topologies", topology.controller_topology_id) + keyed(".legal_routes", id), core::ProblemKind::unknown_reference);
   }
   return *route;
 }
@@ -713,7 +734,7 @@ require_edge(const core::ControllerTopologyDTO &topology,
                value.downstream_controller_role_id == downstream;
       });
   if (edge == nullptr) {
-    fail("control route lost an exact topology chain edge");
+    fail(keyed("controller_topologies", topology.controller_topology_id) + ".chain_edges[" + upstream.value() + "," + downstream.value() + "]", core::ProblemKind::missing);
   }
   return *edge;
 }
@@ -726,7 +747,7 @@ require_route_projection(const core::ControlBindingDTO &binding,
                                       return value.control_route_id == route_id;
                                     });
   if (projection == nullptr) {
-    fail("control binding is missing a route endpoint projection");
+    fail(binding_path(binding) + keyed(".route_endpoint_projections", route_id), core::ProblemKind::missing);
   }
   return *projection;
 }
@@ -735,6 +756,9 @@ void validate_runtime_scale_qualifications(
     const core::ControlBindingDTO &binding) {
   std::optional<core::ControlRouteId> previous_route;
   for (const auto &qualification : binding.runtime_scale_route_qualifications) {
+    const auto qualification_path =
+        binding_path(binding) + keyed(".runtime_scale_route_qualifications",
+                                      qualification.control_route_id);
     if (qualification.control_route_id.empty() ||
         qualification.scaling_domain_id.empty() ||
         qualification.command_endpoint_role_id.empty() ||
@@ -743,40 +767,35 @@ void validate_runtime_scale_qualifications(
         qualification.maximum_slew_per_second <= 0.0 ||
         qualification.freshness_budget_ns <= 0 ||
         qualification.freshness_budget_ns > 9007199254740991LL) {
-      fail("runtime-scale route qualification is malformed or outside the "
-           "lossless retained-artifact bounds");
+      fail(qualification_path, core::ProblemKind::invalid_value);
     }
     if (previous_route.has_value() &&
         qualification.control_route_id <= *previous_route) {
-      fail("runtime-scale route qualifications are not canonical and unique");
+      fail(qualification_path, core::ProblemKind::not_canonical);
     }
     previous_route = qualification.control_route_id;
     if (!std::binary_search(binding.legal_control_route_ids.begin(),
                             binding.legal_control_route_ids.end(),
                             qualification.control_route_id)) {
-      fail("runtime-scale qualification names a route outside the binding's "
-           "legal set");
+      fail(qualification_path + ".control_route_id", core::ProblemKind::out_of_range);
     }
     const auto &projection =
         require_route_projection(binding, qualification.control_route_id);
     if (std::count(projection.command_endpoint_role_ids.begin(),
                    projection.command_endpoint_role_ids.end(),
                    qualification.command_endpoint_role_id) != 1) {
-      fail("runtime-scale command endpoint is not an exact command projection "
-           "of the qualified route");
+      fail(qualification_path + ".command_endpoint_role_id", core::ProblemKind::invalid_value);
     }
     if (std::count(projection.state_endpoint_role_ids.begin(),
                    projection.state_endpoint_role_ids.end(),
                    qualification.applied_state_endpoint_role_id) != 1) {
-      fail("runtime-scale acknowledgement endpoint is not an exact state "
-           "projection of the qualified route");
+      fail(qualification_path + ".applied_state_endpoint_role_id", core::ProblemKind::invalid_value);
     }
     switch (qualification.acknowledgement_kind) {
     case core::RuntimeScaleAcknowledgementKind::kAppliedState:
       break;
     default:
-      fail("runtime-scale qualification has an unknown acknowledgement "
-           "kind");
+      fail(qualification_path + ".acknowledgement_kind", core::ProblemKind::unsupported);
     }
   }
 }
@@ -802,8 +821,7 @@ using BoundResourceMap =
     const core::ControlInterfaceContractDTO &contract) {
   const auto target_roles = target_resource_role_order(target);
   if (contract.ordering != target_roles) {
-    fail("control-interface contract ordering does not equal the target's "
-         "exact resource-role order");
+    fail(keyed("control_interface_contracts", binding.control_interface_contract_id) + ".ordering", core::ProblemKind::mismatch);
   }
 
   BoundResourceMap result;
@@ -813,13 +831,13 @@ using BoundResourceMap =
   std::optional<core::ResourceRoleId> previous_role;
   for (const auto &resource : binding.resource_bindings) {
     if (!resource_ids.insert(resource.resource_id).second) {
-      fail("control binding repeats a concrete ResourceId");
+      fail(binding_path(binding) + keyed(".resource_bindings", resource.resource_id), core::ProblemKind::duplicate);
     }
     if (previous_role.has_value() &&
         *previous_role != resource.resource_role_id) {
       closed_groups.insert(*previous_role);
       if (closed_groups.contains(resource.resource_role_id)) {
-        fail("control binding reopens a noncontiguous resource-role group");
+        fail(binding_path(binding) + keyed(".resource_bindings", resource.resource_id), core::ProblemKind::not_canonical);
       }
     }
     auto [iterator, inserted] = result.try_emplace(resource.resource_role_id);
@@ -830,17 +848,16 @@ using BoundResourceMap =
     previous_role = resource.resource_role_id;
   }
   if (observed_groups != target_roles || result.size() != target_roles.size()) {
-    fail("control binding has missing, extra, duplicated, noncontiguous, or "
-         "misordered resource-role coverage");
+    fail(binding_path(binding) + ".resource_bindings", core::ProblemKind::mismatch);
   }
   for (const auto &role : target_roles) {
     if (result.at(role).empty()) {
-      fail("control binding has an empty concrete resource-role group");
+      fail(binding_path(binding) + keyed(".resource_bindings", role), core::ProblemKind::empty);
     }
   }
 
   if (coordinate_map.resources.size() != binding.resource_bindings.size()) {
-    fail("coordinate-map coverage differs from the control binding");
+    fail(binding_path(binding) + ".resource_bindings", core::ProblemKind::mismatch);
   }
   for (std::size_t index = 0; index < binding.resource_bindings.size();
        ++index) {
@@ -848,8 +865,7 @@ using BoundResourceMap =
     const auto &composed = coordinate_map.resources[index];
     if (authored.resource_role_id != composed.resource_role_id ||
         authored.resource_id != composed.resource_id) {
-      fail("coordinate-map resource order differs from the control "
-           "binding");
+      fail(binding_path(binding) + ".resource_bindings[" + std::to_string(index) + "]", core::ProblemKind::not_canonical);
     }
   }
   return result;
@@ -871,7 +887,7 @@ claims_for_role(const std::vector<core::ResourceInterfaceClaimDTO> &claims,
 preflight_expansion(const std::vector<core::ResourceInterfaceClaimDTO> &claims,
                     const std::vector<core::ResourceRoleId> &ordering,
                     const BoundResourceMap &resources, std::size_t maximum,
-                    std::string_view direction) {
+                    const std::string &path) {
   std::size_t total = 0U;
   for (const auto &role : ordering) {
     const auto interfaces = claims_for_role(claims, role);
@@ -880,13 +896,11 @@ preflight_expansion(const std::vector<core::ResourceInterfaceClaimDTO> &claims,
     }
     const auto found = resources.find(role);
     if (found == resources.end()) {
-      fail("control claim references an unbound target resource role");
+      fail(path + keyed("", role), core::ProblemKind::unknown_reference);
     }
-    const std::size_t rows = checked_product(
-        found->second.size(), interfaces.size(), maximum,
-        std::string(direction) + " control-interface expansion");
-    checked_add(total, rows, maximum,
-                std::string(direction) + " control-interface expansion");
+    const std::size_t rows =
+        checked_product(found->second.size(), interfaces.size(), maximum, path);
+    checked_add(total, rows, maximum, path);
   }
   return total;
 }
@@ -899,7 +913,10 @@ expand_claims(const core::CellId &cell_id,
               const BoundResourceMap &resources, std::string_view direction,
               std::size_t maximum, LogicalNameRegistry &names) {
   const std::size_t total =
-      preflight_expansion(claims, ordering, resources, maximum, direction);
+      preflight_expansion(claims, ordering, resources, maximum,
+                          keyed("control_interface_contracts",
+                                binding.control_interface_contract_id) +
+                              "." + std::string(direction) + "_interfaces");
   std::vector<ExpandedControlInterfaceClaim> result;
   result.reserve(total);
   for (const auto &role : ordering) {
@@ -938,9 +955,9 @@ project_topology_interfaces(
     const std::vector<core::ResourceInterfaceClaimDTO> &claims,
     const std::vector<core::ResourceRoleId> &ordering,
     const BoundResourceMap &resources, std::string_view direction,
-    LogicalNameRegistry &names) {
+    const std::string &path, LogicalNameRegistry &names) {
   const auto total = preflight_expansion(
-      claims, ordering, resources, kMaxCellLogicalApplicabilityRows, direction);
+      claims, ordering, resources, kMaxCellLogicalApplicabilityRows, path);
   std::vector<ExpandedControlInterfaceClaim> result;
   result.reserve(total);
   for (const auto &role : ordering) {
@@ -1009,8 +1026,7 @@ void qualify_provider_instances(
         const auto [iterator, inserted] =
             selections.emplace(instance, selection);
         if (!inserted && iterator->second != selection) {
-          fail("one ProviderInstanceId selects more than one exact provider "
-               "manifest pair");
+          fail(keyed("provider_instances", instance), core::ProblemKind::ambiguous_reference);
         }
       };
 
@@ -1036,21 +1052,19 @@ void qualify_provider_instances(
     const QualifiedSelectedSiteOverlay &selected_site_overlay) {
   if (!inputs.site_overlay_ref.has_value()) {
     if (selected_site_overlay.has_selection()) {
-      fail("a selected site-overlay proof was supplied when the deployment "
-           "selected no overlay");
+      fail("selected_site_overlay", core::ProblemKind::not_allowed);
     }
     if (!inputs.external_resources.empty()) {
-      fail("external resources require a selected site overlay");
+      fail("site_overlay_ref", core::ProblemKind::missing);
     }
     return std::nullopt;
   }
   if (!selected_site_overlay.has_selection() ||
       selected_site_overlay.reference() == nullptr) {
-    fail("deployment site_overlay_ref has no qualified selected overlay");
+    fail("selected_site_overlay", core::ProblemKind::missing);
   }
   if (*selected_site_overlay.reference() != *inputs.site_overlay_ref) {
-    fail("qualified selected overlay does not match the deployment's exact "
-         "id/revision/digest triple");
+    fail("selected_site_overlay", core::ProblemKind::mismatch);
   }
 
   const auto keys = selected_site_overlay.external_resource_keys();
@@ -1062,8 +1076,7 @@ void qualify_provider_instances(
                  key.resource_kind == resource.resource_kind;
         });
     if (iterator == keys.end()) {
-      fail("external resource does not resolve through the exact selected "
-           "site-overlay key/kind index");
+      fail(keyed("external_resources", resource.external_resource_alias) + ".site_overlay_value_ref", core::ProblemKind::unknown_reference);
     }
   }
   return inputs.site_overlay_ref;
@@ -1092,7 +1105,49 @@ struct QualifiedStopDependencies final {
       stage_parameters;
   std::set<StopStageParameterKey> used_stage_parameters;
   std::set<PairKey> used_commissioning_rows;
+  // The authored rows, to name a refused row by its position.
+  std::span<const core::StopStageParametersDTO> stage_parameter_rows;
 };
+
+[[nodiscard]] std::string
+stage_parameter_path(const QualifiedStopDependencies &dependencies,
+                     const core::StopStageParametersDTO &row) {
+  return "stop_stage_parameters[" +
+         std::to_string(&row - dependencies.stage_parameter_rows.data()) + "]";
+}
+
+[[nodiscard]] std::string
+first_unused_stage_parameter_path(const QualifiedStopDependencies &dependencies) {
+  for (const auto &row : dependencies.stage_parameter_rows) {
+    if (!dependencies.used_stage_parameters.contains(
+            stop_stage_parameter_key(row))) {
+      return stage_parameter_path(dependencies, row);
+    }
+  }
+  return "stop_stage_parameters";
+}
+
+[[nodiscard]] std::string first_unused_commissioned_path(
+    const QualifiedStopDependencies &dependencies,
+    const core::DeploymentApplicabilityInputsDTO &inputs) {
+  for (const auto &row : inputs.commissioned_stop_interfaces) {
+    if (!dependencies.used_commissioning_rows.contains(
+            pair_key(row.commissioned_stop_interface_id,
+                     row.commissioned_stop_interface_revision))) {
+      return keyed("commissioned_stop_interfaces",
+                   row.commissioned_stop_interface_id);
+    }
+  }
+  return "commissioned_stop_interfaces";
+}
+
+[[nodiscard]] std::string
+stage_path(const BindingContext &context,
+           const core::StopEscalationStageId &stage_id) {
+  return keyed("stop_evidence_policies",
+               context.stop_policy->value().stop_evidence_policy_id) +
+         keyed(".escalation_stages", stage_id);
+}
 
 [[nodiscard]] QualifiedStopDependencies qualify_stop_dependencies(
     const std::vector<BindingContext> &bindings,
@@ -1101,12 +1156,13 @@ struct QualifiedStopDependencies final {
     std::span<const QualifiedCommissioningEvidenceRef>
         commissioning_evidence_refs) {
   QualifiedStopDependencies result;
+  result.stage_parameter_rows = inputs.stop_stage_parameters;
   result.value_schemas = index_exact_span(
       value_schemas,
       [](const BuildQualifiedValueSchemaEntry &value) {
         return pair_key(value.schema_id(), value.schema_revision());
       },
-      "value-schema closure");
+      "value_schemas");
 
   std::set<PairKey> required_value_schemas;
   const auto select_contract_schema =
@@ -1132,11 +1188,11 @@ struct QualifiedStopDependencies final {
     select_contract_schema(row.provider_contract_ref);
     if (!result.stage_parameters.emplace(stop_stage_parameter_key(row), &row)
              .second) {
-      fail("Stop-stage parameter table contains a duplicate complete key");
+      fail(stage_parameter_path(result, row), core::ProblemKind::duplicate);
     }
   }
   require_exact_closure(result.value_schemas, required_value_schemas,
-                        "value-schema closure");
+                        "value_schemas");
 
   result.commissioning_evidence_refs = index_exact_span(
       commissioning_evidence_refs,
@@ -1144,14 +1200,14 @@ struct QualifiedStopDependencies final {
         return pair_key(value.commissioned_stop_interface_id(),
                         value.commissioned_stop_interface_revision());
       },
-      "commissioning-evidence closure");
+      "commissioning_evidence_refs");
   std::set<PairKey> required_commissioning_refs;
   std::set<core::CommissionedStopInterfaceId> commissioned_ids;
   std::map<core::ControlDomainId, core::RetainedArtifactRefDTO>
       commissioning_package_by_domain;
   for (const auto &row : inputs.commissioned_stop_interfaces) {
     if (!commissioned_ids.insert(row.commissioned_stop_interface_id).second) {
-      fail("commissioned Stop-interface table contains a duplicate stable ID");
+      fail(keyed("commissioned_stop_interfaces", row.commissioned_stop_interface_id), core::ProblemKind::duplicate);
     }
     const PairKey key = pair_key(row.commissioned_stop_interface_id,
                                  row.commissioned_stop_interface_revision);
@@ -1160,20 +1216,18 @@ struct QualifiedStopDependencies final {
         row.control_domain_id, row.commissioning_evidence_artifact_ref);
     if (!inserted &&
         package->second != row.commissioning_evidence_artifact_ref) {
-      fail("commissioned Stop interfaces in one control domain must reference "
-           "one byte-identical evidence package");
+      fail(keyed("commissioned_stop_interfaces", row.commissioned_stop_interface_id) + ".commissioning_evidence_artifact_ref", core::ProblemKind::mismatch);
     }
     const auto found = result.commissioning_evidence_refs.find(key);
     if (found != result.commissioning_evidence_refs.end() &&
         found->second->artifact_ref() !=
             row.commissioning_evidence_artifact_ref) {
-      fail("qualified commissioning evidence differs from the deployment row's "
-           "exact artifact reference");
+      fail(keyed("commissioned_stop_interfaces", row.commissioned_stop_interface_id) + ".commissioning_evidence_artifact_ref", core::ProblemKind::mismatch);
     }
   }
   require_exact_closure(result.commissioning_evidence_refs,
                         required_commissioning_refs,
-                        "commissioning-evidence closure");
+                        "commissioning_evidence_refs");
   return result;
 }
 
@@ -1187,7 +1241,7 @@ void require_target_capability(
       });
   if (selected == nullptr ||
       selected->capability_definition_revision != revision) {
-    fail("binding target does not declare the exact selected capability");
+    fail(keyed("command_targets", target.command_target_id) + keyed(".capabilities", capability_id), core::ProblemKind::missing);
   }
 }
 
@@ -1202,12 +1256,8 @@ qualify_gripper_actuation_kind(
     // Generic component-local and archival subjects retain their old floor.
     return std::nullopt;
   }
-  try {
-    return detail::classify_ros_gripper_actuation_kind(
-        graph, binding, std::span(&coordinate_map, 1U));
-  } catch (const RetainedBundleError &error) {
-    fail(error.what());
-  }
+  return detail::classify_ros_gripper_actuation_kind(
+      graph, binding, std::span(&coordinate_map, 1U));
 }
 
 [[nodiscard]] std::vector<BindingContext>
@@ -1223,7 +1273,7 @@ qualify_binding_contexts(const CompositionQualifiedCellIr &composition,
         binding.controller_topology_id !=
             domain.controller().controller_topology_id ||
         binding.topology_revision != domain.controller().topology_revision) {
-      fail("control binding topology pair differs from its control domain");
+      fail(binding_path(binding) + ".controller_topology_id", core::ProblemKind::stale);
     }
 
     const auto &component =
@@ -1239,16 +1289,14 @@ qualify_binding_contexts(const CompositionQualifiedCellIr &composition,
     if (capability.value().scope != core::CapabilityScope::kTargetBinding ||
         capability.value().provider_binding_kind !=
             core::CapabilityProviderBindingKind::kControlBinding) {
-      fail("ControlBinding selects a capability with incompatible scope or "
-           "provider-binding kind");
+      fail(binding_path(binding) + ".capability_id", core::ProblemKind::invalid_value);
     }
 
     const auto &contract =
         *indexes.contracts.at(pair_key(binding.control_interface_contract_id,
                                        binding.control_interface_revision));
     if (contract.value().command_interfaces.empty()) {
-      fail("v1 ControlBinding selects a command-empty control-interface "
-           "contract");
+      fail(keyed("control_interface_contracts", binding.control_interface_contract_id) + ".command_interfaces", core::ProblemKind::empty);
     }
     const auto &topology = *indexes.topologies.at(
         pair_key(binding.controller_topology_id, binding.topology_revision));
@@ -1264,13 +1312,11 @@ qualify_binding_contexts(const CompositionQualifiedCellIr &composition,
 
     if (binding.containment_granularity !=
         stop_policy.value().containment_granularity) {
-      fail("Stop policy containment granularity differs from its control "
-           "binding");
+      fail(binding_path(binding) + ".containment_granularity", core::ProblemKind::mismatch);
     }
     if (granularity_rank(binding.containment_granularity) <
         granularity_rank(domain.containment_granularity)) {
-      fail("control binding claims containment finer than its domain can "
-           "provide");
+      fail(binding_path(binding) + ".containment_granularity", core::ProblemKind::invalid_value);
     }
 
     BoundResourceMap resources = validate_and_index_bound_resources(
@@ -1305,7 +1351,7 @@ void materialize_binding_interfaces(const core::CellId &cell_id,
         binding.control_interface_revision, std::move(command_claims),
         std::move(state_claims)});
     checked_add(logical_rows, 1U, kMaxCellLogicalApplicabilityRows,
-                "cell logical applicability rows");
+                "$");
   }
 }
 
@@ -1320,7 +1366,8 @@ void materialize_binding_interfaces(const core::CellId &cell_id,
             binding.control_interface_revision) {
       checked_add(result, claim.claimed_directions.size(),
                   kMaxCellLogicalApplicabilityRows,
-                  "controller claimed-direction rows");
+                  keyed("controllers", controller.controller_role_id) +
+                      ".control_interface_claims");
     }
   }
   return result;
@@ -1335,7 +1382,7 @@ void preflight_stop_rows(const BindingContext &context,
     return;
   }
   if (policy.escalation_stages.empty()) {
-    fail("qualified stoppable policy lost its escalation stages");
+    fail(keyed("stop_evidence_policies", policy.stop_evidence_policy_id) + ".escalation_stages", core::ProblemKind::empty);
   }
 
   budget.charge_logical_rows(policy.escalation_stages.size());
@@ -1347,7 +1394,7 @@ void preflight_stop_rows(const BindingContext &context,
           context.manifest->value(),
           *stage.containment_command.provider_contract_ref);
       if (!contract.stop_command_support.has_value()) {
-        fail("selected provider contract does not support the Stop command");
+        fail(keyed("provider_manifests", context.manifest->value().provider_manifest_id) + keyed(".provider_contracts", stage.containment_command.provider_contract_ref->provider_contract_role_id) + ".stop_command_support", core::ProblemKind::unsupported);
       }
       if (!contract.stop_command_support->command_endpoint_role_ids.empty()) {
         budget.charge_logical_rows(1U);
@@ -1406,12 +1453,16 @@ preflight_applicability_output(
   for (const auto &context : bindings) {
     const auto &binding = *context.binding;
     const auto &contract = context.contract->value();
+    const auto contract_path = keyed("control_interface_contracts",
+                                     binding.control_interface_contract_id);
     const auto command_rows = preflight_expansion(
         contract.command_interfaces, contract.ordering, context.resources,
-        kMaxExpandedControlInterfaceClaimsPerDirection, "command");
+        kMaxExpandedControlInterfaceClaimsPerDirection,
+        contract_path + ".command_interfaces");
     const auto state_rows = preflight_expansion(
         contract.state_interfaces, contract.ordering, context.resources,
-        kMaxExpandedControlInterfaceClaimsPerDirection, "state");
+        kMaxExpandedControlInterfaceClaimsPerDirection,
+        contract_path + ".state_interfaces");
     budget.charge_binding_directions(command_rows, state_rows);
     budget.charge_logical_rows(1U);
 
@@ -1452,10 +1503,12 @@ preflight_applicability_output(
               matching_claimed_direction_count(controller, binding));
           budget.charge_logical_rows(preflight_expansion(
               controller.exported_reference_interfaces, contract.ordering,
-              context.resources, kMaxCellLogicalApplicabilityRows, "command"));
+              context.resources, kMaxCellLogicalApplicabilityRows,
+              keyed("controllers", role) + ".exported_reference_interfaces"));
           budget.charge_logical_rows(preflight_expansion(
               controller.exported_state_interfaces, contract.ordering,
-              context.resources, kMaxCellLogicalApplicabilityRows, "state"));
+              context.resources, kMaxCellLogicalApplicabilityRows,
+              keyed("controllers", role) + ".exported_state_interfaces"));
         }
       }
       preflight_stop_rows(context, route, budget);
@@ -1482,33 +1535,31 @@ void qualify_desired_configurations(
   for (const auto &desired : inputs.desired_control_configurations) {
     if (!desired_by_domain.emplace(desired.control_domain_id, &desired)
              .second) {
-      fail("deployment contains two desired configurations under one stable "
-           "control-domain ID");
+      fail(keyed("desired_control_configurations", desired.control_domain_id), core::ProblemKind::duplicate);
     }
   }
   const auto controller_domains = static_cast<std::size_t>(std::count_if(
       graph.control_domains.begin(), graph.control_domains.end(),
       [](const auto &domain) { return domain.provider() == nullptr; }));
   if (desired_by_domain.size() != controller_domains) {
-    fail("desired-control-configuration coverage is not exact");
+    fail("desired_control_configurations", core::ProblemKind::cardinality);
   }
 
   for (const auto &domain : graph.control_domains) {
     if (domain.provider()) {
       if (desired_by_domain.contains(domain.control_domain_id))
-        fail("provider domain cannot select a controller configuration");
+        fail(keyed("desired_control_configurations", domain.control_domain_id), core::ProblemKind::not_allowed);
       continue;
     }
     const auto found = desired_by_domain.find(domain.control_domain_id);
     if (found == desired_by_domain.end()) {
-      fail("control domain has no desired configuration");
+      fail(keyed("desired_control_configurations", domain.control_domain_id), core::ProblemKind::missing);
     }
     const auto &desired = *found->second;
     if (desired.control_domain_revision != domain.control_domain_revision ||
         desired.controller_topology_id != domain.controller().controller_topology_id ||
         desired.topology_revision != domain.controller().topology_revision) {
-      fail("desired configuration selects a stale domain or topology "
-           "revision");
+      fail(keyed("desired_control_configurations", domain.control_domain_id), core::ProblemKind::stale);
     }
     const auto &topology = indexes.topologies
                                .at(pair_key(domain.controller().controller_topology_id,
@@ -1521,8 +1572,7 @@ void qualify_desired_configurations(
         desired_routes;
     for (const auto &route : desired.binding_routes) {
       if (!desired_routes.emplace(route.control_binding_id, &route).second) {
-        fail("desired configuration selects more than one route for one "
-             "stable control-binding ID");
+        fail(keyed("desired_control_configurations", desired.control_domain_id) + keyed(".binding_routes", route.control_binding_id), core::ProblemKind::duplicate);
       }
     }
     std::size_t domain_binding_count = 0U;
@@ -1533,31 +1583,27 @@ void qualify_desired_configurations(
       ++domain_binding_count;
       const auto route_found = desired_routes.find(binding.control_binding_id);
       if (route_found == desired_routes.end()) {
-        fail("desired configuration omits a binding in its control domain");
+        fail(keyed("desired_control_configurations", desired.control_domain_id) + keyed(".binding_routes", binding.control_binding_id), core::ProblemKind::missing);
       }
       const auto &desired_route = *route_found->second;
       if (desired_route.control_binding_revision !=
           binding.control_binding_revision) {
-        fail("desired configuration selects a stale control-binding "
-             "revision");
+        fail(keyed("desired_control_configurations", desired.control_domain_id) + keyed(".binding_routes", binding.control_binding_id) + ".control_binding_revision", core::ProblemKind::stale);
       }
       if (!std::binary_search(binding.legal_control_route_ids.begin(),
                               binding.legal_control_route_ids.end(),
                               desired_route.control_route_id)) {
-        fail("desired configuration selects a route outside the binding's "
-             "legal set");
+        fail(keyed("desired_control_configurations", desired.control_domain_id) + keyed(".binding_routes", binding.control_binding_id) + ".control_route_id", core::ProblemKind::out_of_range);
       }
       const auto &route =
           require_route(topology, desired_route.control_route_id);
       if (!contains_activation_set(route.compatible_activation_set_ids,
                                    desired.activation_set_id)) {
-        fail("desired binding routes do not share the selected activation "
-             "set");
+        fail(keyed("desired_control_configurations", desired.control_domain_id) + ".activation_set_id", core::ProblemKind::mismatch);
       }
     }
     if (desired_routes.size() != domain_binding_count) {
-      fail("desired configuration contains a route for another or unknown "
-           "control binding");
+      fail(keyed("desired_control_configurations", desired.control_domain_id) + ".binding_routes", core::ProblemKind::unknown_reference);
     }
   }
 }
@@ -1586,8 +1632,7 @@ route_path_edges(const core::ControllerTopologyDTO &topology,
       has_binding_reference |= resources.contains(claim.resource_role_id);
     }
     if (!has_binding_reference) {
-      fail("route chain edge has no reference interface applicable to the "
-           "binding's target resources");
+      fail(keyed("controller_topologies", topology.controller_topology_id) + ".chain_edges[" + upstream.value() + "," + downstream.value() + "].reference_interfaces", core::ProblemKind::missing);
     }
     result.push_back({upstream, downstream});
   }
@@ -1622,22 +1667,28 @@ route_path_edges(const core::ControllerTopologyDTO &topology,
   }
   result.exported_reference_interfaces = project_topology_interfaces(
       cell_id, *context.binding, controller.exported_reference_interfaces,
-      context.contract->value().ordering, context.resources, "command", names);
+      context.contract->value().ordering, context.resources, "command",
+      keyed("controllers", controller.controller_role_id) +
+          ".exported_reference_interfaces",
+      names);
   result.exported_state_interfaces = project_topology_interfaces(
       cell_id, *context.binding, controller.exported_state_interfaces,
-      context.contract->value().ordering, context.resources, "state", names);
+      context.contract->value().ordering, context.resources, "state",
+      keyed("controllers", controller.controller_role_id) +
+          ".exported_state_interfaces",
+      names);
 
   checked_add(logical_rows, 1U, kMaxCellLogicalApplicabilityRows,
-              "cell logical applicability rows");
+              "$");
   checked_add(logical_rows, result.claimed_directions.size(),
               kMaxCellLogicalApplicabilityRows,
-              "cell logical applicability rows");
+              "$");
   checked_add(logical_rows, result.exported_reference_interfaces.size(),
               kMaxCellLogicalApplicabilityRows,
-              "cell logical applicability rows");
+              "$");
   checked_add(logical_rows, result.exported_state_interfaces.size(),
               kMaxCellLogicalApplicabilityRows,
-              "cell logical applicability rows");
+              "$");
   return result;
 }
 
@@ -1654,20 +1705,19 @@ route_path_edges(const core::ControllerTopologyDTO &topology,
     const auto &topology = context.topology->value();
     if (binding.legal_control_route_ids.size() !=
         binding.route_endpoint_projections.size()) {
-      fail("control binding does not have exactly one endpoint projection "
-           "per legal route");
+      fail(binding_path(binding) + ".route_endpoint_projections", core::ProblemKind::cardinality);
     }
 
     std::set<core::ControlRouteId> projected_route_ids;
     for (const auto &projection : binding.route_endpoint_projections) {
       if (!projected_route_ids.insert(projection.control_route_id).second) {
-        fail("control binding repeats a route endpoint projection");
+        fail(binding_path(binding) + keyed(".route_endpoint_projections", projection.control_route_id), core::ProblemKind::duplicate);
       }
     }
     if (!std::equal(binding.legal_control_route_ids.begin(),
                     binding.legal_control_route_ids.end(),
                     projected_route_ids.begin(), projected_route_ids.end())) {
-      fail("control binding route and endpoint-projection closures differ");
+      fail(binding_path(binding) + ".route_endpoint_projections", core::ProblemKind::mismatch);
     }
 
     for (const auto &route_id : binding.legal_control_route_ids) {
@@ -1676,11 +1726,11 @@ route_path_edges(const core::ControllerTopologyDTO &topology,
               binding.control_interface_contract_id ||
           route.control_interface_revision !=
               binding.control_interface_revision) {
-        fail("binding route selects a different control-interface contract");
+        fail(keyed("controller_topologies", topology.controller_topology_id) + keyed(".legal_routes", route_id) + ".control_interface_contract_id", core::ProblemKind::mismatch);
       }
       const auto &projection = require_route_projection(binding, route_id);
       if (projection.command_endpoint_role_ids.empty()) {
-        fail("v1 ControlBinding route has no command-side endpoint");
+        fail(binding_path(binding) + keyed(".route_endpoint_projections", route_id) + ".command_endpoint_role_ids", core::ProblemKind::empty);
       }
       std::set<core::EndpointRoleId> endpoint_union;
       endpoint_union.insert(projection.command_endpoint_role_ids.begin(),
@@ -1690,8 +1740,7 @@ route_path_edges(const core::ControllerTopologyDTO &topology,
       const std::vector<core::EndpointRoleId> endpoint_union_vector(
           endpoint_union.begin(), endpoint_union.end());
       if (endpoint_union_vector != context.offer->required_endpoint_role_ids) {
-        fail("route endpoint projection does not equal the selected provider "
-             "offer's complete required-role set");
+        fail(binding_path(binding) + keyed(".route_endpoint_projections", route_id), core::ProblemKind::mismatch);
       }
 
       for (const auto &activation_set_id :
@@ -1701,7 +1750,7 @@ route_path_edges(const core::ControllerTopologyDTO &topology,
         for (const auto &role : route.ordered_controller_role_ids) {
           if (!contains_controller_role(activation.active_controller_role_ids,
                                         role)) {
-            fail("route-compatible activation set omits a path controller");
+            fail(keyed("controller_topologies", topology.controller_topology_id) + keyed(".activation_sets", activation_set_id) + ".active_controller_role_ids", core::ProblemKind::missing);
           }
         }
         for (const auto &role : activation.active_controller_role_ids) {
@@ -1732,15 +1781,14 @@ route_path_edges(const core::ControllerTopologyDTO &topology,
                  {"topology_revision", topology.topology_revision.value()},
                  {"controller_role_id", role.value()}});
             checked_add(logical_rows, 1U, kMaxCellLogicalApplicabilityRows,
-                        "cell logical applicability rows");
+                        "$");
           } else if (logical_controller.control_domain_revision !=
                          context.domain->control_domain_revision ||
                      logical_controller.controller_topology_id !=
                          topology.controller_topology_id ||
                      logical_controller.topology_revision !=
                          topology.topology_revision) {
-            fail("one control domain/controller role maps to conflicting "
-                 "exact topology identity");
+            fail(keyed("control_domains", context.domain->control_domain_id) + keyed(".controllers", role), core::ProblemKind::stale);
           }
           logical_controller.binding_projections.push_back(
               make_controller_projection(cell_id, context, route_id,
@@ -1794,22 +1842,22 @@ route_path_edges(const core::ControllerTopologyDTO &topology,
              contains_role(projection.state_endpoint_role_ids, endpoint_role)});
       }
       checked_add(logical_rows, 1U, kMaxCellLogicalApplicabilityRows,
-                  "cell logical applicability rows");
+                  "$");
       checked_add(logical_rows, logical_route.endpoint_templates.size(),
                   kMaxCellLogicalApplicabilityRows,
-                  "cell logical applicability rows");
+                  "$");
       checked_add(logical_rows, logical_route.path_edges.size(),
                   kMaxCellLogicalApplicabilityRows,
-                  "cell logical applicability rows");
+                  "$");
       checked_add(logical_rows, logical_route.controller_role_ids.size(),
                   kMaxCellLogicalApplicabilityRows,
-                  "cell logical applicability rows");
+                  "$");
       checked_add(logical_rows, logical_route.logical_controller_symbols.size(),
                   kMaxCellLogicalApplicabilityRows,
-                  "cell logical applicability rows");
+                  "$");
       checked_add(
           logical_rows, logical_route.compatible_activation_set_ids.size(),
-          kMaxCellLogicalApplicabilityRows, "cell logical applicability rows");
+          kMaxCellLogicalApplicabilityRows, "$");
       routes.push_back(std::move(logical_route));
     }
   }
@@ -1849,8 +1897,7 @@ require_external_resource(const core::DeploymentApplicabilityInputsDTO &inputs,
         return value.external_resource_alias == alias;
       });
   if (result == nullptr) {
-    fail("capability-provider endpoint references an unknown external "
-         "resource alias");
+    fail(keyed("external_resources", alias), core::ProblemKind::unknown_reference);
   }
   return *result;
 }
@@ -1863,8 +1910,7 @@ void qualify_capability_provider_target(
   if (binding.scope != capability.scope ||
       capability.provider_binding_kind !=
           core::CapabilityProviderBindingKind::kCapabilityProviderBinding) {
-    fail("CapabilityProviderBinding selects a capability with incompatible "
-         "scope or provider-binding kind");
+    fail(binding_path(binding) + ".scope", core::ProblemKind::invalid_value);
   }
 
   switch (binding.scope) {
@@ -1873,8 +1919,7 @@ void qualify_capability_provider_target(
         std::get_if<core::CellGlobalCapabilityProviderTargetDTO>(
             &binding.target);
     if (target == nullptr || target->cell_id != graph.cell_id) {
-      fail("cell-global capability-provider target does not match the "
-           "compiled cell");
+      fail(binding_path(binding) + ".target", core::ProblemKind::mismatch);
     }
     break;
   }
@@ -1883,26 +1928,23 @@ void qualify_capability_provider_target(
         std::get_if<core::ControlDomainCapabilityProviderTargetDTO>(
             &binding.target);
     if (target == nullptr) {
-      fail("control-domain capability has the wrong target alternative");
+      fail(binding_path(binding) + ".target", core::ProblemKind::wrong_type);
     }
     const auto &domain = require_domain(graph, target->control_domain_id);
     if (domain.control_domain_revision != target->control_domain_revision ||
         target->provider() != (domain.provider() != nullptr))
-      fail("control-domain capability-provider target is stale or has the "
-           "wrong kind");
+      fail(binding_path(binding) + ".target", core::ProblemKind::stale);
     if (const auto *provider = domain.provider()) {
       if (binding.provider_instance_id != provider->provider_instance_id ||
           binding.provider_manifest_id != provider->provider_manifest_id ||
           binding.provider_manifest_revision !=
               provider->provider_manifest_revision)
-        fail("provider-domain capability does not name its actual provider "
-             "occurrence");
+        fail(binding_path(binding) + ".provider_instance_id", core::ProblemKind::mismatch);
     } else if (domain.controller().controller_topology_id !=
                    target->controller().controller_topology_id ||
                domain.controller().topology_revision !=
                    target->controller().topology_revision) {
-      fail("control-domain capability-provider target selects the wrong "
-           "topology");
+      fail(binding_path(binding) + ".target.controller_topology_id", core::ProblemKind::mismatch);
     }
     break;
   }
@@ -1910,44 +1952,43 @@ void qualify_capability_provider_target(
     if (const auto* direct = std::get_if<core::ComponentTargetCapabilityProviderTargetDTO>(&binding.target)) {
       const auto& component = require_component(graph, direct->controllable_component_id);
       if (component.component_type_revision != direct->component_type_revision)
-        fail("direct provider target has a stale component-type revision");
+        fail(binding_path(binding) + ".target.component_type_revision", core::ProblemKind::stale);
       const auto& target_type = require_type_target(composition, component, direct->command_target_id);
       require_target_capability(target_type, binding.capability_id, binding.capability_definition_revision);
       if (binding.capability_id.value() == "scene.pose.observe" ||
           binding.capability_id.value() == kAiModelCapabilityId) {
         // Pose-source and AI model targets: no resource roles.
         if (!target_type.resource_roles.empty())
-          fail("model-free target declares resource roles");
+          fail(binding_path(binding) + ".target.command_target_id", core::ProblemKind::not_allowed);
         const auto bound = ValidateNonCoordinateProviderTarget(graph, binding);
-        if (!bound.ok()) fail(bound.error().details.at("reason"));
+        if (!bound.ok()) throw core::TypedError(bound.error());
         break;
       }
       const auto catalog = ResolveRetainedIoSignalCatalog(graph);
-      if (!catalog.ok()) fail(catalog.error().details.at("reason"));
-      if (target_type.resource_roles.empty()) fail("direct provider target declares no non-coordinate resource roles");
+      if (!catalog.ok()) throw core::TypedError(catalog.error());
+      if (target_type.resource_roles.empty()) fail(binding_path(binding) + ".target.command_target_id", core::ProblemKind::empty);
       for (const auto& role : target_type.resource_roles) {
         const auto* local = std::get_if<core::ComponentTypeLocalResourceRoleDTO>(&role);
         if (!local || local->coordinate_kind || std::none_of(catalog.value().begin(), catalog.value().end(), [&](const auto& signal) {
               return signal.descriptor.signal_id.controllable_component_id == direct->controllable_component_id &&
                      signal.command_target_id == direct->command_target_id && signal.resource_role_id == local->resource_role_id;
             }))
-          fail("direct provider target resource is not an exact sealed non-coordinate signal role");
+          fail(binding_path(binding) + ".target.command_target_id" + keyed(".resource_roles", std::visit([](const auto &value) { return value.resource_role_id; }, role)), core::ProblemKind::invalid_value);
       }
       const auto bound = ValidateNonCoordinateProviderTarget(graph, binding);
-      if (!bound.ok()) fail(bound.error().details.at("reason"));
+      if (!bound.ok()) throw core::TypedError(bound.error());
       break;
     }
     const auto *target =
         std::get_if<core::TargetBindingCapabilityProviderTargetDTO>(
             &binding.target);
     if (target == nullptr) {
-      fail("target-binding capability has the wrong target alternative");
+      fail(binding_path(binding) + ".target", core::ProblemKind::wrong_type);
     }
     const auto &component =
         require_component(graph, target->controllable_component_id);
     if (component.component_type_revision != target->component_type_revision) {
-      fail("target-binding capability-provider target selects a stale "
-           "component-type revision");
+      fail(binding_path(binding) + ".target.component_type_revision", core::ProblemKind::stale);
     }
     const auto &type_target =
         require_type_target(composition, component, target->command_target_id);
@@ -1957,8 +1998,7 @@ void qualify_capability_provider_target(
     if (anchor.control_binding_revision != target->control_binding_revision ||
         anchor.controllable_component_id != target->controllable_component_id ||
         anchor.command_target_id != target->command_target_id) {
-      fail("target-binding capability-provider target has a stale or "
-           "cross-target control-binding anchor");
+      fail(binding_path(binding) + ".target.control_binding_id", core::ProblemKind::stale);
     }
     break;
   }
@@ -2022,8 +2062,7 @@ void qualify_complete_capability_coverage(
   std::set<SemanticCapabilityCoverageKey> semantic_coverage;
   for (const auto &binding : inputs.capability_provider_bindings) {
     if (!semantic_coverage.insert(capability_coverage_key(binding)).second) {
-      fail("two capability-provider bindings duplicate one exact semantic "
-           "capability target");
+      fail(binding_path(binding), core::ProblemKind::duplicate);
     }
   }
 
@@ -2036,7 +2075,7 @@ void qualify_complete_capability_coverage(
                      component.component_type_revision;
         });
     if (type == nullptr) {
-      fail("composed component lost its exact component-type referent");
+      fail(keyed("controllable_components", component.controllable_component_id) + ".component_type_id", core::ProblemKind::missing);
     }
     for (const auto &target : type->value().command_targets) {
       for (const auto &declared : target.capabilities) {
@@ -2046,8 +2085,7 @@ void qualify_complete_capability_coverage(
                              declared.capability_definition_revision))
                 ->value();
         if (definition.scope != core::CapabilityScope::kTargetBinding) {
-          fail("a component command target declares a capability whose scope "
-               "is not target_binding");
+          fail(keyed("controllable_components", component.controllable_component_id) + keyed(".command_targets", target.command_target_id) + keyed(".capabilities", declared.capability_id), core::ProblemKind::invalid_value);
         }
 
         std::vector<const core::ControlBindingDTO *> target_bindings;
@@ -2069,8 +2107,7 @@ void qualify_complete_capability_coverage(
                            declared.capability_definition_revision;
               });
           if (count == 0) {
-            fail("a control-binding target capability has no exact graph "
-                 "binding");
+            fail(keyed("controllable_components", component.controllable_component_id) + keyed(".command_targets", target.command_target_id) + keyed(".capabilities", declared.capability_id), core::ProblemKind::missing);
           }
           continue;
         }
@@ -2112,8 +2149,7 @@ void qualify_complete_capability_coverage(
                   });
             });
         if (count != 1) {
-          fail("a capability-provider target capability does not select "
-               "exactly one applicable target/control-binding anchor");
+          fail(keyed("controllable_components", component.controllable_component_id) + keyed(".command_targets", target.command_target_id) + keyed(".capabilities", declared.capability_id), core::ProblemKind::cardinality);
         }
       }
     }
@@ -2157,11 +2193,11 @@ void qualify_complete_capability_coverage(
              {"capability_definition_revision",
               binding.capability_definition_revision.value()}})});
     checked_add(logical_rows, 1U, kMaxCellLogicalApplicabilityRows,
-                "cell logical applicability rows");
+                "$");
   }
 
   if (!inputs.external_resources.empty() && !selected_overlay.has_value()) {
-    fail("external-resource qualification lost the selected site overlay");
+    fail("site_overlay_ref", core::ProblemKind::missing);
   }
   for (const auto &resource : inputs.external_resources) {
     const auto &manifest =
@@ -2171,8 +2207,7 @@ void qualify_complete_capability_coverage(
             ->value();
     const auto inventory = provider_manifest_endpoint_inventory(manifest);
     if (!inventory.contains(resource.endpoint_role_id)) {
-      fail("external resource endpoint role is outside its exact provider "
-           "manifest inventory");
+      fail(keyed("external_resources", resource.external_resource_alias) + ".endpoint_role_id", core::ProblemKind::out_of_range);
     }
     result.external_resources.push_back(
         {resource.external_resource_alias, resource.resource_kind,
@@ -2196,15 +2231,14 @@ void qualify_complete_capability_coverage(
               {"site_overlay_value_ref",
                resource.site_overlay_value_ref.value()}})});
     checked_add(logical_rows, 1U, kMaxCellLogicalApplicabilityRows,
-                "cell logical applicability rows");
+                "$");
   }
 
   std::set<core::CapabilityProviderBindingId> stable_binding_ids;
   for (const auto &binding : inputs.capability_provider_bindings) {
     if (!stable_binding_ids.insert(binding.capability_provider_binding_id)
              .second) {
-      fail("deployment contains two revisions under one current "
-           "CapabilityProviderBindingId");
+      fail(binding_path(binding), core::ProblemKind::duplicate);
     }
     const auto &capability = *indexes.capability_definitions.at(pair_key(
         binding.capability_id, binding.capability_definition_revision));
@@ -2221,8 +2255,7 @@ void qualify_complete_capability_coverage(
       bound_roles.push_back(endpoint.endpoint_role_id);
     }
     if (bound_roles != offer.required_endpoint_role_ids) {
-      fail("capability-provider endpoint bindings do not equal the exact "
-           "provider-offer role set");
+      fail(binding_path(binding) + ".endpoint_bindings", core::ProblemKind::mismatch);
     }
 
     result.capabilities.push_back(LogicalCapabilityTemplate{
@@ -2245,7 +2278,7 @@ void qualify_complete_capability_coverage(
              {"capability_definition_revision",
               binding.capability_definition_revision.value()}})});
     checked_add(logical_rows, 1U, kMaxCellLogicalApplicabilityRows,
-                "cell logical applicability rows");
+                "$");
 
     for (const auto &endpoint : binding.endpoint_bindings) {
       LogicalEndpointSourceTemplate source =
@@ -2255,7 +2288,7 @@ void qualify_complete_capability_coverage(
           const auto *runtime_id =
               std::get_if<core::RuntimeUnitId>(&endpoint.source_id);
           if (runtime_id == nullptr) {
-            fail("runtime-unit endpoint source carries a non-runtime ID");
+            fail(binding_path(binding) + keyed(".endpoint_bindings", endpoint.endpoint_role_id) + ".source_id", core::ProblemKind::wrong_type);
           }
           const auto &runtime = require_runtime_unit(graph, *runtime_id);
           const auto &profile =
@@ -2266,8 +2299,7 @@ void qualify_complete_capability_coverage(
           if (!std::binary_search(profile.source_endpoint_role_ids.begin(),
                                   profile.source_endpoint_role_ids.end(),
                                   endpoint.source_endpoint_role_id)) {
-            fail("runtime-unit endpoint source role is outside its exact "
-                 "runtime profile");
+            fail(binding_path(binding) + keyed(".endpoint_bindings", endpoint.endpoint_role_id) + ".source_endpoint_role_id", core::ProblemKind::out_of_range);
           }
           return RuntimeEndpointSourceTemplate{
               runtime.runtime_unit_id,
@@ -2280,12 +2312,11 @@ void qualify_complete_capability_coverage(
         const auto *alias =
             std::get_if<core::ExternalResourceAlias>(&endpoint.source_id);
         if (alias == nullptr) {
-          fail("external-resource endpoint source carries a non-alias ID");
+          fail(binding_path(binding) + keyed(".endpoint_bindings", endpoint.endpoint_role_id) + ".source_id", core::ProblemKind::wrong_type);
         }
         const auto &resource = require_external_resource(inputs, *alias);
         if (resource.endpoint_role_id != endpoint.source_endpoint_role_id) {
-          fail("external-resource source endpoint role differs from the "
-               "aliased declaration");
+          fail(binding_path(binding) + keyed(".endpoint_bindings", endpoint.endpoint_role_id) + ".source_endpoint_role_id", core::ProblemKind::mismatch);
         }
         return ExternalEndpointSourceTemplate{
             resource.external_resource_alias,
@@ -2317,7 +2348,7 @@ void qualify_complete_capability_coverage(
                  binding.capability_provider_binding_revision.value()},
                 {"endpoint_role_id", endpoint.endpoint_role_id.value()}})});
       checked_add(logical_rows, 1U, kMaxCellLogicalApplicabilityRows,
-                  "cell logical applicability rows");
+                  "$");
     }
   }
   std::sort(
@@ -2360,7 +2391,7 @@ require_logical_route(const std::vector<LogicalControlRouteTemplate> &routes,
                value.control_route_id == route_id;
       });
   if (result == nullptr) {
-    fail("Stop applicability lost its qualified logical route");
+    fail(keyed("control_bindings", binding_id) + keyed(".legal_control_route_ids", route_id), core::ProblemKind::missing);
   }
   return *result;
 }
@@ -2389,7 +2420,8 @@ find_route_endpoint(const LogicalControlRouteTemplate &route,
 qualify_stop_command_endpoint(const core::StopEscalationStageId &stage_id,
                               const core::StopContainmentCommandDTO &command,
                               const core::ProviderManifestDTO &manifest,
-                              const LogicalControlRouteTemplate &route) {
+                              const LogicalControlRouteTemplate &route,
+                              const std::string &path) {
   if (!command.provider_contract_ref.has_value()) {
     return std::nullopt;
   }
@@ -2397,13 +2429,13 @@ qualify_stop_command_endpoint(const core::StopEscalationStageId &stage_id,
   const auto &declaration =
       require_provider_contract(manifest, *command.provider_contract_ref);
   if (!declaration.stop_command_support.has_value()) {
-    fail("selected provider contract does not support the Stop command");
+    fail(keyed("provider_manifests", manifest.provider_manifest_id) + keyed(".provider_contracts", command.provider_contract_ref->provider_contract_role_id) + ".stop_command_support", core::ProblemKind::unsupported);
   }
   const auto &support = *declaration.stop_command_support;
   if (support.command_kind != command.command_kind ||
       !registered_command_matches(support.registered_command_kind_id,
                                   command.registered_command_kind_id)) {
-    fail("provider Stop command support kind differs from the policy");
+    fail(path + ".containment_command.command_kind", core::ProblemKind::mismatch);
   }
 
   std::vector<const LogicalRouteEndpointTemplate *> candidates;
@@ -2417,8 +2449,7 @@ qualify_stop_command_endpoint(const core::StopEscalationStageId &stage_id,
     return std::nullopt;
   }
   if (candidates.size() != 1U) {
-    fail("provider Stop command endpoint alternatives do not select exactly "
-         "one route command role");
+    fail(path + ".containment_command.provider_contract_ref", core::ProblemKind::ambiguous_reference);
   }
   return LogicalStopProviderCommandEndpoint{
       stage_id,
@@ -2435,26 +2466,27 @@ void qualify_stop_evidence_sources(
     std::vector<LogicalStopProviderEvidenceEndpoint> &provider_endpoints,
     std::vector<LogicalStopBindingStateAuthoritySource>
         &binding_state_sources) {
+  const auto requirement_path =
+      stage_path(context, stage_id) +
+      keyed(".evidence_requirements", requirement.evidence_item_id);
   const auto source_kind = requirement.source_requirement.source_kind;
   if (source_kind == core::StopEvidenceSourceKind::kBindingStateAuthority) {
     if (!context.interface_template.has_value() ||
         context.interface_template->state_claims.empty()) {
-      fail("binding-state Stop evidence has no expanded state interfaces");
+      fail(keyed("control_interface_contracts", context.binding->control_interface_contract_id) + ".state_interfaces", core::ProblemKind::empty);
     }
     if (!contains_authority_class(
             requirement.source_requirement.allowed_authority_classes,
             context.binding->state_authority_class)) {
-      fail("binding state-authority class is outside the Stop policy's "
-           "allowed set");
+      fail(requirement_path + ".source_requirement.allowed_authority_classes", core::ProblemKind::out_of_range);
     }
     const auto &source = requirement.source_requirement;
     if (!source.endpoint_role_id.has_value()) {
-      fail("binding-state Stop evidence has no state endpoint role");
+      fail(requirement_path + ".source_requirement.endpoint_role_id", core::ProblemKind::missing);
     }
     const auto *endpoint = find_route_endpoint(route, *source.endpoint_role_id);
     if (endpoint == nullptr || !endpoint->is_state_endpoint) {
-      fail("binding-state Stop evidence endpoint is absent from the route's "
-           "state-side projection");
+      fail(requirement_path + ".source_requirement.endpoint_role_id", core::ProblemKind::missing);
     }
     binding_state_sources.push_back({stage_id, requirement.evidence_item_id,
                                      context.binding->state_authority_id,
@@ -2468,13 +2500,13 @@ void qualify_stop_evidence_sources(
     const auto &declaration = require_provider_contract(
         context.manifest->value(), *requirement.provider_contract_ref);
     if (!declaration.stop_evidence_support.has_value()) {
-      fail("selected provider contract does not support the Stop evidence");
+      fail(keyed("provider_manifests", context.manifest->value().provider_manifest_id) + keyed(".provider_contracts", requirement.provider_contract_ref->provider_contract_role_id) + ".stop_evidence_support", core::ProblemKind::unsupported);
     }
     support = &*declaration.stop_evidence_support;
     if (support->evidence_kind != requirement.evidence_kind ||
         !registered_evidence_matches(support->registered_evidence_kind_id,
                                      requirement.registered_evidence_kind_id)) {
-      fail("provider Stop evidence support kind differs from the policy");
+      fail(requirement_path + ".evidence_kind", core::ProblemKind::mismatch);
     }
   }
 
@@ -2482,18 +2514,16 @@ void qualify_stop_evidence_sources(
   if (source.endpoint_role_id.has_value()) {
     const auto *endpoint = find_route_endpoint(route, *source.endpoint_role_id);
     if (endpoint == nullptr || !endpoint->is_state_endpoint) {
-      fail("Stop evidence endpoint is absent from the route's state-side "
-           "projection");
+      fail(requirement_path + ".source_requirement.endpoint_role_id", core::ProblemKind::missing);
     }
     if (support != nullptr &&
         !contains_role(support->evidence_endpoint_role_ids,
                        *source.endpoint_role_id)) {
-      fail("provider Stop evidence endpoint is outside the exact provider "
-           "support alternatives");
+      fail(requirement_path + ".source_requirement.endpoint_role_id", core::ProblemKind::out_of_range);
     }
     if (source_kind == core::StopEvidenceSourceKind::kProviderEvidence) {
       if (support == nullptr) {
-        fail("provider Stop evidence has no exact provider support");
+        fail(requirement_path + ".provider_contract_ref", core::ProblemKind::missing);
       }
       provider_endpoints.push_back({stage_id, requirement.evidence_item_id,
                                     *requirement.provider_contract_ref,
@@ -2502,13 +2532,12 @@ void qualify_stop_evidence_sources(
     }
   } else if (support != nullptr &&
              !support->evidence_endpoint_role_ids.empty()) {
-    fail("endpointless Stop evidence selects a provider support role that "
-         "requires an endpoint");
+    fail(requirement_path + ".source_requirement.endpoint_role_id", core::ProblemKind::missing);
   }
 
   if (source_kind == core::StopEvidenceSourceKind::kProviderEvidence &&
       !source.endpoint_role_id.has_value() && support == nullptr) {
-    fail("provider Stop evidence has no exact provider support");
+    fail(requirement_path + ".provider_contract_ref", core::ProblemKind::missing);
   }
 }
 
@@ -2522,7 +2551,7 @@ void qualify_stop_evidence_sources(
                value.controller_role_id == role_id;
       });
   if (result == nullptr) {
-    fail("Stop containment scope lost a qualified logical controller");
+    fail(keyed("control_domains", domain_id) + keyed(".controllers", role_id), core::ProblemKind::missing);
   }
   return *result;
 }
@@ -2544,7 +2573,7 @@ qualify_stop_scopes(const core::StopEscalationStageId &stage_id,
         resources.push_back(binding.resource_id);
       }
       if (resources.empty()) {
-        fail("resource-granularity Stop scope has no bound resources");
+        fail(binding_path(*context.binding) + ".resource_bindings", core::ProblemKind::empty);
       }
       result.emplace_back(LogicalResourceStopScopeTemplate{
           stage_id, activation_set_id, std::move(resources)});
@@ -2554,7 +2583,7 @@ qualify_stop_scopes(const core::StopEscalationStageId &stage_id,
       const auto &activation =
           require_activation_set(context.topology->value(), activation_set_id);
       if (activation.active_controller_role_ids.empty()) {
-        fail("controller-set Stop scope has no active controllers");
+        fail(keyed("controller_topologies", context.topology->value().controller_topology_id) + keyed(".activation_sets", activation_set_id) + ".active_controller_role_ids", core::ProblemKind::empty);
       }
       std::vector<std::string> symbols;
       symbols.reserve(activation.active_controller_role_ids.size());
@@ -2584,8 +2613,8 @@ require_json_member(const core::JsonObjectDTO &object, std::string_view name,
                     std::string_view context) {
   const auto found = object.find(name);
   if (found == object.end()) {
-    fail(std::string(context) + " lost required normalized member '" +
-         std::string(name) + "'");
+    fail(std::string(context) + "." + std::string(name),
+         core::ProblemKind::missing);
   }
   return found->second;
 }
@@ -2594,7 +2623,7 @@ require_json_member(const core::JsonObjectDTO &object, std::string_view name,
 require_json_object(const core::JsonValueDTO &value, std::string_view context) {
   const auto *object = std::get_if<core::JsonObjectDTO>(&value.value);
   if (object == nullptr) {
-    fail(std::string(context) + " is not a normalized object");
+    fail(context, core::ProblemKind::wrong_type);
   }
   return *object;
 }
@@ -2603,7 +2632,7 @@ require_json_object(const core::JsonValueDTO &value, std::string_view context) {
 require_json_array(const core::JsonValueDTO &value, std::string_view context) {
   const auto *array = std::get_if<core::JsonValueDTO::Array>(&value.value);
   if (array == nullptr) {
-    fail(std::string(context) + " is not a normalized array");
+    fail(context, core::ProblemKind::wrong_type);
   }
   return *array;
 }
@@ -2612,27 +2641,27 @@ require_json_array(const core::JsonValueDTO &value, std::string_view context) {
 require_json_string(const core::JsonValueDTO &value, std::string_view context) {
   const auto *text = std::get_if<std::string>(&value.value);
   if (text == nullptr) {
-    fail(std::string(context) + " is not normalized text");
+    fail(context, core::ProblemKind::wrong_type);
   }
   return *text;
 }
 
 [[nodiscard]] core::CoordinateKind
 resource_coordinate_kind(const BindingContext &context,
-                         const core::ResourceId &resource_id) {
+                         const core::ResourceId &resource_id,
+                         const std::string &path) {
   const auto *row = find_one(context.coordinate_map->resources,
                              [&resource_id](const auto &value) {
                                return value.resource_id == resource_id;
                              });
   if (row == nullptr) {
-    fail("motion-controlled Stop parameters name a resource outside the exact "
-         "binding coordinate map");
+    fail(path, core::ProblemKind::unknown_reference);
   }
   if (row->component_local_coordinate_kind.has_value()) {
     return *row->component_local_coordinate_kind;
   }
   if (row->coordinates.empty()) {
-    fail("motion-controlled Stop resource has no scalar coordinate kind");
+    fail(binding_path(*context.binding) + keyed(".resource_bindings", resource_id), core::ProblemKind::empty);
   }
   switch (row->coordinates.front().coordinate_kind) {
   case UrdfCoordinateKind::kAngular:
@@ -2642,10 +2671,9 @@ resource_coordinate_kind(const BindingContext &context,
   case UrdfCoordinateKind::kNone:
   case UrdfCoordinateKind::kPlanar:
   case UrdfCoordinateKind::kFloating:
-    fail("motion-controlled Stop resource is not an angular or linear scalar "
-         "coordinate");
+    fail(binding_path(*context.binding) + keyed(".resource_bindings", resource_id), core::ProblemKind::invalid_value);
   }
-  fail("motion-controlled Stop resource has an unknown coordinate kind");
+  fail(binding_path(*context.binding) + keyed(".resource_bindings", resource_id), core::ProblemKind::unsupported);
 }
 
 [[nodiscard]] bool
@@ -2671,61 +2699,59 @@ binding_affects_motion_resources(const BindingContext &context) noexcept {
 }
 
 void qualify_motion_controlled_stop_parameters(
-    const BindingContext &context, const core::JsonObjectDTO &parameters) {
+    const BindingContext &context, const core::JsonObjectDTO &parameters,
+    const std::string &path) {
+  const auto limits_path = path + ".per_resource_limits";
   const auto &limits = require_json_array(
-      require_json_member(parameters, "per_resource_limits",
-                          "motion-controlled Stop parameters"),
-      "motion-controlled Stop per_resource_limits");
+      require_json_member(parameters, "per_resource_limits", path),
+      limits_path);
   std::set<core::ResourceId> expected_resources;
   for (const auto &resource : context.binding->resource_bindings) {
     expected_resources.insert(resource.resource_id);
   }
   std::set<core::ResourceId> actual_resources;
-  for (const auto &value : limits) {
-    const auto &row =
-        require_json_object(value, "motion-controlled Stop resource limit");
+  for (std::size_t index = 0U; index < limits.size(); ++index) {
+    const auto limit_path = limits_path + "[" + std::to_string(index) + "]";
+    const auto &row = require_json_object(limits[index], limit_path);
     const core::ResourceId resource_id(std::string(require_json_string(
-        require_json_member(row, "resource_id", "Stop resource limit"),
-        "Stop resource_id")));
+        require_json_member(row, "resource_id", limit_path),
+        limit_path + ".resource_id")));
     if (!actual_resources.insert(resource_id).second) {
-      fail("motion-controlled Stop resource limits repeat a resource");
+      fail(limit_path + ".resource_id", core::ProblemKind::duplicate);
     }
-    const auto expected_kind = resource_coordinate_kind(context, resource_id);
+    const auto expected_kind =
+        resource_coordinate_kind(context, resource_id, limit_path + ".resource_id");
+    const auto velocity_path = limit_path + ".settle_velocity_threshold";
     const auto &velocity = require_json_object(
-        require_json_member(row, "settle_velocity_threshold",
-                            "Stop resource limit"),
-        "Stop settle_velocity_threshold");
+        require_json_member(row, "settle_velocity_threshold", limit_path),
+        velocity_path);
     const auto velocity_tag = require_json_string(
-        require_json_member(velocity, "coordinate_kind",
-                            "Stop settle_velocity_threshold"),
-        "Stop settle velocity coordinate_kind");
+        require_json_member(velocity, "coordinate_kind", velocity_path),
+        velocity_path + ".coordinate_kind");
     const std::string_view expected_velocity_tag =
         expected_kind == core::CoordinateKind::kAngular ? "angular_rad_s"
                                                         : "linear_m_s";
     if (velocity_tag != expected_velocity_tag) {
-      fail("motion-controlled Stop settle threshold coordinate kind differs "
-           "from the retained resource kind");
+      fail(limit_path + ".settle_velocity_threshold.coordinate_kind", core::ProblemKind::mismatch);
     }
     const auto acceleration_found = row.find("max_deceleration");
     if (acceleration_found != row.end()) {
-      const auto &acceleration = require_json_object(acceleration_found->second,
-                                                     "Stop max_deceleration");
+      const auto acceleration_path = limit_path + ".max_deceleration";
+      const auto &acceleration =
+          require_json_object(acceleration_found->second, acceleration_path);
       const auto acceleration_tag = require_json_string(
-          require_json_member(acceleration, "coordinate_kind",
-                              "Stop max_deceleration"),
-          "Stop deceleration coordinate_kind");
+          require_json_member(acceleration, "coordinate_kind", acceleration_path),
+          acceleration_path + ".coordinate_kind");
       const std::string_view expected_acceleration_tag =
           expected_kind == core::CoordinateKind::kAngular ? "angular_rad_s2"
                                                           : "linear_m_s2";
       if (acceleration_tag != expected_acceleration_tag) {
-        fail("motion-controlled Stop deceleration coordinate kind differs from "
-             "the retained resource kind");
+        fail(limit_path + ".max_deceleration.coordinate_kind", core::ProblemKind::mismatch);
       }
     }
   }
   if (actual_resources != expected_resources) {
-    fail("motion-controlled Stop resource limits do not exactly cover the "
-         "binding's affected resources");
+    fail(limits_path, core::ProblemKind::mismatch);
   }
 }
 
@@ -2744,18 +2770,16 @@ qualify_stop_stage_parameters(const BindingContext &context,
                                             policy, stage, contract);
   const auto found = dependencies.stage_parameters.find(key);
   if (found == dependencies.stage_parameters.end()) {
-    fail("provider-defined Stop stage has no exact deployment-owned parameter "
-         "row");
+    fail(stage_path(context, stage.stop_escalation_stage_id) + ".containment_command.provider_contract_ref", core::ProblemKind::missing);
   }
   if (!dependencies.used_stage_parameters.insert(key).second) {
-    fail("one Stop-stage parameter row was selected by more than one emitted "
-         "stage");
+    fail(stage_parameter_path(dependencies, *found->second), core::ProblemKind::ambiguous_reference);
   }
   const auto schema_key =
       pair_key(contract.contract_schema_id, contract.contract_schema_revision);
   const auto schema = dependencies.value_schemas.find(schema_key);
   if (schema == dependencies.value_schemas.end()) {
-    fail("Stop-stage parameter row lost its caller-prefiltered value schema");
+    fail(keyed("value_schemas", contract.contract_schema_id), core::ProblemKind::missing);
   }
   const CanonicalValue authored =
       json_object_to_canonical(found->second->default_contract_parameters);
@@ -2763,8 +2787,7 @@ qualify_stop_stage_parameters(const BindingContext &context,
       validate_and_normalize_build_qualified_value(*schema->second, authored);
   if (canonical_json(normalized.normalized_value()) !=
       canonical_json(authored)) {
-    fail("Stop-stage parameter row was not normalized before deployment "
-         "identity verification");
+    fail(stage_parameter_path(dependencies, *found->second) + ".default_contract_parameters", core::ProblemKind::not_canonical);
   }
   if (stage.containment_command.command_kind ==
       core::StopContainmentCommandKind::kMotionControlledStop) {
@@ -2772,28 +2795,29 @@ qualify_stop_stage_parameters(const BindingContext &context,
             core::kMotionControlledStopContractSchemaId ||
         contract.contract_schema_revision.value() !=
             core::kMotionControlledStopContractSchemaRevision) {
-      fail("motion-controlled Stop stage does not select the fixed v1 motion "
-           "parameter schema");
+      fail(stage_path(context, stage.stop_escalation_stage_id) + ".containment_command.provider_contract_ref.contract_schema_id", core::ProblemKind::mismatch);
     }
     qualify_motion_controlled_stop_parameters(
-        context, found->second->default_contract_parameters);
+        context, found->second->default_contract_parameters,
+        stage_parameter_path(dependencies, *found->second) +
+            ".default_contract_parameters");
   }
   return found->second->default_contract_parameters;
 }
 
 [[nodiscard]] core::StopActionClass
-qualify_stop_action_class(const core::StopEscalationStageDTO &stage) {
+qualify_stop_action_class(const core::StopEscalationStageDTO &stage,
+                          const std::string &path) {
   core::StopActionClass action_class = core::StopActionClass::kControlled;
   if (stage.containment_command.command_kind ==
       core::StopContainmentCommandKind::kRegistered) {
     if (!stage.containment_command.registered_command_kind_id.has_value()) {
-      fail("registered Stop command lost its exact registered kind ID");
+      fail(path + ".containment_command.registered_command_kind_id", core::ProblemKind::missing);
     }
     const auto *definition = core::find_registered_stop_command_definition(
         *stage.containment_command.registered_command_kind_id);
     if (definition == nullptr) {
-      fail("registered Stop command kind is absent from the build-qualified "
-           "code table");
+      fail(path + ".containment_command.registered_command_kind_id", core::ProblemKind::unknown_reference);
     }
     action_class = definition->stop_action_class;
   }
@@ -2807,18 +2831,16 @@ qualify_stop_action_class(const core::StopEscalationStageDTO &stage) {
     case core::StopEscalationStageKind::kSafetySystemRequest:
       return core::StopActionClass::kSafetySystemRequest;
     }
-    fail("Stop stage has an unknown action class");
+    fail(path + ".stage_kind", core::ProblemKind::unsupported);
   }();
   if (action_class != required_class) {
-    fail("Stop stage kind differs from the independently registered command "
-         "action class");
+    fail(path + ".stage_kind", core::ProblemKind::mismatch);
   }
   if ((required_class == core::StopActionClass::kSoftwareHard ||
        required_class == core::StopActionClass::kSafetySystemRequest) &&
       stage.containment_command.command_kind !=
           core::StopContainmentCommandKind::kRegistered) {
-    fail("software-hard and safety-system Stop stages must use a registered "
-         "command");
+    fail(path + ".containment_command.command_kind", core::ProblemKind::invalid_value);
   }
   return action_class;
 }
@@ -2836,8 +2858,7 @@ qualify_commissioned_stop_interface(
   if (!stage.containment_command.registered_command_kind_id.has_value() ||
       !stage.containment_command.provider_contract_ref.has_value() ||
       !endpoint.has_value()) {
-    fail("final safety-system Stop stage lacks its registered provider "
-         "endpoint identity");
+    fail(stage_path(context, stage.stop_escalation_stage_id) + ".containment_command", core::ProblemKind::incomplete);
   }
   const auto *registered = core::find_registered_stop_command_definition(
       *stage.containment_command.registered_command_kind_id);
@@ -2845,8 +2866,7 @@ qualify_commissioned_stop_interface(
       registered->stop_action_class !=
           core::StopActionClass::kSafetySystemRequest ||
       !registered->safety_system_request_action_class.has_value()) {
-    fail("final safety-system Stop stage has no exact registered safety "
-         "request classification");
+    fail(stage_path(context, stage.stop_escalation_stage_id) + ".containment_command.registered_command_kind_id", core::ProblemKind::invalid_value);
   }
 
   const core::CommissionedStopInterfaceDTO *match = nullptr;
@@ -2870,26 +2890,23 @@ qualify_commissioned_stop_interface(
       continue;
     }
     if (match != nullptr) {
-      fail("final safety-system Stop stage matches more than one commissioned "
-           "interface");
+      fail(keyed("commissioned_stop_interfaces", row.commissioned_stop_interface_id), core::ProblemKind::ambiguous_reference);
     }
     match = &row;
   }
   if (match == nullptr) {
-    fail("final safety-system Stop stage has no exact commissioned interface");
+    fail("commissioned_stop_interfaces", core::ProblemKind::missing);
   }
   if (match->stop_action_class != core::StopActionClass::kSafetySystemRequest ||
       match->safety_system_request_action_class !=
           *registered->safety_system_request_action_class) {
-    fail("commissioned Stop interface action classification differs from the "
-         "code-owned registered command table");
+    fail(keyed("commissioned_stop_interfaces", match->commissioned_stop_interface_id) + ".stop_action_class", core::ProblemKind::mismatch);
   }
 
   const bool has_external_alias = match->external_resource_alias.has_value();
   if (has_external_alias != match->external_resource_kind.has_value() ||
       has_external_alias != match->site_overlay_value_ref.has_value()) {
-    fail("commissioned Stop external-resource identity is not jointly present "
-         "or absent");
+    fail(keyed("commissioned_stop_interfaces", match->commissioned_stop_interface_id) + ".external_resource_alias", core::ProblemKind::incomplete);
   }
   if (has_external_alias) {
     const auto &resource =
@@ -2901,8 +2918,7 @@ qualify_commissioned_stop_interface(
             match->provider_manifest_revision ||
         resource.endpoint_role_id != match->endpoint_role_id ||
         resource.site_overlay_value_ref != *match->site_overlay_value_ref) {
-      fail("commissioned Stop external endpoint differs from its exact "
-           "deployment resource/overlay reference");
+      fail(keyed("commissioned_stop_interfaces", match->commissioned_stop_interface_id) + ".external_resource_alias", core::ProblemKind::mismatch);
     }
   }
 
@@ -2912,11 +2928,10 @@ qualify_commissioned_stop_interface(
   if (proof == dependencies.commissioning_evidence_refs.end() ||
       proof->second->artifact_ref() !=
           match->commissioning_evidence_artifact_ref) {
-    fail("commissioned Stop interface lost its immutable-store readback proof");
+    fail(keyed("commissioning_evidence_refs", match->commissioned_stop_interface_id), core::ProblemKind::missing);
   }
   if (!dependencies.used_commissioning_rows.insert(key).second) {
-    fail("one commissioned Stop interface was selected by more than one final "
-         "stage");
+    fail(keyed("commissioned_stop_interfaces", match->commissioned_stop_interface_id), core::ProblemKind::ambiguous_reference);
   }
   return *match;
 }
@@ -2926,36 +2941,36 @@ qualify_commissioned_stop_interface(
   std::size_t rows = 0U;
   checked_add(rows, stoppable.escalation_stages.size(),
               kMaxCellLogicalApplicabilityRows,
-              "cell logical applicability rows");
+              "$");
   for (const auto &stage : stoppable.escalation_stages) {
     checked_add(rows, stage.all_of_evidence_requirements.size(),
                 kMaxCellLogicalApplicabilityRows,
-                "cell logical applicability rows");
+                "$");
     checked_add(rows, stage.provider_evidence_endpoints.size(),
                 kMaxCellLogicalApplicabilityRows,
-                "cell logical applicability rows");
+                "$");
     checked_add(rows, stage.binding_state_authority_sources.size(),
                 kMaxCellLogicalApplicabilityRows,
-                "cell logical applicability rows");
+                "$");
     checked_add(rows, stage.containment_scopes.size(),
                 kMaxCellLogicalApplicabilityRows,
-                "cell logical applicability rows");
+                "$");
     if (stage.default_contract_parameters.has_value()) {
       checked_add(rows, 1U, kMaxCellLogicalApplicabilityRows,
-                  "cell logical applicability rows");
+                  "$");
     }
     if (stage.commissioned_stop_interface.has_value()) {
       checked_add(rows, 1U, kMaxCellLogicalApplicabilityRows,
-                  "cell logical applicability rows");
+                  "$");
     }
     if (stage.provider_command_endpoint.has_value()) {
       checked_add(rows, 1U, kMaxCellLogicalApplicabilityRows,
-                  "cell logical applicability rows");
+                  "$");
     }
     for (const auto &requirement : stage.all_of_evidence_requirements) {
       checked_add(
           rows, requirement.source_requirement.allowed_authority_classes.size(),
-          kMaxCellLogicalApplicabilityRows, "cell logical applicability rows");
+          kMaxCellLogicalApplicabilityRows, "$");
     }
     for (const auto &scope : stage.containment_scopes) {
       std::visit(
@@ -2965,16 +2980,16 @@ qualify_commissioned_stop_interface(
                                          LogicalResourceStopScopeTemplate>) {
               checked_add(rows, value.resource_ids.size(),
                           kMaxCellLogicalApplicabilityRows,
-                          "cell logical applicability rows");
+                          "$");
             } else if constexpr (std::is_same_v<
                                      Scope,
                                      LogicalControllerSetStopScopeTemplate>) {
               checked_add(rows, value.active_controller_role_ids.size(),
                           kMaxCellLogicalApplicabilityRows,
-                          "cell logical applicability rows");
+                          "$");
               checked_add(rows, value.logical_controller_symbols.size(),
                           kMaxCellLogicalApplicabilityRows,
-                          "cell logical applicability rows");
+                          "$");
             }
           },
           scope);
@@ -3009,12 +3024,12 @@ qualify_stop_applicability(
             context.topology->value().topology_revision,
             binding.containment_granularity, policy.disposition});
         checked_add(logical_rows, 1U, kMaxCellLogicalApplicabilityRows,
-                    "cell logical applicability rows");
+                    "$");
         continue;
       }
 
       if (policy.escalation_stages.empty()) {
-        fail("qualified stoppable policy lost its escalation chain");
+        fail(keyed("stop_evidence_policies", policy.stop_evidence_policy_id) + ".escalation_stages", core::ProblemKind::empty);
       }
       if (context.gripper_actuation_kind.has_value()) {
         for (const auto &stage : policy.escalation_stages) {
@@ -3022,7 +3037,7 @@ qualify_stop_applicability(
             if (requirement.evidence_kind == core::StopEvidenceRequirementKind::kMotionRest ||
                 requirement.evidence_kind ==
                     core::StopEvidenceRequirementKind::kControllerGoalTerminal) {
-              fail("ROS gripper Stop policy must not require rest or controller-terminal evidence");
+              fail(keyed("stop_evidence_policies", policy.stop_evidence_policy_id) + keyed(".escalation_stages", stage.stop_escalation_stage_id) + keyed(".evidence_requirements", requirement.evidence_item_id) + ".evidence_kind", core::ProblemKind::not_allowed);
             }
           }
         }
@@ -3036,11 +3051,9 @@ qualify_stop_applicability(
       const bool pneumatic = context.gripper_actuation_kind ==
                              core::GripperActuationKind::kPneumatic;
       if (pneumatic && hard_count != 0)
-        fail("pneumatic gripper Stop policy must not contain a software-hard "
-             "floor");
+        fail(keyed("stop_evidence_policies", policy.stop_evidence_policy_id) + ".escalation_stages", core::ProblemKind::not_allowed);
       if (binding_affects_motion_resources(context) && hard_count != 1) {
-        fail("stoppable angular/linear motion binding requires exactly one "
-             "distinct software-hard floor");
+        fail(keyed("stop_evidence_policies", policy.stop_evidence_policy_id) + ".escalation_stages", core::ProblemKind::cardinality);
       }
       const auto &route = require_route(context.topology->value(), route_id);
       std::vector<LogicalStopEscalationStageTemplate> stages;
@@ -3048,15 +3061,17 @@ qualify_stop_applicability(
       for (std::size_t stage_index = 0U;
            stage_index < policy.escalation_stages.size(); ++stage_index) {
         const auto &stage = policy.escalation_stages[stage_index];
-        (void)qualify_stop_action_class(stage);
+        (void)qualify_stop_action_class(
+            stage, stage_path(context, stage.stop_escalation_stage_id));
         if (stage.stage_kind ==
                 core::StopEscalationStageKind::kSafetySystemRequest &&
             stage_index + 1U != policy.escalation_stages.size()) {
-          fail("safety-system Stop request is not the final escalation stage");
+          fail(stage_path(context, stage.stop_escalation_stage_id) + ".stage_kind", core::ProblemKind::invalid_value);
         }
         auto provider_command_endpoint = qualify_stop_command_endpoint(
             stage.stop_escalation_stage_id, stage.containment_command,
-            context.manifest->value(), logical_route);
+            context.manifest->value(), logical_route,
+            stage_path(context, stage.stop_escalation_stage_id));
         auto default_parameters = qualify_stop_stage_parameters(
             context, route_id, policy, stage, dependencies);
         std::vector<LogicalStopProviderEvidenceEndpoint> provider_evidence;
@@ -3128,22 +3143,20 @@ qualify_stop_applicability(
           std::move(stages),
       };
       checked_add(logical_rows, 1U, kMaxCellLogicalApplicabilityRows,
-                  "cell logical applicability rows");
+                  "$");
       checked_add(logical_rows, stop_nested_logical_rows(stoppable),
                   kMaxCellLogicalApplicabilityRows,
-                  "cell logical applicability rows");
+                  "$");
       result.emplace_back(std::move(stoppable));
     }
   }
   if (dependencies.used_stage_parameters.size() !=
       dependencies.stage_parameters.size()) {
-    fail("Stop-stage parameter table contains an unused, stale, cross-route, "
-         "cross-policy, or contract-mismatched row");
+    fail(first_unused_stage_parameter_path(dependencies), core::ProblemKind::stale);
   }
   if (dependencies.used_commissioning_rows.size() !=
       inputs.commissioned_stop_interfaces.size()) {
-    fail("commissioned Stop-interface table contains an unused, nonfinal, "
-         "stale, or cross-route row");
+    fail(first_unused_commissioned_path(dependencies, inputs), core::ProblemKind::stale);
   }
   return result;
 }
@@ -3173,14 +3186,18 @@ void qualify_interrupt_stop_entries(
       for (const auto &stage : context.stop_policy->value().escalation_stages)
         rows.push_back({stage.stop_escalation_stage_id, stage.stage_kind,
                         stage.containment_command.command_kind,
-                        qualify_stop_action_class(stage)});
+                        qualify_stop_action_class(
+                            stage, stage_path(context,
+                                              stage.stop_escalation_stage_id))});
       const auto selected = core::ResolveIoRuleStopEntryIndex(
           rows, core::StopEscalationStageId(entry->as_string()));
       if (!selected.ok())
-        fail(selected.error().details.at("reason"));
+        throw core::TypedError(selected.error());
     }
     if (!matched)
-      fail("io_rule_stop_entry_target_unqualified");
+      throw core::TypedError(core::MakeError(
+          "invalid_request",
+          core::ErrorReason::io_rule_stop_entry_target_unqualified));
   }
 }
 
@@ -3216,7 +3233,7 @@ ApplicabilityQualifiedCellIr qualify_cell_applicability(
       deployment_inputs.value().capability_provider_bindings, runtime_profiles,
       provider_manifests);
   if (!provider_domains.ok())
-    fail(provider_domains.error().details.at("reason"));
+    throw core::TypedError(provider_domains.error());
 
   auto bindings = qualify_binding_contexts(composition, indexes);
   auto stop_dependencies =
@@ -3233,11 +3250,11 @@ ApplicabilityQualifiedCellIr qualify_cell_applicability(
   std::size_t logical_rows = 0U;
   checked_add(
       logical_rows, deployment_inputs.value().stop_stage_parameters.size(),
-      kMaxCellLogicalApplicabilityRows, "cell logical applicability rows");
+      kMaxCellLogicalApplicabilityRows, "$");
   checked_add(logical_rows,
               deployment_inputs.value().commissioned_stop_interfaces.size(),
               kMaxCellLogicalApplicabilityRows,
-              "cell logical applicability rows");
+              "$");
   materialize_binding_interfaces(composition.graph().cell_id, bindings, names,
                                  logical_rows);
   auto controllers_and_routes = qualify_controllers_and_routes(
@@ -3257,23 +3274,22 @@ ApplicabilityQualifiedCellIr qualify_cell_applicability(
   std::size_t materialized_state_claims = 0U;
   for (auto &binding : bindings) {
     if (!binding.interface_template.has_value()) {
-      fail("internal applicability error: binding interfaces were not materialized");
+      fail(binding_path(*binding.binding), core::ProblemKind::invalid_value);
     }
     checked_add(materialized_command_claims,
                 binding.interface_template->command_claims.size(),
                 kMaxCellExpandedControlInterfaceClaimsPerDirection,
-                "materialized command-interface expansion");
+                "control_bindings");
     checked_add(materialized_state_claims,
                 binding.interface_template->state_claims.size(),
                 kMaxCellExpandedControlInterfaceClaimsPerDirection,
-                "materialized state-interface expansion");
+                "control_bindings");
     binding_interfaces.push_back(std::move(*binding.interface_template));
   }
   if (materialized_command_claims != expected_cardinality.command_claims ||
       materialized_state_claims != expected_cardinality.state_claims ||
       logical_rows != expected_cardinality.logical_rows) {
-    fail("internal applicability error: materialized output cardinality differs from "
-         "its checked preflight");
+    fail("$", core::ProblemKind::mismatch);
   }
 
   return ApplicabilityQualifiedCellIr(

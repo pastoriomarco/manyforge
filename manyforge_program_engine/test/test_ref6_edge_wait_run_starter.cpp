@@ -210,7 +210,7 @@ TEST(RunStarterEdgeWaitRef6, IoWaitForInputWithEdgePassesDescribeBuildAndRegiste
             {{"signal", Signal()}, {"expected_value", Flag(true)}, {"edge", Text("level")}})})));
   auto described = fixture.Describe();
   ASSERT_TRUE(std::holds_alternative<RunStarter::Described>(described))
-      << std::get<TypedError>(described).message();
+      << ErrorJson(std::get<TypedError>(described));
   RunStarter::Described setup = std::get<RunStarter::Described>(std::move(described));
 
   Engine engine;
@@ -222,7 +222,7 @@ TEST(RunStarterEdgeWaitRef6, IoWaitForInputWithEdgePassesDescribeBuildAndRegiste
   RunOwner owner(std::move(setup.owner), requests, keys, progress, sink);
   Admit(*fixture.starter, 5U);
   auto built = fixture.starter->Build(5U, owner, keys);
-  ASSERT_TRUE(std::holds_alternative<RunSetup>(built)) << std::get<TypedError>(built).message();
+  ASSERT_TRUE(std::holds_alternative<RunSetup>(built)) << ErrorJson(std::get<TypedError>(built));
   RunSetup run = std::get<RunSetup>(std::move(built));
   EXPECT_EQ(run.root.kind, NodeKind::kSequence);
   ASSERT_EQ(run.root.children.size(), 1U);

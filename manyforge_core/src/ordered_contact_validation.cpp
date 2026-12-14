@@ -542,7 +542,7 @@ OrderedContactChunkSummary summarize_ordered_contact_chunk(
 
   if (tracked_contact_rule_count(policy) > kMaxOrderedSupportContactIdentities) {
     summary.valid = false;
-    summary.invalid_reason = "contact_rule_pair_bound_exceeded";
+    summary.invalid_reason = ErrorReason::contact_rule_pair_bound_exceeded;
     return summary;
   }
   std::set<CollisionPairId> identities;
@@ -553,7 +553,7 @@ OrderedContactChunkSummary summarize_ordered_contact_chunk(
     const auto pair = canonicalize(entry.pair);
     if (!identities.insert(pair).second) {
       summary.valid = false;
-      summary.invalid_reason = "duplicate_contact_rule_pair";
+      summary.invalid_reason = ErrorReason::duplicate_contact_rule_pair;
       return summary;
     }
 
@@ -683,7 +683,7 @@ SupportContactEvaluationStateMap initial_support_contact_state(
 
 bool advance_support_contact_state(const OrderedContactChunkSummary& summary,
                                    SupportContactEvaluationStateMap& state,
-                                   std::string* error_reason) {
+                                   std::optional<ErrorReason>* error_reason) {
   if (!summary.valid) {
     if (error_reason) {
       *error_reason = summary.invalid_reason;
@@ -692,7 +692,7 @@ bool advance_support_contact_state(const OrderedContactChunkSummary& summary,
   }
   if (summary.support_contact_transitions.size() != state.size()) {
     if (error_reason) {
-      *error_reason = "contact_rule_summary_identity_mismatch";
+      *error_reason = ErrorReason::contact_rule_summary_identity_mismatch;
     }
     return false;
   }
@@ -700,7 +700,7 @@ bool advance_support_contact_state(const OrderedContactChunkSummary& summary,
     const auto it = summary.support_contact_transitions.find(pair);
     if (it == summary.support_contact_transitions.end()) {
       if (error_reason) {
-        *error_reason = "contact_rule_summary_identity_mismatch";
+        *error_reason = ErrorReason::contact_rule_summary_identity_mismatch;
       }
       return false;
     }
@@ -711,7 +711,7 @@ bool advance_support_contact_state(const OrderedContactChunkSummary& summary,
 
 std::vector<ContactReleaseViolation> merge_contact_release_summaries(
     const CollisionPolicySnapshot& policy, const std::vector<OrderedContactChunkSummary>& summaries,
-    std::size_t trajectory_waypoint_count, std::string* error_reason,
+    std::size_t trajectory_waypoint_count, std::optional<ErrorReason>* error_reason,
     const ContactReleaseEvaluationStateMap* entering_state, bool enforce_trajectory_end_constraints,
     ContactReleaseEvaluationStateMap* exiting_state) {
   std::vector<ContactReleaseViolation> violations;
@@ -721,19 +721,19 @@ std::vector<ContactReleaseViolation> merge_contact_release_summaries(
   }
   if (tracked_count > kMaxOrderedSupportContactIdentities) {
     if (error_reason) {
-      *error_reason = "contact_rule_pair_bound_exceeded";
+      *error_reason = ErrorReason::contact_rule_pair_bound_exceeded;
     }
     return violations;
   }
   if (summaries.empty()) {
     if (error_reason) {
-      *error_reason = "ordered_contact_summary_missing";
+      *error_reason = ErrorReason::ordered_contact_summary_missing;
     }
     return violations;
   }
   if (entering_state != nullptr && entering_state->size() != tracked_count) {
     if (error_reason) {
-      *error_reason = "contact_release_entering_state_identity_mismatch";
+      *error_reason = ErrorReason::contact_release_entering_state_identity_mismatch;
     }
     return violations;
   }
@@ -746,8 +746,8 @@ std::vector<ContactReleaseViolation> merge_contact_release_summaries(
         summary.range_end < summary.range_begin ||
         !revisions_equal(summary.policy_revision, policy.revision)) {
       if (error_reason) {
-        *error_reason =
-            !summary.valid ? summary.invalid_reason : "ordered_contact_summary_sequence_mismatch";
+        *error_reason = !summary.valid ? summary.invalid_reason
+                                       : ErrorReason::ordered_contact_summary_sequence_mismatch;
       }
       return {};
     }
@@ -755,7 +755,7 @@ std::vector<ContactReleaseViolation> merge_contact_release_summaries(
   }
   if (expected_begin != trajectory_waypoint_count) {
     if (error_reason) {
-      *error_reason = "ordered_contact_summary_coverage_mismatch";
+      *error_reason = ErrorReason::ordered_contact_summary_coverage_mismatch;
     }
     return {};
   }
@@ -773,7 +773,7 @@ std::vector<ContactReleaseViolation> merge_contact_release_summaries(
       const auto entering = entering_state->find(pair);
       if (entering == entering_state->end()) {
         if (error_reason) {
-          *error_reason = "contact_release_entering_state_identity_mismatch";
+          *error_reason = ErrorReason::contact_release_entering_state_identity_mismatch;
         }
         return {};
       }
@@ -783,7 +783,7 @@ std::vector<ContactReleaseViolation> merge_contact_release_summaries(
               ContactReleaseEvidenceMode::kSignedPenetration &&
           !state.initial_depth_m.has_value()) {
         if (error_reason) {
-          *error_reason = "contact_release_entering_state_invalid";
+          *error_reason = ErrorReason::contact_release_entering_state_invalid;
         }
         return {};
       }
@@ -794,7 +794,7 @@ std::vector<ContactReleaseViolation> merge_contact_release_summaries(
       const auto it = chunk.contact_release_summaries.find(pair);
       if (it == chunk.contact_release_summaries.end()) {
         if (error_reason) {
-          *error_reason = "contact_release_summary_identity_mismatch";
+          *error_reason = ErrorReason::contact_release_summary_identity_mismatch;
         }
         return {};
       }
@@ -803,7 +803,7 @@ std::vector<ContactReleaseViolation> merge_contact_release_summaries(
         const auto& first = pair_summary.full_segment.first_sample;
         if (!first || first->waypoint_index != 0) {
           if (error_reason) {
-            *error_reason = "contact_release_initial_sample_missing";
+            *error_reason = ErrorReason::contact_release_initial_sample_missing;
           }
           return {};
         }
@@ -846,14 +846,14 @@ std::vector<ContactReleaseViolation> merge_contact_release_summaries(
       if (final_it == final_chunk.contact_release_summaries.end() ||
           !final_it->second.full_segment.last_sample) {
         if (error_reason) {
-          *error_reason = "contact_release_final_sample_missing";
+          *error_reason = ErrorReason::contact_release_final_sample_missing;
         }
         return {};
       }
       const auto& final_sample = *final_it->second.full_segment.last_sample;
       if (final_sample.waypoint_index != static_cast<std::int64_t>(trajectory_waypoint_count - 1)) {
         if (error_reason) {
-          *error_reason = "contact_release_final_sample_missing";
+          *error_reason = ErrorReason::contact_release_final_sample_missing;
         }
         return {};
       }
@@ -870,7 +870,7 @@ std::vector<ContactReleaseViolation> merge_contact_release_summaries(
             std::max(std::max(0.0, release->min_release_progress_m), tolerance);
         if (!state.initial_depth_m) {
           if (error_reason) {
-            *error_reason = "contact_release_state_missing_initial_depth";
+            *error_reason = ErrorReason::contact_release_state_missing_initial_depth;
           }
           return {};
         }
@@ -895,7 +895,7 @@ std::vector<ContactReleaseViolation> merge_contact_release_summaries(
 bool apply_contact_release_violations(const CollisionPolicySnapshot& policy,
                                       const std::vector<ContactReleaseViolation>& violations,
                                       CollisionValidationDecisionBundle& bundle,
-                                      std::string* error_reason) {
+                                      std::optional<ErrorReason>* error_reason) {
   CollisionDecisionResult worst = CollisionDecisionResult::kPass;
   CollisionDecisionSeverity worst_severity = CollisionDecisionSeverity::kNone;
   std::optional<std::int64_t> first_failing_waypoint;
@@ -920,7 +920,7 @@ bool apply_contact_release_violations(const CollisionPolicySnapshot& policy,
     if (violation.policy_entry_index >= policy.contact_rules.size() ||
         !contact_rule_is_tracked(policy.contact_rules[violation.policy_entry_index])) {
       if (error_reason) {
-        *error_reason = "contact_release_violation_policy_index_invalid";
+        *error_reason = ErrorReason::contact_release_violation_policy_index_invalid;
       }
       return false;
     }
@@ -931,7 +931,7 @@ bool apply_contact_release_violations(const CollisionPolicySnapshot& policy,
                      });
     if (record_it == bundle.waypoint_records.end()) {
       if (error_reason) {
-        *error_reason = "contact_release_violation_record_missing";
+        *error_reason = ErrorReason::contact_release_violation_record_missing;
       }
       return false;
     }

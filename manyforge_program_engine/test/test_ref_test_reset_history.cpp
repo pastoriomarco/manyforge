@@ -61,8 +61,9 @@ TEST(ResetHistoryReference, AResetThatReloadsTheSceneRecordsWhatItUsedAndLeft) {
 }
 
 // KEEP-AS-REFERENCE test_a_failed_reset_records_its_typed_error_and_cause:
-// a Reset whose scene reload fails records `failed` with its typed error
-// (the scene owner's message kept) and its cause, and no scene it left.
+// a Reset whose scene reload fails records `failed` with its typed error and
+// its cause (the scene owner's refusal, its own text kept), and no scene it
+// left.
 TEST(ResetHistoryReference, AFailedResetRecordsItsTypedErrorAndCause) {
   CycleRig rig;
   rig.WithHistory();
@@ -78,9 +79,12 @@ TEST(ResetHistoryReference, AFailedResetRecordsItsTypedErrorAndCause) {
   const CanonicalValue &record = rig.ResetRecords()[0];
   EXPECT_EQ(Field(record, "outcome"), Text("failed"));
   EXPECT_EQ(Field(Field(record, "error"), "code"), Text("program_cycle_reset_scene_preparation_failed"));
-  EXPECT_NE(Field(Field(record, "error"), "message").as_string().find("logical scene owner unavailable"),
-            std::string::npos);
-  // The cause is the code beneath the Reset's error (the scene preparation's).
+  EXPECT_EQ(Field(Field(record, "error"), "reason"), Text("scene_preparation_failed"));
+  // The cause is the scene owner's refusal, under the scene preparation's.
+  EXPECT_EQ(Field(Field(Field(record, "error"), "cause"), "code"), Text("scene_owner_unavailable"));
+  EXPECT_EQ(Field(Field(Field(Field(record, "error"), "cause"), "external_text"), "text"),
+            Text("logical scene owner unavailable"));
+  // The Reset facts name the code beneath it (the scene preparation's).
   EXPECT_EQ(Field(Field(record, "reset"), "cause_code"), Text("program_scene_preparation_failed"));
   EXPECT_TRUE(Field(Field(record, "reset"), "scene_revision_id").is_null());
 }

@@ -173,22 +173,19 @@ std::string pose_source_child_config_invalid_text() {
   return "exit code " + std::to_string(kPoseSourceConfigInvalidExitStatus);
 }
 
-core::ErrorDTO pose_source_exit_fault(std::string reason,
-                                      const std::optional<int> exit_status,
+core::ErrorDTO pose_source_exit_fault(const std::optional<int> exit_status,
                                       const bool child_config_invalid,
-                                      std::string output_tail,
+                                      const core::ExternalText &output_tail,
                                       const ControllerLaunchLane lane) {
   const bool ai_model = lane == ControllerLaunchLane::kAiModel;
   const bool config_invalid =
       exit_status == kPoseSourceConfigInvalidExitStatus || child_config_invalid;
-  core::ErrorDTO fault{
-      std::string(config_invalid
-                      ? (ai_model ? kAiModelConfigInvalidCode : kPoseSourceConfigInvalidCode)
-                      : (ai_model ? kAiModelExitedCode : kPoseSourceExitedCode)),
-      std::move(reason),
-      {}};
-  if (!output_tail.empty())
-    fault.details.emplace("output_tail", std::move(output_tail));
+  auto fault = core::MakeError(
+      config_invalid ? (ai_model ? kAiModelConfigInvalidCode : kPoseSourceConfigInvalidCode)
+                     : (ai_model ? kAiModelExitedCode : kPoseSourceExitedCode));
+  // The exited observer's last output lines: outside text (C19).
+  if (!output_tail.text.empty() || output_tail.cut)
+    fault.external_text = std::make_unique<core::ExternalText>(CutOutputTail(output_tail));
   return fault;
 }
 
@@ -197,14 +194,12 @@ pose_source_fault_source(std::shared_ptr<ControllerLaunchProcess> process) {
   auto source = ControllerLaunchSupervisor::fault_source(process);
   return [process = std::move(process), source = std::move(source)]()
              -> std::optional<core::ErrorDTO> {
-    auto reason = source();
-    if (!reason)
-      return std::nullopt;
+    if (!source()) return std::nullopt;
     const auto evidence = process->exit_evidence();
     // The retained output is searched and bounded under its own lock, never
     // copied whole.
     return pose_source_exit_fault(
-        std::move(*reason), evidence ? evidence->exit_status : std::nullopt,
+        evidence ? evidence->exit_status : std::nullopt,
         process->output_contains(pose_source_child_config_invalid_text()),
         process->output_tail_detail(), process->command().lane);
   };

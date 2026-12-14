@@ -304,10 +304,6 @@ CanonicalValue ToJsonAt(const fb::Table *table, int table_index) {
       spreads.emplace_back(&f, std::move(value));
       continue;
     }
-    if ((f.flags & kRest) != 0U) {  // json_rest: its entries are the object's other members
-      for (const auto &m : value.as_object()) out.push_back(m);
-      continue;
-    }
     out.emplace_back(f.json, std::move(value));
     if ((f.flags & kOuterTag) != 0U) {  // the view-only member naming the union value
       const auto &u = EnumAt(f.ref);

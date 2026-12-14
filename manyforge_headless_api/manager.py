@@ -90,23 +90,26 @@ def _transaction_body(
 
 
 _MANAGER_PRODUCER = "component_manager"
-_MANAGER_ERROR_KEYS = frozenset({"code", "details", "message", "producer", "reference_validation"})
+_MANAGER_ERROR_KEYS = frozenset(
+    {"code", "reason", "details", "producer", "cause", "external_text", "reference_validation"}
+)
 
 
 def _manager_error(error: object) -> HeadlessApiError | None:
     """The typed Manager refusal, or None when the error object is malformed.
 
-    `{code, message}` with optional string `details` and the `producer` that
-    produced it (the Manager unless it forwards another owner's refusal).
+    The schema's one typed error (code, reason, typed details, the `producer`
+    that produced it, cause, external text; the Manager unless it forwards
+    another owner's refusal), plus the bounded reference diagnostics of a
+    `program_reference_validation_failed`.
     """
 
     if (
         not isinstance(error, dict)
-        or not {"code", "message"} <= set(error) <= _MANAGER_ERROR_KEYS
+        or "code" not in error
+        or not set(error) <= _MANAGER_ERROR_KEYS
         or not isinstance(error["code"], str)
         or not error["code"]
-        or not isinstance(error["message"], str)
-        or not error["message"]
     ):
         return None
     details = error.get("details", {})
@@ -114,10 +117,6 @@ def _manager_error(error: object) -> HeadlessApiError | None:
     if (
         not isinstance(details, dict)
         or len(details) > 4096
-        or any(
-            not isinstance(key, str) or not isinstance(value, str)
-            for key, value in details.items()
-        )
         or not isinstance(producer, str)
         or not producer
     ):
@@ -129,9 +128,7 @@ def _manager_error(error: object) -> HeadlessApiError | None:
         if reference is None or set(details) & set(reference):
             return None
         details = {**details, **reference}
-    return HeadlessApiError(
-        error["code"], error["message"], details=details, producer=producer
-    )
+    return HeadlessApiError.from_typed({**error, "details": details, "producer": producer})
 
 
 def _invalid(message: str) -> HeadlessApiError:
@@ -186,7 +183,7 @@ class ManagerCommandClient:
 
     ``gateway`` is Headless's ``manyforge_headless_py.Gateway`` (HTTP
     attribution); its typed failures become ``HeadlessApiError`` with the
-    same code, message, details and producer.
+    the same typed members.
     """
 
     def __init__(self, gateway: Any) -> None:
@@ -203,9 +200,7 @@ class ManagerCommandClient:
 
     @staticmethod
     def _error(error: Any) -> HeadlessApiError:
-        return HeadlessApiError(
-            error.code, error.message, details=error.details, producer=error.producer
-        )
+        return HeadlessApiError.from_typed(error)
 
     def run_start_read(
         self, kind: str, members: dict[str, Any] | None = None

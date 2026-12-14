@@ -19,6 +19,7 @@
 #include <type_traits>
 #include <utility>
 #include <variant>
+#include <manyforge_core/types/typed_error.hpp>
 
 namespace manyforge::roboplan_backend {
 namespace {
@@ -32,14 +33,10 @@ constexpr std::string_view kLedgerDigestDomain =
     "manyforge.internal.kernel-configuration-fence-ledger.v8";
 constexpr std::size_t kMaximumFenceRecords = 256U;
 
-[[noreturn]] void Fail(std::string detail) {
-  throw std::runtime_error("Managed Kernel Apply-fence owner: " +
-                           std::move(detail));
-}
-
-void Require(const bool condition, std::string detail) {
+void Require(const bool condition, std::string path,
+             const core::ProblemKind kind) {
   if (!condition) {
-    Fail(std::move(detail));
+    throw core::ProblemError(std::move(path), kind);
   }
 }
 
@@ -73,7 +70,7 @@ template <typename Value>
   auto decoded =
       component_manager::detail::DecodeKernelApplyFenceRpcRequest(bytes);
   const auto *value = std::get_if<Value>(&decoded);
-  Require(value != nullptr, "durable request blob has the wrong kind");
+  Require(value != nullptr, "durable.request", core::ProblemKind::integrity_failed);
   return *value;
 }
 
@@ -82,7 +79,7 @@ template <typename Value>
   auto decoded =
       component_manager::detail::DecodeKernelApplyFenceRpcResponse(bytes);
   const auto *value = std::get_if<Value>(&decoded);
-  Require(value != nullptr, "durable response blob has the wrong kind");
+  Require(value != nullptr, "durable.response", core::ProblemKind::integrity_failed);
   return *value;
 }
 
@@ -104,7 +101,7 @@ void ValidateConfigurations(
                                    return left.control_domain_id ==
                                           right.control_domain_id;
                                  }) == configurations.end(),
-          "active-control-configuration rows are invalid or noncanonical");
+          "active_control_configuration", core::ProblemKind::invalid_value);
 }
 
 // The predecessor-side rows an Apply fence pins at acquisition: the
@@ -140,8 +137,7 @@ SelectConfigurations(
       continue;
     }
     Require(find(route_published, domain.control_domain_id) == nullptr,
-            "the execution owner has no reconciled active configuration for "
-            "an affected domain that still has a route publication");
+            "active_control_configuration.domain", core::ProblemKind::missing);
   }
   return result;
 }
@@ -217,23 +213,22 @@ ManagedKernelAdmissionGate::shared_admission_mutex() const {
 void ManagedKernelAdmissionGate::BindResourceTable(
     std::shared_ptr<const core::ResourceSlotTable> table) {
   Require(table != nullptr && table->shares_admission_mutex(admission_mutex_),
-          "bound Kernel resource table does not share the admission mutex");
+          "resource_table.admission_mutex", core::ProblemKind::mismatch);
   std::lock_guard lock(*admission_mutex_);
   const auto current = resource_table_.lock();
   if (current != nullptr && current != table) {
     Require(!held_fences_.empty(),
-            "live Kernel resource-table replacement is not fenced");
+            "resource_table.replacement", core::ProblemKind::not_allowed);
     for (const auto &held : held_fences_) {
       const auto observation =
           current->admission_snapshot(held.scope.resources);
       Require(observation.affected_queued_operation_count == 0U &&
                   observation.affected_active_operation_count == 0U,
-              "live Kernel resource-table replacement still has affected work");
+              "resource_table.replacement.work", core::ProblemKind::not_allowed);
     }
   } else if (current == nullptr && resource_table_was_bound_) {
     Require(!held_fences_.empty(),
-            "expired Kernel resource table cannot be replaced without a "
-            "held fence");
+            "resource_table.expired", core::ProblemKind::not_allowed);
   }
   resource_table_ = std::move(table);
   resource_table_was_bound_ = true;
@@ -246,10 +241,10 @@ core::Result<void> ManagedKernelAdmissionGate::reserve(
   const auto bound = resource_table_.lock();
   if (bound == nullptr || bound.get() != &table ||
       !table.shares_admission_mutex(admission_mutex_)) {
-    return core::Result<void>::Err(core::ErrorDTO{
-        std::string(core::to_string(core::ErrorCode::kExecutionRejected)),
-        "Kernel operation admission has no exact bound resource table",
-        {{"reason", "resource_admission_table_unbound"}}});
+    return core::Result<void>::Err(core::MakeError(
+        core::ErrorCode::kExecutionRejected,
+        core::ErrorReason::resource_admission_table_unbound,
+        link::ErrorDetailsKernelRefusalT{}));
   }
   const auto blocked = std::any_of(
       held_fences_.begin(), held_fences_.end(), [&](const auto &held) {
@@ -260,10 +255,10 @@ core::Result<void> ManagedKernelAdmissionGate::reserve(
             });
       });
   if (blocked) {
-    return core::Result<void>::Err(core::ErrorDTO{
-        std::string(core::to_string(core::ErrorCode::kExecutionRejected)),
-        "Kernel operation admission is closed by a configuration fence",
-        {{"reason", "configuration_fence_held"}}});
+    return core::Result<void>::Err(core::MakeError(
+        core::ErrorCode::kExecutionRejected,
+        core::ErrorReason::configuration_fence_held,
+        link::ErrorDetailsKernelRefusalT{}));
   }
   return table.reserve(owner, resources);
 }
@@ -275,10 +270,10 @@ core::Result<void> ManagedKernelAdmissionGate::reserve_batch(
   const auto bound = resource_table_.lock();
   if (bound == nullptr || bound.get() != &table ||
       !table.shares_admission_mutex(admission_mutex_)) {
-    return core::Result<void>::Err(core::ErrorDTO{
-        std::string(core::to_string(core::ErrorCode::kExecutionRejected)),
-        "Kernel operation admission has no exact bound resource table",
-        {{"reason", "resource_admission_table_unbound"}}});
+    return core::Result<void>::Err(core::MakeError(
+        core::ErrorCode::kExecutionRejected,
+        core::ErrorReason::resource_admission_table_unbound,
+        link::ErrorDetailsKernelRefusalT{}));
   }
   const auto blocked = std::any_of(
       held_fences_.begin(), held_fences_.end(), [&](const auto &held) {
@@ -292,10 +287,10 @@ core::Result<void> ManagedKernelAdmissionGate::reserve_batch(
         });
       });
   if (blocked) {
-    return core::Result<void>::Err(core::ErrorDTO{
-        std::string(core::to_string(core::ErrorCode::kExecutionRejected)),
-        "Kernel operation admission is closed by a configuration fence",
-        {{"reason", "configuration_fence_held"}}});
+    return core::Result<void>::Err(core::MakeError(
+        core::ErrorCode::kExecutionRejected,
+        core::ErrorReason::configuration_fence_held,
+        link::ErrorDetailsKernelRefusalT{}));
   }
   return table.reserve_batch(owners);
 }
@@ -354,11 +349,11 @@ bool ManagedKernelAdmissionGate::exact_fence_is_held(
 
 ManagedKernelAdmissionObservation ManagedKernelAdmissionGate::Observe(
     const core::ConfigurationFenceScopeDTO &scope) const {
-  Require(scope.valid(), "admission observation scope is invalid");
+  Require(scope.valid(), "observation.scope", core::ProblemKind::invalid_value);
   std::lock_guard lock(*admission_mutex_);
   const auto table = resource_table_.lock();
   Require(table != nullptr || !resource_table_was_bound_,
-          "the bound Kernel resource table is no longer available");
+          "resource_table", core::ProblemKind::missing);
   if (table == nullptr) {
     return {0U, {}, 0U, 0U, {}};
   }
@@ -381,14 +376,14 @@ void ManagedKernelAdmissionGate::AcquireFenceDurably(
                              const core::ConfigurationFenceScopeDTO &)>
         &validate_terminal_overlap) {
   Require(!fence_id.empty() && scope.valid(),
-          "fence acquisition identity or scope is invalid");
+          "fence.acquire.identity", core::ProblemKind::invalid_value);
   ValidateConfigurations(expected_active_control_configurations);
   Require(static_cast<bool>(commit_durable_fence),
-          "fence acquisition durable commit is absent");
+          "fence.acquire.commit", core::ProblemKind::missing);
   std::lock_guard lock(*admission_mutex_);
   const auto table = resource_table_.lock();
   Require(table != nullptr || !resource_table_was_bound_,
-          "the bound Kernel resource table is no longer available");
+          "resource_table", core::ProblemKind::missing);
   const auto observation = table != nullptr
                                ? table->admission_snapshot(scope.resources)
                                : core::ResourceSlotAdmissionSnapshotDTO{};
@@ -396,20 +391,18 @@ void ManagedKernelAdmissionGate::AcquireFenceDurably(
                   expected_operation_resource_generation &&
               observation.affected_queued_operation_count == 0U &&
               observation.affected_active_operation_count == 0U,
-          "affected operation admission is busy or changed before fence "
-          "acquisition");
+          "fence.acquire.admission", core::ProblemKind::stale);
   Require(SelectConfigurations(
               observation.active_control_configurations,
               observation.route_published_active_control_configurations,
               scope) == expected_active_control_configurations,
-          "active control configuration changed before fence acquisition");
+          "fence.acquire.configuration", core::ProblemKind::stale);
   for (const auto &held : held_fences_) {
     if (!ScopesOverlap(held.scope, scope))
       continue;
     Require(held.active_effect_count == 0U &&
                 static_cast<bool>(validate_terminal_overlap),
-            "an overlapping configuration fence already closes operation "
-            "admission");
+            "fence.acquire.overlap", core::ProblemKind::not_allowed);
     validate_terminal_overlap(held.fence_id, held.scope);
   }
   held_fences_.push_back({fence_id, scope});
@@ -422,16 +415,16 @@ void ManagedKernelAdmissionGate::ReleaseFence(
     const core::ConfigurationFenceId &fence_id,
     const core::ConfigurationFenceScopeDTO &scope) {
   Require(!fence_id.empty() && scope.valid(),
-          "released fence identity or scope is invalid");
+          "fence.release.identity", core::ProblemKind::invalid_value);
   std::lock_guard lock(*admission_mutex_);
   const auto found = std::find_if(
       held_fences_.begin(), held_fences_.end(), [&](const auto &held) {
         return held.fence_id == fence_id && held.scope == scope;
       });
   Require(found != held_fences_.end(),
-          "released fence is not held by the admission gate");
+          "fence.release.held", core::ProblemKind::unknown_reference);
   Require(found->active_effect_count == 0U,
-          "released fence still guards a runtime-composition effect");
+          "fence.release.effect", core::ProblemKind::not_allowed);
   held_fences_.erase(found);
 }
 
@@ -440,7 +433,7 @@ void ManagedKernelAdmissionGate::RunWithExactHeldFence(
     const core::ConfigurationFenceScopeDTO &scope,
     const std::function<void()> &effect) {
   Require(!fence_id.empty() && scope.valid() && static_cast<bool>(effect),
-          "fenced runtime-composition effect is invalid");
+          "fence.effect", core::ProblemKind::invalid_value);
   {
     std::lock_guard lock(*admission_mutex_);
     const auto found = std::find_if(
@@ -448,10 +441,10 @@ void ManagedKernelAdmissionGate::RunWithExactHeldFence(
           return held.fence_id == fence_id && held.scope == scope;
         });
     Require(found != held_fences_.end(),
-            "runtime composition does not name the exact held fence");
+            "fence.effect.held", core::ProblemKind::mismatch);
     Require(found->active_effect_count <
                 std::numeric_limits<std::size_t>::max(),
-            "runtime-composition fence guard count overflowed");
+            "fence.effect.count", core::ProblemKind::out_of_range);
     ++found->active_effect_count;
   }
   const auto release_guard = [&] {
@@ -461,7 +454,7 @@ void ManagedKernelAdmissionGate::RunWithExactHeldFence(
           return held.fence_id == fence_id && held.scope == scope;
         });
     Require(found != held_fences_.end() && found->active_effect_count != 0U,
-            "runtime-composition fence guard was lost");
+            "fence.effect.guard", core::ProblemKind::missing);
     --found->active_effect_count;
   };
   try {
@@ -486,7 +479,7 @@ public:
   [[nodiscard]] core::ConfigurationFenceAdmissionSnapshotDTO ObserveAdmission(
       const core::ConfigurationFenceAdmissionQueryDTO &query) const {
     std::lock_guard lock(mutex_);
-    Require(query.valid(), "admission observation query is invalid");
+    Require(query.valid(), "observation.query", core::ProblemKind::invalid_value);
     const auto active = ReadActivePublication();
     const auto observation = admission_gate_.Observe(query.affected_scope);
     const auto configurations = SelectConfigurations(
@@ -508,7 +501,7 @@ public:
     snapshot.result_digest = core::ContentDigest(
         content_identity::sha256_digest(EncodeResponse(snapshot)));
     Require(snapshot.presence_valid(),
-            "constructed admission observation is invalid");
+            "observation.result", core::ProblemKind::invalid_value);
     return snapshot;
   }
 
@@ -517,18 +510,17 @@ public:
           const ManagedTerminalApplyFenceValidator &validate_terminal_overlap =
               {}) {
     std::lock_guard lock(mutex_);
-    Require(intent.valid(), "Apply-fence intent is invalid");
+    Require(intent.valid(), "fence.intent", core::ProblemKind::invalid_value);
     auto intent_bytes = EncodeRequest(intent);
     if (const auto *existing =
             FindByRequest(intent.owner_request_context.request_key)) {
       Require(existing->intent_bytes == intent_bytes && existing->state == 0,
-              "request ID is bound to another or already released fence "
-              "outcome");
+              "fence.intent.request", core::ProblemKind::mismatch);
       auto accepted = DecodeResponse<core::ConfigurationFenceAcceptedDTO>(
           existing->accepted_bytes);
       accepted.replay_status = core::RequestReplayStatusDTO::kReplayedExact;
       Require(accepted.matches(intent),
-              "durable exact-replay acceptance contradicts its intent");
+              "fence.intent.replay", core::ProblemKind::mismatch);
       return accepted;
     }
     // The ledger is bounded by eviction, never refusal: a full ledger drops
@@ -538,33 +530,33 @@ public:
     Require(!ledger_full ||
                 std::any_of(fences_.begin(), fences_.end(),
                             [](const auto &row) { return row.state == 1; }),
-            "durable fence ledger is full of held fences");
+            "fence.ledger", core::ProblemKind::too_large);
 
     const auto observed = admission_gate_.Observe(intent.scope);
     Require(observed.operation_resource_generation ==
                     intent.expected_operation_resource_generation &&
                 observed.affected_queued_operation_count == 0U &&
                 observed.affected_active_operation_count == 0U,
-            "affected operation admission is busy or changed");
+            "fence.acquire.admission", core::ProblemKind::stale);
     const auto active_configurations = SelectConfigurations(
         observed.active_control_configurations,
         observed.route_published_active_control_configurations, intent.scope);
     Require(active_configurations ==
                 intent.expected_active_control_configurations,
-            "active control configuration changed before fence acquisition");
+            "fence.acquire.configuration", core::ProblemKind::stale);
 
     const auto predecessor_generation = fence_generation_;
     Require(
         predecessor_generation == intent.expected_fence_generation.value() &&
             predecessor_generation < std::numeric_limits<std::uint64_t>::max(),
-        "configuration-fence generation changed before acquisition");
+        "fence.acquire.generation", core::ProblemKind::stale);
     const auto next_generation = predecessor_generation + 1U;
     core::ConfigurationFenceAcceptedDTO accepted{
         core::ConfigurationFenceId(FenceIdFor(intent, next_generation)),
         core::ConfigurationFenceGeneration(next_generation), intent.scope,
         config_.now_ns(), core::RequestReplayStatusDTO::kAcceptedNew};
     Require(accepted.matches(intent),
-            "constructed Apply-fence acceptance is invalid");
+            "fence.acceptance", core::ProblemKind::invalid_value);
     // Built before the admission mutex is taken; the commit below only moves.
     FenceRow row{intent.owner_transaction,
                  intent.owner_request_context.request_key,
@@ -602,7 +594,7 @@ public:
                     });
                 Require(
                     old != fences_.end() && old->state == 0,
-                    "overlapping barrier is not a held Apply fence");
+                    "fence.barrier", core::ProblemKind::not_allowed);
                 const auto old_intent =
                     DecodeRequest<core::ApplyConfigurationFenceIntentDTO>(
                         old->intent_bytes);
@@ -612,13 +604,11 @@ public:
                 Require(old_accepted.matches(old_intent) &&
                             old_accepted.configuration_fence_id == id &&
                             old_accepted.captured_scope == scope,
-                        "overlapping Apply fence differs from its durable "
-                        "exact scope");
+                        "fence.barrier.scope", core::ProblemKind::mismatch);
                 const auto validated =
                     validate_terminal_overlap(old_intent, old_accepted);
                 if (!validated.ok())
-                  Fail(validated.error().code + ": " +
-                       validated.error().message);
+                  throw core::TypedError(validated.error());
               }}
             : std::function<void(const core::ConfigurationFenceId &,
                                  const core::ConfigurationFenceScopeDTO &)>{});
@@ -629,7 +619,7 @@ public:
   ReconcileAcquireAttempt(
       const core::ApplyFenceAcquireAttemptQueryDTO &query) const {
     std::lock_guard lock(mutex_);
-    Require(query.valid(), "fence-attempt reconciliation query is invalid");
+    Require(query.valid(), "fence.reconciliation.query", core::ProblemKind::invalid_value);
     const auto active = ReadActivePublication();
     const auto epoch = ExecutionHostEpoch(active);
     const auto intent_bytes = EncodeRequest(query.persisted_intent);
@@ -659,17 +649,14 @@ public:
         result.required_compensation_or_operator_direction =
             "keep affected admission closed and reconcile the exact durable "
             "Kernel request ledger";
-        result.error = core::ErrorDTO{
-            "configuration_fence_request_conflict",
-            "the durable request identity names another or already released "
-            "fence outcome",
-            {}};
+        result.error =
+            core::MakeError("configuration_fence_request_conflict");
       }
     }
     result.result_digest = core::ContentDigest(
         content_identity::sha256_digest(EncodeResponse(result)));
     Require(result.presence_valid(),
-            "constructed attempt reconciliation is invalid");
+            "fence.reconciliation.result", core::ProblemKind::invalid_value);
     return result;
   }
 
@@ -682,7 +669,7 @@ public:
   [[nodiscard]] std::optional<core::ConfigurationFenceStatusQueryDTO>
   HeldApplyFence(const core::NamedApplyPublicationTransactionDTO &apply) const {
     std::lock_guard lock(mutex_);
-    Require(apply.valid(), "held Apply-fence lookup is invalid");
+    Require(apply.valid(), "fence.lookup", core::ProblemKind::invalid_value);
     const auto row =
         std::find_if(fences_.begin(), fences_.end(), [&](const auto &candidate) {
           return candidate.owner.apply_id == apply.apply_id &&
@@ -721,11 +708,11 @@ public:
       const std::function<void()> &effect) const {
     std::lock_guard lock(mutex_);
     Require(query.valid() && static_cast<bool>(effect),
-            "fenced runtime-composition installation request is invalid");
+            "fence.install.request", core::ProblemKind::invalid_value);
     const auto *row = FindByFence(query.configuration_fence_id,
                                   query.configuration_fence_generation);
     Require(row != nullptr && row->state == 0,
-            "runtime composition does not name a durable held fence");
+            "fence.install.held", core::ProblemKind::unknown_reference);
     const auto intent = DecodeRequest<core::ApplyConfigurationFenceIntentDTO>(
         row->intent_bytes);
     const auto accepted = DecodeResponse<core::ConfigurationFenceAcceptedDTO>(
@@ -736,7 +723,7 @@ public:
                 accepted.configuration_fence_generation ==
                     query.configuration_fence_generation &&
                 accepted.captured_scope == query.expected_scope,
-            "runtime composition conflicts with the durable held fence");
+            "fence.install.conflict", core::ProblemKind::mismatch);
     admission_gate_.RunWithExactHeldFence(query.configuration_fence_id,
                                           query.expected_scope, effect);
   }
@@ -744,15 +731,15 @@ public:
   [[nodiscard]] core::ConfigurationFenceReleasedDTO
   Release(const core::ConfigurationFenceReleaseDTO &request) {
     std::lock_guard lock(mutex_);
-    Require(request.valid(), "fence release request is invalid");
+    Require(request.valid(), "fence.release.request", core::ProblemKind::invalid_value);
     const auto &evidence = request.reconciliation_evidence;
     auto *row = FindByFence(evidence.configuration_fence_id,
                             evidence.configuration_fence_generation);
     Require(row != nullptr,
-            "released fence is absent from the durable ledger");
+            "fence.release.ledger", core::ProblemKind::unknown_reference);
     if (row->state == 1) {
       Require(*row->release_request_bytes == EncodeRequest(request),
-              "exact release replay conflicts with the durable receipt");
+              "fence.release.replay", core::ProblemKind::mismatch);
       return DecodeResponse<core::ConfigurationFenceReleasedDTO>(
           *row->release_receipt_bytes);
     }
@@ -767,7 +754,7 @@ public:
                 0U &&
             status.reconciliation_evidence.affected_active_operation_count ==
                 0U,
-        "fence release evidence is stale or affected work remains");
+        "fence.release.evidence", core::ProblemKind::stale);
     core::ConfigurationFenceReleasedDTO released{
         request, evidence.execution_host_epoch, config_.now_ns(),
         core::RequestReplayStatusDTO::kAcceptedNew,
@@ -775,7 +762,7 @@ public:
                EncodeRequest(request),
                evidence.execution_host_epoch.durable_stop_fence_ledger_digest
                    .value())};
-    Require(released.valid(), "constructed fence release receipt is invalid");
+    Require(released.valid(), "fence.release.receipt", core::ProblemKind::invalid_value);
     auto request_bytes = EncodeRequest(request);
     auto receipt_bytes = EncodeResponse(released);
     row->state = 1;
@@ -792,7 +779,7 @@ public:
                 !config.runtime_epoch.empty() &&
                 static_cast<bool>(config.now_ns) &&
                 static_cast<bool>(config.active_publication),
-            "owner construction identities or clock are invalid");
+            "owner.construction", core::ProblemKind::invalid_value);
     return config;
   }
 
@@ -849,16 +836,16 @@ public:
     core::ExecutionHostEpochDTO epoch{
         config_.runtime_unit_id, config_.runtime_epoch, LedgerDigest(),
         publication.publication_generation};
-    Require(epoch.valid(), "constructed execution-host epoch is invalid");
+    Require(epoch.valid(), "owner.epoch", core::ProblemKind::invalid_value);
     return epoch;
   }
 
   [[nodiscard]] core::ConfigurationFenceStatusDTO
   QueryStatusLocked(const core::ConfigurationFenceStatusQueryDTO &query) const {
-    Require(query.valid(), "fence status query is invalid");
+    Require(query.valid(), "fence.status.query", core::ProblemKind::invalid_value);
     const auto *row = FindByFence(query.configuration_fence_id,
                                   query.configuration_fence_generation);
-    Require(row != nullptr, "fence status identity is unknown");
+    Require(row != nullptr, "fence.status.identity", core::ProblemKind::unknown_reference);
     const auto intent = DecodeRequest<core::ApplyConfigurationFenceIntentDTO>(
         row->intent_bytes);
     const auto accepted = DecodeResponse<core::ConfigurationFenceAcceptedDTO>(
@@ -869,7 +856,7 @@ public:
                 accepted.configuration_fence_generation ==
                     query.configuration_fence_generation &&
                 accepted.captured_scope == query.expected_scope,
-            "fence status query conflicts with the durable fence");
+            "fence.status.conflict", core::ProblemKind::mismatch);
     if (row->state == 1) {
       const auto released = DecodeResponse<core::ConfigurationFenceReleasedDTO>(
           *row->release_receipt_bytes);
@@ -884,7 +871,7 @@ public:
                  released.release_receipt_digest.value()),
           std::nullopt};
       Require(status.presence_valid(),
-              "constructed released fence status is invalid");
+              "fence.status.release", core::ProblemKind::invalid_value);
       return status;
     }
 
@@ -909,7 +896,7 @@ public:
         observation.affected_active_operation_count,
         Digest("manyforge.kernel-fence-reconciliation-evidence.seed.v1")};
     Require(evidence.valid(),
-            "constructed fence reconciliation evidence is invalid");
+            "fence.reconciliation.evidence", core::ProblemKind::invalid_value);
     core::ConfigurationFenceStatusDTO status{
         query,
         evidence,
@@ -925,7 +912,7 @@ public:
     status.result_digest = core::ContentDigest(
         content_identity::sha256_digest(EncodeResponse(status)));
     Require(status.presence_valid(),
-            "constructed held fence status is invalid");
+            "fence.status.held", core::ProblemKind::invalid_value);
     return status;
   }
 

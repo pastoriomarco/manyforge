@@ -12,7 +12,7 @@ TEST(ComponentActionResponseTest, CompositePhasesPreserveOrderAndUnknownCause) {
   result.phases = {
       {"robot_controller", core::ComponentAction::kRecover, core::ActionOutcome::kSucceeded, std::nullopt},
       {"arm", core::ComponentAction::kRecover, core::ActionOutcome::kUnknown,
-       core::ActionError{"recovery_unknown", "answer missing", std::nullopt, std::nullopt}}};
+       core::ActionError{"recovery_unknown", std::nullopt, std::nullopt, std::nullopt, std::nullopt}}};
   const auto value = ActionResultValue(result);
   const auto *phases = value.find_object_member("phases");
   ASSERT_NE(phases, nullptr);
@@ -28,31 +28,37 @@ TEST(ComponentActionResponseTest, CompositePhasesPreserveOrderAndUnknownCause) {
   EXPECT_EQ(ActionResultValue(result).find_object_member("phases"), nullptr);
 }
 
-TEST(TypedErrorResponseTest, ProducerIsOnTopLevelRpcErrorOnly) {
-  const core::ErrorDTO error{"stale_generation", "stale",
-                             {{"reason", "expected_generation_stale"}}};
+TEST(TypedErrorResponseTest, TheTopLevelRpcErrorNamesTheProducerAndKeepsTheReason) {
+  // An admitted (code, reason) pair of the catalog.
+  constexpr auto kReason = core::ErrorReason::io_rule_generation_stale;
+  const auto error = core::MakeError("stale_generation", kReason);
   const auto nested = ErrorValue(error);
-  EXPECT_EQ(nested.find_object_member("producer"), nullptr);
+  EXPECT_EQ(nested.find_object_member("producer")->as_string(), "");
+  // The typed reason survives serialization as its catalog token.
+  ASSERT_NE(nested.find_object_member("reason"), nullptr);
+  EXPECT_EQ(nested.find_object_member("reason")->as_string(),
+            "io_rule_generation_stale");
 
-  const auto response = ErrorResponse(error.code, error.message, error.details);
+  const auto response = ErrorResponse(error);
   const auto *wire_error = response.find_object_member("error");
   ASSERT_NE(wire_error, nullptr);
   const auto *producer = wire_error->find_object_member("producer");
   ASSERT_NE(producer, nullptr);
   EXPECT_EQ(producer->as_string(), "kernel");
   EXPECT_EQ(wire_error->find_object_member("code")->as_string(), error.code);
-  EXPECT_EQ(wire_error->find_object_member("details")->as_object().size(), 1U);
+  EXPECT_EQ(wire_error->find_object_member("reason")->as_string(),
+            "io_rule_generation_stale");
+  EXPECT_TRUE(wire_error->find_object_member("details")->as_object().empty());
 
-  const core::TypedError typed("stale_generation", "stale",
-                               {{"reason", "expected_generation_stale"}},
-                               "component_manager");
-  const auto refused = ExecutionCommandExceptionError(typed);
+  auto typed = core::MakeError("stale_generation", kReason);
+  typed.producer = "component_manager";
+  const auto refused = ExecutionCommandExceptionError(core::TypedError(std::move(typed)));
   EXPECT_EQ(refused.code, "execution_command_invalid");
-  EXPECT_EQ(refused.message, "stale");
-  EXPECT_EQ(refused.details.at("cause_code"), "stale_generation");
-  EXPECT_EQ(refused.details.at("cause_producer"), "component_manager");
-  const auto typed_response = ErrorResponse(
-      refused.code, refused.message, refused.details);
+  ASSERT_NE(refused.cause, nullptr);
+  EXPECT_EQ(refused.cause->code, "stale_generation");
+  EXPECT_EQ(refused.cause->reason, kReason);
+  EXPECT_EQ(refused.cause->producer, "component_manager");
+  const auto typed_response = ErrorResponse(refused);
   const auto *typed_error = typed_response.find_object_member("error");
   ASSERT_NE(typed_error, nullptr);
   const auto *typed_producer = typed_error->find_object_member("producer");
@@ -60,6 +66,14 @@ TEST(TypedErrorResponseTest, ProducerIsOnTopLevelRpcErrorOnly) {
   EXPECT_EQ(typed_producer->as_string(), "kernel");
   EXPECT_EQ(typed_error->find_object_member("code")->as_string(),
             "execution_command_invalid");
+  // The nested fault keeps its cause reason through serialization too.
+  const auto *cause = typed_error->find_object_member("cause");
+  ASSERT_NE(cause, nullptr);
+  EXPECT_EQ(cause->find_object_member("code")->as_string(), "stale_generation");
+  EXPECT_EQ(cause->find_object_member("reason")->as_string(),
+            "io_rule_generation_stale");
+  EXPECT_EQ(cause->find_object_member("producer")->as_string(),
+            "component_manager");
 }
 } // namespace
 } // namespace manyforge::roboplan_backend::host_detail

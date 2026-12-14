@@ -47,8 +47,8 @@ void GrantResetClaim(CycleRig &rig) {
   // AdmissionLocked: held_claim_count_ == 0, AcquireClaim
   // `positive_admission_required`).
   if (rig.held_claims != 0U) {
-    rig.RefuseHost("cell_admission_acquire", "authoring_not_ready", {{"reason", Text("positive_admission_required")}},
-               "cell-authoring admission is not ready");
+    rig.RefuseHost("cell_admission_acquire", "authoring_not_ready", {}, "cell-authoring admission is not ready",
+                   link::ErrorReason::positive_admission_required);
     return;
   }
   ++rig.held_claims;
@@ -105,10 +105,9 @@ void FailIdleResetPosition(CycleRig &rig) {
   GrantResetClaim(rig);
   rig.AnswerSceneReload();
   ASSERT_NE(rig.Last("reset_robot_position"), nullptr);
-  rig.RefuseHost("reset_robot_position", "position_refused", {{"effect_disposition", Text("known_no_effect")}},
-             "known position refusal");
+  rig.RefuseResetPosition(true, "known position refusal");
   ASSERT_EQ(rig.owner.state(), CycleState::kTerminalAwaitingReset);
-  ASSERT_EQ(FailureCode(rig), "position_refused");
+  ASSERT_EQ(FailureCode(rig), "program_reset_position_unavailable");
 }
 
 

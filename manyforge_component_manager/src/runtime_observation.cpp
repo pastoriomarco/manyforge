@@ -1,5 +1,6 @@
 #include "manyforge_component_manager/runtime_observation.hpp"
 
+#include <manyforge_component_manager/manager_problem.hpp>
 #include <manyforge_core/types/projection_common.hpp>
 #include <algorithm>
 #include <limits>
@@ -24,8 +25,8 @@ void ValidateIdentifier(
         const auto byte = static_cast<unsigned char>(character);
         return byte < 0x21U || byte > 0x7EU;
       })) {
-    throw std::invalid_argument(
-        std::string(label) + " must be a bounded printable ASCII identifier");
+    throw core::ProblemError(std::string(label),
+                             core::ProblemKind::invalid_identifier);
   }
 }
 
@@ -33,7 +34,7 @@ void ValidatePositive(
     const std::uint64_t value,
     const std::string_view label) {
   if (value == 0U) {
-    throw std::invalid_argument(std::string(label) + " must be positive");
+    throw core::ProblemError(std::string(label), core::ProblemKind::out_of_range);
   }
 }
 
@@ -43,16 +44,14 @@ std::vector<std::string> NormalizeIdentifiers(
     const std::size_t maximum,
     const std::size_t maximum_length = kMaximumIdentifierBytes) {
   if (values.size() > maximum) {
-    throw std::invalid_argument(
-        std::string(label) + " exceeds its fixed bound");
+    throw core::ProblemError(std::string(label), core::ProblemKind::cardinality);
   }
   for (const auto& value : values) {
     ValidateIdentifier(value, label, false, maximum_length);
   }
   std::sort(values.begin(), values.end());
   if (std::adjacent_find(values.begin(), values.end()) != values.end()) {
-    throw std::invalid_argument(
-        std::string(label) + " must contain unique values");
+    throw core::ProblemError(std::string(label), core::ProblemKind::duplicate);
   }
   return values;
 }
@@ -60,7 +59,7 @@ std::vector<std::string> NormalizeIdentifiers(
 template <typename T>
 void CheckedIncrement(T& value, const std::string_view label) {
   if (value == std::numeric_limits<T>::max()) {
-    throw std::overflow_error(std::string(label) + " is exhausted");
+    throw ManagerProblemError(std::string(label), core::ProblemKind::out_of_range);
   }
   ++value;
 }
@@ -70,7 +69,7 @@ std::uint64_t CheckedAge(
     const std::uint64_t received,
     const std::string_view label) {
   if (received > now) {
-    throw std::logic_error(std::string(label) + " is later than evaluation");
+    throw core::ProblemError(std::string(label), core::ProblemKind::stale);
   }
   return now - received;
 }
@@ -133,14 +132,15 @@ RuntimeUnitExpectation::RuntimeUnitExpectation(
       !core::IsExactLowercaseSha256Digest(selected_runtime_contract_offer_digest_)) {
     ValidateIdentifier(selected_runtime_contract_offer_digest_,
                        "selected_runtime_contract_offer_digest");
-    throw std::invalid_argument(
-        "selected_runtime_contract_offer_digest must be a sha256 digest");
+    throw core::ProblemError("selected_runtime_contract_offer_digest",
+                             core::ProblemKind::not_canonical);
   }
   if (std::binary_search(
           dependency_runtime_unit_ids_.begin(),
           dependency_runtime_unit_ids_.end(),
           runtime_unit_id_)) {
-    throw std::invalid_argument("a runtime unit cannot depend on itself");
+    throw core::ProblemError("dependency_runtime_unit_ids",
+                             core::ProblemKind::graph_shape);
   }
 }
 
@@ -216,8 +216,8 @@ ProcessPresenceObservation::ProcessPresenceObservation(
   if (state_ == ProcessPresenceState::kPresent) {
     ValidateIdentifier(process_incarnation_, "process_incarnation");
   } else if (!process_incarnation_.empty()) {
-    throw std::invalid_argument(
-        "non-present process evidence cannot carry an incarnation");
+    throw core::ProblemError("process_incarnation",
+                             core::ProblemKind::not_allowed);
   }
 }
 
@@ -283,8 +283,8 @@ RuntimeUnitSourceReport::RuntimeUnitSourceReport(
       dropped_host_notice_bytes_(dropped_host_notice_bytes) {
   if (dropped_host_notice_lines_.has_value() !=
       dropped_host_notice_bytes_.has_value()) {
-    throw std::invalid_argument(
-        "host notice drop counters must appear together");
+    throw core::ProblemError("dropped_host_notice_lines",
+                             core::ProblemKind::incomplete);
   }
   static_cast<void>(ToString(local_phase_));
   static_cast<void>(ToString(source_health_));
@@ -298,8 +298,8 @@ RuntimeUnitSourceReport::RuntimeUnitSourceReport(
       !core::IsExactLowercaseSha256Digest(offered_runtime_contract_offer_digest_)) {
     ValidateIdentifier(offered_runtime_contract_offer_digest_,
                        "offered_runtime_contract_offer_digest");
-    throw std::invalid_argument(
-        "offered_runtime_contract_offer_digest must be a sha256 digest");
+    throw core::ProblemError("offered_runtime_contract_offer_digest",
+                             core::ProblemKind::not_canonical);
   }
 }
 
@@ -433,8 +433,8 @@ RuntimeUnitObservation::RuntimeUnitObservation(
       dropped_host_notice_bytes_(dropped_host_notice_bytes) {
   if (dropped_host_notice_lines_.has_value() !=
       dropped_host_notice_bytes_.has_value()) {
-    throw std::invalid_argument(
-        "host notice drop counters must appear together");
+    throw core::ProblemError("dropped_host_notice_lines",
+                             core::ProblemKind::incomplete);
   }
   ValidateIdentifier(runtime_unit_id_, "runtime_unit_id");
   if (!process_observer_instance_id_.empty()) {
@@ -444,14 +444,13 @@ RuntimeUnitObservation::RuntimeUnitObservation(
   }
   if (process_observer_instance_id_.empty() !=
       !process_observation_sequence_.has_value()) {
-    throw std::invalid_argument(
-        "process observer identity and sequence must appear together");
+    throw core::ProblemError("process_observer_instance_id",
+                             core::ProblemKind::incomplete);
   }
   if (process_presence_ == ProcessPresenceState::kPresent) {
     ValidateIdentifier(runtime_epoch_, "runtime_epoch");
   } else if (!runtime_epoch_.empty()) {
-    throw std::invalid_argument(
-        "non-present process observation cannot carry an epoch");
+    throw core::ProblemError("runtime_epoch", core::ProblemKind::not_allowed);
   }
   if (!observed_product_identity_.empty()) {
     ValidateIdentifier(
@@ -467,8 +466,8 @@ RuntimeUnitObservation::RuntimeUnitObservation(
       !core::IsExactLowercaseSha256Digest(observed_runtime_contract_offer_digest_)) {
     ValidateIdentifier(observed_runtime_contract_offer_digest_,
                        "observed_runtime_contract_offer_digest");
-    throw std::invalid_argument(
-        "observed_runtime_contract_offer_digest must be a sha256 digest");
+    throw core::ProblemError("observed_runtime_contract_offer_digest",
+                             core::ProblemKind::not_canonical);
   }
   const bool has_report = source_report_sequence_.has_value();
   const bool report_complete =
@@ -478,19 +477,20 @@ RuntimeUnitObservation::RuntimeUnitObservation(
       !observed_configuration_identity_.empty() &&
       command_surface_state_.has_value();
   if (has_report != report_complete) {
-    throw std::invalid_argument("source report projection is incomplete");
+    throw core::ProblemError("source_report_sequence",
+                             core::ProblemKind::incomplete);
   }
   if (has_report && process_presence_ != ProcessPresenceState::kPresent) {
-    throw std::invalid_argument(
-        "source report projection requires process presence");
+    throw core::ProblemError("process_presence",
+                             core::ProblemKind::not_allowed);
   }
   if (dependency_runtime_epochs_.size() > kMaximumDependencies) {
-    throw std::invalid_argument(
-        "dependency_runtime_epochs exceeds its fixed bound");
+    throw core::ProblemError("dependency_runtime_epochs",
+                             core::ProblemKind::cardinality);
   }
   for (const auto& [dependency, epoch] : dependency_runtime_epochs_) {
-    ValidateIdentifier(dependency, "dependency runtime unit");
-    ValidateIdentifier(epoch, "dependency runtime epoch");
+    ValidateIdentifier(dependency, "dependency_runtime_epochs.runtime_unit_id");
+    ValidateIdentifier(epoch, "dependency_runtime_epochs.runtime_epoch");
   }
 }
 
@@ -624,7 +624,7 @@ RuntimeObservationSnapshot::RuntimeObservationSnapshot(
       observations_(std::move(observations)) {
   ValidatePositive(evaluated_at_ns_, "evaluated_at_ns");
   if (observations_.size() > kMaximumRuntimeUnits) {
-    throw std::invalid_argument("observations exceed their fixed bound");
+    throw core::ProblemError("observations", core::ProblemKind::cardinality);
   }
   std::sort(
       observations_.begin(),
@@ -635,8 +635,7 @@ RuntimeObservationSnapshot::RuntimeObservationSnapshot(
   for (std::size_t index = 1; index < observations_.size(); ++index) {
     if (observations_[index - 1].runtime_unit_id() ==
         observations_[index].runtime_unit_id()) {
-      throw std::invalid_argument(
-          "observations must contain unique runtime units");
+      throw core::ProblemError("observations", core::ProblemKind::duplicate);
     }
   }
 }
@@ -698,8 +697,8 @@ RuntimeUnitProcessBinding::RuntimeUnitProcessBinding(
         managed_lifecycle_handle_id_,
         "managed_lifecycle_handle_id");
   } else if (!managed_lifecycle_handle_id_.empty()) {
-    throw std::invalid_argument(
-        "externally managed bindings cannot expose a Manager lifecycle handle");
+    throw core::ProblemError("managed_lifecycle_handle_id",
+                             core::ProblemKind::not_allowed);
   }
 }
 
@@ -746,7 +745,7 @@ const std::string& RuntimeUnitProcessBinding::managed_lifecycle_handle_id()
 void ValidateRuntimeUnitProcessBindings(
     const std::vector<RuntimeUnitProcessBinding>& bindings) {
   if (bindings.size() > kMaximumRuntimeUnits) {
-    throw std::invalid_argument("process bindings exceed their fixed bound");
+    throw core::ProblemError("process_bindings", core::ProblemKind::cardinality);
   }
   std::set<std::string> runtime_ids;
   std::map<std::string, std::string> handle_owners;
@@ -754,8 +753,7 @@ void ValidateRuntimeUnitProcessBindings(
       by_boundary;
   for (const auto& binding : bindings) {
     if (!runtime_ids.insert(binding.runtime_unit_id()).second) {
-      throw std::invalid_argument(
-          "runtime-unit process bindings must be unique");
+      throw core::ProblemError("runtime_unit_id", core::ProblemKind::duplicate);
     }
     const std::vector<std::string_view> handles = {
         binding.process_observation_handle_id(),
@@ -772,9 +770,8 @@ void ValidateRuntimeUnitProcessBindings(
           std::string(handle),
           binding.runtime_unit_id());
       if (!inserted && found->second != binding.runtime_unit_id()) {
-        throw std::invalid_argument(
-            "runtime-unit process bindings lack independent concrete handles: " +
-            std::string(handle));
+        throw core::ProblemError(std::string(handle),
+                                 core::ProblemKind::duplicate);
       }
     }
     by_boundary[binding.process_boundary_id()].push_back(&binding);
@@ -789,9 +786,8 @@ void ValidateRuntimeUnitProcessBindings(
         values.insert((binding->*getter)());
       }
       if (values.size() != grouped.size()) {
-        throw std::invalid_argument(
-            "co-located runtime units lack independent " +
-            std::string(label) + ": " + boundary_id);
+        throw core::ProblemError(std::string(label) + "[" + boundary_id + "]",
+                                 core::ProblemKind::duplicate);
       }
     };
     require_unique(
@@ -816,10 +812,8 @@ void ValidateRuntimeUnitProcessBindings(
       }
     }
     if (managed_handles.size() != managed_count) {
-      throw std::invalid_argument(
-          "co-located managed runtime units lack independent lifecycle "
-          "handles: " +
-          boundary_id);
+      throw core::ProblemError("managed_lifecycle_handle_id[" + boundary_id + "]",
+                               core::ProblemKind::duplicate);
     }
   }
 }
@@ -857,7 +851,7 @@ class RuntimeObservationReducer::Impl final {
             declared_runtime_unit_ids_.begin(),
             declared_runtime_unit_ids_.end()) {
     if (!clock_ns_) {
-      throw std::invalid_argument("clock_ns must be callable");
+      throw core::ProblemError("clock_ns", core::ProblemKind::missing);
     }
     for (const auto& runtime_unit_id : declared_runtime_unit_ids_) {
       observer_ledgers_.emplace(
@@ -881,7 +875,8 @@ class RuntimeObservationReducer::Impl final {
   [[nodiscard]] bool Reject(const std::string& reason) {
     if (!rejection_reasons_.contains(reason) &&
         rejection_reasons_.size() >= kMaximumRejectionReasons) {
-      throw std::overflow_error("rejection reason cardinality is exhausted");
+      throw ManagerProblemError("rejection_reasons",
+                                core::ProblemKind::too_large);
     }
     CheckedIncrement(rejected_total_, "rejected_total");
     CheckedIncrement(rejection_reasons_[reason], "rejection reason counter");
@@ -892,7 +887,7 @@ class RuntimeObservationReducer::Impl final {
     const auto now = clock_ns_();
     ValidatePositive(now, "receiver clock");
     if (last_clock_ns_ && now < *last_clock_ns_) {
-      throw std::runtime_error("receiver monotonic clock regressed");
+      throw ManagerProblemError("receiver_clock", core::ProblemKind::stale);
     }
     last_clock_ns_ = now;
     return now;
@@ -1108,19 +1103,17 @@ class RuntimeObservationReducer::Impl final {
   ValidateAndOrderExpectations(
       const std::vector<RuntimeUnitExpectation>& expectations) const {
     if (expectations.size() > kMaximumRuntimeUnits) {
-      throw std::invalid_argument(
-          "runtime expectations exceed their fixed bound");
+      throw core::ProblemError("expectations", core::ProblemKind::cardinality);
     }
     std::map<std::string, const RuntimeUnitExpectation*> by_id;
     for (const auto& expectation : expectations) {
       if (!declared_runtime_unit_id_set_.contains(
               expectation.runtime_unit_id())) {
-        throw std::invalid_argument(
-            "runtime expectation references an undeclared runtime unit");
+        throw core::ProblemError("runtime_unit_id",
+                                 core::ProblemKind::unknown_reference);
       }
       if (!by_id.emplace(expectation.runtime_unit_id(), &expectation).second) {
-        throw std::invalid_argument(
-            "runtime expectations must be unique");
+        throw core::ProblemError("expectations", core::ProblemKind::duplicate);
       }
     }
     std::map<std::string, std::size_t> indegree;
@@ -1131,9 +1124,8 @@ class RuntimeObservationReducer::Impl final {
       for (const auto& dependency :
            expectation->dependency_runtime_unit_ids()) {
         if (!by_id.contains(dependency)) {
-          throw std::invalid_argument(
-              "runtime expectations contain unknown dependencies: " +
-              dependency);
+          throw core::ProblemError("dependency_runtime_unit_ids[" + dependency + "]",
+                                   core::ProblemKind::unknown_reference);
         }
       }
     }
@@ -1165,8 +1157,8 @@ class RuntimeObservationReducer::Impl final {
       }
     }
     if (ordered.size() != by_id.size()) {
-      throw std::invalid_argument(
-          "runtime expectation dependencies contain a cycle");
+      throw core::ProblemError("dependency_runtime_unit_ids",
+                               core::ProblemKind::graph_shape);
     }
     return ordered;
   }
@@ -1185,7 +1177,7 @@ class RuntimeObservationReducer::Impl final {
       std::map<std::string, std::string> dependency_epochs,
       std::set<std::string> reasons) const {
     if (reasons.size() > kMaximumManagerReasonCodes) {
-      throw std::runtime_error("generated too many Manager reason codes");
+      throw ManagerProblemError("reason_codes", core::ProblemKind::too_large);
     }
     std::vector<std::string> reason_codes(reasons.begin(), reasons.end());
     return RuntimeUnitObservation(
@@ -1539,7 +1531,7 @@ std::string_view ToString(const RuntimeLifecycleControl value) {
     case RuntimeLifecycleControl::kExternallyManaged:
       return "externally_managed";
   }
-  throw std::invalid_argument("invalid RuntimeLifecycleControl");
+  throw core::ProblemError("runtime_lifecycle_control", core::ProblemKind::unsupported);
 }
 
 std::string_view ToString(const ProcessPresenceState value) {
@@ -1551,7 +1543,7 @@ std::string_view ToString(const ProcessPresenceState value) {
     case ProcessPresenceState::kPresent:
       return "present";
   }
-  throw std::invalid_argument("invalid ProcessPresenceState");
+  throw core::ProblemError("process_presence_state", core::ProblemKind::unsupported);
 }
 
 std::string_view ToString(const RuntimeSourcePhase value) {
@@ -1567,7 +1559,7 @@ std::string_view ToString(const RuntimeSourcePhase value) {
     case RuntimeSourcePhase::kFaulted:
       return "faulted";
   }
-  throw std::invalid_argument("invalid RuntimeSourcePhase");
+  throw core::ProblemError("runtime_source_phase", core::ProblemKind::unsupported);
 }
 
 std::string_view ToString(const RuntimeSourceHealth value) {
@@ -1579,7 +1571,7 @@ std::string_view ToString(const RuntimeSourceHealth value) {
     case RuntimeSourceHealth::kFaulted:
       return "faulted";
   }
-  throw std::invalid_argument("invalid RuntimeSourceHealth");
+  throw core::ProblemError("runtime_source_health", core::ProblemKind::unsupported);
 }
 
 std::string_view ToString(const ManagedCommandSurfaceState value) {
@@ -1591,7 +1583,7 @@ std::string_view ToString(const ManagedCommandSurfaceState value) {
     case ManagedCommandSurfaceState::kUnavailable:
       return "unavailable";
   }
-  throw std::invalid_argument("invalid ManagedCommandSurfaceState");
+  throw core::ProblemError("managed_command_surface_state", core::ProblemKind::unsupported);
 }
 
 std::string_view ToString(const RuntimeConvergenceState value) {
@@ -1605,7 +1597,7 @@ std::string_view ToString(const RuntimeConvergenceState value) {
     case RuntimeConvergenceState::kRecovering:
       return "recovering";
   }
-  throw std::invalid_argument("invalid RuntimeConvergenceState");
+  throw core::ProblemError("runtime_convergence_state", core::ProblemKind::unsupported);
 }
 
 }  // namespace manyforge::component_manager

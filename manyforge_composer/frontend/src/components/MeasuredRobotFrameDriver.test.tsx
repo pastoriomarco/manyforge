@@ -11,12 +11,17 @@ import { MeasuredRobotFrameDriver } from './StructuralViewer';
 const frameLoop = vi.hoisted(() => ({
   render: null as (() => void) | null,
   invalidate: vi.fn(),
+  after: null as (() => void) | null,
 }));
 
 vi.mock('@react-three/fiber', async (importOriginal) => ({
   ...await importOriginal<typeof import('@react-three/fiber')>(),
   // Run the actual component and its effects/timers; only the renderer's
   // frame ingress is controlled, without requiring WebGL in this unit test.
+  addAfterEffect: (after: () => void) => {
+    frameLoop.after = after;
+    return () => { frameLoop.after = null; };
+  },
   useFrame: (render: () => void) => { frameLoop.render = render; },
   useThree: (select: (state: { invalidate: () => void }) => unknown) => (
     select({ invalidate: frameLoop.invalidate })
@@ -150,7 +155,6 @@ it('credits the rendered reader A and preserves reader B until its own render', 
       livePresentation={livePresentation}
       latestFrameAppliers={latestFrameAppliers}
       interpolationDurationMs={0}
-      minimumCreditIntervalMs={40}
     />)
   );
 
@@ -159,35 +163,36 @@ it('credits the rendered reader A and preserves reader B until its own render', 
     expect(group.position.x).toBe(1);
     expect(listenersA.size).toBe(1);
     expect(credits).toEqual([]);
-    vi.advanceTimersByTime(0);
+    frameLoop.after!(); // A different Canvas rendered.
+    expect(credits).toEqual([]);
     expect(frameLoop.invalidate).toHaveBeenCalled();
     expect(frameLoop.render).not.toBeNull();
     await act(async () => { frameLoop.render!(); });
-    // A has rendered, but its zero-delay after-render task is still held.
+    // useFrame runs before gl.render().
     expect(credits).toEqual([]);
 
     await act(async () => { renderReader(readerB); });
     expect(listenersA.size).toBe(0);
     expect(listenersB.size).toBe(1);
     expect(latestFrameAppliers.size).toBe(1);
-    vi.advanceTimersByTime(0);
+    frameLoop.after!();
     expect(readerA.markMeasuredRobotPresentationApplied)
       .toHaveBeenCalledExactlyOnceWith(presentationA);
     expect(readerB.markMeasuredRobotPresentationApplied).not.toHaveBeenCalled();
     expect(credits).toEqual(['A']);
 
     // A's callback must not consume B's pending entry. B returns its own
-    // credit only after another actual component frame and the credit bound.
+    // credit only after another actual component frame and its after-render hook.
     await act(async () => { frameLoop.render!(); });
-    vi.advanceTimersByTime(39);
     expect(credits).toEqual(['A']);
-    vi.advanceTimersByTime(1);
+    frameLoop.after!();
     expect(readerB.markMeasuredRobotPresentationApplied)
       .toHaveBeenCalledExactlyOnceWith(presentationB);
     expect(credits).toEqual(['A', 'B']);
   } finally {
     await act(async () => root.unmount());
   }
+  expect(frameLoop.after).toBeNull();
   expect(listenersA.size).toBe(0);
   expect(listenersB.size).toBe(0);
   expect(latestFrameAppliers.size).toBe(0);
@@ -227,7 +232,6 @@ it('never re-applies a stored presentation over a live reader without a usable f
       livePresentation={reader}
       latestFrameAppliers={new Set()}
       interpolationDurationMs={0}
-      minimumCreditIntervalMs={40}
     />)
   );
   try {

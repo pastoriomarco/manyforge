@@ -129,9 +129,12 @@ TEST(IoSignalReference, NonFreshQualityFailsAndIsNeverFalse) {
       const LeafStep failed = JudgeAct(*action, context, ResultOf(context, context.LastRef(), Observed(context.Last(), value, quality)));
       ASSERT_TRUE(failed.failed()) << node_id << " " << quality;
       EXPECT_EQ(failed.failure()->code(), "io_input_unavailable");
-      EXPECT_EQ(Member(PresentedDetails(*failed.failure()), "reason"), Text("io_input_unavailable"));
-      EXPECT_EQ(Member(Member(PresentedDetails(*failed.failure()), "reference").as_object(), "signal_name"), Text("di1"));
-      EXPECT_NE(failed.failure()->message().find(quality), std::string_view::npos);
+      const auto *details = failed.failure()->error().details_as_io_signal();
+      ASSERT_NE(details, nullptr);
+      ASSERT_NE(details->quality(), nullptr);
+      EXPECT_EQ(details->quality()->string_view(), quality);
+      ASSERT_NE(details->reference(), nullptr);
+      EXPECT_EQ(details->reference()->signal_name()->string_view(), "di1");
       EXPECT_FALSE(Written(*rig.store, "part"));
     }
   }
@@ -158,7 +161,7 @@ TEST(IoSignalReference, ATransportFailureIsNotTurnedIntoAnInputValue) {
   ASSERT_TRUE(action->Enter(context).running());
   const LeafStep failed = JudgeAct(*action, context, LinkLost{LinkId::kExecutionHost, nullptr});
   ASSERT_TRUE(failed.failed());
-  EXPECT_EQ(Member(PresentedDetails(*failed.failure()), "outcome"), Text("unknown"));
+  EXPECT_EQ(failed.failure()->error().details_as_owner_state()->outcome()->string_view(), "unknown");
   EXPECT_FALSE(Written(*rig.store, "part"));
   EXPECT_EQ(context.sent.size(), 1U);
 }
@@ -188,12 +191,16 @@ TEST(IoSignalReference, AHostRefusedRegistrationSendsNoScopeRelease) {
   auto action = rig.Make("io.wait_for_input", WaitParameters());
   auto context = rig.Context();
   ASSERT_TRUE(action->Enter(context).running());
-  const LeafStep failed = JudgeAct(*action,
-      context, RefusalOf(context.LastRef(), "stale_generation", {{"reason", Text("io_watch_generation_stale")}}));
+  const LeafStep failed = JudgeAct(
+      *action, context,
+      RefusalOf(context.LastRef(), "stale_generation", {}, ErrorReason::io_watch_generation_stale));
   ASSERT_TRUE(failed.failed());
-  EXPECT_EQ(failed.failure()->code(), "stale_generation");
-  EXPECT_EQ(PresentedDetails(*failed.failure()),
-            (CanonicalValue::Object{{"reason", Text("io_watch_generation_stale")}}));
+  EXPECT_EQ(failed.failure()->code(), "io_wait_refused");
+  const auto *cause = failed.failure()->error().cause();
+  ASSERT_NE(cause, nullptr);
+  ASSERT_NE(cause->code(), nullptr);
+  EXPECT_EQ(cause->code()->string_view(), "stale_generation");
+  EXPECT_EQ(cause->reason(), std::optional<ErrorReason>(ErrorReason::io_watch_generation_stale));
   EXPECT_EQ(context.sent.size(), 1U);
   EXPECT_TRUE(rig.after.requests.empty());
 }
@@ -270,7 +277,10 @@ TEST(IoSignalReference, OwnerFailuresFailTheNodeAndRelease) {
     ASSERT_TRUE(action->Enter(context).running());
     const LeafStep failed = JudgeAct(*action, context, RefusalOf(context.LastRef(), "io_signal_unbound"));
     ASSERT_TRUE(failed.failed());
-    EXPECT_EQ(failed.failure()->code(), "io_signal_unbound");
+    // OD-531 / OD-517 E-1: the wait's own code, the host's refusal its cause.
+    EXPECT_EQ(failed.failure()->code(), "io_wait_refused");
+    ASSERT_NE(failed.failure()->cause(), nullptr);
+    EXPECT_EQ(failed.failure()->cause()->code()->string_view(), "io_signal_unbound");
     EXPECT_EQ(context.sent.size(), 1U);
     EXPECT_TRUE(rig.after.requests.empty());
   }
@@ -440,7 +450,10 @@ TEST(IoSignalReference, CountModeCountsOperatorStopHeldTime) {
 // KEEP-AS-REFERENCE test_io_signal_nodes.py::test_actual_stale_generation_refusal_fails_the_wait_with_its_reason:
 // the host refuses a watch whose signal identity is no longer current
 // (code `stale_generation`, reason `io_watch_generation_stale`,
-// io_signal_subsystem.cpp `stale`); the wait fails with the reason.
+// io_signal_subsystem.cpp `stale`); the wait fails with that refusal whole.
+// CHANGED-BY: OD-517 E-1 — the node reported the host's reason as its code
+// (`io_watch_generation_stale`); now code `stale_generation` with reason
+// `io_watch_generation_stale` beside it.
 TEST(IoSignalReference, ActualStaleGenerationRefusalFailsTheWaitWithItsReason) {
   Rig rig;
   auto action = rig.Make("io.wait_for_input", WaitParameters());
@@ -448,10 +461,15 @@ TEST(IoSignalReference, ActualStaleGenerationRefusalFailsTheWaitWithItsReason) {
   ASSERT_TRUE(action->Enter(context).running());
   const RequestRef watch = context.LastRef();
   ASSERT_TRUE(JudgeAct(*action, context, Registered(context, watch, "1")).running());
-  const LeafStep failed = JudgeAct(*action,
-      context, RefusalOf(watch, "stale_generation", {{"reason", Text("io_watch_generation_stale")}}));
+  const LeafStep failed = JudgeAct(
+      *action, context, RefusalOf(watch, "stale_generation", {}, ErrorReason::io_watch_generation_stale));
   ASSERT_TRUE(failed.failed());
-  EXPECT_EQ(failed.failure()->code(), "io_watch_generation_stale");
+  // OD-531 / OD-517 E-1: the wait's own code, the host's refusal its cause.
+  EXPECT_EQ(failed.failure()->code(), "io_wait_refused");
+  const auto *cause = failed.failure()->cause();
+  ASSERT_NE(cause, nullptr);
+  EXPECT_EQ(cause->code()->string_view(), "stale_generation");
+  EXPECT_EQ(cause->reason(), std::optional<ErrorReason>(ErrorReason::io_watch_generation_stale));
 }
 
 // CHANGED-BY D8 test_io_signal_nodes.py::test_watch_port_refuses_an_edge_condition:

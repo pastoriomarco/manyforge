@@ -34,8 +34,8 @@ struct IsaacLaneSettings final {
 /// The installed lane folder (`share/manyforge_isaac_adapter/lane`).
 [[nodiscard]] std::filesystem::path installed_isaac_lane_dir();
 
-/// Reads the lane folder; throws std::invalid_argument naming the missing or
-/// invalid setting.
+/// Reads the lane folder; throws `core::ProblemError` (a std::invalid_argument)
+/// with the schema path and problem kind of the missing or invalid setting.
 [[nodiscard]] IsaacLaneSettings load_isaac_lane_settings(const std::filesystem::path &lane_dir);
 
 /// The lane's `LaunchContribution` for one model row: the topic-based

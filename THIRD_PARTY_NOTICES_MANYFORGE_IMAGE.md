@@ -26,8 +26,8 @@ npm packages in the frontend's production dependency closure: `manyforge_compose
 their owners' licence files and writes `packages.txt` when the image is built, so the list always matches the bundle in
 that image; ManyForge never writes or infers a licence for them.
 
-One of them does not come from the npm registry:
+The bundle also compiles one package that is not installed by npm (the script lists it with the npm packages):
 
 | Component | Version | Licence | How it is used | Source | Evidence |
 | --- | --- | --- | --- | --- | --- |
-| FlatBuffers TypeScript runtime (`flatbuffers`) | 25.12.19, `7e163021e59cca4f8e1e35a7c828b5c6b7915953` (npm publishes no 25.12.19) | Apache-2.0 (Copyright 2014 Google Inc.), no NOTICE file | the browser status stream's readers (flatc `--ts`, `manyforge_link_schema`) | the pinned `.docker/flatbuffers` source tree (`scripts/setup-docker.sh` `FLATBUFFERS_PINNED_REF`), a local package of the frontend | ledger (`cfc7749b…`), as the reference ROS image's FlatBuffers row |
+| FlatBuffers TypeScript runtime (`flatbuffers`) | 25.12.19, `7e163021e59cca4f8e1e35a7c828b5c6b7915953` (npm publishes no 25.12.19) | Apache-2.0 (Copyright 2014 Google Inc.), no NOTICE file | the browser status stream's readers (flatc `--ts`, `manyforge_link_schema`) | the pinned `.docker/flatbuffers` source tree (`scripts/setup-docker.sh` `FLATBUFFERS_PINNED_REF`): its `ts/` sources, in the reference ROS image under `/opt/manyforge/flatbuffers-25.12.19/ts`, compiled by the frontend build (`scripts/frontend-check.sh`) into the bundle | ledger (`cfc7749b…`), as the reference ROS image's FlatBuffers row |

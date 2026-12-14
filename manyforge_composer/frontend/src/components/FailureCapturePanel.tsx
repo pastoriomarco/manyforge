@@ -3,6 +3,7 @@ import { useEffect, useRef, useState } from 'react';
 import { api } from '../api/client';
 import { parseProgramFlightRecorder } from '../api/parsers/historian';
 import { localText, utcText } from '../state/componentPresentation';
+import { historianEventText } from '../state/structuredError';
 import { errorMessage } from '../state/structuralResource';
 import type {
   HistorianCapture,
@@ -228,7 +229,7 @@ export function FailureCapturePanel({ open }: { open: boolean }) {
                   <span>{stored.event.occurredAtWall}</span>
                   <span>{stored.event.conditionSeverity}</span>
                   <span>{stored.event.component}</span>
-                  <span>{stored.event.message}</span>
+                  <span>{historianEventText(stored.event)}</span>
                 </li>
               ))}
               {(olderCursor !== null || showingOlder) && (

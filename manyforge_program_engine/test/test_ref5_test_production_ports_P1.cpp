@@ -36,11 +36,6 @@ using Object = CanonicalValue::Object;
   return Key(NodeOutcomeKey(id), "string", KeyAccess::kRead, Str(std::string(kNodeOutcomeNone)));
 }
 
-/// A refusal of `ref` with its code and reason (the Kernel's refusal shape).
-[[nodiscard]] HeldEvent RefusedWith(const RequestRef ref, std::string code, std::string reason) {
-  return RefusalFrame(ref.link, ref.request_id, std::move(code), {{"reason", Str(std::move(reason))}});
-}
-
 [[nodiscard]] const CanonicalValue &M(const SentRequest &request, const std::string_view name) {
   return Field(request.members, name);
 }
@@ -96,8 +91,8 @@ TEST(ControlRequestReference, ResetReplyDecidesTheNodeNotAnObservedState) {
     ASSERT_EQ(context.sent.size(), 1U);
     const LeafStep failed = JudgeAct(*action, context, ResultOf(context, context.LastRef(), {{"outcome", CanonicalValue("failed")},
                                        {"error", CanonicalValue(Object{{"code", CanonicalValue("operation_reset_failed")},
-                                                                       {"message", CanonicalValue("still resident")},
-                                                                       {"details", CanonicalValue(Object{})}})}}));
+                                                                       {"details", CanonicalValue(Object{})},
+                                                                       {"producer", CanonicalValue("kernel")}})}}));
     ASSERT_TRUE(failed.failed());
     EXPECT_EQ(failed.failure()->code(), "operation_reset_failed");
     EXPECT_EQ(context.sent.size(), 1U);  // the reset is sent once
@@ -151,10 +146,10 @@ TEST(ControlRequestReference, ResetRefusedAsNotQuiescentKeepsItsReason) {
   auto context = rig.Context("control");
   ASSERT_TRUE(action->Enter(context).running());
   const LeafStep step = JudgeAct(*action,
-      context, RefusedWith(context.LastRef(), "execution_rejected", "prepared_execution_not_quiescent"));
+      context, RefusalOf(context.LastRef(), "execution_rejected", {}, ErrorReason::prepared_execution_not_quiescent));
   ASSERT_TRUE(step.failed());
   EXPECT_EQ(step.failure()->code(), "execution_rejected");
-  EXPECT_EQ(PresentedDetails(*step.failure()), (Object{{"reason", Str("prepared_execution_not_quiescent")}}));
+  EXPECT_TRUE(step.failure()->has_reason(ErrorReason::prepared_execution_not_quiescent));
   EXPECT_EQ(context.sent.size(), 1U);
 }
 
@@ -233,11 +228,11 @@ TEST(MotionAdmissionReference, ALostAdmissionReplyFailsUnknownAndIsNeverResent) 
   auto context = rig.Context();
   ASSERT_TRUE(action->Enter(context).running());
   ASSERT_EQ(context.sent.size(), 1U);
-  // The details' reason is the schema's closed enum (error_details.fbs
-  // HistErrorDetailsExecutionOwnerUnavailable: `limit_expired`, the
-  // gateway's only one; 0.4.1's `lost` text cannot be carried).
+  // The reason is the schema's closed enum for the code
+  // (execution_owner_unavailable: `limit_expired`, the gateway's only one;
+  // 0.4.1's `lost` text cannot be carried).
   const LeafStep step =
-      JudgeAct(*action, context, RefusedWith(context.LastRef(), "execution_owner_unavailable", "limit_expired"));
+      JudgeAct(*action, context, RefusalOf(context.LastRef(), "execution_owner_unavailable", {}, ErrorReason::limit_expired));
   ASSERT_TRUE(step.failed());
   EXPECT_EQ(step.failure()->code(), "operation_admission_outcome_unknown");
   EXPECT_EQ(context.sent.size(), 1U);

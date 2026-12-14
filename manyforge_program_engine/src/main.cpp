@@ -49,9 +49,12 @@
 
 #include <manyforge_core/process_diagnostics.hpp>
 #include <manyforge_core/types/error_catalog.generated.hpp>
+#include <manyforge_core/types/typed_error.hpp>
 #include <manyforge_headless/gateway_core.hpp>
 #include <manyforge_headless/program_link.hpp>
 #include <manyforge_private_stream/engine_link.hpp>
+
+#include <flatbuffers/flatbuffers.h>
 
 #include <signal.h>
 #include <unistd.h>
@@ -65,6 +68,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <variant>
 #include <vector>
 
 namespace {
@@ -89,12 +93,24 @@ void HandleStopSignal(int) {
 class StartRefused : public std::runtime_error {
  public:
   explicit StartRefused(engine::TypedError error)
-      : std::runtime_error(std::string(error.message())), error_(std::move(error)) {}
+      : std::runtime_error(engine::ErrorJson(error)), error_(std::move(error)) {}
   [[nodiscard]] const engine::TypedError &error() const noexcept { return error_; }
 
  private:
   engine::TypedError error_;
 };
+
+/// A core error as the engine's own typed error (the same code, reason,
+/// details, cause and outside text); `producer_if_none` names this boundary
+/// when the error names none. The loop's internal fault and a gateway
+/// refusal cross into the engine this way.
+[[nodiscard]] engine::TypedError EngineError(const manyforge::core::ErrorDTO &error,
+                                             const std::string_view producer_if_none = {}) {
+  flatbuffers::FlatBufferBuilder builder;
+  builder.Finish(manyforge::link::LinkError::Pack(builder, &error));
+  return engine::TypedError::CopyOf(
+      *flatbuffers::GetRoot<manyforge::link::LinkError>(builder.GetBufferPointer()), producer_if_none);
+}
 
 void InstallSignalHandlers() {
   struct sigaction action {};
@@ -181,8 +197,12 @@ int Serve(const engine::EngineOptions &options) {
   // L3 (S2.6): connected at the first run start whose Program has a model
   // node; never reopened.
   engine::ModelLinkPort model(
-      [&manager_root, connect_limit] {
-        return manager_root.Connect(manyforge::engine_link::kModelReceiverSocketName, connect_limit);
+      [&manager_root, connect_limit]() -> std::variant<int, engine::TypedError> {
+        try {
+          return manager_root.Connect(manyforge::engine_link::kModelReceiverSocketName, connect_limit);
+        } catch (const gateway::GatewayError &error) {
+          return EngineError(error.error(), engine::kEngineProducer);
+        }
       },
       options.application_start_id, loop);
   loop.AttachLink(engine::LinkId::kExecutionHost, host);
@@ -241,9 +261,10 @@ int Serve(const engine::EngineOptions &options) {
   // (its reads are owner requests; the loop takes their answers).
   owner.EstablishBetweenRunsSource();
 
-  loop.RunUntil(g_stop, progress, [&log, &liveness](std::string message) {
-    log.Line(manyforge::core::LogSeverity::kError, engine::kEngineInternalErrorCode, message);
-    liveness.LatchInternalError(std::move(message));
+  loop.RunUntil(g_stop, progress, [&log, &liveness](manyforge::core::ErrorDTO error) {
+    log.Line(manyforge::core::LogSeverity::kError, engine::kEngineInternalErrorCode,
+             manyforge::core::ErrorJson(error));
+    liveness.LatchInternalError(EngineError(error));
   });
 
   // Shutdown: commands first, then status and liveness, the links, the
@@ -266,20 +287,24 @@ int Serve(const engine::EngineOptions &options) {
 int main(int argc, char **argv) {
   manyforge::core::SetProcessRole("program_runner");
   manyforge::core::InstallCrashEvidence();
-  const auto refuse = [](const std::string_view code, const std::string_view message) {
-    manyforge::core::LogLine(manyforge::core::LogSeverity::kError, message, code);
-    return engine::StartRefusalExitStatus(code);
+  const auto refuse = [](const engine::TypedError &refused) {
+    manyforge::core::LogLine(manyforge::core::LogSeverity::kError, engine::ErrorJson(refused), refused.code());
+    return engine::StartRefusalExitStatus(refused.code());
   };
   try {
     InstallSignalHandlers();
     auto parsed = engine::ParseEngineOptions(std::vector<std::string>(argv + 1, argv + argc));
     if (const auto *refused = std::get_if<engine::TypedError>(&parsed))
-      return refuse(refused->code(), refused->message());
+      return refuse(*refused);
     return Serve(std::get<engine::EngineOptions>(parsed));
   } catch (const StartRefused &refused) {
-    return refuse(refused.error().code(), refused.error().message());
+    return refuse(refused.error());
   } catch (const gateway::GatewayError &error) {
-    return refuse(error.code(), error.what());
+    // The gateway's typed error (the Manager's own): its code and its
+    // compact JSON.
+    manyforge::core::LogLine(manyforge::core::LogSeverity::kError,
+                             manyforge::core::ErrorJson(error.error()), error.code());
+    return engine::StartRefusalExitStatus(error.code());
   } catch (const std::exception &error) {
     manyforge::core::LogLine(manyforge::core::LogSeverity::kError, error.what());
     return 70;

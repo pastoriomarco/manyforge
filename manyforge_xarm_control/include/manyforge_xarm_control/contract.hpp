@@ -17,6 +17,7 @@
 #include <array>
 #include <chrono>
 #include <cstdint>
+#include <functional>
 #include <optional>
 #include <stop_token>
 #include <string>
@@ -24,6 +25,7 @@
 #include <vector>
 
 #include <manyforge_core/types/component_lifecycle.hpp>
+#include <manyforge_core/types/error_code.hpp>
 #include <manyforge_core/types/geometry.hpp>
 
 namespace manyforge::xarm_control {
@@ -94,10 +96,15 @@ enum class XArmServiceCallOutcome : std::uint8_t {
   kUnknown,
 };
 
+/// Why a driver call ended without `ret == 0` (H-8, OD-517): the shared
+/// `controller_call` arm's call-reason enum, which a call's error carries as
+/// `link::ErrorDetailsControllerCallT::call_reason`.
+using XArmServiceCallReason = link::ErrorDetailsControllerCallCallReason;
+
 struct XArmServiceCallResult final {
   XArmServiceCallOutcome outcome{XArmServiceCallOutcome::kNotSent};
-  /// Typed reason token (`xarm_service_*`); empty on success.
-  std::string reason;
+  /// Why the call was not sent or did not succeed; absent once it did.
+  std::optional<XArmServiceCallReason> reason;
   /// The vendor's `ret`, when an answer arrived.
   std::optional<std::int32_t> vendor_return;
 };
@@ -117,8 +124,9 @@ inline constexpr std::string_view kRobotControllerUnresponsiveCode =
 
 /// A sent vendor call that got no answer within its bound, as opposed to an
 /// answer that refused or failed.
-[[nodiscard]] inline bool XArmCallUnanswered(const std::string_view reason) {
-  return reason == "xarm_service_timeout" || reason == "xarm_service_no_response";
+[[nodiscard]] inline bool XArmCallUnanswered(const std::optional<XArmServiceCallReason> reason) {
+  return reason == XArmServiceCallReason::xarm_service_timeout ||
+         reason == XArmServiceCallReason::xarm_service_no_response;
 }
 
 /// The two I/O banks of an xArm-family robot: the control box's (CI/DI
@@ -153,10 +161,16 @@ public:
   SetTcpLoad(double mass_kg, const std::array<double, 3> &center_of_mass_m,
              std::chrono::nanoseconds timeout, std::stop_token cancellation) const = 0;
   /// `set_cgpio_digital` / `set_tgpio_digital` with the driver's defaults
-  /// (no `sync=False`, no delay).
-  [[nodiscard]] virtual XArmServiceCallResult
-  SetDigitalOutput(XArmIoBank bank, int ionum, bool value, std::chrono::nanoseconds timeout,
-                   std::stop_token cancellation) const = 0;
+  /// (no `sync=False`, no delay), without waiting: sends one request and
+  /// returns its id; `answered` runs on the driver node's executor with the
+  /// vendor `ret`. None: not sent (the service isn't discovered). Never
+  /// resent; the caller drops a request it no longer waits for with
+  /// `ForgetDigitalOutput` (the I/O write model decides a write's end).
+  [[nodiscard]] virtual std::optional<std::int64_t>
+  SendDigitalOutput(XArmIoBank bank, int ionum, bool value,
+                    std::function<void(std::int32_t vendor_return)> answered) const = 0;
+  /// Stops waiting for request `request`: a later answer is dropped.
+  virtual void ForgetDigitalOutput(XArmIoBank bank, std::int64_t request) const = 0;
   /// The fork's `system_control` (1 = shut down, 2 = reboot).
   [[nodiscard]] virtual XArmServiceCallResult
   SystemControl(int value, std::chrono::nanoseconds timeout,

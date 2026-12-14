@@ -16,6 +16,7 @@
 #include <manyforge_core/time/manual_scheduler.hpp>
 #include <manyforge_core/trajectory/trajectory_sampler.hpp>
 #include <manyforge_core/types/prepared_execution.hpp>
+#include <manyforge_core/types/typed_error.hpp>
 
 #include <algorithm>
 #include <atomic>
@@ -52,7 +53,7 @@ seam_binding(bool distinct_compiled_joint_names = false) {
       core::ProviderManifestRevision(Digest('2'));
   auto sealed = core::verify_runtime_participant_binding(std::move(value));
   if (!sealed.ok())
-    throw std::logic_error(sealed.error().message);
+    throw std::logic_error(sealed.error().code);
   return std::move(sealed.value());
 }
 
@@ -346,8 +347,7 @@ made_plan(const core::ResolvedParticipantStopStageDTO &stage) {
     base.escalation_stages.push_back(command.resolved_stage);
   const auto made_base = core::MakeResolvedStopBasePlan(std::move(base));
   if (!made_base.ok())
-    throw std::logic_error(made_base.error().message + ": " +
-                           made_base.error().details.at("reason"));
+    throw std::logic_error(core::ErrorJson(made_base.error()));
   // The retained settle thresholds equal the fixture's controlled defaults.
   std::vector<core::HardStopResourceLimitDTO> retained_limits;
   for (const auto &resource : binding.value().resources)
@@ -364,8 +364,7 @@ made_plan(const core::ResolvedParticipantStopStageDTO &stage) {
        core::MotionInterruptNodeCategory::kGeneric},
       binding.value().resources, retained_limits);
   if (!made.ok())
-    throw std::logic_error(made.error().message + ": " +
-                           made.error().details.at("reason"));
+    throw std::logic_error(core::ErrorJson(made.error()));
   return std::move(made.value());
 }
 
@@ -513,7 +512,7 @@ public:
   void PathSample(double cursor) {
     const auto sampled = core::sample_trajectory(trajectory, cursor);
     if (!sampled.ok())
-      throw std::logic_error(sampled.error().message);
+      throw std::logic_error(sampled.error().code);
     Sample(cursor, sampled.value().positions_rad,
            sampled.value().velocities_rad_s);
     auto sample = *port->ReadSample();
@@ -621,7 +620,7 @@ CorePreparedParticipant(const CoreStopSeam &world,
   const fixture::StateChannel initial(world.binding);
   const auto state = initial.current_controlled_state();
   if (!state.ok())
-    throw std::logic_error(state.error().message);
+    throw std::logic_error(state.error().code);
   request.start_state = state.value();
   const auto digest = core::ContentDigest("sha256:" + std::string(64U, 'a'));
   core::PreparedMotionExecutionDTO motion{
@@ -741,11 +740,11 @@ public:
     const auto prepared = CorePreparedParticipant(world, stage);
     const auto result = participant->Prepare(prepared, execution_id);
     if (result.state != core::PrepareParticipantResultStateDTO::kPrepared)
-      throw std::logic_error(result.error ? result.error->message
+      throw std::logic_error(result.error ? result.error->code
                                           : "Core Prepare rejected");
     auto handle = participant->Dispatch(prepared, stage.controller_goal_id);
     if (handle.get_snapshot().state == core::ExecutionState::kFailed)
-      throw std::logic_error(handle.get_snapshot().error->message);
+      throw std::logic_error(handle.get_snapshot().error->code);
     world.Executing(CoreStopSeam::Key(stage));
     return handle;
   }
@@ -823,7 +822,7 @@ TEST(CoreStopQualificationSeamTest,
     const auto result = seam.participant->TranslateStopStage(
         stage, remaining_budget(stage), {});
     ASSERT_EQ(result.outcome, core::ParticipantStopStageOutcomeDTO::kSucceeded)
-        << (result.error ? result.error->message : "no diagnostic");
+        << (result.error ? result.error->code : "no diagnostic");
     EXPECT_EQ(result.attempt_disposition,
               core::StopStageAttemptDispositionDTO::kDispatched);
     EXPECT_EQ(world.ticks, 1U);
@@ -916,7 +915,7 @@ TEST(CoreStopQualificationSeamTest,
   const auto result =
       seam.participant->TranslateStopStage(stage, remaining_budget(stage), {});
   ASSERT_EQ(result.outcome, core::ParticipantStopStageOutcomeDTO::kSucceeded)
-      << (result.error ? result.error->message : "no diagnostic");
+      << (result.error ? result.error->code : "no diagnostic");
   ASSERT_EQ(result.evidence_items.size(), 2U);
   EXPECT_EQ(world.port->commands().size(), commands);
   EXPECT_TRUE(world.Calls<CoreStopSeam::Port::ReplaceCall>().empty());
@@ -957,7 +956,7 @@ TEST(CoreStopQualificationSeamTest,
   EXPECT_EQ(result.attempt_disposition,
             core::StopStageAttemptDispositionDTO::kDispatched);
   ASSERT_EQ(result.outcome, core::ParticipantStopStageOutcomeDTO::kSucceeded)
-      << (result.error ? result.error->message : "no diagnostic");
+      << (result.error ? result.error->code : "no diagnostic");
   EXPECT_FALSE(result.error);
   EXPECT_EQ(result.actual_provider_contract_mode,
             core::MotionControlledStopMode::kSoftOnPath);
@@ -1012,9 +1011,11 @@ TEST(CoreStopQualificationSeamTest,
               core::StopStageAttemptDispositionDTO::kNotDispatched);
     EXPECT_EQ(result.outcome, core::ParticipantStopStageOutcomeDTO::kFailed);
     ASSERT_TRUE(result.error);
-    EXPECT_EQ(result.error->details.at("reason"),
-              end == 3 ? "resolved_stop_stage_dispatch_membership_unavailable"
-                       : "prepared_goal_not_active");
+    EXPECT_TRUE(core::HasReason(
+        *result.error,
+        end == 3
+            ? core::ErrorReason::resolved_stop_stage_dispatch_membership_unavailable
+            : core::ErrorReason::prepared_goal_not_active));
     for (const auto &item : result.evidence_items)
       EXPECT_EQ(item.state, core::StopEvidenceItemStateDTO::kMissing);
     EXPECT_TRUE(world.port->commands().empty());
@@ -1062,8 +1063,8 @@ TEST(CoreStopQualificationSeamTest,
     EXPECT_EQ(result.outcome, core::ParticipantStopStageOutcomeDTO::kFailed);
     ASSERT_TRUE(result.error);
     EXPECT_EQ(result.error->code, "motion_interrupt_backend_stop_failed");
-    EXPECT_EQ(result.error->details.at("reason"),
-              "resolved_stop_stage_budget_invalid");
+    EXPECT_TRUE(core::HasReason(*result.error,
+                                core::ErrorReason::resolved_stop_stage_budget_invalid));
     EXPECT_TRUE(world.port->commands().empty());
   }
 }
@@ -1088,7 +1089,7 @@ TEST(CoreStopQualificationSeamTest,
   const auto result =
       seam.participant->TranslateStopStage(stage, remaining_budget(stage), {});
   ASSERT_EQ(result.outcome, core::ParticipantStopStageOutcomeDTO::kSucceeded)
-      << (result.error ? result.error->message : "no diagnostic");
+      << (result.error ? result.error->code : "no diagnostic");
   EXPECT_EQ(result.attempt_disposition,
             core::StopStageAttemptDispositionDTO::kDispatched);
   ASSERT_EQ(result.evidence_items.size(), 1U);
@@ -1135,7 +1136,7 @@ TEST(CoreStopQualificationSeamTest,
   const auto result =
       seam.participant->TranslateStopStage(stage, remaining_budget(stage), {});
   ASSERT_EQ(result.outcome, core::ParticipantStopStageOutcomeDTO::kSucceeded)
-      << (result.error ? result.error->message : "no diagnostic");
+      << (result.error ? result.error->code : "no diagnostic");
   EXPECT_EQ(result.attempt_disposition,
             core::StopStageAttemptDispositionDTO::kDispatched);
   EXPECT_EQ(result.actual_provider_contract_mode,
@@ -1208,8 +1209,8 @@ TEST(CoreStopQualificationSeamTest,
       stage, remaining_budget(stage), cancellation.get_token());
   EXPECT_EQ(result.outcome, core::ParticipantStopStageOutcomeDTO::kFailed);
   ASSERT_TRUE(result.error);
-  EXPECT_EQ(result.error->details.at("reason"),
-            "stop_stage_cancelled_after_dispatch");
+  EXPECT_TRUE(core::HasReason(*result.error,
+                              core::ErrorReason::stop_stage_cancelled_after_dispatch));
   EXPECT_FALSE(world.helper->OriginalPathCursor(std::nullopt));
   ASSERT_EQ(world.Calls<CoreStopSeam::Port::ReplaceCall>().size(), 1U);
 }
@@ -1226,15 +1227,25 @@ TEST(CoreStopQualificationSeamTest,
             core::StopStageAttemptDispositionDTO::kNotDispatched);
   EXPECT_EQ(result.outcome, core::ParticipantStopStageOutcomeDTO::kFailed);
   ASSERT_TRUE(result.error);
-  EXPECT_LE(result.error->details.size(), 8U);
-  EXPECT_EQ(result.error->details.at("reason"),
-            "soft_on_path_retimer_not_dispatchable");
-  EXPECT_EQ(result.error->details.at("recommended_disposition"), "hard_stop");
-  EXPECT_EQ(result.error->details.at("stop_disposition"),
-            "planner_selected_hard_stop");
-  EXPECT_EQ(result.error->details.at("details_truncated"), "true");
-  EXPECT_GT(std::stod(result.error->details.at("handoff_path_time_s")), 0.0);
-  EXPECT_LT(std::stod(result.error->details.at("handoff_path_time_s")), 5.0);
+  EXPECT_EQ(result.error->code, "motion_interrupt_backend_stop_failed");
+  EXPECT_TRUE(core::HasReason(*result.error,
+                              core::ErrorReason::controlled_stop_planner_failed));
+  const auto* stage_details =
+      core::DetailsOf<link::ErrorDetailsStopFailureT>(*result.error);
+  ASSERT_NE(stage_details, nullptr);
+  using StopDisposition =
+      decltype(link::ErrorDetailsStopFailureT::stop_disposition)::value_type;
+  ASSERT_TRUE(stage_details->stop_disposition.has_value());
+  EXPECT_EQ(*stage_details->stop_disposition, StopDisposition::planner_selected_hard_stop);
+  ASSERT_NE(result.error->cause, nullptr);
+  const auto planner = core::ErrorOf(*result.error->cause);
+  EXPECT_TRUE(core::HasReason(
+      planner, core::ErrorReason::soft_on_path_retimer_not_dispatchable));
+  // The planner's details (recommended disposition, handoff path time) are
+  // not on the cause (OD-547 (3)): its writer's record holds them.
+  // CHANGED-BY: sx-3045 (typed errors): the planner's diagnostics are the
+  // retimer error's typed cause; `details_truncated` and the 8-entry map bound
+  // no longer exist (the arm is typed and schema-bounded).
   EXPECT_TRUE(world.port->commands().empty());
 }
 
@@ -1262,7 +1273,7 @@ TEST(CoreStopQualificationSeamTest,
     } else {
       EXPECT_EQ(result.outcome,
                 core::ParticipantStopStageOutcomeDTO::kSucceeded)
-          << (result.error ? result.error->message : "no diagnostic");
+          << (result.error ? result.error->code : "no diagnostic");
       ASSERT_EQ(world.Calls<CoreStopSeam::Port::ReplaceCall>().size(), 1U);
     }
   }
@@ -1284,7 +1295,7 @@ TEST(CoreStopQualificationSeamTest,
   const auto result =
       world.helper->TranslateStopStage(stage, remaining_budget(stage), {});
   ASSERT_EQ(result.outcome, core::ParticipantStopStageOutcomeDTO::kSucceeded)
-      << (result.error ? result.error->message : "no diagnostic");
+      << (result.error ? result.error->code : "no diagnostic");
   EXPECT_EQ(result.attempt_disposition,
             core::StopStageAttemptDispositionDTO::kDispatched);
   EXPECT_EQ(result.actual_provider_contract_mode,
@@ -1330,7 +1341,7 @@ TEST(CoreStopQualificationSeamTest,
   const auto result =
       seam.participant->TranslateStopStage(stage, remaining_budget(stage), {});
   ASSERT_EQ(result.outcome, core::ParticipantStopStageOutcomeDTO::kSucceeded)
-      << (result.error ? result.error->message : "no diagnostic");
+      << (result.error ? result.error->code : "no diagnostic");
   ASSERT_TRUE(retargeted);
   EXPECT_EQ(handle.get_snapshot().state, core::ExecutionState::kStopped);
   EXPECT_TRUE(world.Calls<CoreStopSeam::Port::SetScaleCall>().empty());
@@ -1488,7 +1499,7 @@ TEST(CoreStopQualificationSeamTest,
   const auto result =
       seam.participant->TranslateStopStage(stage, remaining_budget(stage), {});
   ASSERT_EQ(result.outcome, core::ParticipantStopStageOutcomeDTO::kSucceeded)
-      << (result.error ? result.error->message : "no diagnostic");
+      << (result.error ? result.error->code : "no diagnostic");
   EXPECT_EQ(handle.get_snapshot().state, core::ExecutionState::kStopped);
   EXPECT_EQ(
       world.scheduler.pending_count(core::SchedulerPriority::ControllerCommand),
@@ -1512,8 +1523,8 @@ TEST(CoreStopQualificationSeamTest,
       world.helper->TranslateStopStage(stage, remaining_budget(stage), {});
   EXPECT_EQ(result.outcome, core::ParticipantStopStageOutcomeDTO::kFailed);
   ASSERT_TRUE(result.error);
-  EXPECT_EQ(result.error->details.at("reason"),
-            "soft_on_path_stop_delta_budget_exceeded");
+  EXPECT_TRUE(core::HasReason(*result.error,
+                              core::ErrorReason::soft_on_path_stop_delta_budget_exceeded));
   const auto replaces = world.Calls<CoreStopSeam::Port::ReplaceCall>();
   const auto cancels = world.Calls<CoreStopSeam::Port::CancelCall>();
   ASSERT_EQ(replaces.size(), 1U);
@@ -1537,7 +1548,7 @@ TEST(CoreStopQualificationSeamTest,
   EXPECT_EQ(result.attempt_disposition,
             core::StopStageAttemptDispositionDTO::kNotDispatched);
   ASSERT_TRUE(result.error);
-  EXPECT_EQ(result.error->details.at("reason"), "prepared_goal_not_active");
+  EXPECT_TRUE(core::HasReason(*result.error, core::ErrorReason::prepared_goal_not_active));
   EXPECT_TRUE(world.Calls<CoreStopSeam::Port::ReplaceCall>().empty());
   const auto after = world.port->ReadGoal(CoreStopSeam::Key(stage));
   ASSERT_TRUE(before && after);
@@ -1573,8 +1584,8 @@ TEST(CoreStopQualificationSeamTest,
   ASSERT_TRUE(hard_issued);
   EXPECT_EQ(result.outcome, core::ParticipantStopStageOutcomeDTO::kFailed);
   ASSERT_TRUE(result.error);
-  EXPECT_EQ(result.error->details.at("reason"),
-            "stop_stage_cancelled_after_dispatch");
+  EXPECT_TRUE(core::HasReason(*result.error,
+                              core::ErrorReason::stop_stage_cancelled_after_dispatch));
   ASSERT_EQ(world.Calls<CoreStopSeam::Port::ReplaceCall>().size(), 1U);
   EXPECT_FALSE(world.Calls<CoreStopSeam::Port::CancelCall>().empty());
   // Native worker state/rearm phases retire. A canceled wait does not prove
@@ -1619,7 +1630,7 @@ TEST(CoreStopQualificationSeamTest,
     const auto result =
         world.helper->TranslateStopStage(stage, remaining_budget(stage), {});
     ASSERT_EQ(result.outcome, core::ParticipantStopStageOutcomeDTO::kSucceeded)
-        << (result.error ? result.error->message : "no diagnostic");
+        << (result.error ? result.error->code : "no diagnostic");
     EXPECT_EQ(result.actual_provider_contract_mode,
               core::MotionControlledStopMode::kSpringBackHold);
     const auto replaces = world.Calls<CoreStopSeam::Port::ReplaceCall>();

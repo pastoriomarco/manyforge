@@ -28,7 +28,7 @@ with `./manyforge`) as described in
 [`DEVELOPMENT_WORKBENCH.md`](DEVELOPMENT_WORKBENCH.md).
 
 1. Prepare the host ([Prerequisites](#prerequisites) below): Docker Engine,
-   `git`, Python 3, and enough disk for the image and build caches.
+   `git`, bash (no host Python needed), and enough disk for the image and build caches.
 1. Clone `manyforge` and change into the checkout.
 1. Optional: write the [site settings](DEVELOPMENT_WORKBENCH.md#site-settings)
    file (robot addresses, project folders) and export

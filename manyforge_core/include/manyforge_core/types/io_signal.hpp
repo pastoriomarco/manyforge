@@ -122,7 +122,6 @@ struct IoSignalLimitsDTO final {
   std::size_t records_per_source;
   std::size_t maximum_watches;
   std::size_t maximum_identity_bytes;
-  std::size_t maximum_error_bytes;
   /// Exact installed-source overrides; the common bound remains for direct callers.
   std::map<InterruptSourceId, std::size_t> records_per_source_overrides{};
 };

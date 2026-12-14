@@ -77,7 +77,7 @@ struct HostApplyResult final {
 
   [[nodiscard]] bool valid() const noexcept {
     return (outcome == HostApplyOutcome::kSucceeded) != error.has_value() &&
-           (!error || (!error->code.empty() && !error->message.empty()));
+           (!error || !error->code.empty());
   }
   friend bool operator==(const HostApplyResult &, const HostApplyResult &) = default;
 };
@@ -248,9 +248,7 @@ public:
   InspectInstalledComponentProcesses(
       const ManagerComponentProcessInventoryRequestDTO &) {
     return manyforge::core::Result<ManagerComponentProcessInventoryResultDTO>::
-        Err({"installed_process_inspection_unavailable",
-             "installed component process inspection is not composed",
-             {}});
+        Err(manyforge::core::MakeError("installed_process_inspection_unavailable"));
   }
 
   /// Send one Apply to the execution host occurrence `runtime_unit_id`. A

@@ -1,4 +1,5 @@
 #include <gtest/gtest.h>
+#include <manyforge_core/types/typed_error.hpp>
 
 #include <string>
 #include <vector>
@@ -78,9 +79,12 @@ TEST(CellCollisionRuleMembers, RefusesTwoRulesHoldingOnePair) {
   const auto overlap = cell_collision_rules_overlap(rules, facts());
   ASSERT_TRUE(overlap.has_value());
   EXPECT_EQ(overlap->code, "invalid_collision_rule");
-  EXPECT_EQ(overlap->details.at("reason"), "collision_rules_overlap");
-  EXPECT_EQ(overlap->details.at("collision_rule_id"), "pads_part");
-  EXPECT_EQ(overlap->details.at("other_collision_rule_id"), "gripper_part");
+  ASSERT_TRUE(overlap->reason.has_value());
+  EXPECT_EQ(manyforge::link::EnumNameErrorReason(*overlap->reason), std::string_view("collision_rules_overlap"));
+  const auto *collision = core::DetailsOf<manyforge::link::ErrorDetailsCollisionT>(*overlap);
+  ASSERT_NE(collision, nullptr);
+  EXPECT_EQ(collision->collision_rule_id, "pads_part");
+  EXPECT_EQ(collision->other_collision_rule_id, "gripper_part");
 }
 
 TEST(CellCollisionRuleMembers, AcceptsDisjointRulesAndCarriedSymbols) {

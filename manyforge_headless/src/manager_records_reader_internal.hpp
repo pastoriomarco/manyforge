@@ -22,6 +22,7 @@
 // then on the engine's next message. Its lock is a leaf lock for memory only
 // (the requested epoch, the subscription to close); no lock across a read.
 
+#include "manager_link_error_internal.hpp"
 #include "manyforge_headless/event_historian.hpp"
 #include "manyforge_headless/gateway_core.hpp"
 #include "manyforge_headless/history_records.hpp"
@@ -141,29 +142,34 @@ class ProgramRecordsReader final {
       if (!message.has_value()) continue;
       const link::P4Frame *frame = Verified(*message);
       if (frame == nullptr) {
-        historian_.ReportDeliveryFailure(std::string(kFrameInvalid), "a P4 frame does not verify");
+        historian_.ReportDeliveryFailure(FrameError(link::ErrorReason::frame_not_verified));
         continue;
       }
       if (const link::ErrorFrame *ended = frame->message_as_error()) {
         // The engine ends the subscription after it (a second subscriber,
-        // the Manager's Hello of another schema version).
-        historian_.ReportDeliveryFailure(
-            std::string(kFrameInvalid),
-            "the Program engine ended the records subscription: " + ended->error()->code()->str());
+        // the Manager's Hello of another schema version): the peer's own
+        // typed error is the cause of the loss.
+        auto error = FrameError(link::ErrorReason::peer_error_frame);
+        core::SetCause(error, Unpacked(*ended->error()));
+        historian_.ReportDeliveryFailure(std::move(error));
         return;
       }
       if (!greeted) {
         const link::Hello *hello = frame->message_as_hello();
         if (hello == nullptr || hello->role() != link::Role::program_runner) {
-          Refuse(subscription, kFrameInvalid, "the first P4 frame is not the Program engine's hello");
+          Refuse(subscription, FrameError(link::ErrorReason::first_frame_not_hello));
           return;
         }
         if (hello->schema_version() != link::catalog::kP4FrameSchemaVersion) {
           // OD-470 (j), (v).
-          Refuse(subscription, manyforge::core::error_codes::kLinkSchemaVersionMismatch,
-                 "the Manager reads P4 schema version " +
-                     std::to_string(link::catalog::kP4FrameSchemaVersion) +
-                     ", the Program engine sends version " + std::to_string(hello->schema_version()));
+          link::ErrorDetailsLinkVersionT details;
+          details.link = "P4";
+          details.expected_version = link::catalog::kP4FrameSchemaVersion;
+          details.received_version = hello->schema_version();
+          auto error = core::MakeError(core::error_codes::kLinkSchemaVersionMismatch,
+                                       std::move(details));
+          error.producer = std::string(kRecordsProducer);
+          Refuse(subscription, std::move(error));
           return;
         }
         greeted = true;
@@ -171,25 +177,34 @@ class ProgramRecordsReader final {
       }
       const link::P4RecordFrame *record = frame->message_as_record();
       if (record == nullptr) {
-        historian_.ReportDeliveryFailure(std::string(kFrameInvalid),
-                                         "a P4 frame after the hello is not a record");
+        historian_.ReportDeliveryFailure(FrameError(link::ErrorReason::record_frame_invalid));
         continue;
       }
       try {
         for (auto &event : ProgramRecordEvents(
                  *record, application_start_id_, MonotonicNs(), WallText(),
-                 [this](const std::string &code, const std::string &text) {
-                   historian_.ReportDeliveryFailure(code, text);
+                 [this](const std::string &code, [[maybe_unused]] const std::string &text) {
+                   // The builders' own text is a diagnostic, not the error's
+                   // (OD-516 (3.2)): the record's failure is its code.
+                   historian_.ReportDeliveryFailure(ErrorOf(code, std::nullopt, kRecordsProducer));
                  }))
           static_cast<void>(historian_.TryEnqueue(std::move(event)));
       } catch (const std::exception &error) {
-        historian_.ReportDeliveryFailure(std::string(kFrameInvalid), error.what());
+        historian_.ReportDeliveryFailure(core::CauseOf(error, kFrameInvalid, kRecordsProducer));
       }
     }
   }
 
   static constexpr std::string_view kFrameInvalid =
       manyforge::core::error_codes::kProgramRecordsFrameInvalid;
+  /// The Manager daemon's producer of the records link's own errors.
+  static constexpr std::string_view kRecordsProducer = "component_manager";
+
+  /// The records link's own failure of `reason`: `program_records_frame_invalid`
+  /// (its code carries the check's typed problem).
+  [[nodiscard]] static LinkError FrameError(const link::ErrorReason reason) {
+    return ErrorOf(kFrameInvalid, reason, kRecordsProducer);
+  }
 
   /// The verified frame, else null (p4.fbs, the root's generated options).
   static const link::P4Frame *Verified(const std::string &message) noexcept {
@@ -215,20 +230,23 @@ class ProgramRecordsReader final {
   }
 
   /// A defect of the engine's first frame: reported, then the Manager's
-  /// error frame ends the subscription (OD-470 (j), (s)).
+  /// error frame (the typed error whole) ends the subscription (OD-470 (j),
+  /// (s)).
   void Refuse(gateway::ProgramRunnerLink::Subscription &subscription,
-              const std::string_view code, const std::string &message) {
-    historian_.ReportDeliveryFailure(std::string(code), message);
-    // Neither code has a details shape of its own: the fallback arm, empty.
-    link::HistErrorDetailsFallbackIn none;
-    link::LinkErrorIn error;
-    error.code = code;
-    error.message = message;
-    error.details = {link::HistErrorDetails::fallback, &none};
-    error.producer = "component_manager";
+              const core::ErrorDTO &error) {
+    historian_.ReportDeliveryFailure(error);
+    link::Encoder encoder(link::catalog::kP4FrameRequestBytes,
+                          link::catalog::kP4FrameRequestOffsets, false);
+    encoder.Begin();
+    link::LinkErrorIn in;
+    in.built = encoder.Adopt(link::LinkError::Pack(encoder.builder(), &error));
     link::ErrorFrameIn ended;
-    ended.error = &error;
-    static_cast<void>(subscription.Send(EncodeMessage(link::P4Message::error, &ended)));
+    ended.error = &in;
+    link::P4FrameIn root;
+    root.message = {link::P4Message::error, &ended};
+    const auto bytes = encoder.Finish(link::Encode(encoder, root), link::P4FrameIdentifier());
+    static_cast<void>(subscription.Send(std::string(
+        reinterpret_cast<const char *>(bytes.data()), bytes.size())));
   }
 
   static std::int64_t MonotonicNs() {

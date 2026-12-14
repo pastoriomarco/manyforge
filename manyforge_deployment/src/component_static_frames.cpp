@@ -1,4 +1,5 @@
 #include "component_static_frames_internal.hpp"
+#include <manyforge_core/types/typed_error.hpp>
 
 #include <algorithm>
 #include <map>
@@ -12,8 +13,9 @@
 namespace manyforge::deployment::detail {
 namespace {
 
-[[noreturn]] void fail(const std::string &message) {
-  throw std::invalid_argument("component static frames: " + message);
+[[noreturn]] void fail(std::string_view path,
+                       const core::ProblemKind kind) {
+  throw core::ProblemError(std::string(path), kind);
 }
 
 [[nodiscard]] const VerifiedRetainedModelSourceUrdf &
@@ -23,7 +25,8 @@ source_of(std::span<const VerifiedRetainedModelSourceUrdf> sources,
     return row.model_asset_id == instance.model_asset_id &&
            row.model_revision == instance.model_revision;
   });
-  if (found == sources.end()) fail("model source URDF is absent");
+  if (found == sources.end()) fail("sources[" + instance.model_asset_id.value() + "]",
+         core::ProblemKind::missing);
   return *found;
 }
 
@@ -78,7 +81,7 @@ std::vector<UrdfJointIr> component_static_frames(const ComponentDescriptionInput
   }
   const auto source_link = [&](const std::string &compiled) -> const auto & {
     const auto found = links.find(compiled);
-    if (found == links.end()) fail("an attachment link has no source symbol");
+    if (found == links.end()) fail("symbols[" + compiled + "]", core::ProblemKind::missing);
     return found->second;
   };
   for (const auto &connection : input.fixed_connections) {
@@ -93,14 +96,17 @@ std::vector<UrdfJointIr> component_static_frames(const ComponentDescriptionInput
     const auto mount = std::find_if(
         input.facts.mounts.begin(), input.facts.mounts.end(),
         [&](const auto &row) { return row.child == attachment->child_component_id; });
-    if (mount == input.facts.mounts.end()) fail("an attachment is absent from the component's mounts");
+    if (mount == input.facts.mounts.end()) fail("facts.mounts[" + attachment->child_component_id.value() + "]",
+           core::ProblemKind::missing);
     if (!mount->child_runs_no_process) continue;
     // A process-less child: its links fixed to its root, then its offset
     // frames on those links.
     const auto instance = std::find_if(
         mount->child_models.begin(), mount->child_models.end(),
         [&](const auto &row) { return row.model_instance_id == child_model; });
-    if (instance == mount->child_models.end()) fail("model instance is absent");
+    if (instance == mount->child_models.end()) fail("facts.mounts[" + attachment->child_component_id.value() +
+               "].child_models[" + child_model.value() + "]",
+           core::ProblemKind::missing);
     const auto &source = source_of(input.sources, *instance);
     const auto child = parse_model_documents_for_projection(source.urdf_bytes, std::nullopt);
     std::set<std::string> published{child_root};

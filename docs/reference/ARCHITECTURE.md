@@ -672,8 +672,8 @@ itself. The row then shows the step the command is in (`resetting_cycle`,
 `previewing`, `disabling`, `applying`, `clearing_scene`,
 `preparing_components`, and `emptying` for Load's New) with `step_source`
 naming the status that carries the step's detail, and ends `succeeded`,
-`refused`, `failed`, `interrupted` or `unknown` with a typed code and the
-component rows. The command in progress and the last 8 ended rows are
+`refused`, `failed`, `interrupted` or `unknown` with the typed error whole
+(`end.error`); the component rows are the row's `components`. The command in progress and the last 8 ended rows are
 published as `apply_commands` in the Composer's control state and in
 `GET /api/deployment/workspace`. The same `request_key` sent again returns the
 same row and runs nothing.
@@ -908,7 +908,9 @@ code: `code`, compact text, full text. The area is the code prefix. The
 generator `manyforge_core/tools/generate_error_catalog.py` renders C++, Python
 and TypeScript constants (nothing reads the file at runtime), and
 `scripts/ci/check-error-catalog.py` refuses a code used at an error-construction
-site that has no row. Codes built at runtime are not seen by that check. The GUI
+site that has no row, and an informational `event` row used as an error code
+(or an error code used as an event). A History row's `code` is its typed error's
+code or its event token. Codes built at runtime are not seen by that check. The GUI
 shows a refusal's compact text, with the full text and the producer's message as
 detail; a code without a row shows the producer's message.
 

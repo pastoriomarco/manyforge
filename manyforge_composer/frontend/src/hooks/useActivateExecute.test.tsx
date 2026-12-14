@@ -8,6 +8,10 @@ import { activationOffered, inactiveComponentIds } from '../state/activateExecut
 import { reactPropsHost } from '../test/reactPropsHost';
 import type { ComponentState, RunBlockedReason, RunReadiness } from '../types/components';
 import { useActivateExecute, type ActivateExecuteController } from './useActivateExecute';
+import { errorCatalogRow } from '../state/commandRefusal';
+
+/** The catalogue's compact text of the `estop` stop code (the code itself without a row). */
+const ESTOP_TEXT = errorCatalogRow('estop')?.[0] ?? 'estop';
 
 const api = vi.hoisted(() => ({ groupAction: vi.fn(), recoverEnablePreflight: vi.fn(), recoverEnable: vi.fn() }));
 
@@ -28,16 +32,16 @@ function state(component_id: string, lifecycle: ComponentState['lifecycle'], pat
 const member = { owner_id: 'lite6', role: 'arm' };
 const down = [
   state('lite6', 'not_prepared'),
-  state('lite6_robot', 'offline', { ...member, reason: { code: 'owner_unavailable', message: 'through lite6' } }),
+  state('lite6_robot', 'offline', { ...member, reason: { code: 'owner_unavailable' } }),
   state('lite_gripper', 'prepared'),
 ];
 const prepared = [state('lite6', 'prepared'), state('lite6_robot', 'prepared', member), state('lite_gripper', 'prepared')];
 const enabled = [state('lite6', 'prepared'), state('lite6_robot', 'enabled', member), state('lite_gripper', 'enabled')];
 
 const blocked: RunReadiness = { can_execute: false, can_resume: false, motion_clear: false, blocked_reasons: [
-  { code: 'component_not_enabled', message: 'lite6 is not enabled', component_id: 'lite6' },
-  { code: 'component_unhealthy', message: 'lite6_robot is offline', component_id: 'lite6_robot' },
-  { code: 'component_not_enabled', message: 'lite_gripper is not enabled', component_id: 'lite_gripper' },
+  { code: 'component_not_enabled', component_id: 'lite6' },
+  { code: 'component_unhealthy', component_id: 'lite6_robot' },
+  { code: 'component_not_enabled', component_id: 'lite_gripper' },
 ] };
 const ready: RunReadiness = { can_execute: true, can_resume: false, motion_clear: true, blocked_reasons: [] };
 const START = '3f9a000000000001';
@@ -75,8 +79,8 @@ describe('Activate and execute: when it is offered', () => {
     expect(activationOffered(blocked, down)).toBe(true);
     // A hold or stale input may only be due to the down I/O components: offered.
     const holds: RunBlockedReason[] = [
-      { code: 'rule_holds', message: 'a signal is not fresh', rule_id: 'light_curtain', scope: 'all_motion' },
-      { code: 'input_not_fresh', message: 'stale', signal_id: 'part_present' },
+      { code: 'rule_holds', rule_id: 'light_curtain', scope: 'all_motion' },
+      { code: 'input_not_fresh', signal_id: 'part_present' },
     ];
     expect(activationOffered({ ...blocked, blocked_reasons: [
       ...blocked.blocked_reasons, ...holds,
@@ -88,10 +92,10 @@ describe('Activate and execute: when it is offered', () => {
     // A fault without a cause isn't something Activate brings up; a latch isn't either.
     expect(activationOffered(blocked, [down[0]!, state('lite6_robot', 'fault', member), down[2]!])).toBe(false);
     // A fault or e-stop Recover and enable may clear is (OD-54); the dialog shows the causes.
-    const fault = { code: 'fault_collision', message: 'Collision', clearable: true, operator_action: 'recover' as const, since_ns: 1 };
+    const fault = { code: 'fault_collision', clearable: true, operator_action: 'recover' as const, since_ns: 1 };
     expect(activationOffered(blocked, [down[0]!, state('lite6_robot', 'fault', { ...member, fault }), down[2]!])).toBe(true);
     expect(activationOffered({ ...blocked, blocked_reasons: [
-      ...blocked.blocked_reasons, { code: 'cell_latched', message: 'lite6_robot: offline' },
+      ...blocked.blocked_reasons, { code: 'cell_latched' },
     ] }, down)).toBe(false);
     expect(activationOffered(ready, enabled)).toBe(false);
     expect(activationOffered(blocked, null)).toBe(false);
@@ -155,14 +159,14 @@ describe('Activate and execute', () => {
   it('omits both paused and offline simulators from activation targets without blocking Execute', async () => {
     api.groupAction.mockResolvedValue({ action: 'accepted' });
     const offlineRobot = state('lite6_robot', 'offline', {
-      ...member, reason: { code: 'owner_unavailable', message: 'through lite6' },
+      ...member, reason: { code: 'owner_unavailable' },
     });
     const pausedSimulator = state('isaac_sim', 'prepared', { capabilities: ['sim_reset'] });
     const offlineSimulator = state('offline_sim', 'offline', { capabilities: ['sim_reset'] });
     const initial = [prepared[0]!, offlineRobot, prepared[2]!, pausedSimulator, offlineSimulator];
     const robotBlocked: RunReadiness = {
       ...blocked,
-      blocked_reasons: [{ code: 'component_unhealthy', message: 'lite6_robot is offline', component_id: 'lite6_robot' }],
+      blocked_reasons: [{ code: 'component_unhealthy', component_id: 'lite6_robot' }],
     };
     const mounted = await mount(initial, robotBlocked);
     try {
@@ -196,7 +200,7 @@ describe('Activate and execute', () => {
   it('with only a rule hold left after activation, Execute is sent and the server decides', async () => {
     api.groupAction.mockResolvedValue({ action: 'accepted' });
     const hold: RunBlockedReason = {
-      code: 'rule_holds', message: 'a signal is not fresh', rule_id: 'light_curtain', scope: 'all_motion',
+      code: 'rule_holds', rule_id: 'light_curtain', scope: 'all_motion',
     };
     const held: RunReadiness = { ...blocked, blocked_reasons: [...blocked.blocked_reasons, hold] };
     const mounted = await mount(down, held);
@@ -225,7 +229,7 @@ describe('Activate and execute', () => {
       expect(api.groupAction).toHaveBeenCalledExactlyOnceWith('enable', ['lite6_robot', 'lite_gripper']);
       await mounted.render([prepared[0]!, state('lite6_robot', 'enabled', member), state('lite_gripper', 'prepared', {
         last_action: { action: 'enable', outcome: 'failed', started_at_ns: 5, finished_at_ns: 6,
-          error: { code: 'fault_protective_stop', message: 'C31' } },
+          error: { code: 'fault_protective_stop' } },
       })]);
       expect(mounted.controller.flow?.phase).toBe('failed');
       expect(mounted.controller.flow?.failures).toEqual([
@@ -249,7 +253,7 @@ describe('Activate and execute', () => {
       const enabling = { action: { action: 'enable' as const, started_at_ns: 5 } };
       // The arming briefly stops the joint states: a stale-stream fault inside the Enable.
       await mounted.render([prepared[0]!, state('lite6_robot', 'fault', {
-        ...member, ...enabling, fault: { code: 'fault_stream_stale', message: 'The measured_joints stream stopped arriving',
+        ...member, ...enabling, fault: { code: 'fault_stream_stale', 
           clearable: true, operator_action: 'recover', since_ns: 6 },
       }), state('lite_gripper', 'enabled')]);
       expect(mounted.controller.flow?.phase).toBe('enable');
@@ -270,7 +274,7 @@ describe('Activate and execute', () => {
       await mounted.act((value) => value.open());
       await mounted.act((value) => value.confirm());
       await mounted.render([prepared[0]!, state('lite6_robot', 'fault', {
-        ...member, fault: { code: 'fault_stream_stale', message: 'The measured_joints stream stopped arriving',
+        ...member, fault: { code: 'fault_stream_stale', 
           clearable: true, operator_action: 'recover', since_ns: 6 },
         last_action: { action: 'enable', outcome: 'succeeded', started_at_ns: 5, finished_at_ns: 9 },
       }), state('lite_gripper', 'enabled')]);
@@ -287,7 +291,7 @@ describe('Activate and execute', () => {
       await mounted.act((value) => value.open());
       await mounted.act((value) => value.confirm());
       expect(api.groupAction).toHaveBeenCalledExactlyOnceWith('enable', ['lite6_robot', 'lite_gripper']);
-      const stale = { fault: { code: 'fault_stream_stale', message: 'The gripper stream stopped arriving',
+      const stale = { fault: { code: 'fault_stream_stale',
         clearable: true, operator_action: 'recover' as const, since_ns: 6 } };
       const armDone = { last_action: { action: 'enable' as const, outcome: 'succeeded' as const, started_at_ns: 5, finished_at_ns: 9 } };
       // The arm's Enable switches the hardware: the waiting gripper shows a stale stream.
@@ -316,7 +320,7 @@ describe('Activate and execute', () => {
     try {
       await mounted.act((value) => value.open());
       await mounted.act((value) => value.confirm());
-      const stale = { fault: { code: 'fault_stream_stale', message: 'The gripper stream stopped arriving',
+      const stale = { fault: { code: 'fault_stream_stale',
         clearable: true, operator_action: 'recover' as const, since_ns: 6 } };
       const armDone = { last_action: { action: 'enable' as const, outcome: 'succeeded' as const, started_at_ns: 5, finished_at_ns: 9 } };
       await mounted.render([prepared[0]!, state('lite6_robot', 'enabled', { ...member, ...armDone }),
@@ -340,7 +344,7 @@ describe('Activate and execute', () => {
       await mounted.act((value) => value.open());
       await mounted.act((value) => value.confirm());
       expect(api.groupAction).toHaveBeenCalledExactlyOnceWith('enable', ['lite6_robot', 'lite_gripper', 'lite_io']);
-      const stale = { fault: { code: 'fault_stream_stale', message: 'The gripper stream stopped arriving',
+      const stale = { fault: { code: 'fault_stream_stale',
         clearable: true, operator_action: 'recover' as const, since_ns: 6 } };
       const armDone = { last_action: { action: 'enable' as const, outcome: 'succeeded' as const, started_at_ns: 5, finished_at_ns: 9 } };
       const after = [prepared[0]!, state('lite6_robot', 'enabled', { ...member, ...armDone }),
@@ -389,19 +393,19 @@ describe('Activate and execute', () => {
   });
 });
 
-const stop = { code: 'estop' as const, message: 'E-stop pressed or not yet cleared', since_ns: 1, vendor_code: 'C2' };
+const stop = { code: 'estop' as const, since_ns: 1, vendor_code: 'C2' };
 const estopped = [
   state('lite6', 'prepared', { stop }),
-  state('lite6_robot', 'prepared', { ...member, reason: { code: 'stopped_by_estop', message: '' } }),
-  state('lite_gripper', 'prepared', { owner_id: 'lite6', role: 'tool', reason: { code: 'stopped_by_estop', message: '' } }),
+  state('lite6_robot', 'prepared', { ...member, reason: { code: 'stopped_by_estop' } }),
+  state('lite_gripper', 'prepared', { owner_id: 'lite6', role: 'tool', reason: { code: 'stopped_by_estop' } }),
 ];
 const estopBlocked: RunReadiness = { ...blocked, blocked_reasons: [
-  { code: 'component_unhealthy', message: 'lite6 e-stop', component_id: 'lite6' },
-  { code: 'component_not_enabled', message: 'not enabled', component_id: 'lite6_robot' },
-  { code: 'component_not_enabled', message: 'not enabled', component_id: 'lite_gripper' },
+  { code: 'component_unhealthy', component_id: 'lite6' },
+  { code: 'component_not_enabled', component_id: 'lite6_robot' },
+  { code: 'component_not_enabled', component_id: 'lite_gripper' },
 ] };
 const ownerRow = { component_id: 'lite6', owner_id: null, stop, eligibility: 'recover' as const,
-  cause: { code: 'estop', message: 'E-stop', vendor_code: 'C2', vendor_text: null, clearable: true,
+  cause: { code: 'estop', vendor_code: 'C2', clearable: true,
     operator_action: 'recover' as const, concerns: ['lite6_robot', 'lite_gripper'] } };
 const memberRow = (component_id: string, eligibility: 'unknown' | 'ready' = 'unknown') => (
   { component_id, owner_id: 'lite6', cause: null, stop: null, eligibility });
@@ -420,7 +424,7 @@ describe('Activate and execute: Recover and enable first (OD-54)', () => {
       expect(mounted.controller.recoveryReady).toBe(true);
       const dialog = renderToStaticMarkup(<ActivateExecuteDialog activation={mounted.controller} />);
       expect(dialog).toContain('Needs recovery:');
-      expect(dialog).toContain('lite6: E-stop pressed or not yet cleared (C2)');
+      expect(dialog).toContain(`lite6: ${ESTOP_TEXT} (C2)`);
       expect(dialog).toContain('Recover, enable and execute');
       expect(dialog).toContain('neither runs a Program motion');
       await mounted.act((value) => value.confirm());
@@ -455,7 +459,7 @@ describe('Activate and execute: Recover and enable first (OD-54)', () => {
 
   // OD-312: changed causes are no dead end: they are read again and offered for confirmation.
   const collision = { component_id: 'lite6_robot', owner_id: 'lite6', stop: null, eligibility: 'recover' as const,
-    cause: { code: 'fault_collision', message: 'Collision', vendor_code: 'C31', vendor_text: null,
+    cause: { code: 'fault_collision', vendor_code: 'C31',
       clearable: true, operator_action: 'recover' as const, concerns: [] } };
   const expectOfferedAgain = (mounted: Awaited<ReturnType<typeof mount>>) => {
     expect(mounted.controller.flow?.phase).toBe('offered');
@@ -507,9 +511,9 @@ describe('Activate and execute: Recover and enable first (OD-54)', () => {
         components: [{ ...ownerRow, stop: null, cause: null, eligibility: 'ready' },
           id === 'lite6_robot' ? collision : memberRow(id, 'ready')] }));
       await mounted.render([state('lite6', 'prepared'),
-        state('lite6_robot', 'fault', { ...member, fault: { code: 'fault_collision', message: 'Collision', vendor_code: 'C31', clearable: true, operator_action: 'recover', since_ns: 4 },
+        state('lite6_robot', 'fault', { ...member, fault: { code: 'fault_collision', vendor_code: 'C31', clearable: true, operator_action: 'recover', since_ns: 4 },
           last_action: { action: 'enable', outcome: 'failed', started_at_ns: 5, finished_at_ns: 6,
-            error: { code: 'component_recovery_confirmation_changed', message: 'The member has an undisclosed cause; confirm again' },
+            error: { code: 'component_recovery_confirmation_changed' },
             phases: [{ component_id: 'lite6', action: 'recover', outcome: 'succeeded' }] } }),
         state('lite_gripper', 'prepared', { owner_id: 'lite6', role: 'tool' })]);
       await flush();
@@ -543,7 +547,7 @@ describe('Activate and execute: Recover and enable first (OD-54)', () => {
   it('lists a cause it cannot recover with its required action and keeps the button disabled', async () => {
     api.recoverEnablePreflight.mockResolvedValue({ snapshot_id: 's', components: [
       { ...ownerRow, eligibility: 'blocked', stop: null,
-        cause: { ...ownerRow.cause, code: 'fault_drive', message: 'Servo error', vendor_code: 'C21', clearable: false, operator_action: 'none' } },
+        cause: { ...ownerRow.cause, code: 'fault_drive', vendor_code: 'C21', clearable: false, operator_action: 'none' } },
       memberRow('lite6_robot')] });
     const mounted = await mount(estopped, estopBlocked);
     try {

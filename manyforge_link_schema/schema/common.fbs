@@ -69,15 +69,18 @@
 //   the elements. Used for the node catalog's typed defaults (OD-470 (bb),
 //   decision 8): today's JSON keeps each `default` in its parameter row or
 //   property schema, while the binary holds one typed table per entry.
-// - `json_rest` on an omittable `json_map` vector of TextEntry (a table with
-//   no inline fields): the object's members that no other field names go
-//   into it, each a string; written back as members of the object (OD-470
-//   (bh): an engine error's details that carry the owner's string -> string
-//   details flat beside its own typed members).
+// - A union value's `json` may list several names, space-separated: a
+//   `json_discriminator` sibling naming any of them picks that value (an
+//   error's details arm, shared by every code with the same members,
+//   OD-516 (3.3)).
 // - A union value whose `json` is "" (empty) is the fallback of a
-//   `json_discriminator`: taken when no other value's `json` equals the
-//   sibling's string (OD-470 (bh): an error's details by its code, the
-//   string->string details of the owners' ErrorDTO for every other code).
+//   `json_discriminator`: taken when no other value's `json` names the
+//   sibling's string (an error's details by its code: the empty arm of every
+//   code without members).
+// - `error_shape` on a table with a `code` string and a `reason:ErrorReason`
+//   (and a `details:ErrorDetails`): its encoders refuse a reason its code does
+//   not allow (`error_codes` on each ErrorReason value) and a details arm
+//   whose json does not list its code (kErrorShapeRefused; OD-516 (3.3)).
 // - `json_api_member: "<member>"` on a root table: the member that holds
 //   `json_api_version` in today's JSON (default `api_version`; P4's is
 //   `schema_version`).
@@ -192,6 +195,12 @@ attribute "string_capacity";
 // text_bytes of text in all, program_values.cpp:158-165): the maximum counts
 // that text once (OD-511; generate_link_schema.py max_wire_bytes).
 attribute "texts_together";
+/// On a list of an error's details (OD-547 (2)): `capacity: "1"`, and the
+/// encoders and the JSON reader keep the first item and set the sibling
+/// `<name>_total` to the list's size before the cut (generated for every
+/// details list over 4 entries or sized at run time, generate_history_schema.py
+/// lean_cut); the writer's record holds the list whole (OD-547 (1)).
+attribute "lean_cut";
 attribute "json_bare";
 attribute "json_discriminator";
 attribute "json_text";
@@ -202,7 +211,11 @@ attribute "json_api_member";
 /// k<Root>VerifierMaxDepth, OD-470 D8) are sized from it, so no valid message
 /// is refused and a deeper one is.
 attribute "nesting";
-attribute "json_rest";
+attribute "error_codes";
+/// On an ErrorReason field: the values it allows (a second-level reason,
+/// OD-518 C-3), space-separated; checked by the catalog CI.
+attribute "error_reasons";
+attribute "error_shape";
 attribute "json_spread";
 attribute "json_spread_key";
 attribute "json_spread_member";
@@ -340,8 +353,8 @@ table Member {
   value:Value (required);
 }
 
-// LinkError and ErrorFrame: error_details.fbs (their details are the closed
-// error_details union selected by `code`, OD-470 decision 8).
+// LinkError and ErrorFrame: error_details.fbs (the one typed error, OD-516
+// (3.4); its details are the ErrorDetails union selected by `code`).
 
 /// A link peer's role in its Hello. headless, composer, browser: the Manager-
 /// Headless and Headless-Composer links and the browser's live data (OD-470

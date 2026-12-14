@@ -144,6 +144,39 @@ TEST(HistoryLink, HeadlessWritesAreStoredByTheManagerAndReadBack) {
   remote.Close();
 }
 
+// OD-547 (1), (4): a record is read by its event id through the link, and an
+// error's reference resolves to the one record that names it at its top
+// level (`error_reference`); a record quoting it deeper is not that record.
+TEST(HistoryLink, ARecordIsReadByItsEventIdAndAnErrorReferenceResolvesToIt) {
+  const TemporaryRoot root;
+  Manager manager(root.path());
+  RemoteEventHistoryStore remote(root.path());
+  const std::string reference = "f00dcafe12345678-42";
+  const auto holder = MakeHistorianEvent(
+      "manyforge.manager", "apply_refused", "ERROR", 10, "2026-12-10T10:00:00.000000000Z",
+      CanonicalValue(Object{{"error", CanonicalValue(Object{{"code", CanonicalValue("program_reference_validation_failed")}})},
+                            {"error_reference", CanonicalValue(reference)}}));
+  const auto quoting = MakeHistorianEvent(
+      "manyforge.manager", "apply_finished", "INFO", 11, "2026-12-10T10:00:01.000000000Z",
+      CanonicalValue(Object{{"quoted", CanonicalValue(Object{{"error_reference", CanonicalValue(reference)}})}}));
+  EXPECT_EQ(remote.Append(holder), IEventHistoryStore::AppendStatus::kStored);
+  EXPECT_EQ(remote.Append(quoting), IEventHistoryStore::AppendStatus::kStored);
+
+  const auto stored = remote.ReadEvent(holder.event_id);
+  ASSERT_TRUE(stored.has_value());
+  EXPECT_EQ(stored->event.event_id, holder.event_id);
+  EXPECT_EQ(stored->event.payload, holder.payload);
+  EXPECT_FALSE(remote.ReadEvent("event-00000000000000000000000000000000").has_value());
+  EXPECT_EQ(manager.store->ReadEvent(quoting.event_id)->event.event_type, "apply_finished");
+
+  HistorianQuery query;
+  query.correlations = {{"error_reference", reference}};
+  const auto page = remote.Query(query);
+  ASSERT_EQ(page.events.size(), 1U);
+  EXPECT_EQ(page.events.front().event.event_id, holder.event_id);
+  remote.Close();
+}
+
 int ConnectRaw(const std::filesystem::path &root) {
   const auto path = (root / std::string(kManagerHistorySocketName)).string();
   sockaddr_un address{};

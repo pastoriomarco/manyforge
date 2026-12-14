@@ -314,7 +314,7 @@ HarnessProgram DualArmExample() {
   const ProgramDocumentBytes document(authored);
   auto values = ReadProgramValues(document.get(), &CatalogParameterRules::Build());
   if (!std::holds_alternative<ProgramValuesInput>(values)) {
-    ADD_FAILURE() << "the example's values were refused: " << std::get<TypedError>(values).message();
+    ADD_FAILURE() << "the example's values were refused: " << ErrorJson(std::get<TypedError>(values));
     return program;
   }
   program.keys = std::get<ProgramValuesInput>(values).keys;

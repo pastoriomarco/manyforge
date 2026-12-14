@@ -140,9 +140,8 @@ class IResolvedParticipantExecutionEngine {
       const AddressedParticipantStopSettlementRequestDTO& request) {
     (void)request;
     return Result<AddressedParticipantStopSettlementDTO>::Err(
-        ErrorDTO{"addressed_participant_stop_settlement_unavailable",
-                 "participant execution engine cannot settle addressed Stop evidence",
-                 {{"reason", "addressed_participant_stop_settlement_unavailable"}}});
+        MakeError("addressed_participant_stop_settlement_unavailable",
+                  ErrorReason::addressed_participant_stop_settlement_unavailable));
   }
   /// Retires one exact subordinate execution after the addressed Kernel has
   /// already committed an immutable containment certificate. Retirement is
@@ -226,9 +225,7 @@ class IResolvedParticipantExecutionEngine {
       const KernelRecoveryActionRequestDTO& request) {
     return KernelRecoveryActionResultDTO{
         request.request_key, request.action, false, get_recovery_assessment(),
-        ErrorDTO{"recovery_unavailable",
-                 "participant execution engine does not expose recovery",
-                 {{"reason", "recovery_port_unavailable"}}}};
+        MakeError("recovery_unavailable", ErrorReason::recovery_port_unavailable)};
   }
   virtual SubscriptionHandle subscribe_events(EventCallback callback) = 0;
   virtual void unsubscribe_events(SubscriptionHandle handle) = 0;

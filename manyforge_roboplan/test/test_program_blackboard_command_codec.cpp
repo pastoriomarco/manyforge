@@ -15,6 +15,7 @@
 #include <string>
 #include <limits>
 #include <stdexcept>
+#include <manyforge_core/types/typed_error.hpp>
 #include <manyforge_content_identity/content_identity.hpp>
 
 namespace manyforge::roboplan_backend::host_detail {
@@ -149,7 +150,7 @@ TEST(MotionSpecCommandCodec, PoseGoalDecodesItsMotionType) {
                                }),
                 missing.end());
   EXPECT_TRUE(RefusedWith([&] { return DecodeMotionSpecJson(Value(missing)); },
-                          "linear pose goal has an unknown or missing field"));
+                          "motion.pose_goal", core::ProblemKind::missing));
   // OD-470 (s): a motion type or speed mode outside its enum is a shape error.
   auto joint_type = line;
   for (auto &member : joint_type)
@@ -189,14 +190,14 @@ TEST(SetIoOutputCommandCodec, DecodesTheContractShape) {
 TEST(SetIoOutputCommandCodec, RefusesMalformedRequests) {
   EXPECT_TRUE(RefusedWith([] { return DecodeSetIoOutput(Value(Value::Object{
                    {"origin", Value("manual")}, {"signal_id", Value("no_slash")}, {"value", Value(true)}})); },
-               "set I/O output signal_id is not <component_id>/<signal_name>"));
+               "set I/O output.signal_id", core::ProblemKind::invalid_identifier));
   EXPECT_TRUE(RefusedWith([] { return DecodeSetIoOutput(Value(Value::Object{
                    {"origin", Value("manual")}, {"signal_id", Value("plc/")}, {"value", Value(true)}})); },
-               "set I/O output signal_id is not <component_id>/<signal_name>"));
+               "set I/O output.signal_id", core::ProblemKind::invalid_identifier));
   // The value is any JSON scalar on the wire; the decoder takes a boolean or a number.
   EXPECT_TRUE(RefusedWith([] { return DecodeSetIoOutput(Value(Value::Object{
                    {"origin", Value("manual")}, {"signal_id", Value("plc/DO0")}, {"value", Value("on")}})); },
-               "set I/O output value is not a boolean or a number"));
+               "set I/O output.value", core::ProblemKind::wrong_type));
   // OD-470 (s): missing members and an origin outside `manual`/`program` are shape errors.
   EXPECT_THROW(CommandFrame(SetIoOutputCommand(Value(Value::Object{{"signal_id", Value("plc/DO0")}}))),
                ViewError);
@@ -247,8 +248,9 @@ Value PublicationCommand(Value frame) {
 Command DecodeFrame(Value frame) {
   return DecodeCommandJson(content_identity::canonical_json(PublicationCommand(std::move(frame))));
 }
-::testing::AssertionResult FrameRefusedWith(Value frame, const std::string_view message) {
-  return RefusedWith([&] { return DecodeFrame(frame); }, message);
+::testing::AssertionResult FrameRefusedWith(Value frame, const std::string_view path,
+                                            const core::ProblemKind kind) {
+  return RefusedWith([&] { return DecodeFrame(frame); }, path, kind);
 }
 
 // These tests qualify the untrusted wire boundary only. Decoding an identity
@@ -291,27 +293,30 @@ TEST(ProgramBlackboardCommandCodecTest,
 }
 TEST(ProgramBlackboardCommandCodecTest,
      RejectsIntegerCoercionOverflowAndMalleableDecimals) {
+  constexpr std::string_view kValuePath = "program_blackboard_publication.values.value";
   for (const auto &bytes :
        {"+1", "01", "-0", "9223372036854775808", "-9223372036854775809"})
     EXPECT_TRUE(FrameRefusedWith(Frame({Row("key", "int64", Value(bytes))}),
-                                 "Program BB int64 is noncanonical or outside its signed range"))
+                                 kValuePath, core::ProblemKind::out_of_range))
         << bytes;
   // The row value is any JSON on the wire; its type follows `value_type`.
   EXPECT_TRUE(FrameRefusedWith(Frame({Row("key", "int64", Value(1.0))}),
-                               "Program BB int64 must be canonical signed decimal"));
+                               kValuePath, core::ProblemKind::not_canonical));
   EXPECT_TRUE(FrameRefusedWith(Frame({Row("key", "bool", Value(0.0))}),
-                               "command field value must be boolean"));
+                               kValuePath, core::ProblemKind::wrong_type));
   EXPECT_TRUE(FrameRefusedWith(Frame({Row("key", "float64", Value(true))}),
-                               "command field value must be one finite number"));
+                               kValuePath, core::ProblemKind::wrong_type));
 }
 TEST(ProgramBlackboardCommandCodecTest,
      RejectsDuplicateKeysUnknownFieldsRenewalAndPartialRun) {
   EXPECT_TRUE(FrameRefusedWith(Frame({Row("a", "bool", Value(true)),
                                       Row("a", "bool", Value(false))}),
-                               "Program BB value names must be unique and canonical-sorted"));
+                               "program_blackboard_publication.values.name",
+                               core::ProblemKind::not_canonical));
   EXPECT_TRUE(FrameRefusedWith(Frame({Row("z", "bool", Value(true)),
                                       Row("a", "bool", Value(false))}),
-                               "Program BB value names must be unique and canonical-sorted"));
+                               "program_blackboard_publication.values.name",
+                               core::ProblemKind::not_canonical));
   // OD-470 (s): an unknown kind and an unknown member are shape errors.
   EXPECT_THROW(CommandFrame(PublicationCommand(Replace(Frame(), "kind", Value("renewal")))),
                ViewError);
@@ -319,7 +324,8 @@ TEST(ProgramBlackboardCommandCodecTest,
                                                        Value("caller-grant-forbidden")))),
                ViewError);
   EXPECT_TRUE(FrameRefusedWith(Replace(Frame(), "claim_generation", Value(1.0)),
-                               "Program BB Run and claim must both be present or both null"));
+                               "program_blackboard_publication.claim_generation",
+                               core::ProblemKind::incomplete));
 }
 TEST(ProgramBlackboardCommandCodecTest,
      PreservesFullUnsignedWireSequenceWithoutDoubleCoercion) {
@@ -330,10 +336,10 @@ TEST(ProgramBlackboardCommandCodecTest,
   EXPECT_EQ(decoded.blackboard_publication->message_sequence,
             std::numeric_limits<std::uint64_t>::max());
   EXPECT_TRUE(FrameRefusedWith(Replace(Frame(), "message_sequence", Value("01")),
-                               "I/O counter is not canonical unsigned decimal"));
+                               "message_sequence", core::ProblemKind::not_canonical));
   for (const auto &bytes : {"+1", "18446744073709551616"})
     EXPECT_TRUE(FrameRefusedWith(Replace(Frame(), "message_sequence", Value(bytes)),
-                                 "I/O counter exceeds its unsigned range"))
+                                 "message_sequence", core::ProblemKind::out_of_range))
         << bytes;
   // OD-470 (s): the sequence is decimal text; a JSON number is a shape error.
   EXPECT_THROW(CommandFrame(PublicationCommand(Replace(Frame(), "message_sequence", Value(1.0)))),
@@ -381,30 +387,30 @@ TEST(ProgramBlackboardCommandCodecTest,
   EXPECT_FALSE(DecodeCarriedObjectLost(Value(true), Value("attachment.1"),
                                        Value("box"), "internal", Value("loss.7"))
                    .carried_object_lost_set->set_key.has_value());
-  constexpr std::string_view kIff =
-      "carried-object-lost signal names its attachment, object and loss event iff the level is "
-      "true (and a key only then)";
+  // The attachment, object and loss event are named iff the level is true
+  // (and a key only then).
+  constexpr std::string_view kIff = "set_carried_object_lost";
   EXPECT_TRUE(RefusedWith([] { return DecodeCarriedObjectLost(Value(true), Value("attachment.1"),
                                                               Value("box")); },
-                          kIff));
+                          kIff, core::ProblemKind::incomplete));
   // `false` names no loss event and no key.
   EXPECT_TRUE(RefusedWith([] { return DecodeCarriedObjectLost(Value(false), Value(nullptr), Value(nullptr),
                                                               "internal", Value("loss.7")); },
-                          kIff));
+                          kIff, core::ProblemKind::incomplete));
   EXPECT_TRUE(RefusedWith([] { return DecodeCarriedObjectLost(Value(false), Value(nullptr), Value(nullptr),
                                                               "internal", Value(nullptr),
                                                               Value("part_lost")); },
-                          kIff));
+                          kIff, core::ProblemKind::incomplete));
   const auto cleared =
       DecodeCarriedObjectLost(Value(false), Value(nullptr), Value(nullptr));
   EXPECT_FALSE(cleared.carried_object_lost_set->level);
   EXPECT_FALSE(cleared.carried_object_lost_set->scene_resource_id.has_value());
   EXPECT_TRUE(RefusedWith([] { return DecodeCarriedObjectLost(Value(true), Value(nullptr), Value("box"),
                                                               "internal", Value("loss.7")); },
-                          kIff));
+                          kIff, core::ProblemKind::incomplete));
   EXPECT_TRUE(RefusedWith([] { return DecodeCarriedObjectLost(Value(false), Value("attachment.1"),
                                                               Value("box")); },
-                          kIff));
+                          kIff, core::ProblemKind::incomplete));
   // OD-470 (s): a transport outside the enum is a shape error; a known
   // non-internal transport is the decoder's attribution refusal.
   EXPECT_THROW(DecodeCarriedObjectLost(Value(true), Value("attachment.1"),
@@ -412,7 +418,7 @@ TEST(ProgramBlackboardCommandCodecTest,
                ViewError);
   EXPECT_TRUE(RefusedWith([] { return DecodeCarriedObjectLost(Value(true), Value("attachment.1"),
                                                               Value("box"), "http", Value("loss.7")); },
-                          "carried-object-lost signal requires internal owner attribution"));
+                          "set_carried_object_lost.attribution", core::ProblemKind::not_allowed));
 }
 
 } // namespace
@@ -449,9 +455,8 @@ Command DecodeMockStart(Value request) {
   return DecodeCommandJson(content_identity::canonical_json(MockStartEnvelope(std::move(request))));
 }
 // The Node and Run Mock simulation refusals of a scope the schema accepts.
-constexpr std::string_view kCounterNotCanonical = "I/O counter is not canonical unsigned decimal";
-constexpr std::string_view kCounterRange = "I/O counter exceeds its unsigned range";
-constexpr std::string_view kInconsistentAttribution = "request attribution is internally inconsistent";
+constexpr auto kCounterNotCanonical = core::ProblemKind::not_canonical;
+constexpr auto kCounterRange = core::ProblemKind::out_of_range;
 TEST(ProgramMockNodeStartCodecTest, PreservesFullWidthIndexAndLiteralRowsWithoutNewCaps) {
   const auto change = Value(Value::Object{{"after_ms", Value(0.0)}, {"value", Value(true)}});
   const auto decoded = DecodeMockStart(Replace(
@@ -492,7 +497,7 @@ TEST(ProgramMockNodeStartCodecTest, RejectsCoercionNoncanonicalIndexAndUntrusted
     SCOPED_TRACE(row.first);
     EXPECT_TRUE(RefusedWith(
         [&] { return DecodeMockStart(Replace(MockStartRequest(), "node_start_index", text)); },
-        row.second));
+        "node_start_index", row.second));
   }
   // OD-470 (s): a non-text index, a non-integer or text `after_ms` and a
   // non-boolean `start_value` are shape errors.
@@ -520,7 +525,7 @@ TEST(ProgramMockNodeStartCodecTest, RejectsCoercionNoncanonicalIndexAndUntrusted
           MockStartEnvelope(MockStartRequest()), "attribution",
           Value(Value::Object{{"transport", Value("internal")}, {"assurance", Value("unverified")},
                               {"principal_id", Value("caller")}}))),
-      kInconsistentAttribution));
+      "attribution", core::ProblemKind::invalid_value));
 }
 TEST(ProgramMockNodeStartCodecTest, RejectsOpenShapesPhysicalAuthorityAndSelectorConflicts) {
   // OD-470 (s): another schema version, unknown members, a text attempt and
@@ -546,15 +551,15 @@ TEST(ProgramMockNodeStartCodecTest, RejectsOpenShapesPhysicalAuthorityAndSelecto
                ViewError);
   EXPECT_TRUE(RefusedWith(
       [] { return DecodeMockStart(Replace(MockStartRequest(), "node_attempt_id", Value(0.0))); },
-      "command field node_attempt_id must be one safe unsigned integer"));
+      "node_attempt_id", core::ProblemKind::out_of_range));
   EXPECT_TRUE(RefusedWith([] { return DecodeMockStart(MockStartRequest({})); },
-                          "Mock simulation signals must be a nonempty array"));
+                          "mock_simulation.signals", core::ProblemKind::cardinality));
   EXPECT_TRUE(RefusedWith(
       [] { return DecodeMockStart(MockStartRequest({MockStartRow("arm", "ready"), MockStartRow("arm", "ready")})); },
-      "Mock simulation selectors must be sorted and unique"));
+      "mock_simulation.signals.signal", core::ProblemKind::not_canonical));
   EXPECT_TRUE(RefusedWith(
       [] { return DecodeMockStart(MockStartRequest({MockStartRow("z", "ready"), MockStartRow("a", "ready")})); },
-      "Mock simulation selectors must be sorted and unique"));
+      "mock_simulation.signals.signal", core::ProblemKind::not_canonical));
 }
 }  // namespace
 }  // namespace manyforge::roboplan_backend::host_detail
@@ -593,7 +598,8 @@ TEST(ProgramMockNodeEndCodecTest, RejectsRowsAuthorityCoercionAndOpenOrIncomplet
     const Value text(row.first);
     SCOPED_TRACE(row.first);
     EXPECT_TRUE(RefusedWith(
-        [&] { return DecodeMockEnd(Replace(MockEndRequest(), "node_start_index", text)); }, row.second));
+        [&] { return DecodeMockEnd(Replace(MockEndRequest(), "node_start_index", text)); },
+        "node_start_index", row.second));
   }
   // OD-470 (s): a non-text index, unknown members, a start schema version, a
   // text attempt and a missing member are shape errors.
@@ -608,7 +614,7 @@ TEST(ProgramMockNodeEndCodecTest, RejectsRowsAuthorityCoercionAndOpenOrIncomplet
     EXPECT_THROW(CommandFrame(MockEndEnvelope(request)), ViewError);
   EXPECT_TRUE(RefusedWith(
       [] { return DecodeMockEnd(Replace(MockEndRequest(), "node_attempt_id", Value(0.0))); },
-      "command field node_attempt_id must be one safe unsigned integer"));
+      "node_attempt_id", core::ProblemKind::out_of_range));
   auto missing = MockEndRequest().as_object();
   std::erase_if(missing, [](const auto& row) { return row.first == "program_run_id"; });
   EXPECT_THROW(CommandFrame(MockEndEnvelope(Value(std::move(missing)))), ViewError);
@@ -616,7 +622,8 @@ TEST(ProgramMockNodeEndCodecTest, RejectsRowsAuthorityCoercionAndOpenOrIncomplet
       {"transport", Value("internal")}, {"assurance", Value("unverified")},
       {"principal_id", Value("caller")}});
   const auto envelope = Replace(MockEndEnvelope(MockEndRequest()), "attribution", foreign_attribution);
-  EXPECT_TRUE(CommandRefusedWith(content_identity::canonical_json(envelope), kInconsistentAttribution));
+  EXPECT_TRUE(CommandRefusedWith(content_identity::canonical_json(envelope), "attribution",
+                                 core::ProblemKind::invalid_value));
 }
 }  // namespace
 }  // namespace manyforge::roboplan_backend::host_detail
@@ -1123,15 +1130,15 @@ TEST(MockIoInputCommandCodecTest,
               core::IoSourceIncarnation("installation.io-wire"));
     EXPECT_EQ(input.value, value);
   }
-  // An empty source epoch in a well-formed request is the decoder's refusal.
+  // An empty source epoch in a well-formed request is the decoder's refusal:
+  // the typed problem of the field (OD-516 (3.1)).
   try {
     static_cast<void>(decode(Replace(Replace(request, "value", Value(false)),
                                      "expected_source_epoch", Value(""))));
     FAIL() << "an empty source epoch must be refused";
-  } catch (const std::runtime_error &error) {
-    EXPECT_STREQ(error.what(),
-                 "Execution host: command field expected_source_epoch "
-                 "must be one bounded string");
+  } catch (const core::ProblemError &error) {
+    EXPECT_EQ(error.problem().path, "expected_source_epoch");
+    EXPECT_EQ(error.problem().problem, core::ProblemKind::empty);
   }
 }
 
@@ -1219,9 +1226,7 @@ TEST(OperationRecoveryCommandCodecTest,
   const core::KernelRecoveryActionResultDTO rejected{
       core::TestRequestKey("recovery.codec.request"), core::RecoveryAction::kResetCycle, false,
       assessment,
-      core::ErrorDTO{"recovery_rejected",
-                     "reset belongs to Program control",
-                     {{"reason", "action_not_allowed"}}}};
+      core::MakeError("recovery_rejected", core::ErrorReason::recovery_action_not_offered)};
   const auto result = RecoveryActionResultValue(rejected);
   ASSERT_TRUE(result.is_object());
   EXPECT_EQ(result.as_object().size(), 5U);
@@ -1231,10 +1236,7 @@ TEST(OperationRecoveryCommandCodecTest,
   const auto *error = result.find_object_member("error");
   ASSERT_NE(error, nullptr);
   EXPECT_EQ(*error->find_object_member("code"), Value("recovery_rejected"));
-  const auto *details = error->find_object_member("details");
-  ASSERT_NE(details, nullptr);
-  EXPECT_EQ(*details->find_object_member("reason"),
-            Value("action_not_allowed"));
+  EXPECT_EQ(*error->find_object_member("reason"), Value("recovery_action_not_offered"));
 }
 
 TEST(ActiveTcpCommandCodecTest, OrderedReadRoutesOnlyExplicitTrueToSubmissionLane) {

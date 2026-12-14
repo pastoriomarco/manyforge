@@ -56,9 +56,11 @@ enum FieldFlag : std::uint8_t {
   /// `json_discriminator` naming no field: the member exists only in the JSON
   /// and holds the union value's name (or `json`).
   kOuterTag = 64U,
-  /// `json_rest` (a json_map of text entries): the enclosing object's members
-  /// no other field names, each text.
-  kRest = 128U,
+  /// `lean_cut` (a list of an error's details, OD-547 (2)): the reader keeps
+  /// the first item and sets the sibling `<json>_total` to the list's size
+  /// when the JSON names none (a whole record's list); never refused for its
+  /// size.
+  kLeanCut = 128U,
 };
 
 struct FieldDesc {

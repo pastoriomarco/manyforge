@@ -823,7 +823,7 @@ describe('RobotControlPanel layout', () => {
       ...(state.operation as Record<string, unknown>),
       state: 'failed',
       progress: 1,
-      terminalError: 'contained failure',
+      terminalError: { code: 'execution_aborted', details: {}, producer: 'kernel' },
     };
     markup = renderToStaticMarkup(<RobotControlPanel enabled />);
     expect(markup).toMatch(

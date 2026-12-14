@@ -238,7 +238,7 @@ TEST(CollisionEngineSelfCoverage, MasterOnlyGroupIncludesItsCrossBranchMimic) {
        core::ModelRevision("r1"), core::FrameRoleId("base"), "base"}};
   const auto projection = ManyForgeCollisionEngine::project_retained_component_collision(
       shared, "base", bodies, frames);
-  ASSERT_TRUE(projection.ok()) << projection.error().message;
+  ASSERT_TRUE(projection.ok()) << projection.error().code;
   auto snapshot = minimal_snapshot();
   snapshot.bodies = projection.value().component_bodies;
   snapshot.component_model_frames = projection.value().component_model_frames;
@@ -419,7 +419,7 @@ TEST(CollisionEngineSelfCoverage, NamedStateMapsByNameEvenWhenItsCountEqualsTheM
        core::ModelRevision("r1"), core::FrameRoleId("base"), "base"}};
   const auto projection = ManyForgeCollisionEngine::project_retained_component_collision(
       shared, "base", bodies, frames);
-  ASSERT_TRUE(projection.ok()) << projection.error().message;
+  ASSERT_TRUE(projection.ok()) << projection.error().code;
   auto snapshot = minimal_snapshot();
   snapshot.bodies = projection.value().component_bodies;
   snapshot.component_model_frames = projection.value().component_model_frames;
@@ -517,7 +517,7 @@ TEST(CollisionEngineSelfCoverage, RetainsEverySrdfEnabledSelfPairAndMatchesIndep
        core::ModelRevision("model-1"), core::FrameRoleId("base"), "base_link"}};
   const auto projection = ManyForgeCollisionEngine::project_retained_component_collision(
       shared, "base_link", bodies, model_frames);
-  ASSERT_TRUE(projection.ok()) << projection.error().message;
+  ASSERT_TRUE(projection.ok()) << projection.error().code;
   auto snapshot = minimal_snapshot();
   snapshot.bodies = projection.value().component_bodies;
   snapshot.component_model_frames = projection.value().component_model_frames;
@@ -1022,7 +1022,7 @@ TEST(ManyForgeCollisionEngineTest,
        core::ModelRevision("model-1"), core::FrameRoleId("base"), "base_link"}};
   const auto projection = ManyForgeCollisionEngine::project_retained_component_collision(
       shared, "base_link", bodies, model_frames);
-  ASSERT_TRUE(projection.ok()) << projection.error().message;
+  ASSERT_TRUE(projection.ok()) << projection.error().code;
 
   // A box 4 m from the robot base: clear at margin 0, inside a 10 m margin.
   auto snapshot = minimal_snapshot();
@@ -1149,7 +1149,7 @@ TEST(ManyForgeCollisionEngineTest, ClearanceMarginClassifiesAFingerMeshNearAnObs
        core::ModelRevision("model-1"), core::FrameRoleId("base"), "link_base"}};
   const auto projection = ManyForgeCollisionEngine::project_retained_component_collision(
       shared, "link_base", bodies, model_frames);
-  ASSERT_TRUE(projection.ok()) << projection.error().message;
+  ASSERT_TRUE(projection.ok()) << projection.error().code;
 
   // The arm pose, and every geometry's world bounding sphere at it (the
   // fingers stay at their neutral position, as the engine keeps them).
@@ -1338,10 +1338,13 @@ TEST(CollisionEngineSelfCoverage, PassiveToolCollisionLinksProjectThroughTheDefa
   const auto uncovered = ManyForgeCollisionEngine::project_retained_component_collision(
       shared, "base", bodies, passive_tool_frames());
   ASSERT_FALSE(uncovered.ok());
-  EXPECT_NE(uncovered.error().message.find(
-                "retained native geometry has no compiler-owned collision-body mapping"),
-            std::string::npos)
-      << uncovered.error().message;
+  EXPECT_EQ(uncovered.error().code, "invariant_violation");
+  const auto* problem = uncovered.error().details.Asvalidation_problem();
+  ASSERT_NE(problem, nullptr);
+  ASSERT_NE(problem->problem, nullptr);
+  EXPECT_EQ(problem->problem->problem, manyforge::link::ProblemKind::missing);
+  EXPECT_NE(problem->problem->path.find(".collision_body"), std::string::npos)
+      << problem->problem->path;
 
   std::size_t index = 0;
   for (const auto* link : {"tool_body", "tool_jaw"}) {
@@ -1351,7 +1354,7 @@ TEST(CollisionEngineSelfCoverage, PassiveToolCollisionLinksProjectThroughTheDefa
   }
   const auto projection = ManyForgeCollisionEngine::project_retained_component_collision(
       shared, "base", bodies, passive_tool_frames());
-  ASSERT_TRUE(projection.ok()) << projection.error().message;
+  ASSERT_TRUE(projection.ok()) << projection.error().code;
   const auto& projected = projection.value();
   ASSERT_EQ(projected.component_bodies.size(), 4U);
   for (const auto& expected_body :
@@ -1412,7 +1415,7 @@ TEST(CollisionEngineSelfCoverage, VisualOnlyToolFrameProjectsWithoutACollisionBo
   const auto bodies = passive_tool_robot_bodies();
   const auto projection = ManyForgeCollisionEngine::project_retained_component_collision(
       shared, "base", bodies, passive_tool_frames());
-  ASSERT_TRUE(projection.ok()) << projection.error().message;
+  ASSERT_TRUE(projection.ok()) << projection.error().code;
   const auto& projected = projection.value();
   EXPECT_EQ(projected.component_bodies.size(), 2U);
   ASSERT_EQ(projected.component_model_frames.size(), 2U);

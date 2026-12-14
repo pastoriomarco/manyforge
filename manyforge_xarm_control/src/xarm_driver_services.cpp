@@ -48,12 +48,12 @@ await_response(const typename rclcpp::Client<Service>::SharedPtr &client,
                typename Service::Response::SharedPtr *answered = nullptr) {
   XArmServiceCallResult result;
   if (cancellation.stop_requested()) {
-    result.reason = "xarm_service_cancelled";
+    result.reason = XArmServiceCallReason::xarm_service_cancelled;
     return result;
   }
   // No discovery wait: an undiscovered service is refused before effect.
   if (!client->service_is_ready()) {
-    result.reason = "xarm_service_unavailable";
+    result.reason = XArmServiceCallReason::xarm_service_unavailable;
     return result;
   }
   auto future = client->async_send_request(std::move(request));
@@ -72,20 +72,20 @@ await_response(const typename rclcpp::Client<Service>::SharedPtr &client,
     if (cancellation.stop_requested()) {
       client->remove_pending_request(future);
       log("cancelled");
-      result.reason = "xarm_service_cancelled";
+      result.reason = XArmServiceCallReason::xarm_service_cancelled;
       return result;
     }
     if (std::chrono::steady_clock::now() >= deadline) {
       client->remove_pending_request(future);
       log("timeout");
-      result.reason = "xarm_service_timeout";
+      result.reason = XArmServiceCallReason::xarm_service_timeout;
       return result;
     }
   }
   const auto response = future.get();
   log(response ? "answered" : "no_response");
   if (!response) {
-    result.reason = "xarm_service_no_response";
+    result.reason = XArmServiceCallReason::xarm_service_no_response;
     return result;
   }
   result.vendor_return = response->ret;
@@ -93,7 +93,7 @@ await_response(const typename rclcpp::Client<Service>::SharedPtr &client,
   if (response->ret != 0) {
     // The caller reads the vendor return (`ret=1`: a controller error is
     // present; the call may still have taken effect).
-    result.reason = "xarm_service_returned_nonzero";
+    result.reason = XArmServiceCallReason::xarm_service_returned_nonzero;
     return result;
   }
   result.outcome = XArmServiceCallOutcome::kSucceeded;
@@ -219,17 +219,43 @@ XArmDriverServices::SetState(const int state, const std::chrono::nanoseconds tim
                                                   timeout, cancellation, logger_, "set_state");
 }
 
-XArmServiceCallResult XArmDriverServices::SetDigitalOutput(
+std::optional<std::int64_t> XArmDriverServices::SendDigitalOutput(
     const XArmIoBank bank, const int ionum, const bool value,
-    const std::chrono::nanoseconds timeout, const std::stop_token cancellation) const {
+    std::function<void(std::int32_t)> answered) const {
   // The driver's defaults: no delay, the motion queue (`sync`) kept.
   auto request = std::make_shared<xarm_msgs::srv::SetDigitalIO::Request>();
   request->ionum = static_cast<std::int16_t>(ionum);
   request->value = value ? 1 : 0;
   const bool tool = bank == XArmIoBank::kTool;
-  return await_response<xarm_msgs::srv::SetDigitalIO>(
-      tool ? Snapshot(set_tgpio_digital_) : Snapshot(set_cgpio_digital_), std::move(request), timeout,
-      cancellation, logger_, tool ? "set_tgpio_digital" : "set_cgpio_digital");
+  const auto client = tool ? Snapshot(set_tgpio_digital_) : Snapshot(set_cgpio_digital_);
+  // No discovery wait: an undiscovered service is refused before effect.
+  if (!client->service_is_ready()) return std::nullopt;
+  const auto started = std::chrono::steady_clock::now();
+  // One INFO line per answered request with its measured duration, as every
+  // other driver call.
+  auto sent = client->async_send_request(
+      std::move(request),
+      [logger = logger_, call = tool ? "set_tgpio_digital" : "set_cgpio_digital", started,
+       answered = std::move(answered)](
+          rclcpp::Client<xarm_msgs::srv::SetDigitalIO>::SharedFuture future) {
+        const auto response = future.get();
+        RCLCPP_INFO(logger, "manyforge_component_call call=xarm.%s outcome=%s duration_ms=%.1f",
+                    call, response ? "answered" : "no_response",
+                    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() -
+                                                              started)
+                        .count());
+        if (response) answered(response->ret);
+      });
+  return sent.request_id;
+}
+
+void XArmDriverServices::ForgetDigitalOutput(const XArmIoBank bank,
+                                             const std::int64_t request) const {
+  const bool tool = bank == XArmIoBank::kTool;
+  const auto client = tool ? Snapshot(set_tgpio_digital_) : Snapshot(set_cgpio_digital_);
+  if (client->remove_pending_request(request))
+    RCLCPP_INFO(logger_, "manyforge_component_call call=xarm.%s outcome=unanswered",
+                tool ? "set_tgpio_digital" : "set_cgpio_digital");
 }
 
 XArmServiceCallResult

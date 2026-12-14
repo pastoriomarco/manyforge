@@ -82,17 +82,6 @@ HeldEvent L1Fixture(const std::string_view name, const std::string_view arm = {}
                    jv::MessageFromJson("L1Frame", content_identity::canonical_json(Obj(std::move(frame))), hints));
 }
 
-/// The fallback details' text member `key` of `error` (empty when absent).
-std::string_view RestMember(const TypedError &error, const std::string_view key) {
-  const auto *fallback = error.error().details_as_fallback();
-  if (fallback == nullptr || fallback->rest_members() == nullptr)
-    return {};
-  for (const auto *entry : *fallback->rest_members())
-    if (entry->key()->string_view() == key)
-      return entry->value()->string_view();
-  return {};
-}
-
 TEST(RealProducerL1Conformance, EveryGeneratedFrameDecodesAndRoundTrips) {
   const auto manifest = fx::LoadFixtureObject("l1", "manifest");
   const auto fixtures = Member(manifest, "fixtures").as_array();
@@ -170,8 +159,8 @@ TEST(RealProducerL1Conformance, CellStopUsesTheProductionContainedFlagAndTypedRe
   EXPECT_EQ(uncontained.failure()->code(), codes::kStopNotContained);
   const auto refused = judge("host_refusal");
   ASSERT_TRUE(refused.failed());
-  EXPECT_EQ(refused.failure()->code(), "operation_effect_in_flight");
-  EXPECT_EQ(RestMember(*refused.failure(), "effect_disposition"), "known_no_effect");
+  EXPECT_EQ(refused.failure()->code(), codes::kExecutionRejected);
+  EXPECT_EQ(refused.failure()->reason(), std::optional<ErrorReason>(ErrorReason::operation_effect_in_flight));
 }
 
 TEST(RealProducerL1Conformance, GripperWaitConsumesStatusFromTheActualHostEncoder) {

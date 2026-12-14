@@ -208,12 +208,13 @@ enum ManagerHistoryCaptureUncertainty : ubyte {
 enum ManagerHistoryCaptureContents : ubyte { retained_event_context }
 
 /// The capture's trigger summary: the members of the trigger's stored summary
-/// that exist (:1850-1866), each written only when present.
+/// that exist (:1850-1866), each written only when present. No `message`
+/// (OD-516 (3.7)): the reader renders the trigger from its event type and
+/// stored code (sqlite_event_history_store.cpp:1893).
 table ManagerHistoryCaptureTrigger {
   event_type:string (omittable);
   component:string (omittable);
   condition_severity:ManagerHistorySeverity = null (omittable);
-  message:string (omittable);
 }
 
 /// One recorded trigger (:1871-1873).
@@ -271,9 +272,14 @@ table ManagerHistoryPage {
   truncated:bool;
 }
 
-enum ManagerHistoryEventSummarySchema : ubyte { v3 (json: "manyforge.historian_event_summary.v3") }
+/// v4 (0.5.0, OD-520): no `message`.
+enum ManagerHistoryEventSummarySchema : ubyte { v4 (json: "manyforge.historian_event_summary.v4") }
 
-/// HistorianSummaryEventValue (event_historian.cpp:514-537).
+/// HistorianSummaryEventValue (event_historian.cpp, the table
+/// kSummaryErrorLocations). No `message` (OD-516 (3.7)): the reader renders
+/// the row from the record's one typed error, `code` and `reason`, by the
+/// catalog (C19, OD-547), else from `event_type`. Both are absent when the
+/// record keeps no single error (C20).
 table ManagerHistoryEventSummary {
   component:string (required);
   condition_id:string (nullable);
@@ -281,7 +287,6 @@ table ManagerHistoryEventSummary {
   clock_owner:string (nullable);
   event_id:string (required);
   event_type:string (required);
-  message:string (required);
   /// Decimal text today.
   occurred_at_ns:string (required);
   occurred_at_wall:string (required);
@@ -292,6 +297,11 @@ table ManagerHistoryEventSummary {
   program_run_id:string (nullable);
   schema_version:ManagerHistoryEventSummarySchema;
   severity:ManagerHistorySeverity;
+  /// The record's one typed error's code, or its event token when it is an
+  /// event (a catalog row of kind `event`, OD-561); absent when it has neither.
+  code:string (omittable);
+  /// That error's reason, when it has one; never on an event.
+  reason:ErrorReason = null (omittable);
 }
 
 /// One summary row (event_historian.cpp:546-550).
@@ -350,7 +360,8 @@ table ManagerHistoryDiscovery {
   next_after:string (nullable);
 }
 
-enum ManagerHistoryHealthSchema : ubyte { v2 (json: "manyforge.async_historian_health.v2") }
+/// v3 (0.5.0, OD-520): the typed `error`, no `error_code`/`error_message`.
+enum ManagerHistoryHealthSchema : ubyte { v3 (json: "manyforge.async_historian_health.v3") }
 
 /// AsyncHistorianHealthValue (event_historian.cpp:719-740; AsyncHistorianHealth
 /// event_historian.hpp:313-336): the answer of `health`, Headless's History
@@ -363,8 +374,10 @@ table ManagerHistoryHealth {
   delivered_count:ulong;
   delivery_failure_count:ulong;
   duplicate_count:ulong;
-  error_code:string (nullable);
-  error_message:string (nullable);
+  /// The writer's typed error, null while healthy (OD-516 (3.2); replaces
+  /// `error_code` and `error_message`, event_historian.cpp:775, :1015); the
+  /// SQLite library's own text is its marked `external_text`.
+  error:LinkError (nullable);
   health_generation:ulong;
   overflow_count:ulong;
   queue_capacity:ulong;
@@ -394,7 +407,7 @@ table ManagerHistoryReadResult {
 }
 
 // =========================================================================
-// The model receiver's audit record (ManagerHistoryModelAttempt:
+// The model receiver's audit record (ManagerHistoryModelAttemptV3:
 // manager_history_payloads.fbs, the payload of program_model_attempt)
 // =========================================================================
 
@@ -468,7 +481,7 @@ table ManagerHistoryDiskSignalsRequest {}
 
 /// `commit_model_attempt` (:519-521, 731-735).
 table ManagerHistoryCommitModelAttemptRequest {
-  record:ManagerHistoryModelAttempt (required);
+  record:ManagerHistoryModelAttemptV3 (required);
 }
 
 /// `next`: asks for the next page of a paged reply on the same connection

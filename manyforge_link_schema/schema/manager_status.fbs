@@ -230,15 +230,6 @@ table ViewerPoseSessionsPayload {
 
 // --- scene_changes (OD-400) ------------------------------------------------
 
-/// The refusal of one scene change (SceneChangeRecord
-/// scene_change_ring_internal.hpp:150-166): texts cut by the producer at a
-/// code point (code 256, message 2048 encoded bytes, :26-30); details kept
-/// only when their canonical form is at most 2048 bytes.
-table SceneChangeError {
-  code:string (required);
-  details:[TextEntry] (omittable, json_map);
-  message:string (required);
-}
 /// SceneChangeTarget (scene_change_ring_internal.hpp:91-125).
 enum SceneOperationKind : ubyte {
   add_object, upsert_object, remove_object, update_object_pose,
@@ -251,7 +242,11 @@ enum SceneChangeOutcome : ubyte { succeeded, refused, unknown }
 /// (principal_id/scene_resource_id/source_label 256, request_id 64).
 table SceneChangeRecord {
   duration_ms:double;
-  error:SceneChangeError (nullable);
+  /// The scene owner's refusal as its typed error, whole (OD-516 (3.2);
+  /// DEPLOY produces it, logical_scene_owner_transactions.cpp; replaces
+  /// SceneChangeError {code, details map, message} and its unmarked cuts,
+  /// scene_change_ring_internal.hpp:138-153).
+  error:LinkError (nullable);
   operation_kind:SceneOperationKind;
   outcome:SceneChangeOutcome;
   principal_id:string (nullable);

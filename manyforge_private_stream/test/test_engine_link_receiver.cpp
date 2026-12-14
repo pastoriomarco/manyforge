@@ -298,13 +298,18 @@ class Link {
   /// C21, OD-492 S4-B3: the link's last message is the receiver's typed
   /// error frame with `code` (nothing queued before it is sent), then the
   /// link ends.
-  void ExpectEndWithError(const std::string_view code) {
+  void ExpectEndWithError(const std::string_view code,
+                          const std::optional<link::ErrorReason> reason = std::nullopt) {
     const auto last = Next();
     ASSERT_TRUE(last.has_value());
     ASSERT_TRUE(el::Verify(el::Link::kL1, *last));
     const link::LinkError *error = el::ErrorOf(el::Link::kL1, *last);
     ASSERT_NE(error, nullptr);
     EXPECT_EQ(error->code()->string_view(), code);
+    if (reason.has_value()) {
+      ASSERT_TRUE(error->reason().has_value());
+      EXPECT_EQ(*error->reason(), *reason);
+    }
     EXPECT_EQ(error->producer()->string_view(), el::kExecutionHostReceiver.producer);
     EXPECT_FALSE(Next().has_value());
   }
@@ -363,8 +368,8 @@ TEST(SetFactEdges, RefusesMoreEntriesThanPlaceholdersAndNonFacts) {
   const std::vector<el::FactEdgeEntry> too_many(cat::FactEdgeCapacity(link::L1Fact::rule_state, 0U) + 1U,
                                                 el::FactEdgeEntry{0U, 0U, 0U, 0U});
   EXPECT_FALSE(el::SetFactEdges(el::Link::kL1, frame, too_many));
-  const el::PlainError refusal("execution_command_invalid", "m", "kernel");
-  auto result = el::EncodeRefusal(el::Link::kL1, 3U, refusal.in());
+  auto result =
+      el::EncodeRefusal(el::Link::kL1, 3U, el::CodeError("execution_command_invalid", std::nullopt, "kernel"));
   ASSERT_TRUE(result.has_value());
   EXPECT_FALSE(el::SetFactEdges(el::Link::kL1, *result, {}));
   EXPECT_FALSE(el::SetFactEdges(el::Link::kL3, *result, {}));
@@ -535,7 +540,7 @@ TEST(EngineLinkReceiverQueue, AnEdgeBeyondTheDeclaredCapacityEndsTheLink) {
   EXPECT_FALSE(wire.receiver().Publish(kRule, RuleFrame(link::RuleState::clear, true)));    // ended
   wire.ReadHold();
   // Nothing queued is sent: the typed error frame, then the link ends.
-  wire.ExpectEndWithError(el::kExecutionHostReceiver.frame_invalid_code);
+  wire.ExpectEndWithError(el::kExecutionHostReceiver.own_frame_invalid_code);
 }
 
 TEST(EngineLinkReceiverQueue, AnUndeclaredSubjectEndsTheLink) {
@@ -546,7 +551,81 @@ TEST(EngineLinkReceiverQueue, AnUndeclaredSubjectEndsTheLink) {
   EXPECT_TRUE(wire.receiver().Publish(kCapability, CapabilityFrame(true)));
   EXPECT_FALSE(wire.receiver().Publish(kCapability + 1U, CapabilityFrame(true)));
   wire.ReadHold();
-  wire.ExpectEndWithError(el::kExecutionHostReceiver.frame_invalid_code);
+  wire.ExpectEndWithError(el::kExecutionHostReceiver.own_frame_invalid_code);
+}
+
+// A subject index reused for another fact form (the producer frees and
+// reuses indices once delivered, SubjectPending false): the slot takes the
+// new declared form exactly. Before, the slot kept the larger "ordered" edge
+// capacity, the writer tried to fill edges into a "latest" frame without
+// placeholders and ended the link (fact_not_encoded_for_edges).
+TEST(EngineLinkReceiverQueue, AReusedSubjectTakesItsNewLatestFormExactly) {
+  Link wire;
+  wire.receiver().DeclareSubject(kRule, cat::FactEdgeCapacity(link::L1Fact::rule_state, 0U));
+  wire.Connect(4U);
+  EXPECT_TRUE(wire.receiver().Publish(kRule, RuleFrame(link::RuleState::clear, true)));
+  {
+    const auto next = wire.Next();
+    ASSERT_TRUE(next.has_value());
+    const auto *fact = FactIn(*next);
+    ASSERT_NE(fact, nullptr);
+    EXPECT_EQ(EdgesOf(*fact).size(), 2U);
+  }
+  EXPECT_FALSE(wire.receiver().SubjectPending(kRule));
+  wire.receiver().DeclareSubject(kRule, 0U);
+  for (const bool available : {true, false}) {  // the second shows the link still open
+    EXPECT_TRUE(wire.receiver().Publish(kRule, CapabilityFrame(available)));
+    const auto next = wire.Next();
+    ASSERT_TRUE(next.has_value());
+    const auto *fact = FactIn(*next);
+    ASSERT_NE(fact, nullptr);  // not an error frame
+    ASSERT_NE(fact->fact_as_reset_position_capability(), nullptr);
+    EXPECT_EQ(fact->fact_as_reset_position_capability()->value()->available(), available);
+    EXPECT_EQ(fact->edge_count(), 0U);
+  }
+}
+
+// The same index reused for an "ordered" fact with a smaller capacity: the
+// smaller capacity holds (the typed over-capacity refusal), not the old one.
+TEST(EngineLinkReceiverQueue, AReusedSubjectTakesItsNewSmallerCapacityExactly) {
+  Link wire;
+  wire.receiver().DeclareSubject(kRule, cat::FactEdgeCapacity(link::L1Fact::rule_state, 0U));
+  wire.Connect(4U);
+  EXPECT_TRUE(wire.receiver().Publish(kRule, RuleFrame(link::RuleState::clear, true)));
+  ASSERT_TRUE(wire.Next().has_value());
+  EXPECT_FALSE(wire.receiver().SubjectPending(kRule));
+  wire.receiver().DeclareSubject(kRule, 2U);
+  wire.HoldWriter();
+  EXPECT_TRUE(wire.receiver().Publish(kRule, RuleFrame(link::RuleState::clear, true)));     // 2 entries
+  EXPECT_FALSE(wire.receiver().Publish(kRule, RuleFrame(link::RuleState::tripped, true)));  // a third
+  wire.ReadHold();
+  wire.ExpectEndWithError(el::kExecutionHostReceiver.own_frame_invalid_code,
+                          link::ErrorReason::ordered_fact_over_capacity);
+}
+
+// OD-566 (1): a defect of the host's own outgoing frame (here an "ordered"
+// fact encoded without its edge placeholders) is reported as the host's own
+// response defect under the host's producer, not as an invalid engine command.
+TEST(EngineLinkReceiverQueue, AnOwnFrameDefectIsTheHostsResponseInvalidUnderItsProducer) {
+  Link wire;
+  wire.receiver().DeclareSubject(kRule, cat::FactEdgeCapacity(link::L1Fact::rule_state, 0U));
+  wire.Connect(4U);
+  const link::RuleStateSubjectIn subject{"part_lost"};
+  link::RuleStateValueIn value;
+  value.state = link::RuleState::clear;
+  value.installed = true;
+  const link::RuleStateFactIn fact{&subject, &value};
+  EXPECT_TRUE(wire.receiver().Publish(kRule, FactFrame(link::L1Fact::rule_state, &fact, 0U)));
+  const auto last = wire.Next();
+  ASSERT_TRUE(last.has_value());
+  ASSERT_TRUE(el::Verify(el::Link::kL1, *last));
+  const link::LinkError *error = el::ErrorOf(el::Link::kL1, *last);
+  ASSERT_NE(error, nullptr);
+  EXPECT_EQ(error->code()->string_view(), "execution_command_response_invalid");
+  EXPECT_EQ(error->producer()->string_view(), "kernel");
+  ASSERT_TRUE(error->reason().has_value());
+  EXPECT_EQ(*error->reason(), link::ErrorReason::fact_not_encoded_for_edges);
+  EXPECT_FALSE(wire.Next().has_value());
 }
 
 TEST(EngineLinkReceiverQueue, FrameSlotsComeFromTheOwnerRoutesAndAFullQueueEndsTheLink) {
@@ -603,16 +682,18 @@ TEST(EngineLinkReceiverQueue, AClosedRunsQueuedFramesNeverTakeAnotherScopesRoom)
 }
 
 // OD-499 (50): a refusal at its schema maxima reaches the engine as it is; a
-// refusal whose text passes its capacity is its producer's defect and is
-// answered with the profile's `frame_too_large_code` (C21).
+// refusal whose external text passes its capacity is its producer's defect
+// and is answered with the profile's `frame_too_large_code` (C21).
 TEST(EngineLinkReceiverQueue, ARefusalAtItsMaximaArrivesAndAnOverCapacityOneIsTheDefectCode) {
   Link wire;
   wire.Connect(2U);
   const std::string code(cat::kIdentityBytes, 'c');
   const std::string producer(cat::kIdentityBytes, 'p');
-  const std::string largest(cat::kMessageBytes, 'm');
-  const el::PlainError fits(code, largest, producer);
-  ASSERT_TRUE(wire.receiver().SendRefusal(5U, fits.in()));
+  const std::string largest(1024U, 't');
+  link::ExternalTextIn said{largest, true, std::nullopt};
+  auto fits = el::CodeError(code, std::nullopt, producer);
+  fits.external_text = &said;
+  ASSERT_TRUE(wire.receiver().SendRefusal(5U, fits));
   auto next = wire.Next();
   ASSERT_TRUE(next.has_value());
   const auto *result = link::GetL1Frame(next->data())->message_as_result();
@@ -620,10 +701,13 @@ TEST(EngineLinkReceiverQueue, ARefusalAtItsMaximaArrivesAndAnOverCapacityOneIsTh
   ASSERT_NE(result->error(), nullptr);
   EXPECT_EQ(result->request_id(), 5U);
   EXPECT_EQ(result->error()->code()->string_view(), code);
-  EXPECT_EQ(result->error()->message()->size(), cat::kMessageBytes);
-  const std::string over(cat::kMessageBytes + 1U, 'm');
-  const el::PlainError defect(code, over, producer);
-  ASSERT_TRUE(wire.receiver().SendRefusal(6U, defect.in()));
+  ASSERT_NE(result->error()->external_text(), nullptr);
+  EXPECT_EQ(result->error()->external_text()->text()->size(), largest.size());
+  const std::string over(largest.size() + 1U, 't');
+  link::ExternalTextIn too_long{over, false, std::nullopt};
+  auto defect = el::CodeError(code, std::nullopt, producer);
+  defect.external_text = &too_long;
+  ASSERT_TRUE(wire.receiver().SendRefusal(6U, defect));
   next = wire.Next();
   ASSERT_TRUE(next.has_value());
   result = link::GetL1Frame(next->data())->message_as_result();

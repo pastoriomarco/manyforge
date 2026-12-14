@@ -1,6 +1,7 @@
 #include <algorithm>
 #include <limits>
 #include <span>
+#include <manyforge_core/types/typed_error.hpp>
 #include <manyforge_core/types/operation_member_id_json.hpp>
 #include <manyforge_ros2_control_execution/volatile_motion_trace.hpp>
 
@@ -413,16 +414,16 @@ void VolatileMotionTrace::PublishedScale(const std::string &action,
 core::Result<V>
 VolatileMotionTrace::Snapshot(core::ApplicationStartId application_start_id,
                               std::size_t allowance) const {
-  const auto error = [](const char *reason) {
+  const auto error = [](const core::ErrorReason reason) {
     return core::Result<V>::Err(
-        {"volatile_motion_trace_unavailable", reason, {}});
+        core::MakeError("volatile_motion_trace_unavailable", reason));
   };
   try {
     if (!allowance || allowance > kMaximumTraceBytes)
-      return error("trace allowance is outside its bounded range");
+      return error(core::ErrorReason::trace_allowance_out_of_range);
     std::unique_lock snapshot_lock(snapshot_mutex_, std::try_to_lock);
     if (!snapshot_lock.owns_lock())
-      return error("another bounded trace snapshot is in progress");
+      return error(core::ErrorReason::trace_snapshot_in_progress);
     std::deque<Entry> goals;
     // Reserved before the capture lock: the copy under it never allocates.
     std::vector<SampleRow> samples;
@@ -434,7 +435,7 @@ VolatileMotionTrace::Snapshot(core::ApplicationStartId application_start_id,
     {
       std::unique_lock lock(mutex_, std::try_to_lock);
       if (!lock.owns_lock())
-        return error("trace capture is busy");
+        return error(core::ErrorReason::trace_capture_busy);
       goals = goals_;
       for (std::size_t i = 0; i < samples_.size; ++i)
         samples.push_back(samples_[i]);
@@ -489,7 +490,7 @@ VolatileMotionTrace::Snapshot(core::ApplicationStartId application_start_id,
            V(it->payload ? "response_allowance" : "payload_not_retained")}});
     truncated = !omission_values.empty();
     if (content_identity::canonical_json(make(allowance)).size() > allowance)
-      return error("trace allowance cannot fit bounded omission coverage");
+      return error(core::ErrorReason::trace_omission_coverage_does_not_fit);
     std::size_t used =
         content_identity::canonical_json(make(allowance)).size() + 64U;
     for (auto it = goals.rbegin(); it != goals.rend(); ++it) {
@@ -623,11 +624,11 @@ VolatileMotionTrace::Snapshot(core::ApplicationStartId application_start_id,
     }
     if (content_identity::canonical_json(value).size() != size ||
         size > allowance)
-      return error("trace final encoded size exceeds its allowance");
+      return error(core::ErrorReason::trace_encoded_size_exceeds_allowance);
     return core::Result<V>::Ok(std::move(value));
   } catch (...) {
     ++failures_;
-    return error("trace snapshot capture or encoding failed");
+    return error(core::ErrorReason::trace_snapshot_capture_failed);
   }
 }
 } // namespace manyforge::ros2_control_execution

@@ -3,6 +3,7 @@
 #include <manyforge_component_manager/manager_apply_journal.hpp>
 #include <manyforge_core/types/configuration_fence.hpp>
 #include <manyforge_deployment/apply_fence_qualification.hpp>
+#include <manyforge_core/types/typed_error.hpp>
 
 #include <cstddef>
 #include <cstdint>
@@ -356,7 +357,7 @@ TEST(KernelApplyFenceRpcInternal,
   ASSERT_TRUE(scope.valid());
   const core::ConfigurationFenceAdmissionQueryDTO query{scope};
   const auto request = EncodeKernelApplyFenceRpcRequest(query);
-  EXPECT_EQ(request.substr(0U, 8U), "MFNKAFR6");
+  EXPECT_EQ(request.substr(0U, 8U), "MFNKAFR7");
   EXPECT_TRUE(IsKernelApplyFenceRpcPacket(request));
   EXPECT_EQ(std::get<core::ConfigurationFenceAdmissionQueryDTO>(
                 DecodeKernelApplyFenceRpcRequest(request)),
@@ -370,7 +371,7 @@ TEST(KernelApplyFenceRpcInternal,
       core::ConfigurationFenceGeneration(1U), scope, 1,
       core::RequestReplayStatusDTO::kAcceptedNew};
   const auto reply = EncodeKernelApplyFenceRpcResponse(accepted);
-  EXPECT_EQ(reply.substr(0U, 8U), "MFNKAFR6");
+  EXPECT_EQ(reply.substr(0U, 8U), "MFNKAFR7");
   EXPECT_EQ(std::get<core::ConfigurationFenceAcceptedDTO>(
                 DecodeKernelApplyFenceRpcResponse(reply)),
             accepted);
@@ -379,12 +380,12 @@ TEST(KernelApplyFenceRpcInternal,
             reply);
   auto physical = MaximumIntent(MaximumTransitionScope());
   const auto legacy = EncodeKernelApplyFenceRpcRequest(physical);
-  EXPECT_EQ(legacy.substr(0U, 8U), "MFNKAFR3");
+  EXPECT_EQ(legacy.substr(0U, 8U), "MFNKAFR8");
   EXPECT_EQ(std::get<core::ApplyConfigurationFenceIntentDTO>(
                 DecodeKernelApplyFenceRpcRequest(legacy)),
             physical);
-  // Earlier versions (2, 4, 5) are refused exactly like an unknown one.
-  for (const char version : {'2', '4', '5', '7'}) {
+  // Earlier versions (2 to 6) are refused exactly like an unknown one.
+  for (const char version : {'2', '3', '4', '5', '6'}) {
     alias = legacy;
     alias[7] = version;
     EXPECT_FALSE(IsKernelApplyFenceRpcPacket(alias));
@@ -394,7 +395,7 @@ TEST(KernelApplyFenceRpcInternal,
 }
 
 TEST(KernelApplyFenceRpcInternal,
-     ProviderAdmissionRoundTripsExplicitV6WithoutLineage) {
+     ProviderAdmissionRoundTripsExplicitV7WithoutLineage) {
   const core::ProviderConfigurationFenceOccurrenceDTO occurrence{
       core::ControllableComponentId("io"),
       core::ProviderInstanceId("provider.io"),
@@ -420,7 +421,7 @@ TEST(KernelApplyFenceRpcInternal,
       core::ContentDigest(std::string(kDigestTwo))};
   ASSERT_TRUE(snapshot.presence_valid());
   const auto bytes = EncodeKernelApplyFenceRpcResponse(snapshot);
-  EXPECT_EQ(bytes.substr(0U, 8U), "MFNKAFR6");
+  EXPECT_EQ(bytes.substr(0U, 8U), "MFNKAFR7");
   EXPECT_EQ(std::get<core::ConfigurationFenceAdmissionSnapshotDTO>(
                 DecodeKernelApplyFenceRpcResponse(bytes)),
             snapshot);
@@ -428,13 +429,13 @@ TEST(KernelApplyFenceRpcInternal,
   intent.expected_active_control_configurations.clear();
   ASSERT_TRUE(intent.valid());
   const auto intent_bytes = EncodeKernelApplyFenceRpcRequest(intent);
-  EXPECT_EQ(intent_bytes.substr(0U, 8U), "MFNKAFR6");
+  EXPECT_EQ(intent_bytes.substr(0U, 8U), "MFNKAFR7");
   EXPECT_EQ(std::get<core::ApplyConfigurationFenceIntentDTO>(
                 DecodeKernelApplyFenceRpcRequest(intent_bytes)),
             intent);
-  // The lineage-carrying v4 and the pre-request-key v5 packets are no
-  // longer accepted.
-  for (const char version : {'4', '5'}) {
+  // The lineage-carrying v4, the pre-request-key v5 and the provider v6
+  // packets are no longer accepted.
+  for (const char version : {'4', '5', '6'}) {
     auto old = bytes;
     old[7] = version;
     EXPECT_FALSE(IsKernelApplyFenceRpcPacket(old));
@@ -479,6 +480,35 @@ TEST(KernelApplyFenceRpcInternal,
   alias[7] = '3';
   EXPECT_THROW((void)DecodeConfigurationFenceScopeRecord(alias),
                std::invalid_argument);
+}
+
+TEST(KernelApplyFenceRpcInternal,
+     TypedFailureCarriesItsExternalTextByteForByte) {
+  auto failure_error = core::MakeError("apply_fence_acquire_failed");
+  failure_error.producer = "kernel";
+  auto cause = core::MakeError("execution_host_late");
+  cause.producer = "component_manager";
+  core::SetCause(failure_error, std::move(cause));
+  // A controller's text is not NFC: the blob carries the exact bytes together
+  // with its cut flag and history event id (C19).
+  // Set directly: SetExternalText would NFC-normalize it at entry (OD-552);
+  // the wire itself keeps whatever bytes it is given.
+  failure_error.external_text = std::make_unique<core::ExternalText>();
+  failure_error.external_text->text = "e\xCC\x81";
+  ASSERT_NE(failure_error.external_text, nullptr);
+  failure_error.external_text->cut = true;
+  failure_error.external_text->history_event_id = "history-event-7";
+  const auto encoded = EncodeKernelApplyFenceRpcResponse(
+      KernelApplyFenceRpcResponse{KernelApplyFenceRpcFailure{failure_error}});
+  EXPECT_EQ(encoded.substr(0U, 8U), "MFNKAFR8");
+  const auto decoded = DecodeKernelApplyFenceRpcResponse(encoded);
+  const auto *failure = std::get_if<KernelApplyFenceRpcFailure>(&decoded);
+  ASSERT_NE(failure, nullptr);
+  ASSERT_NE(failure->error.external_text, nullptr);
+  EXPECT_EQ(failure->error.external_text->text, "e\xCC\x81");
+  EXPECT_TRUE(failure->error.external_text->cut);
+  EXPECT_EQ(failure->error.external_text->history_event_id, "history-event-7");
+  EXPECT_EQ(failure->error, failure_error);
 }
 
 } // namespace manyforge::component_manager::detail

@@ -626,6 +626,11 @@ RUN --mount=type=bind,source=.docker/roboplan,target=/tmp/roboplan,rw \
 # readers at build time, and the header-only runtime, under
 # /opt/manyforge/flatbuffers-25.12.19 (manyforge_link_schema's
 # MANYFORGE_FLATBUFFERS_ROOT). Prepared on the host by scripts/setup-docker.sh.
+# Its TypeScript runtime is the same checked sources' `ts/` with the LICENSE,
+# in ts/ (OD-562 (3)): the Composer frontend's build entry
+# (scripts/frontend-check.sh --generate) compiles it as upstream's ES-module
+# build with the frontend's locked TypeScript; npm publishes no 25.12.19. `-L`: ts/package.json links to the
+# top-level one, which scripts/ci/frontend-bundle-licences.sh reads.
 COPY scripts/ci/verify-external-source-closure.py /tmp/verify-external-source-closure.py
 COPY third_party/external_delta_ledger.v1.json /tmp/external-delta-ledger.v1.json
 RUN --mount=type=bind,source=.docker/flatbuffers,target=/tmp/flatbuffers \
@@ -638,6 +643,8 @@ RUN --mount=type=bind,source=.docker/flatbuffers,target=/tmp/flatbuffers \
          -DCMAKE_INSTALL_PREFIX=/opt/manyforge/flatbuffers-25.12.19 \
     && cmake --build /tmp/flatbuffers-build --target flatc flatbuffers \
     && cmake --install /tmp/flatbuffers-build \
+    && cp -rL /tmp/flatbuffers/ts /opt/manyforge/flatbuffers-25.12.19/ts \
+    && cp /tmp/flatbuffers/LICENSE /opt/manyforge/flatbuffers-25.12.19/ts/LICENSE \
     && install -d /usr/share/licenses/manyforge-image/flatbuffers \
     && cp /tmp/flatbuffers/LICENSE /usr/share/licenses/manyforge-image/flatbuffers/LICENSE \
     && rm -rf /tmp/flatbuffers-build /tmp/verify-external-source-closure.py \

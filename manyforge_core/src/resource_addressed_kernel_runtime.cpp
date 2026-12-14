@@ -35,8 +35,7 @@ Result<void> ResourceAddressedExecutionKernel::reconfigure_runtime_component_set
       !std::is_sorted(retained_components.begin(), retained_components.end()) ||
       std::adjacent_find(retained_components.begin(), retained_components.end()) !=
           retained_components.end()) {
-    return reject<void>("component-set transition has no exact Apply fence scope",
-                        "runtime_component_set_scope_invalid", ErrorCode::kInvalidRequest);
+    return reject<void>(ErrorReason::runtime_component_set_scope_invalid, ErrorCode::kInvalidRequest);
   }
   return reconfigure_runtime_participants_impl(
       std::move(registrations), std::move(participant_resolver), false, &apply_fence_id, &scope,
@@ -48,12 +47,10 @@ Result<void>
 ResourceAddressedExecutionKernel::stage_current_runtime_configuration_facts_under_apply_fence(
     const ConfigurationFenceScopeDTO& scope) {
   if (!scope.valid() || scope.resources.empty()) {
-    return reject<void>("candidate configuration staging scope is invalid",
-                        "runtime_configuration_staging_scope_invalid", ErrorCode::kInvalidRequest);
+    return reject<void>(ErrorReason::runtime_configuration_staging_scope_invalid, ErrorCode::kInvalidRequest);
   }
   if (config_.operation_admission_gate == nullptr) {
-    return reject<void>("candidate configuration staging has no durable admission gate",
-                        "runtime_configuration_staging_gate_missing", ErrorCode::kMissingReference);
+    return reject<void>(ErrorReason::runtime_configuration_staging_gate_missing, ErrorCode::kMissingReference);
   }
 
   try {
@@ -62,9 +59,7 @@ ResourceAddressedExecutionKernel::stage_current_runtime_configuration_facts_unde
     std::lock_guard state_lock(state_mutex_);
     if (config_.operation_admission_gate->current_fenced_resources(scope.resources) !=
         scope.resources) {
-      return reject<void>("candidate configuration staging is not covered by its Apply fence",
-                          "runtime_configuration_staging_fence_missing",
-                          ErrorCode::kExecutionRejected);
+      return reject<void>(ErrorReason::runtime_configuration_staging_fence_missing, ErrorCode::kExecutionRejected);
     }
 
     const auto declared = extract_active_control_configurations(registrations_);
@@ -85,9 +80,7 @@ ResourceAddressedExecutionKernel::stage_current_runtime_configuration_facts_unde
           declared.begin(), declared.end(), domain.control_domain_id,
           [](const auto& row, const auto& domain_id) { return row.control_domain_id < domain_id; });
       if (candidate == declared.end() || candidate->control_domain_id != domain.control_domain_id) {
-        return reject<void>("candidate configuration staging has no installed domain fact",
-                            "runtime_configuration_staging_domain_missing",
-                            ErrorCode::kMissingReference);
+        return reject<void>(ErrorReason::runtime_configuration_staging_domain_missing, ErrorCode::kMissingReference);
       }
       const bool revision_matches =
           std::any_of(registrations_.begin(), registrations_.end(), [&](const auto& registration) {
@@ -98,9 +91,7 @@ ResourceAddressedExecutionKernel::stage_current_runtime_configuration_facts_unde
                        *domain.candidate_control_domain_revision;
           });
       if (!revision_matches) {
-        return reject<void>("candidate configuration staging crossed its retained domain revision",
-                            "runtime_configuration_staging_domain_revision_mismatch",
-                            ErrorCode::kInvalidRequest);
+        return reject<void>(ErrorReason::runtime_configuration_staging_domain_revision_mismatch, ErrorCode::kInvalidRequest);
       }
       staged.insert(std::lower_bound(staged.begin(), staged.end(), candidate->control_domain_id,
                                      [](const auto& row, const auto& domain_id) {
@@ -112,11 +103,11 @@ ResourceAddressedExecutionKernel::stage_current_runtime_configuration_facts_unde
         registry_.resource_inventory(), std::move(staged),
         std::move(admission.route_published_active_control_configurations));
   } catch (const std::exception& exception) {
-    return reject<void>(std::string("candidate configuration staging failed: ") + exception.what(),
-                        "runtime_configuration_staging_failed", ErrorCode::kInvariantViolation);
+    return Result<void>::Err(caught_error(ErrorCode::kInvariantViolation,
+                                          ErrorReason::runtime_configuration_staging_failed,
+                                          exception));
   } catch (...) {
-    return reject<void>("candidate configuration staging failed",
-                        "runtime_configuration_staging_failed", ErrorCode::kInvariantViolation);
+    return reject<void>(ErrorReason::runtime_configuration_staging_failed, ErrorCode::kInvariantViolation);
   }
 }
 
@@ -131,9 +122,7 @@ Result<void> ResourceAddressedExecutionKernel::reconfigure_runtime_participants_
     const std::function<Result<void>()>* commit_publication) {
   if ((candidate_retained_bundle_id == nullptr) !=
       (candidate_graph_revision == nullptr)) {
-    return reject<void>("component-set transition has incomplete product identity",
-                        "runtime_component_set_product_invalid",
-                        ErrorCode::kInvalidRequest);
+    return reject<void>(ErrorReason::runtime_component_set_product_invalid, ErrorCode::kInvalidRequest);
   }
   if (candidate_retained_bundle_id != nullptr &&
       std::any_of(registrations.begin(), registrations.end(),
@@ -143,16 +132,12 @@ Result<void> ResourceAddressedExecutionKernel::reconfigure_runtime_participants_
                                *candidate_retained_bundle_id ||
                            binding.graph_revision != *candidate_graph_revision;
                   })) {
-    return reject<void>("component-set participants differ from candidate product",
-                        "runtime_component_set_product_mismatch",
-                        ErrorCode::kInvalidRequest);
+    return reject<void>(ErrorReason::runtime_component_set_product_mismatch, ErrorCode::kInvalidRequest);
   }
   const auto candidate_stop_participants = qualified_execution_engine_count(registrations);
   if (candidate_stop_participants > prequalified_max_live_stop_participants_) {
     return Result<void>::Err(
-        error(std::string(to_string(ErrorCode::kInvalidRequest)),
-              "candidate runtime participants exceed prequalified Stop-stage isolation",
-              "stop_stage_attempt_prequalification_exceeded"));
+        MakeError(ErrorCode::kInvalidRequest, ErrorReason::stop_stage_attempt_prequalification_exceeded));
   }
   // The Stop-stage attempt pool follows the candidate cell. A resized pool is
   // built (workers pre-started) here, before any Kernel lock; the commit
@@ -185,24 +170,22 @@ Result<void> ResourceAddressedExecutionKernel::reconfigure_runtime_participants_
           required_stop_pool_participants,
           static_cast<IStopStageAttemptCompletionReceiver&>(*this));
       if (!candidate_stop_pool->prequalified_ready()) {
-        throw std::runtime_error("candidate Stop-stage attempt workers are not ready");
+        throw TypedError(MakeError(ErrorCode::kInternalError,
+                                   ErrorReason::stop_stage_attempt_workers_not_ready));
       }
     } catch (const std::exception& exception) {
-      return Result<void>::Err(error(
-          std::string(to_string(ErrorCode::kInternalError)),
-          std::string("candidate Stop-stage attempt pool construction failed: ") +
-              exception.what(),
-          "stop_stage_attempt_pool_construction_failed"));
+      return Result<void>::Err(caught_error(
+          ErrorCode::kInternalError, ErrorReason::stop_stage_attempt_pool_construction_failed,
+          exception));
     }
   }
   std::optional<RuntimeParticipantRegistry> candidate_registry;
   try {
     candidate_registry.emplace(extract_bindings(registrations));
   } catch (const std::exception& exception) {
-    return Result<void>::Err(
-        error(std::string(to_string(ErrorCode::kInvalidRequest)),
-              std::string("candidate runtime participant registry is invalid: ") + exception.what(),
-              "runtime_participant_reconfiguration_invalid"));
+    return Result<void>::Err(caught_error(
+        ErrorCode::kInvalidRequest, ErrorReason::runtime_participant_reconfiguration_invalid,
+        exception));
   }
   std::vector<DomainActiveControlConfigurationDTO> candidate_configurations;
   std::vector<DomainActiveControlConfigurationDTO> declared_candidate_configurations;
@@ -257,15 +240,13 @@ Result<void> ResourceAddressedExecutionKernel::reconfigure_runtime_participants_
                *candidate_retained_bundle_id ||
            candidate_stop_facts->graph_revision !=
                *candidate_graph_revision)) {
-        throw std::invalid_argument(
-            "component-set Stop facts differ from candidate product");
+        throw ProblemError("retained_bundle_id", ProblemKind::mismatch);
       }
     }
   } catch (const std::exception& exception) {
-    return Result<void>::Err(error(
-        std::string(to_string(ErrorCode::kInvalidRequest)),
-        std::string("candidate runtime control configuration is invalid: ") + exception.what(),
-        "runtime_participant_reconfiguration_invalid"));
+    return Result<void>::Err(caught_error(
+        ErrorCode::kInvalidRequest, ErrorReason::runtime_participant_reconfiguration_invalid,
+        exception));
   }
 
   std::lock_guard submit_lock(submission_mutex_);
@@ -276,9 +257,7 @@ Result<void> ResourceAddressedExecutionKernel::reconfigure_runtime_participants_
         (!apply_scope->resources.empty() &&
          !config_.operation_admission_gate->exact_fence_covers(
              *apply_fence_id, apply_scope->resources))) {
-      return reject<void>("component-set transition is outside its exact Apply fence",
-                          "runtime_component_set_fence_missing",
-                          ErrorCode::kExecutionRejected);
+      return reject<void>(ErrorReason::runtime_component_set_fence_missing, ErrorCode::kExecutionRejected);
     }
     const auto check_changed = [&](const auto& source, const auto& other,
                                    const bool predecessor_side) {
@@ -335,9 +314,7 @@ Result<void> ResourceAddressedExecutionKernel::reconfigure_runtime_participants_
     };
     if (!check_changed(registrations_, registrations, true) ||
         !check_changed(registrations, registrations_, false)) {
-      return reject<void>("component-set transition changes an unfenced participant",
-                          "runtime_component_set_scope_incomplete",
-                          ErrorCode::kExecutionRejected);
+      return reject<void>(ErrorReason::runtime_component_set_scope_incomplete, ErrorCode::kExecutionRejected);
     }
   }
   std::vector<EngineSubscription> added_subscriptions;
@@ -355,7 +332,8 @@ Result<void> ResourceAddressedExecutionKernel::reconfigure_runtime_participants_
       auto* engine = registration.engine;
       auto component_id = registration.binding.value().controllable_component_id.value();
       if (next_engine_subscription_id_ == std::numeric_limits<std::uint64_t>::max())
-        throw std::overflow_error("engine subscription identity exhausted");
+        throw TypedError(MakeError(ErrorCode::kInternalError,
+                                   ErrorReason::engine_subscription_identity_exhausted));
       const auto sequence_id = next_engine_subscription_id_++;
       auto ingress = engine_event_ingress_;
       const auto handle = engine->subscribe_events(
@@ -369,17 +347,14 @@ Result<void> ResourceAddressedExecutionKernel::reconfigure_runtime_participants_
     for (const auto& subscription : added_subscriptions) {
       subscription.engine->unsubscribe_events(subscription.handle);
     }
-    return Result<void>::Err(
-        error(std::string(to_string(ErrorCode::kInternalError)),
-              std::string("candidate runtime event subscription failed: ") + exception.what(),
-              "runtime_participant_subscription_failed"));
+    return Result<void>::Err(caught_error(
+        ErrorCode::kInternalError, ErrorReason::runtime_participant_subscription_failed,
+        exception));
   } catch (...) {
     for (const auto& subscription : added_subscriptions) {
       subscription.engine->unsubscribe_events(subscription.handle);
     }
-    return Result<void>::Err(error(std::string(to_string(ErrorCode::kInternalError)),
-                                   "candidate runtime event subscription failed",
-                                   "runtime_participant_subscription_failed"));
+    return Result<void>::Err(MakeError(ErrorCode::kInternalError, ErrorReason::runtime_participant_subscription_failed));
   }
 
   for (auto& registration : registrations) {
@@ -400,9 +375,7 @@ Result<void> ResourceAddressedExecutionKernel::reconfigure_runtime_participants_
     for (const auto& subscription : added_subscriptions) {
       subscription.engine->unsubscribe_events(subscription.handle);
     }
-    return Result<void>::Err(error(std::string(to_string(ErrorCode::kInternalError)),
-                                   "candidate runtime subscription table reached capacity",
-                                   "runtime_participant_subscription_capacity_unavailable"));
+    return Result<void>::Err(MakeError(ErrorCode::kInternalError, ErrorReason::runtime_participant_subscription_capacity_unavailable));
   }
 
   std::vector<IResolvedParticipantExecutionEngine*> control_engines;
@@ -434,9 +407,7 @@ Result<void> ResourceAddressedExecutionKernel::reconfigure_runtime_participants_
     for (const auto& subscription : added_subscriptions) {
       subscription.engine->unsubscribe_events(subscription.handle);
     }
-    return Result<void>::Err(error(std::string(to_string(ErrorCode::kExecutionRejected)),
-                                   "operation-control work prevents lane reconfiguration",
-                                   "operation_control_reconfiguration_busy"));
+    return Result<void>::Err(MakeError(ErrorCode::kExecutionRejected, ErrorReason::operation_control_reconfiguration_busy));
   }
 
   std::unique_ptr<BoundedOperationControlExecutor> candidate_control_executor;
@@ -447,7 +418,8 @@ Result<void> ResourceAddressedExecutionKernel::reconfigure_runtime_participants_
           std::move(control_engines),
           static_cast<IOperationControlEffectCompletionReceiver&>(*this));
       if (!candidate_control_executor->prequalified_ready()) {
-        throw std::runtime_error("candidate operation-control lanes are not ready");
+        throw TypedError(MakeError(ErrorCode::kInternalError,
+                                   ErrorReason::operation_control_lanes_not_ready));
       }
     }
   } catch (const std::exception& exception) {
@@ -458,10 +430,9 @@ Result<void> ResourceAddressedExecutionKernel::reconfigure_runtime_participants_
     for (const auto& subscription : added_subscriptions) {
       subscription.engine->unsubscribe_events(subscription.handle);
     }
-    return Result<void>::Err(error(
-        std::string(to_string(ErrorCode::kInternalError)),
-        std::string("candidate operation-control lane construction failed: ") + exception.what(),
-        "operation_control_reconfiguration_failed"));
+    return Result<void>::Err(caught_error(
+        ErrorCode::kInternalError, ErrorReason::operation_control_reconfiguration_failed,
+        exception));
   }
   // OD-221: an in-place lane update starts its added workers here, before the
   // state lock; the commit below only swaps lanes; the retired and any unused
@@ -526,17 +497,14 @@ Result<void> ResourceAddressedExecutionKernel::reconfigure_runtime_participants_
     }
     auto table_result =
         stop_pool_busy
-            ? reject<void>("a live Stop holds the Stop-stage attempt pool the candidate cell "
-                           "must grow; retry after the Stop settles",
-                           "stop_stage_attempt_pool_busy", ErrorCode::kExecutionRejected)
+            ? reject<void>(ErrorReason::stop_stage_attempt_pool_busy, ErrorCode::kExecutionRejected)
         : authority_current
             ? resource_slots_->reconfigure_runtime_inventory(
                   candidate_registry->resource_inventory(),
                   retain_unready_configuration_facts ? declared_candidate_configurations
                                                      : table_configurations,
                   table_route_publications)
-            : reject<void>("component-set transition lost its exact Apply fence",
-                           "runtime_component_set_fence_missing", ErrorCode::kExecutionRejected);
+            : reject<void>(ErrorReason::runtime_component_set_fence_missing, ErrorCode::kExecutionRejected);
     if (!table_result.ok()) {
       table_error = table_result.error();
     } else {
@@ -582,41 +550,26 @@ Result<void> ResourceAddressedExecutionKernel::reconfigure_runtime_participants_
         }
       }
       if (commit_publication != nullptr && *commit_publication) {
+        // Under an Apply fence admission stays closed and the fence stays
+        // held; otherwise Kernel admission stays closed.
+        const auto publication_commit_reason = [&] {
+          return apply_scope != nullptr
+                     ? ErrorReason::runtime_component_set_publication_commit_failed
+                     : ErrorReason::runtime_product_publication_commit_failed;
+        };
         try {
           auto committed = (*commit_publication)();
           if (!committed.ok()) {
-            const bool under_apply_fence = apply_scope != nullptr;
-            publication_commit_error = error(
-                std::string(to_string(ErrorCode::kInvariantViolation)),
-                std::string("candidate publication commit failed after Kernel inventory update; ") +
-                    (under_apply_fence
-                         ? "admission remains closed and the Apply fence must remain held: "
-                         : "Kernel admission remains closed: ") +
-                    committed.error().message,
-                under_apply_fence ? "runtime_component_set_publication_commit_failed"
-                                  : "runtime_product_publication_commit_failed");
+            publication_commit_error =
+                MakeError(ErrorCode::kInvariantViolation, publication_commit_reason());
+            SetCause(*publication_commit_error, committed.error());
           }
         } catch (const std::exception& exception) {
-          const bool under_apply_fence = apply_scope != nullptr;
-          publication_commit_error = error(
-              std::string(to_string(ErrorCode::kInvariantViolation)),
-              std::string("candidate publication commit threw after Kernel inventory update; ") +
-                  (under_apply_fence
-                       ? "admission remains closed and the Apply fence must remain held: "
-                       : "Kernel admission remains closed: ") +
-                  exception.what(),
-              under_apply_fence ? "runtime_component_set_publication_commit_failed"
-                                : "runtime_product_publication_commit_failed");
+          publication_commit_error = caught_error(ErrorCode::kInvariantViolation,
+                                                  publication_commit_reason(), exception);
         } catch (...) {
-          const bool under_apply_fence = apply_scope != nullptr;
-          publication_commit_error = error(
-              std::string(to_string(ErrorCode::kInvariantViolation)),
-              std::string("candidate publication commit threw after Kernel inventory update; ") +
-                  (under_apply_fence
-                       ? "admission remains closed and the Apply fence must remain held"
-                       : "Kernel admission remains closed"),
-              under_apply_fence ? "runtime_component_set_publication_commit_failed"
-                                : "runtime_product_publication_commit_failed");
+          publication_commit_error =
+              MakeError(ErrorCode::kInvariantViolation, publication_commit_reason());
         }
       }
       if (!publication_commit_error.has_value()) {
@@ -648,9 +601,7 @@ Result<void> ResourceAddressedExecutionKernel::reconfigure_runtime_participants_
             // Inventory may already have changed. Do not publish a partial lane
             // update as a successful installation or release the Apply fence.
             control_lane_error =
-                error(std::string(to_string(ErrorCode::kInvariantViolation)),
-                      "incremental operation-control lane update could not be verified",
-                      "operation_control_incremental_update_failed");
+                MakeError(ErrorCode::kInvariantViolation, ErrorReason::operation_control_incremental_update_failed);
           }
         } else if (!retain_control_executor) {
           retired_control_executor = std::move(operation_control_executor_);
@@ -707,18 +658,16 @@ ResourceAddressedExecutionKernel::adopt_runtime_route_configuration_predecessor(
     RuntimeParticipantAdmissionResolver participant_resolver) {
   if (!configuration.locally_valid() ||
       configuration.state != ActiveControlConfigurationStateDTO::kReconciled) {
-    return reject<RuntimeRouteConfigurationReadbackDTO>(
-        "durable route predecessor is not one reconciled configuration",
-        "runtime_route_predecessor_invalid", ErrorCode::kInvalidRequest);
+    return reject<RuntimeRouteConfigurationReadbackDTO>(ErrorReason::runtime_route_predecessor_invalid, ErrorCode::kInvalidRequest);
   }
 
   std::vector<DomainActiveControlConfigurationDTO> declared;
   try {
     declared = extract_active_control_configurations(registrations);
   } catch (const std::exception& exception) {
-    return reject<RuntimeRouteConfigurationReadbackDTO>(
-        std::string("durable route predecessor registrations are invalid: ") + exception.what(),
-        "runtime_route_predecessor_registration_invalid", ErrorCode::kInvalidRequest);
+    return Result<RuntimeRouteConfigurationReadbackDTO>::Err(
+        caught_error(ErrorCode::kInvalidRequest,
+                     ErrorReason::runtime_route_predecessor_registration_invalid, exception));
   }
   const auto selected = std::find_if(declared.begin(), declared.end(), [&](const auto& row) {
     return row.control_domain_id == configuration.control_domain_id;
@@ -727,9 +676,7 @@ ResourceAddressedExecutionKernel::adopt_runtime_route_configuration_predecessor(
       selected->active_control_configuration_id != configuration.active_control_configuration_id ||
       selected->active_control_configuration_generation !=
           configuration.active_control_configuration_generation) {
-    return reject<RuntimeRouteConfigurationReadbackDTO>(
-        "durable route predecessor differs from its runtime registrations",
-        "runtime_route_predecessor_registration_mismatch", ErrorCode::kInvalidRequest);
+    return reject<RuntimeRouteConfigurationReadbackDTO>(ErrorReason::runtime_route_predecessor_registration_mismatch, ErrorCode::kInvalidRequest);
   }
   bool found_domain = false;
   for (const auto& registration : registrations) {
@@ -752,15 +699,11 @@ ResourceAddressedExecutionKernel::adopt_runtime_route_configuration_predecessor(
         route == configuration.binding_routes.end() ||
         route->control_binding_revision != path.control_binding_revision ||
         route->control_route_id != path.control_route_id) {
-      return reject<RuntimeRouteConfigurationReadbackDTO>(
-          "durable route predecessor crosses its current runtime binding",
-          "runtime_route_predecessor_binding_mismatch", ErrorCode::kInvalidRequest);
+      return reject<RuntimeRouteConfigurationReadbackDTO>(ErrorReason::runtime_route_predecessor_binding_mismatch, ErrorCode::kInvalidRequest);
     }
   }
   if (!found_domain) {
-    return reject<RuntimeRouteConfigurationReadbackDTO>(
-        "durable route predecessor has no runtime participant",
-        "runtime_route_predecessor_registration_missing", ErrorCode::kMissingReference);
+    return reject<RuntimeRouteConfigurationReadbackDTO>(ErrorReason::runtime_route_predecessor_registration_missing, ErrorCode::kMissingReference);
   }
 
   RuntimeRouteConfigurationReadbackDTO candidate{std::move(configuration), {}, false};
@@ -768,9 +711,7 @@ ResourceAddressedExecutionKernel::adopt_runtime_route_configuration_predecessor(
   try {
     staged.emplace(candidate.active_configuration.control_domain_id, candidate);
   } catch (...) {
-    return reject<RuntimeRouteConfigurationReadbackDTO>(
-        "durable route predecessor readback could not be staged",
-        "runtime_route_predecessor_capacity_unavailable", ErrorCode::kInternalError);
+    return reject<RuntimeRouteConfigurationReadbackDTO>(ErrorReason::runtime_route_predecessor_capacity_unavailable, ErrorCode::kInternalError);
   }
   auto staged_node = staged.extract(staged.begin());
 
@@ -804,9 +745,7 @@ ResourceAddressedExecutionKernel::publish_runtime_route_configuration(
     std::vector<RuntimeParticipantExecutionRegistration> registrations,
     RuntimeParticipantAdmissionResolver participant_resolver) {
   if (!configuration.locally_valid()) {
-    return reject<RuntimeRouteConfigurationReadbackDTO>(
-        "runtime route publication has an invalid active configuration",
-        "runtime_route_configuration_invalid", ErrorCode::kInvalidRequest);
+    return reject<RuntimeRouteConfigurationReadbackDTO>(ErrorReason::runtime_route_configuration_invalid, ErrorCode::kInvalidRequest);
   }
 
   std::vector<RouteReadinessPublicationRowDTO> readiness_rows;
@@ -820,9 +759,7 @@ ResourceAddressedExecutionKernel::publish_runtime_route_configuration(
   } else if (configuration.state !=
                  ActiveControlConfigurationStateDTO::kExternalOrUnknownUnreconciled ||
              !registrations.empty() || participant_resolver) {
-    return reject<RuntimeRouteConfigurationReadbackDTO>(
-        "unreconciled route publication cannot install runtime participants",
-        "runtime_route_unreconciled_registration_present", ErrorCode::kInvalidRequest);
+    return reject<RuntimeRouteConfigurationReadbackDTO>(ErrorReason::runtime_route_unreconciled_registration_present, ErrorCode::kInvalidRequest);
   }
 
   RuntimeRouteConfigurationReadbackDTO candidate{std::move(configuration),
@@ -831,9 +768,7 @@ ResourceAddressedExecutionKernel::publish_runtime_route_configuration(
   try {
     staged_readback.emplace(candidate.active_configuration.control_domain_id, candidate);
   } catch (...) {
-    return reject<RuntimeRouteConfigurationReadbackDTO>(
-        "runtime route readback could not be staged before publication",
-        "runtime_route_readback_capacity_unavailable", ErrorCode::kInternalError);
+    return reject<RuntimeRouteConfigurationReadbackDTO>(ErrorReason::runtime_route_readback_capacity_unavailable, ErrorCode::kInternalError);
   }
   auto staged_node = staged_readback.extract(staged_readback.begin());
   if (reconciled) {
@@ -848,9 +783,7 @@ ResourceAddressedExecutionKernel::publish_runtime_route_configuration(
     auto current_rows =
         derive_route_readiness_projection(candidate.active_configuration, registrations_);
     if (!current_rows.ok() || current_rows.value() != candidate.readiness_rows) {
-      return reject<RuntimeRouteConfigurationReadbackDTO>(
-          "runtime registration changed before route publication readback",
-          "runtime_route_publication_raced", ErrorCode::kInvariantViolation);
+      return reject<RuntimeRouteConfigurationReadbackDTO>(ErrorReason::runtime_route_publication_raced, ErrorCode::kInvariantViolation);
     }
   }
   {
@@ -878,9 +811,7 @@ ResourceAddressedExecutionKernel::runtime_route_configuration_readback(
     const ActiveControlConfigurationGeneration active_configuration_generation) const {
   if (control_domain_id.empty() || active_configuration_id.empty() ||
       !active_configuration_generation.nonzero()) {
-    return reject<RuntimeRouteConfigurationReadbackDTO>(
-        "runtime route readback query has an invalid identity",
-        "runtime_route_readback_query_invalid", ErrorCode::kInvalidRequest);
+    return reject<RuntimeRouteConfigurationReadbackDTO>(ErrorReason::runtime_route_readback_query_invalid, ErrorCode::kInvalidRequest);
   }
   std::lock_guard submit_lock(submission_mutex_);
   const auto found = runtime_route_configuration_readbacks_.find(control_domain_id);
@@ -889,9 +820,7 @@ ResourceAddressedExecutionKernel::runtime_route_configuration_readback(
           active_configuration_id ||
       found->second.active_configuration.active_control_configuration_generation !=
           active_configuration_generation) {
-    return reject<RuntimeRouteConfigurationReadbackDTO>(
-        "runtime route configuration readback is absent or stale", "runtime_route_readback_missing",
-        ErrorCode::kMissingReference);
+    return reject<RuntimeRouteConfigurationReadbackDTO>(ErrorReason::runtime_route_readback_missing, ErrorCode::kMissingReference);
   }
   return Result<RuntimeRouteConfigurationReadbackDTO>::Ok(found->second);
 }
@@ -900,9 +829,7 @@ Result<std::optional<RuntimeRouteConfigurationReadbackDTO>>
 ResourceAddressedExecutionKernel::current_runtime_route_configuration(
     const ControlDomainId& control_domain_id) const {
   if (control_domain_id.empty()) {
-    return reject<std::optional<RuntimeRouteConfigurationReadbackDTO>>(
-        "runtime route current-fact query has an empty domain identity",
-        "runtime_route_current_query_invalid", ErrorCode::kInvalidRequest);
+    return reject<std::optional<RuntimeRouteConfigurationReadbackDTO>>(ErrorReason::runtime_route_current_query_invalid, ErrorCode::kInvalidRequest);
   }
   std::lock_guard submit_lock(submission_mutex_);
   const auto found = runtime_route_configuration_readbacks_.find(control_domain_id);
@@ -918,15 +845,13 @@ Result<void> ResourceAddressedExecutionKernel::require_idle_for_component_readin
   // command can be admitted meanwhile. Verify that nothing was resident when
   // it was taken.
   if (!active_operations_.empty() || operation_control_reconfiguration_busy_locked()) {
-    return reject<void>("component command readiness changed under resident physical work",
-                        "component_readiness_effects_not_settled");
+    return reject<void>(ErrorReason::component_readiness_effects_not_settled);
   }
   const auto slots = resource_slots_->snapshot();
   if (std::any_of(slots.begin(), slots.end(), [](const auto& slot) {
         return slot.state != ResourceSlotState::kFree || slot.owner.has_value();
       })) {
-    return reject<void>("component command readiness has reserved physical resources",
-                        "component_readiness_resources_not_settled");
+    return reject<void>(ErrorReason::component_readiness_resources_not_settled);
   }
   return Result<void>::Ok();
 }
@@ -952,10 +877,10 @@ std::optional<ErrorDTO> ResourceAddressedExecutionKernel::component_command_refu
   if (!governed) return std::nullopt;
   if (!component_enabled_locked(binding.controllable_component_id) ||
       !registration.stop_readiness.has_value()) {
-    ErrorDTO refusal = error("component_not_enabled", "the component is not enabled",
-                             "component_not_enabled");
-    refusal.details.emplace("controllable_component_id", binding.controllable_component_id.value());
-    return refusal;
+    link::ErrorDetailsComponentActionT details;
+    details.component_id = binding.controllable_component_id.value();
+    return MakeError("component_not_enabled", ErrorReason::component_not_enabled,
+                     std::move(details));
   }
   // A simulated component whose simulation isn't playing stays
   // enabled; its new commands are refused with that reason (never a fault).
@@ -965,10 +890,10 @@ std::optional<ErrorDTO> ResourceAddressedExecutionKernel::component_command_refu
       });
   if (state != component_states_.end() && state->reason &&
       state->reason->code == "simulation_not_playing") {
-    ErrorDTO refusal = error("simulation_not_playing", "the simulation is not playing",
-                             "simulation_not_playing");
-    refusal.details.emplace("controllable_component_id", binding.controllable_component_id.value());
-    return refusal;
+    link::ErrorDetailsComponentReferenceT details;
+    details.component_id = binding.controllable_component_id.value();
+    return MakeError("simulation_not_playing", ErrorReason::simulation_not_playing,
+                     std::move(details));
   }
   return std::nullopt;
 }
@@ -1092,18 +1017,14 @@ void write_retired_component_id(std::string_view value) noexcept {
 Result<void> ResourceAddressedExecutionKernel::release_retired_engine(
     IResolvedParticipantExecutionEngine* engine) {
   if (engine == nullptr) {
-    return Result<void>::Err(error(std::string(to_string(ErrorCode::kInvalidRequest)),
-                                   "retired participant engine is absent",
-                                   "retired_participant_engine_absent"));
+    return Result<void>::Err(MakeError(ErrorCode::kInvalidRequest, ErrorReason::retired_participant_engine_absent));
   }
   std::unique_lock submit_lock(submission_mutex_);
   const auto subscription =
       std::find_if(engine_subscriptions_.begin(), engine_subscriptions_.end(),
                    [&](const EngineSubscription& item) { return item.engine == engine; });
   if (subscription == engine_subscriptions_.end()) {
-    return Result<void>::Err(error(std::string(to_string(ErrorCode::kMissingReference)),
-                                   "retired participant engine has no subscription",
-                                   "retired_participant_engine_subscription_absent"));
+    return Result<void>::Err(MakeError(ErrorCode::kMissingReference, ErrorReason::retired_participant_engine_subscription_absent));
   }
   bool control_reconfiguration_busy = false;
   std::vector<IResolvedParticipantExecutionEngine*> control_engines;
@@ -1114,9 +1035,7 @@ Result<void> ResourceAddressedExecutionKernel::release_retired_engine(
             [&](const auto& item) { return item.second->participant_for(engine) != nullptr; }) ||
         std::any_of(registrations_.begin(), registrations_.end(),
                     [&](const auto& registration) { return registration.engine == engine; })) {
-      return Result<void>::Err(error(std::string(to_string(ErrorCode::kExecutionRejected)),
-                                     "retired participant engine remains in use",
-                                     "retired_participant_engine_in_use"));
+      return Result<void>::Err(MakeError(ErrorCode::kExecutionRejected, ErrorReason::retired_participant_engine_in_use));
     }
     control_reconfiguration_busy = operation_control_reconfiguration_busy_locked();
     if (!control_reconfiguration_busy) {
@@ -1125,9 +1044,7 @@ Result<void> ResourceAddressedExecutionKernel::release_retired_engine(
     }
   }
   if (control_reconfiguration_busy) {
-    return Result<void>::Err(error(std::string(to_string(ErrorCode::kExecutionRejected)),
-                                   "operation-control work prevents engine retirement",
-                                   "operation_control_reconfiguration_busy"));
+    return Result<void>::Err(MakeError(ErrorCode::kExecutionRejected, ErrorReason::operation_control_reconfiguration_busy));
   }
 
   // OD-221: lanes are staged before the state lock and the retired lane is
@@ -1156,10 +1073,7 @@ Result<void> ResourceAddressedExecutionKernel::release_retired_engine(
     lane_update_executor->ReleaseLaneUpdate();
   }
   if (lane_update_failed) {
-    return Result<void>::Err(error(
-        std::string(to_string(ErrorCode::kExecutionRejected)),
-        "retired engine cleanup could not retain the current operation-control lanes",
-        "operation_control_reconfiguration_failed"));
+    return Result<void>::Err(MakeError(ErrorCode::kExecutionRejected, ErrorReason::operation_control_reconfiguration_failed));
   }
   if (retired_control_executor != nullptr) {
     retired_control_executor->CloseIngress();
@@ -1197,11 +1111,9 @@ Result<void> ResourceAddressedExecutionKernel::validate_preview_participant(
                                                  handover->hold_revision};
     }
     if (expected != intent.manual_handover)
-      return reject<void>("manual preview must name the current held Program context",
-                          "manual_handover_scope_stale");
+      return reject<void>(ErrorReason::manual_handover_scope_stale);
   } else if (intent.manual_handover) {
-    return reject<void>("manual preview requires an intrinsic direct-control target",
-                        "direct_control_product_mismatch");
+    return reject<void>(ErrorReason::direct_control_product_mismatch);
   }
   std::vector<ResourceId> resources;
   resources.reserve(registration.binding.value().resources.size());
@@ -1210,8 +1122,7 @@ Result<void> ResourceAddressedExecutionKernel::validate_preview_participant(
   std::sort(resources.begin(), resources.end());
   std::lock_guard state_lock(state_mutex_);
   if (motion_admission_closed_locked())
-    return reject<void>("preview is unavailable while motion admission is closed",
-                        "motion_admission_closed", ErrorCode::kInvalidStateTransition);
+    return reject<void>(ErrorReason::motion_admission_closed, ErrorCode::kInvalidStateTransition);
   if (handover) {
     const auto held = validate_manual_program_handover_locked(*handover);
     if (!held.ok()) return held;
@@ -1228,10 +1139,9 @@ Result<void> ResourceAddressedExecutionKernel::validate_preview_participant(
                         return std::binary_search(resources.begin(), resources.end(), resource);
                       })) {
         return reject<void>(
-            "preview target still owns an unsettled operation",
             std::holds_alternative<MotionParticipantIntentDTO>(intent.participants.front().payload)
-                ? "motion_preview_operation_busy"
-                : "capability_command_preview_operation_busy");
+                ? ErrorReason::motion_preview_operation_busy
+                : ErrorReason::capability_command_preview_operation_busy);
       }
     }
   }
@@ -1249,16 +1159,12 @@ ResourceAddressedExecutionKernel::begin_motion_preview_session(
   }
   if (!std::holds_alternative<MotionParticipantIntentDTO>(
           primary_motion.participants.front().payload)) {
-    return reject<std::unique_ptr<IAddressedMotionPreviewSession>>(
-        "preview requires one independent motion participant",
-        "preview_primary_motion_invalid", ErrorCode::kInvalidRequest);
+    return reject<std::unique_ptr<IAddressedMotionPreviewSession>>(ErrorReason::preview_primary_motion_invalid, ErrorCode::kInvalidRequest);
   }
   {
     std::lock_guard state_lock(state_mutex_);
     if (motion_admission_closed_locked()) {
-      return reject<std::unique_ptr<IAddressedMotionPreviewSession>>(
-          "new motion admission closed while the operation was being prepared",
-          "motion_admission_closed", ErrorCode::kInvalidStateTransition);
+      return reject<std::unique_ptr<IAddressedMotionPreviewSession>>(ErrorReason::motion_admission_closed, ErrorCode::kInvalidStateTransition);
     }
   }
   auto resolved = resolve_registration(primary_motion, 0U);
@@ -1271,14 +1177,10 @@ ResourceAddressedExecutionKernel::begin_motion_preview_session(
   auto* engine = resolved.value().engine;
   auto* motion = dynamic_cast<IMotionPreview*>(engine);
   if (motion == nullptr) {
-    return reject<std::unique_ptr<IAddressedMotionPreviewSession>>(
-        "resolved participant has no non-dispatching motion preview",
-        "motion_preview_engine_unavailable", ErrorCode::kUnsupportedCapability);
+    return reject<std::unique_ptr<IAddressedMotionPreviewSession>>(ErrorReason::motion_preview_engine_unavailable, ErrorCode::kUnsupportedCapability);
   }
   if (!resolved.value().participant_policy.has_value()) {
-    return reject<std::unique_ptr<IAddressedMotionPreviewSession>>(
-        "resolved participant has no sealed motion policy",
-        "runtime_participant_policy_missing", ErrorCode::kMissingReference);
+    return reject<std::unique_ptr<IAddressedMotionPreviewSession>>(ErrorReason::runtime_participant_policy_missing, ErrorCode::kMissingReference);
   }
   std::unique_ptr<IAddressedMotionPreviewSession> session = std::make_unique<PreviewSession>(
       *this, std::move(resolved.value().binding), std::move(*resolved.value().participant_policy),
@@ -1294,9 +1196,7 @@ ResourceAddressedExecutionKernel::preview_capability_command(const OperationInte
     return Result<CapabilityCommandPreviewResultDTO>::Err(validation.error());
   }
   if (!std::holds_alternative<CapabilityCommandIntentDTO>(intent.participants.front().payload)) {
-    return reject<CapabilityCommandPreviewResultDTO>(
-        "command preview requires one independent capability command",
-        "preview_capability_command_invalid", ErrorCode::kInvalidRequest);
+    return reject<CapabilityCommandPreviewResultDTO>(ErrorReason::preview_capability_command_invalid, ErrorCode::kInvalidRequest);
   }
   auto resolved = resolve_registration(intent, 0U);
   if (!resolved.ok()) {
@@ -1306,9 +1206,7 @@ ResourceAddressedExecutionKernel::preview_capability_command(const OperationInte
   if (!available.ok()) return Result<CapabilityCommandPreviewResultDTO>::Err(available.error());
   auto* engine = resolved.value().engine;
   if (engine == nullptr) {
-    return reject<CapabilityCommandPreviewResultDTO>(
-        "resolved command participant has no registered subordinate engine",
-        "runtime_participant_engine_missing", ErrorCode::kInvariantViolation);
+    return reject<CapabilityCommandPreviewResultDTO>(ErrorReason::runtime_participant_engine_missing, ErrorCode::kInvariantViolation);
   }
   const auto& command = std::get<CapabilityCommandIntentDTO>(intent.participants.front().payload);
   const auto& binding = resolved.value().binding.value();
@@ -1324,8 +1222,7 @@ ResourceAddressedExecutionKernel::preview_capability_command(const OperationInte
   }
   const auto status = engine->get_gripper_status(request.value().gripper_id);
   if (status.state == GripperCommandState::kExecuting) {
-    return reject<CapabilityCommandPreviewResultDTO>(
-        "gripper command preview cannot validate a busy target", "gripper_busy");
+    return reject<CapabilityCommandPreviewResultDTO>(ErrorReason::gripper_busy);
   }
   return Result<CapabilityCommandPreviewResultDTO>::Ok(CapabilityCommandPreviewResultDTO{
       resolved.value().binding.value(), std::move(request.value())});
@@ -1367,18 +1264,14 @@ ResourceAddressedExecutionKernel::resolve_registration(const OperationIntentDTO&
     }
     const auto* registration = registration_for(binding.value());
     if (registration == nullptr || registration->engine == nullptr) {
-      return reject<RuntimeParticipantExecutionRegistration>(
-          "resolved participant has no registered subordinate engine",
-          "runtime_participant_engine_missing", ErrorCode::kInvariantViolation);
+      return reject<RuntimeParticipantExecutionRegistration>(ErrorReason::runtime_participant_engine_missing, ErrorCode::kInvariantViolation);
     }
     return bind_captured_node_io_rule(operation, participant_index, *registration);
   }
 
   Result<RuntimeParticipantExecutionRegistration> resolved =
       Result<RuntimeParticipantExecutionRegistration>::Err(
-          error(std::string(to_string(ErrorCode::kInternalError)),
-                "product-backed participant resolver did not return a result",
-                "runtime_participant_resolver_failed"));
+          MakeError(ErrorCode::kInternalError, ErrorReason::runtime_participant_resolver_failed));
   // OD-234: work of the held run resolves from the copy verified at its
   // capture. resolve_registration never runs under state_mutex_ (it takes it
   // itself in bind_captured_node_io_rule); this is a pointer copy, no I/O.
@@ -1387,13 +1280,10 @@ ResourceAddressedExecutionKernel::resolve_registration(const OperationIntentDTO&
     resolved = config_.participant_resolver(operation, participant_index, held_run);
   } catch (const std::exception& exception) {
     return Result<RuntimeParticipantExecutionRegistration>::Err(
-        error(std::string(to_string(ErrorCode::kInvariantViolation)),
-              std::string("product-backed participant resolution failed: ") + exception.what(),
-              "runtime_participant_resolver_failed"));
+        caught_error(ErrorCode::kInvariantViolation,
+                     ErrorReason::runtime_participant_resolver_failed, exception));
   } catch (...) {
-    return Result<RuntimeParticipantExecutionRegistration>::Err(error(
-        std::string(to_string(ErrorCode::kInvariantViolation)),
-        "product-backed participant resolution failed", "runtime_participant_resolver_failed"));
+    return Result<RuntimeParticipantExecutionRegistration>::Err(MakeError(ErrorCode::kInvariantViolation, ErrorReason::runtime_participant_resolver_failed));
   }
   if (!resolved.ok()) {
     return resolved;
@@ -1408,9 +1298,7 @@ ResourceAddressedExecutionKernel::resolve_registration(const OperationIntentDTO&
         return item.engine != nullptr && item.engine == resolved.value().engine;
       });
   if (!engine_is_pinned) {
-    return reject<RuntimeParticipantExecutionRegistration>(
-        "product-backed participant selected an unpinned subordinate engine",
-        "runtime_participant_engine_unpinned", ErrorCode::kInvariantViolation);
+    return reject<RuntimeParticipantExecutionRegistration>(ErrorReason::runtime_participant_engine_unpinned, ErrorCode::kInvariantViolation);
   }
   const auto matching_registration = std::find_if(registrations_.begin(), registrations_.end(),
       [&](const auto& item) { return item.engine == resolved.value().engine; });
@@ -1418,9 +1306,7 @@ ResourceAddressedExecutionKernel::resolve_registration(const OperationIntentDTO&
   const auto& inventory = registry_.resource_inventory();
   for (const auto& resource : resolved.value().binding.value().resources) {
     if (!std::binary_search(inventory.begin(), inventory.end(), resource.resource_id)) {
-      return reject<RuntimeParticipantExecutionRegistration>(
-          "product-backed participant widened the active resource inventory",
-          "runtime_participant_resource_outside_inventory", ErrorCode::kInvariantViolation);
+      return reject<RuntimeParticipantExecutionRegistration>(ErrorReason::runtime_participant_resource_outside_inventory, ErrorCode::kInvariantViolation);
     }
   }
   return bind_captured_node_io_rule(operation, participant_index, std::move(resolved.value()));
@@ -1433,8 +1319,7 @@ ResourceAddressedExecutionKernel::bind_captured_node_io_rule(
   using Reply = Result<RuntimeParticipantExecutionRegistration>;
   registration.captured_node_interrupt_scope.reset();
   if (participant_index >= operation.participants.size())
-    return reject<RuntimeParticipantExecutionRegistration>(
-        "captured node participant is absent", "captured_node_interrupt_scope_invalid");
+    return reject<RuntimeParticipantExecutionRegistration>(ErrorReason::captured_node_interrupt_scope_invalid);
   const auto& participant = operation.participants[participant_index];
   if (!participant.execution_scope ||
       !std::holds_alternative<MotionParticipantIntentDTO>(participant.payload))
@@ -1452,9 +1337,7 @@ ResourceAddressedExecutionKernel::bind_captured_node_io_rule(
         current.program_binding_id != operation.program_binding_id ||
         current.retained_bundle_id != operation.expected_retained_bundle_id ||
         current.graph_revision != operation.expected_graph_revision)
-      return reject<RuntimeParticipantExecutionRegistration>(
-          "operation differs from its captured Program/Binding",
-          "program_execution_capture_mismatch");
+      return reject<RuntimeParticipantExecutionRegistration>(ErrorReason::program_execution_capture_mismatch);
     capture = current;
   }
   const auto& nodes = capture->io_conditions->program_node_conditions;
@@ -1465,9 +1348,7 @@ ResourceAddressedExecutionKernel::bind_captured_node_io_rule(
   if (std::count_if(nodes.begin(), nodes.end(), [&](const auto& node) {
         return node.node_instance_id == selected->node_instance_id;
       }) != 1 || !selected->node_rule || !selected->condition || selected->policy_id.empty())
-    return reject<RuntimeParticipantExecutionRegistration>(
-        "captured node condition is not qualified exactly once",
-        "captured_node_interrupt_rule_unqualified");
+    return reject<RuntimeParticipantExecutionRegistration>(ErrorReason::captured_node_interrupt_rule_unqualified);
   const auto& semantics = *selected->node_rule;
   const auto table_node = std::lower_bound(capture->table->nodes.begin(), capture->table->nodes.end(),
       selected->node_instance_id,
@@ -1479,9 +1360,7 @@ ResourceAddressedExecutionKernel::bind_captured_node_io_rule(
             return effect.effectful && effect.target == participant.target &&
                    effect.capability_id == participant.required_capability_id;
           }))
-    return reject<RuntimeParticipantExecutionRegistration>(
-        "node condition has no exact captured effectful target association",
-        "program_execution_scope_effect_mismatch");
+    return reject<RuntimeParticipantExecutionRegistration>(ErrorReason::program_execution_scope_effect_mismatch);
   // This is a pure captured-product projection, also used by effect-free
   // preview. Execute retains its existing held-node and pre-effect checks.
   const auto& binding = registration.binding.value();
@@ -1495,9 +1374,7 @@ ResourceAddressedExecutionKernel::bind_captured_node_io_rule(
       target->target.command_target_id != binding.command_target_id || !binding.control_path ||
       binding.capability_id != CapabilityId("execution.trajectory.execute") ||
       !registration.stop_readiness || semantics.priority < 0 || semantics.priority > 100)
-    return reject<RuntimeParticipantExecutionRegistration>(
-        "captured node condition differs from its exact motion target",
-        "captured_node_interrupt_target_mismatch");
+    return reject<RuntimeParticipantExecutionRegistration>(ErrorReason::captured_node_interrupt_target_mismatch);
   const auto capability = std::find_if(target->capability_bindings.begin(),
       target->capability_bindings.end(), [&](const auto& row) {
         return row.capability_id == binding.capability_id &&
@@ -1511,18 +1388,14 @@ ResourceAddressedExecutionKernel::bind_captured_node_io_rule(
       capture->program_revision != binding.program_revision ||
       capture->retained_bundle_id != binding.retained_bundle_id ||
       capture->graph_revision != binding.graph_revision)
-    return reject<RuntimeParticipantExecutionRegistration>(
-        "captured node control binding differs from the retained participant",
-        "captured_node_interrupt_binding_mismatch");
+    return reject<RuntimeParticipantExecutionRegistration>(ErrorReason::captured_node_interrupt_binding_mismatch);
 
   const auto& plan = registration.stop_readiness->value().resolved_stop_base_plan;
   if (plan.escalation_stages.empty() ||
       plan.escalation_stages.front().containment_command.command_kind !=
           StopContainmentCommandKind::kMotionControlledStop ||
       !plan.escalation_stages.front().default_contract_parameters)
-    return reject<RuntimeParticipantExecutionRegistration>(
-        "captured node has no retained nominal controlled Stop profile",
-        "captured_node_interrupt_stop_profile_unqualified");
+    return reject<RuntimeParticipantExecutionRegistration>(ErrorReason::captured_node_interrupt_stop_profile_unqualified);
   auto profile = map_motion_controlled_stop_contract_parameters_to_profile(
       *plan.escalation_stages.front().default_contract_parameters, binding.resources,
       selected->policy_id.value());

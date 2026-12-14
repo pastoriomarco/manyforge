@@ -30,6 +30,7 @@
 #include <variant>
 #include <vector>
 
+#include "gateway_py_convert.hpp"
 #include "manyforge_headless/headless_api_core.hpp"
 #include "manyforge_headless/history_link.hpp"
 #include "manyforge_headless/history_records.hpp"
@@ -52,6 +53,7 @@ namespace manyforge::headless {
 namespace {
 
 using content_identity::CanonicalValue;
+using gateway::python::ToPython;
 namespace deployment = manyforge::deployment;
 
 py::dict
@@ -71,13 +73,18 @@ py::dict CompileDeploymentDraft(const std::string &source) {
   return DeploymentDraftValue(compiled);
 }
 
-CanonicalValue ErrorValue(const std::string_view code,
-                          const std::string_view message) {
+constexpr std::string_view kProducer = "headless_api";
+
+/// The boundary names itself on an error it builds here.
+core::ErrorDTO BoundaryError(core::ErrorDTO error) {
+  error.producer = std::string(kProducer);
+  return error;
+}
+
+/// The refusal envelope: the typed error in its one JSON form.
+CanonicalValue ErrorValue(core::ErrorDTO error) {
   return CanonicalValue(CanonicalValue::Object{
-      {"error", CanonicalValue(CanonicalValue::Object{
-                    {"code", CanonicalValue(std::string(code))},
-                    {"message", CanonicalValue(std::string(message))},
-                })},
+      {"error", core::ErrorCanonicalValue(error)},
       {"ok", CanonicalValue(false)},
   });
 }
@@ -90,28 +97,31 @@ template <typename Callback> std::string Invoke(Callback &&callback) {
             {"ok", CanonicalValue(true)},
             {"value", std::move(value)},
         }));
-  } catch (const OperatorAlarmError &error) {
-    return content_identity::canonical_json(
-        ErrorValue(error.code(), error.what()));
-  } catch (const EventHistorianError &error) {
-    return content_identity::canonical_json(
-        ErrorValue(error.code(), error.what()));
   } catch (const RuntimeSnapshotError &error) {
-    return content_identity::canonical_json(
-        ErrorValue("headless_runtime_snapshot_unavailable", error.what()));
+    return content_identity::canonical_json(ErrorValue(BoundaryError(
+        core::ProblemError(error.problem())
+            .Within("runtime_snapshot")
+            .AsError("headless_runtime_snapshot_unavailable"))));
   } catch (const ManagerStatusStreamError &error) {
+    // The status frame's typed error whole (code, reason, details, cause,
+    // outside text); the boundary names an empty producer.
     return content_identity::canonical_json(
-        ErrorValue(error.code(), error.what()));
+        ErrorValue(core::CauseOf(error, "headless_api_internal_failure",
+                                 kProducer)));
   } catch (const manyforge::core::TypedError &error) {
-    // A typed cause keeps its code across the Python boundary.
+    // A typed error keeps its code, reason, details and cause across the
+    // Python boundary; an empty producer is the boundary's name.
     return content_identity::canonical_json(
-        ErrorValue(error.code(), error.what()));
+        ErrorValue(core::CauseOf(error, "headless_api_internal_failure",
+                                 kProducer)));
   } catch (const std::exception &error) {
     return content_identity::canonical_json(
-        ErrorValue("headless_api_internal_failure", error.what()));
+        ErrorValue(core::CauseOf(error, "headless_api_internal_failure",
+                                 kProducer)));
   } catch (...) {
-    return content_identity::canonical_json(ErrorValue(
-        "headless_api_internal_failure", "unknown headless API failure"));
+    return content_identity::canonical_json(ErrorValue(BoundaryError(
+        manyforge::core::MakeError("headless_api_internal_failure",
+                                   manyforge::core::ErrorReason::unknown_failure))));
   }
 }
 
@@ -218,8 +228,8 @@ std::string ActivityRecordBinding(const std::string &facts) {
   return Invoke([&] { return Builder(ParseArgument(facts)); });
 }
 
-/// The node-availability join (S1.10): the projected rows, or its refusal
-/// with its details (`program_node_availability_stale`).
+/// The node-availability join (S1.10): the projected rows, or its refusal as
+/// its typed error (`program_node_availability_stale`).
 std::string JoinNodeAvailabilityBinding(const std::string &environment,
                                         const std::string &availability,
                                         const std::string &applied,
@@ -232,27 +242,16 @@ std::string JoinNodeAvailabilityBinding(const std::string &environment,
                                                  ParseArgument(applied),
                                                  installed_environment_digest));
     } catch (const NodeAvailabilityRefusal &error) {
-      refusal = content_identity::canonical_json(CanonicalValue(CanonicalValue::Object{
-          {"error", CanonicalValue(CanonicalValue::Object{
-                        {"code", CanonicalValue(error.code())},
-                        {"details", CanonicalValue(error.details())},
-                        {"message", CanonicalValue(std::string(error.what()))},
-                    })},
-          {"ok", CanonicalValue(false)},
-      }));
+      refusal = content_identity::canonical_json(ErrorValue(error.error()));
       return CanonicalValue(nullptr);
     }
   });
   return refusal.has_value() ? *refusal : envelope;
 }
 
-py::dict AssetError(const std::string_view code,
-                    const std::string_view message) {
-  py::dict error;
-  error["code"] = py::str(code);
-  error["message"] = py::str(message);
+py::dict AssetError(core::ErrorDTO error) {
   py::dict result;
-  result["error"] = std::move(error);
+  result["error"] = ToPython(core::ErrorCanonicalValue(error));
   result["ok"] = py::bool_(false);
   return result;
 }
@@ -291,13 +290,17 @@ template <typename Callback> py::dict InvokeAsset(Callback &&callback) {
     result["metadata"] = py::str(content_identity::canonical_json(metadata));
     result["ok"] = py::bool_(true);
     return result;
-  } catch (const OperatorAlarmError &error) {
-    return AssetError(error.code(), error.what());
+  } catch (const manyforge::core::TypedError &error) {
+    // An empty producer is the boundary's name (same as Invoke).
+    return AssetError(core::CauseOf(error, "headless_api_internal_failure",
+                                    kProducer));
   } catch (const std::exception &error) {
-    return AssetError("headless_api_internal_failure", error.what());
+    return AssetError(core::CauseOf(error, "headless_api_internal_failure",
+                                    kProducer));
   } catch (...) {
-    return AssetError("headless_api_internal_failure",
-                      "unknown headless API failure");
+    return AssetError(BoundaryError(manyforge::core::MakeError(
+        "headless_api_internal_failure",
+        manyforge::core::ErrorReason::unknown_failure)));
   }
 }
 
@@ -314,8 +317,10 @@ AlarmLifecycleState ParseState(const std::string_view state) {
   if (state == "returned_acknowledged") {
     return AlarmLifecycleState::kReturnedAcknowledged;
   }
-  throw OperatorAlarmError("operator_alarm_state_filter_invalid",
-                           "alarm state filter is unsupported");
+  throw OperatorAlarmError(
+      manyforge::core::ProblemError("states",
+                                    manyforge::core::ProblemKind::unsupported)
+          .AsError("operator_alarm_state_filter_invalid"));
 }
 
 std::set<AlarmLifecycleState>
@@ -334,8 +339,10 @@ AlarmSnapshotOrdering ParseOrdering(const std::string_view ordering) {
   if (ordering == "attention_newest") {
     return AlarmSnapshotOrdering::kAttentionNewest;
   }
-  throw OperatorAlarmError("operator_alarm_ordering_invalid",
-                           "alarm snapshot ordering is unsupported");
+  throw OperatorAlarmError(
+      manyforge::core::ProblemError("ordering",
+                                    manyforge::core::ProblemKind::unsupported)
+          .AsError("operator_alarm_ordering_invalid"));
 }
 
 class HeadlessApiBridge final {
@@ -430,12 +437,38 @@ public:
   std::string LookupComponentFrame(std::string request_json) {
     py::gil_scoped_release release;
     return Invoke([this, request_json = std::move(request_json)]() {
+      CanonicalValue request;
       try {
-        return core_->LookupComponentFrame(deployment::parse_strict_json_model_yaml(request_json).root());
+        request = deployment::parse_strict_json_model_yaml(request_json).root();
+      } catch (const deployment::ArtifactCodecError &error) {
+        throw OperatorAlarmError(
+            manyforge::core::ProblemError(
+                "request", manyforge::core::ProblemKind::syntax, error.what())
+                .AsError("component_frame_lookup_invalid",
+                         manyforge::core::ErrorReason::parse, kProducer));
+      } catch (const std::exception &error) {
+        throw OperatorAlarmError(
+            manyforge::core::CauseOf(error, "component_frame_lookup_invalid",
+                                     kProducer,
+                                     manyforge::core::ErrorReason::parse));
+      }
+      try {
+        return core_->LookupComponentFrame(std::move(request));
       } catch (const OperatorAlarmError &) {
         throw;
-      } catch (const std::exception &) {
-        throw OperatorAlarmError("component_frame_lookup_invalid", "component frame lookup request is invalid");
+      } catch (const std::exception &error) {
+        // The wrapper code stays; a typed error of another code becomes its
+        // cause (C18) instead of replacing it.
+        auto cause = manyforge::core::CauseOf(
+            error, "component_frame_lookup_invalid", kProducer);
+        if (cause.code == "component_frame_lookup_invalid") {
+          throw OperatorAlarmError(std::move(cause));
+        }
+        auto failure =
+            manyforge::core::MakeError("component_frame_lookup_invalid");
+        failure.producer = std::string(kProducer);
+        manyforge::core::SetCause(failure, std::move(cause));
+        throw OperatorAlarmError(std::move(failure));
       }
     });
   }
@@ -615,6 +648,12 @@ public:
         [this, sequence]() { return core_->HistoryDetail(sequence); });
   }
 
+  std::string HistoryEvent(const std::string &event_id) {
+    py::gil_scoped_release release;
+    return Invoke(
+        [this, &event_id]() { return core_->HistoryEvent(event_id); });
+  }
+
   std::string
   RecordClientIncident(std::string incident_id, std::string incident_kind,
                        std::string phase,
@@ -649,8 +688,10 @@ public:
     py::gil_scoped_release release;
     return Invoke([this, &report_json]() {
       if (report_json.size() > kMaximumHistorianPayloadBytes) {
-        throw OperatorAlarmError("headless_previous_session_report_invalid",
-                                 "previous-session report exceeds the historian payload bound");
+        throw OperatorAlarmError(
+            manyforge::core::ProblemError("report",
+                                          manyforge::core::ProblemKind::too_large)
+                .AsError("headless_previous_session_report_invalid"));
       }
       return core_->AppendWorkbenchPreviousSessionReport(
           deployment::parse_strict_json_model_yaml(report_json).root());
@@ -661,8 +702,10 @@ public:
     py::gil_scoped_release release;
     return Invoke([this, &report_json]() {
       if (report_json.size() > kMaximumHistorianPayloadBytes) {
-        throw OperatorAlarmError("headless_previous_session_report_invalid",
-                                 "previous-session report exceeds the historian payload bound");
+        throw OperatorAlarmError(
+            manyforge::core::ProblemError("report",
+                                          manyforge::core::ProblemKind::too_large)
+                .AsError("headless_previous_session_report_invalid"));
       }
       return core_->ObserveWorkbenchPreviousSessionReport(
           deployment::parse_strict_json_model_yaml(report_json).root());
@@ -675,16 +718,18 @@ public:
       CanonicalValue record;
       try {
         record = deployment::parse_strict_json_model_yaml(record_json).root();
-      } catch (const std::exception &error) {
+      } catch (const deployment::ArtifactCodecError &error) {
         throw OperatorAlarmError(
-            "headless_program_model_attempt_invalid",
-            "Program model-attempt record is not strict JSON: " +
-                std::string(error.what()));
+            manyforge::core::ProblemError(
+                "record", manyforge::core::ProblemKind::syntax, error.what())
+                .AsError("headless_program_model_attempt_invalid",
+                         manyforge::core::ErrorReason::parse, kProducer));
       }
       if (content_identity::canonical_json(record) != record_json) {
         throw OperatorAlarmError(
-            "headless_program_model_attempt_invalid",
-            "Program model-attempt record is not canonical JSON");
+            manyforge::core::ProblemError(
+                "record", manyforge::core::ProblemKind::not_canonical)
+                .AsError("headless_program_model_attempt_invalid"));
       }
       return core_->CommitProgramModelAttempt(std::move(record));
     });
@@ -694,10 +739,25 @@ public:
     py::gil_scoped_release release;
     return Invoke([this, &record_json]() {
       if (record_json.size() > 64U * 1024U) {
-        throw OperatorAlarmError("activity_record_invalid",
-                                 "activity record exceeds its byte bound");
+        link::ErrorDetailsSizeLimitT details;
+        details.bytes = static_cast<std::uint32_t>(record_json.size());
+        details.maximum = 64U * 1024U;
+        details.problem = std::make_unique<manyforge::core::ValidationProblem>(
+            manyforge::core::ProblemError::Problem(
+                "record", manyforge::core::ProblemKind::too_large));
+        throw OperatorAlarmError(
+            manyforge::core::MakeError("activity_record_invalid",
+                                       std::move(details)));
       }
-      auto record = deployment::parse_strict_json_model_yaml(record_json).root();
+      CanonicalValue record;
+      try {
+        record = deployment::parse_strict_json_model_yaml(record_json).root();
+      } catch (const deployment::ArtifactCodecError &error) {
+        throw OperatorAlarmError(
+            manyforge::core::ProblemError(
+                "record", manyforge::core::ProblemKind::syntax, error.what())
+                .AsError("headless_api_internal_failure", std::nullopt, kProducer));
+      }
       return core_->RecordActivity(std::move(record));
     });
   }
@@ -721,16 +781,18 @@ public:
       CanonicalValue payload;
       try {
         payload = deployment::parse_strict_json_model_yaml(payload_json).root();
-      } catch (const std::exception &error) {
+      } catch (const deployment::ArtifactCodecError &error) {
         throw OperatorAlarmError(
-            "headless_operation_event_invalid",
-            "operation event payload is not strict JSON: " +
-                std::string(error.what()));
+            manyforge::core::ProblemError(
+                "payload", manyforge::core::ProblemKind::syntax, error.what())
+                .AsError("headless_operation_event_invalid",
+                         manyforge::core::ErrorReason::parse, kProducer));
       }
       if (content_identity::canonical_json(payload) != payload_json) {
         throw OperatorAlarmError(
-            "headless_operation_event_invalid",
-            "operation event payload is not canonical JSON");
+            manyforge::core::ProblemError(
+                "payload", manyforge::core::ProblemKind::not_canonical)
+                .AsError("headless_operation_event_invalid"));
       }
       return core_->IngestOperationEvent(
           source_sequence, std::move(record_kind), std::move(request_key),
@@ -758,11 +820,17 @@ std::string ObserveProgramFailureCondition(std::string condition_json) {
       condition =
           content_identity::parse_canonical_json(condition_json, limits);
       if (content_identity::canonical_json(condition) != condition_json)
-        throw std::invalid_argument(
-            "Program failure condition must be canonical JSON");
-    } catch (const std::exception &error) {
-      throw OperatorAlarmError("headless_program_failure_condition_invalid",
-                               error.what());
+        throw manyforge::core::ProblemError(
+            "condition", manyforge::core::ProblemKind::not_canonical);
+    } catch (const manyforge::core::ProblemError &error) {
+      throw OperatorAlarmError(
+          error.AsError("headless_program_failure_condition_invalid"));
+    } catch (const content_identity::CanonicalValueError &error) {
+      throw OperatorAlarmError(
+          manyforge::core::ProblemError(
+              "condition", manyforge::core::ProblemKind::syntax, error.what())
+              .AsError("headless_program_failure_condition_invalid",
+                       manyforge::core::ErrorReason::parse, kProducer));
     }
     return core_->ObserveProgramFailureCondition(std::move(condition));
   });
@@ -778,10 +846,13 @@ std::string ObserveProgramFailureCondition(std::string condition_json) {
         limits.maximum_bytes = kMaximumRuntimeFaultSnapshotBytes;
         current_runtime_faults = content_identity::parse_canonical_json(
             current_runtime_faults_json, limits);
-      } catch (const std::exception &error) {
+      } catch (const content_identity::CanonicalValueError &error) {
         throw OperatorAlarmError(
-            "headless_runtime_fault_invalid",
-            "current runtime faults are not canonical JSON: " + std::string(error.what()));
+            manyforge::core::ProblemError(
+                "current_runtime_faults", manyforge::core::ProblemKind::syntax,
+                error.what())
+                .AsError("headless_runtime_fault_invalid",
+                         manyforge::core::ErrorReason::parse, kProducer));
       }
       return core_->ObserveRuntimeFaultConditions(
           std::move(current_runtime_faults));
@@ -796,10 +867,12 @@ std::string ObserveProgramFailureCondition(std::string condition_json) {
         content_identity::CanonicalJsonParseLimits limits;
         limits.maximum_bytes = kMaximumRuntimeFaultSnapshotBytes;
         faults = content_identity::parse_canonical_json(faults_json, limits);
-      } catch (const std::exception &error) {
+      } catch (const content_identity::CanonicalValueError &error) {
         throw OperatorAlarmError(
-            "headless_component_fault_invalid",
-            "component faults are not canonical JSON: " + std::string(error.what()));
+            manyforge::core::ProblemError(
+                "faults", manyforge::core::ProblemKind::syntax, error.what())
+                .AsError("headless_component_fault_invalid",
+                         manyforge::core::ErrorReason::parse, kProducer));
       }
       return core_->ObserveComponentFaults(std::move(faults));
     });
@@ -813,10 +886,12 @@ std::string ObserveProgramFailureCondition(std::string condition_json) {
         content_identity::CanonicalJsonParseLimits limits;
         limits.maximum_bytes = kMaximumOperationTableBytes;
         operations = content_identity::parse_canonical_json(operations_json, limits);
-      } catch (const std::exception &error) {
+      } catch (const content_identity::CanonicalValueError &error) {
         throw OperatorAlarmError(
-            "headless_operation_table_invalid",
-            "operations table is not canonical JSON: " + std::string(error.what()));
+            manyforge::core::ProblemError(
+                "operations", manyforge::core::ProblemKind::syntax, error.what())
+                .AsError("headless_operation_table_invalid",
+                         manyforge::core::ErrorReason::parse, kProducer));
       }
       return core_->ObserveOperationTable(std::move(operations));
     });
@@ -836,10 +911,12 @@ std::string ObserveProgramFailureCondition(std::string condition_json) {
         content_identity::CanonicalJsonParseLimits limits;
         limits.maximum_bytes = 16U * 1024U;
         condition = content_identity::parse_canonical_json(condition_json, limits);
-      } catch (const std::exception &error) {
+      } catch (const content_identity::CanonicalValueError &error) {
         throw OperatorAlarmError(
-            "headless_disk_condition_invalid",
-            "disk condition is not canonical JSON: " + std::string(error.what()));
+            manyforge::core::ProblemError(
+                "condition", manyforge::core::ProblemKind::syntax, error.what())
+                .AsError("headless_disk_condition_invalid",
+                         manyforge::core::ErrorReason::parse, kProducer));
       }
       return core_->ObserveDiskRecordsCondition(std::move(condition));
     });
@@ -861,8 +938,8 @@ private:
   MillisecondsToNanoseconds(const std::uint64_t milliseconds) {
     constexpr std::uint64_t kMaximumSafeInteger = 9007199254740991ULL;
     if (milliseconds == 0U || milliseconds > kMaximumSafeInteger / 1000000U) {
-      throw std::invalid_argument(
-          "freshness_milliseconds is outside the supported range");
+      throw manyforge::core::ProblemError(
+          "freshness_milliseconds", manyforge::core::ProblemKind::out_of_range);
     }
     return static_cast<std::int64_t>(milliseconds * 1000000U);
   }
@@ -1346,6 +1423,8 @@ PYBIND11_MODULE(manyforge_headless_py, module) {
            py::arg("before_capture_id") = std::nullopt, py::arg("limit") = 32U)
       .def("history_detail", &HeadlessApiBridge::HistoryDetail,
            py::arg("sequence"))
+      .def("history_event", &HeadlessApiBridge::HistoryEvent,
+           py::arg("event_id"))
       .def("history_discovery", &HeadlessApiBridge::HistoryDiscovery,
            py::arg("kind"), py::arg("after") = "", py::arg("limit") = 32U,
            py::arg("application_start_id") = std::nullopt)

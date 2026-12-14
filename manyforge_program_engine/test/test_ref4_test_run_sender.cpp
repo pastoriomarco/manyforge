@@ -16,7 +16,7 @@ namespace {
 
 [[nodiscard]] CanonicalValue::Object Failed(const std::string &code) {
   return {{"result", Obj({{"outcome", Text("failed")},
-                          {"error", Obj({{"code", Text(code)}, {"message", Text("no")}})}})}};
+                          {"error", Obj({{"code", Text(code)}, {"details", Obj({})}, {"producer", Text("kernel")}})}})}};
 }
 
 [[nodiscard]] CanonicalValue::Object Succeeded() {

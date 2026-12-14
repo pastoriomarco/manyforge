@@ -169,7 +169,7 @@ def test_program_workspace_is_available_while_effectful_actions_need_headless() 
     # with the typed code (5xx: failed, as History records it).
     assert unavailable_apply.status_code == 200
     ended = state.apply_commands.ended_row("0123456789abcdef0123456789abcdef")
-    assert (ended["end"]["outcome"], ended["end"]["code"]) == (
+    assert (ended["end"]["outcome"], ended["end"]["error"]["code"]) == (
         "failed", "program_apply_unavailable")
 
 

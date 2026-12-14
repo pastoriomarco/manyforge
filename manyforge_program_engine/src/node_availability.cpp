@@ -14,8 +14,8 @@ namespace codes = core::error_codes;
 using Object = CanonicalValue::Object;
 using Array = CanonicalValue::Array;
 
-[[nodiscard]] TypedError Incompatible(const std::string &message) {
-  return TypedError::Plain(codes::kProgramNodeAvailabilityIncompatible, message);
+[[nodiscard]] TypedError Incompatible(const ErrorReason reason) {
+  return TypedError::Make(codes::kProgramNodeAvailabilityIncompatible, reason);
 }
 
 /// One registry row and the engine's adapter disposition of it.
@@ -42,7 +42,7 @@ struct Row {
             {}};
     if (row.node_id.empty() || row.engine_id.empty() || row.implementation_id.empty() ||
         row.executable_package_id.empty())
-      return Incompatible("a node environment registry row is incomplete");
+      return Incompatible(ErrorReason::registry_row_incomplete);
     if (!row.adapter_build_qualified)
       // The deferred adapter's own reason (node_environment_projection.cpp
       // `DeferredDisposition`), beside the projection's two generic ones.
@@ -51,7 +51,7 @@ struct Row {
             reason->string_view() != "program_runtime_owner_unavailable")
           row.unavailable_reason = reason->str();
     if (!row.adapter_build_qualified && row.unavailable_reason.empty())
-      return Incompatible("node " + row.node_id + " lacks an adapter disposition reason");
+      return Incompatible(ErrorReason::disposition_reason_missing);
     result.push_back(std::move(row));
   }
   std::sort(result.begin(), result.end(), [](const Row &left, const Row &right) { return left.Key() < right.Key(); });
@@ -135,7 +135,7 @@ std::variant<CanonicalValue, TypedError> ProjectNodeAvailability(
   for (const auto &row : rows) {
     const auto *execution = ExecutionOf(catalog, row.node_id);
     if (execution == nullptr)
-      return Incompatible("node " + row.node_id + " is not in the catalog");
+      return Incompatible(ErrorReason::node_not_in_catalog);
     node_ids.insert(row.node_id);
     auto port = NodeOwnerPort(row.node_id, execution->owner_api);
     if (port.has_value())
@@ -146,12 +146,12 @@ std::variant<CanonicalValue, TypedError> ProjectNodeAvailability(
   for (const auto &[port, fact] : owner_by_port)
     named.insert(port);
   if (named != ports)
-    return Incompatible("owner facts is not exact");
+    return Incompatible(ErrorReason::owner_facts_not_exact);
   if (!std::is_sorted(required_node_ids.begin(), required_node_ids.end()) ||
       std::adjacent_find(required_node_ids.begin(), required_node_ids.end()) != required_node_ids.end() ||
       std::any_of(required_node_ids.begin(), required_node_ids.end(),
                   [&](const std::string &id) { return id.empty() || !node_ids.contains(id); }))
-    return Incompatible("required_node_ids must be a unique canonical registry subset");
+    return Incompatible(ErrorReason::required_ids_not_canonical);
 
   Array implementations;
   std::map<std::string, std::pair<bool, std::vector<std::string>>, std::less<>> by_node;

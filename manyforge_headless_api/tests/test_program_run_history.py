@@ -70,7 +70,7 @@ def test_the_v2_batch_carries_attempts_and_run_events_within_one_bound() -> None
     assert ProgramNodeAttemptBatchRequest.model_validate(_batch(attempts=[])).run_events
     assert ProgramNodeAttemptBatchRequest.model_validate(_batch(run_events=[])).attempts
     failed = _event(event="program_run_finished", outcome="failed", facts={},
-                    error={"code": "program_tree_failed", "message": "No path"})
+                    error={"code": "program_tree_failed"})
     assert ProgramNodeAttemptBatchRequest.model_validate(_batch(run_events=[failed]))
 
 
@@ -104,8 +104,6 @@ def test_a_run_start_names_the_program_and_its_caller() -> None:
         "outcome": "started",
         "error": None,
         "components": [],
-        "message": "Program run 12 started · scenario cell-pick · Program sha256:aaaaaaaaaaaa"
-                   " · composer_ui",
         "run_event": {
             "scenario_id": "cell-pick", "program_revision": _DIGEST,
             "applied_record_digest": _DIGEST, "program_binding_id": _DIGEST,
@@ -122,25 +120,20 @@ def test_each_run_end_has_its_outcome_and_only_a_failed_end_its_error() -> None:
         facts={"run_revision": 9, "end_reason": "completed"}))
     assert (succeeded["outcome"], succeeded["error"], "caller" in succeeded) == (
         "succeeded", None, False)
-    assert succeeded["message"] == "Program run 12 succeeded"
     assert succeeded["run_event"] == {
         "run_revision": 9, "end_reason": "completed", "program_run_id": 12,
         "occurred_at_ns": 5_000_000_000, "occurred_at_wall": "2026-11-24T10:00:00.125+00:00"}
     failed = program_run_event_record(_event(
         event="program_run_finished", outcome="failed",
-        error={"code": "motion_plan_failed", "message": "No path",
+        error={"code": "motion_plan_failed",
                "details": {"input_problem": "invalid"}},
         facts={"run_revision": 9, "end_reason": "cell_fault", "component_id": "robot.1"}))
-    assert failed["error"] == {"code": "motion_plan_failed", "message": "No path",
+    assert failed["error"] == {"code": "motion_plan_failed",
                                "details": {"input_problem": "invalid"}}
-    assert failed["message"] == (
-        "Program run 12 failed: motion_plan_failed: No path · cell fault"
-        " · component id robot.1")
     stopped = program_run_event_record(_event(
         event="program_run_finished", outcome="stopped",
         facts={"end_reason": "stopped", "stopped_by": "rule", "rule_id": "door_open"}))
     assert stopped["error"] is None
-    assert stopped["message"] == "Program run 12 stopped · stopped by rule · rule id door_open"
 
 
 def test_an_audit_event_keeps_its_facts_as_bounded_scalars() -> None:
@@ -152,9 +145,6 @@ def test_an_audit_event_keeps_its_facts_as_bounded_scalars() -> None:
                "request_key": _START_KEY, "source_label": None}))
     assert (record["subject"], record["outcome"], record["error"]) == (
         "program_operator_choice_answered", "recorded", None)
-    assert record["message"] == (
-        "Program run 12: program operator choice answered · node ask_1 · attempt 2"
-        " · option retry")
     assert record["caller"] == {"request_key": _START_KEY}
     facts = record["run_event"]
     assert facts["group_ids"] == '["arm","gripper"]'
@@ -189,8 +179,6 @@ def test_the_runners_losses_are_one_records_lost_record() -> None:
         "outcome": "lost",
         "error": None,
         "components": [],
-        "message": "Program Runner history lost 3 records between"
-                   " 2026-11-24T10:00:00.125000+00:00 and 2026-11-24T10:00:02.500000+00:00",
         "records_lost": {
             "lost_count": 3,
             "first_lost_wall": "2026-11-24T10:00:00.125000+00:00",
@@ -199,8 +187,7 @@ def test_the_runners_losses_are_one_records_lost_record() -> None:
     }
     single = runner_records_lost_record(
         {**_LOSS, "count": 1, "last_lost_wall": _LOSS["first_lost_wall"]})
-    assert single["message"] == (
-        "Program Runner history lost 1 record at 2026-11-24T10:00:00.125000+00:00")
+    assert single["records_lost"]["lost_count"] == 1
 
 
 def test_a_batch_records_its_losses_once_and_does_not_count_them() -> None:

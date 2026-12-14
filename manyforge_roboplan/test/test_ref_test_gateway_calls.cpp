@@ -24,7 +24,6 @@
 #include <manyforge_private_stream/engine_link.hpp>
 
 #include <functional>
-#include <map>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -199,32 +198,24 @@ TEST(GatewayCallsReference, TheProgramsCellStopCrossesWithItsRequestContext) {
   return flatbuffers::GetRoot<link::LinkError>(b.GetBufferPointer());
 }
 
-/// The text details a LinkError carries (its fallback arm).
-[[nodiscard]] std::map<std::string, std::string> TextDetails(const link::LinkError &error) {
-  std::map<std::string, std::string> details;
-  const auto *fallback = error.details_as_fallback();
-  if (fallback == nullptr || fallback->rest_members() == nullptr) return details;
-  for (const auto *entry : *fallback->rest_members()) details[entry->key()->str()] = entry->value()->str();
-  return details;
-}
-
 // KEEP-AS-REFERENCE test_gateway_calls.py::test_core_refusals_and_selection_rejections_keep_their_codes
-// (the refusals): today's refusal keeps its code, details and the Kernel as
+// (the refusals): today's refusal keeps its code, reason and the Kernel as
 // producer when it becomes the engine's answer.
 TEST(GatewayCallsReference, CoreRefusalsKeepTheirCodes) {
   Fbb stale_builder;
   const auto *stale = LinkErrorOf(
       stale_builder,
-      core::ErrorDTO{"program_halt_release_stale", "stale", {{"reason", "program_halt_release_stale"}}});
+      core::MakeError("program_halt_release_stale",
+                      core::ErrorReason::program_halt_release_stale));
   EXPECT_EQ(stale->code()->str(), "program_halt_release_stale");
-  EXPECT_EQ(stale->message()->str(), "stale");
-  EXPECT_EQ(TextDetails(*stale), (std::map<std::string, std::string>{{"reason", "program_halt_release_stale"}}));
+  ASSERT_TRUE(stale->reason().has_value());
+  EXPECT_EQ(link::EnumNameErrorReason(*stale->reason()), "program_halt_release_stale");
   EXPECT_EQ(stale->producer()->str(), "kernel");
   Fbb rejected_builder;
-  const auto *rejected = LinkErrorOf(rejected_builder, core::ErrorDTO{"stop_rejected", "no", {}});
+  const auto *rejected = LinkErrorOf(rejected_builder, core::MakeError("stop_rejected"));
   EXPECT_EQ(rejected->code()->str(), "stop_rejected");
   EXPECT_EQ(rejected->producer()->str(), "kernel");
-  EXPECT_TRUE(TextDetails(*rejected).empty());
+  EXPECT_FALSE(rejected->reason().has_value());
 }
 
 }  // namespace

@@ -101,12 +101,12 @@ int main() {
             true);
   }
   Attempt(history, clock, "check_ready", "logic.check_condition", ++attempt, P4AttemptOutcome::failed, true,
-          engine::TypedError::Plain("program_node_failed", "condition is not true"));
+          engine::TypedError::Make("program_node_failed", manyforge::core::ErrorReason::condition_false));
   clock.now += 5 * kSecond;
   history.FlushDueCounts();  // the count period ended: one count row
   Attempt(history, clock, "count_up", "logic.set_value", ++attempt, P4AttemptOutcome::succeeded, true);
   Attempt(history, clock, "move_pick", "motion.move_to_pose", ++attempt, P4AttemptOutcome::interrupted, false,
-          engine::TypedError::Plain("program_node_interrupted", "the running attempt was stopped"));
+          engine::TypedError::Make("program_node_interrupted"));
   history.SaveFlightRecorder(7U, engine::FlightRecorderTrigger{"stop", std::nullopt, std::nullopt, 12U,
                                                                std::nullopt});
   if (!log.lines.empty() || records.records.size() != 3U)

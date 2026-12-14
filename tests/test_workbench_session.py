@@ -725,13 +725,6 @@ def test_selection_below_the_disk_floor_is_refused_before_anything_is_written(tm
         f"Not started: the disk that holds {root} has 4 GB free. ManyForge needs at least 10 GB free "
         "(10 GB plus 0 GB for the machine). Free 6 GB and start again.")
     assert sorted(path.relative_to(root) for path in root.rglob("*")) == before
-    # The host helper reports it typed, with the development exit status.
-    with locked_root(root) as descriptor:
-        monkeypatch.setattr("sys.argv", ["workbench_session.py", str(root), "--session-id", SECOND,
-                                         "--lock-fd", str(descriptor)])
-        monkeypatch.setattr(sessions, "_docker_boundary_stopped", lambda *_args: None)
-        assert sessions.main() == 69
-    assert capsys.readouterr().err.startswith("disk_space_below_floor: Not started: the disk that holds ")
 
 
 def test_pruning_runs_before_the_selection_writes(tmp_path, monkeypatch):

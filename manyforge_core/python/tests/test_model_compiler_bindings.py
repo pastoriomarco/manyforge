@@ -839,7 +839,12 @@ def test_source_declaration_limits_reject_before_iterable_consumption():
         consumed = True
         yield object()
 
-    with pytest.raises(core.ModelSourceError, match="unsupported type or size"):
+    # A typed problem since OD-518; the producers no longer raise the
+    # per-codec classes (they stay registered), so the refusal is ValueError.
+    with pytest.raises(
+        ValueError,
+        match=r'\{"path":"expanded_source\.artifacts\[asset://python_arm/urdf/model\.urdf\]\.byte_size","problem":"too_large"\}',
+    ):
         core.verify_model_source_closure(qualified, must_not_be_consumed())
     assert consumed is False
 
@@ -1056,7 +1061,11 @@ def test_structure_iterables_stop_at_selected_exact_closure_bounds():
 
     with pytest.raises(TypeError, match="SourceVerifiedModelAsset"):
         core.compose_cell_occurrences(graph, [component_type], [component_type])
-    with pytest.raises(core.CellCompositionError, match="missing selected asset"):
+    # A typed problem since OD-518; the producers no longer raise the
+    # per-codec classes (they stay registered), so the refusal is ValueError.
+    with pytest.raises(
+        ValueError, match=r'\{"path":"\$\.model_instances\[arm_model\]\.model_asset_id","problem":"unknown_reference"\}'
+    ):
         core.compose_cell_occurrences(graph, [], [component_type])
 
     _, _, _, _, compiled = _final_pipeline(source, component_type)

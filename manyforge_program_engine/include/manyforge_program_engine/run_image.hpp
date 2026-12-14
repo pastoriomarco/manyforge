@@ -31,14 +31,11 @@ using NodeIndex = std::uint32_t;
 inline constexpr NodeIndex kNoNode = std::numeric_limits<NodeIndex>::max();
 
 /// A loop count: -1 or 1 to 1,000,000 (control_flow.py `_validated_count`);
-/// else the cause, as the runner words it.
-[[nodiscard]] std::variant<std::int64_t, std::string> LoopCount(const CanonicalValue &value,
-                                                                std::string_view parameter);
+/// else the problem kind the value breaks.
+[[nodiscard]] std::variant<std::int64_t, ProblemKind> LoopCount(const CanonicalValue &value);
 /// A Parallel's success policy: true for `one`, false for `all`; nullopt for
-/// anything else (its cause: kSuccessPolicyCause).
+/// anything else (`invalid_value`).
 [[nodiscard]] std::optional<bool> SuccessPolicyOne(const CanonicalValue &value);
-inline constexpr std::string_view kSuccessPolicyCause =
-    "parallel success_policy must be 'all' or 'one'";
 
 class RunImage {
  public:

@@ -5,6 +5,7 @@
 
 #include "manyforge_headless/history_records.hpp"
 
+#include <manyforge_core/types/typed_error.hpp>
 #include <manyforge_link_schema/schema_json.hpp>
 #include <manyforge_program_engine/history_records.hpp>
 
@@ -48,93 +49,103 @@ CanonicalValue Attempt(Object changes = {}) {
   return CanonicalValue(std::move(attempt));
 }
 
-std::string Message(const CanonicalValue &record) {
-  return record.find_object_member("message")->as_string();
+/// A typed error as the P4 records carry it (LinkError: code, details,
+/// producer and, when the text came from outside, the marked external text).
+CanonicalValue TypedErrorValue(const char *code, const char *text = nullptr) {
+  auto error = core::MakeError(code);
+  error.producer = std::string("program_engine");
+  if (text != nullptr) core::SetExternalText(error, text);
+  return core::ErrorCanonicalValue(error);
 }
 
-TEST(HistoryRecords, ANodeAttemptCarriesItsFactsAndADisplayLine) {
+TEST(HistoryRecords, ANodeAttemptCarriesItsFactsAndItsTypedError) {
   const auto failed = NodeAttemptActivityRecord(Attempt(
       {{"outcome", Text("failed")},
-       {"error", CanonicalValue(Object{{"code", Text("motion_plan_failed")},
-                                       {"message", Text("No path")}})}}));
-  EXPECT_EQ(Message(failed),
-            "Node pick_1 (motion.move_to_pose) failed: motion_plan_failed: No path"
-            " \xC2\xB7 run 3 attempt 12 \xC2\xB7 1.24 s");
+       {"error", TypedErrorValue("motion_plan_failed", "No path")}}));
+  // A 0.5.0 row carries the typed error and no rendered line (OD-516 (3.7)).
+  EXPECT_EQ(failed.find_object_member("message"), nullptr);
   EXPECT_EQ(failed.find_object_member("schema_version")->as_string(),
             "manyforge.activity_event.v5");
+  EXPECT_EQ(failed.find_object_member("subject")->as_string(), "motion.move_to_pose");
+  EXPECT_EQ(failed.find_object_member("outcome")->as_string(), "failed");
+  const auto &error = *failed.find_object_member("error");
+  EXPECT_EQ(error.find_object_member("code")->as_string(), "motion_plan_failed");
+  EXPECT_EQ(error.find_object_member("external_text")
+                ->find_object_member("text")
+                ->as_string(),
+            "No path");
+  // The producer belongs to the peer that raised it, not to the stored row.
+  EXPECT_EQ(error.find_object_member("producer"), nullptr);
+  EXPECT_EQ(failed.find_object_member("attempt")
+                ->find_object_member("node_instance_id")
+                ->as_string(),
+            "pick_1");
   // v5 (OD-510 (5)): v3's `triggers` is gone from new rows (OD-508).
   EXPECT_EQ(failed.find_object_member("attempt")->find_object_member("triggers"), nullptr);
-  // Only a failed or interrupted attempt carries an error.
+  // Only a failed, interrupted or not-started attempt carries an error.
   const auto stopped = NodeAttemptActivityRecord(Attempt(
       {{"outcome", Text("stopped")},
-       {"error", CanonicalValue(Object{{"code", Text("operation_stopped")}})}}));
+       {"error", TypedErrorValue("operation_stopped")}}));
   EXPECT_TRUE(stopped.find_object_member("error")->is_null());
   const auto scene = NodeAttemptActivityRecord(Attempt(
       {{"duration_ms", CanonicalValue(8.4)},
        {"scene_operation", Text("add_object")},
        {"scene_resource_id", Text("box_1")}}));
-  EXPECT_NE(Message(scene).find("8 ms \xC2\xB7 add object box_1"), std::string::npos);
+  EXPECT_EQ(scene.find_object_member("attempt")
+                ->find_object_member("scene_resource_id")
+                ->as_string(),
+            "box_1");
   // Each is a valid History event.
   static_cast<void>(ActivityRecordEvent(failed, "3f9a0000000000a1", 1, "x"));
 }
 
-// OD-511 (c): an attempt error's details are kept whole, also over 2 KiB
-// (the Manager's silent drop is removed; the LinkError bounds them).
+// OD-511 (c): an attempt error's typed details are kept whole, also over
+// 2 KiB (the Manager's silent drop is removed; the LinkError bounds them).
 TEST(HistoryRecords, AnAttemptErrorKeepsItsWholeDetails) {
-  Object details;
-  for (int i = 0; i < 16; ++i)
-    details.emplace_back("key_" + std::to_string(i), CanonicalValue(std::string(200U, 'v')));
-  const auto record = NodeAttemptActivityRecord(Attempt(
-      {{"outcome", Text("failed")},
-       {"error", CanonicalValue(Object{{"code", Text("motion_plan_failed")},
-                                       {"message", Text("No path")},
-                                       {"details", CanonicalValue(details)}})}}));
-  const auto *kept = record.find_object_member("error")->find_object_member("details");
+  link::ErrorDetailsProgramNodeT details;
+  // > 2 KiB of typed details (identity entries + diagnostic + digests)
+  // kept whole without silent drop (OD-511 (c)), plus OD-491 truncation
+  // metadata on oversized external_text.
+  using Field = link::ErrorDetailsProgramNodeMismatchedFieldsItem;
+  details.mismatched_fields = {Field::graph_revision, Field::node_environment_digest,
+                               Field::retained_bundle_id};
+  for (int i = 0; i < 5; ++i)
+    details.accepted.push_back(std::string(120U, static_cast<char>('a' + i)));
+  for (int i = 0; i < 2; ++i)
+    details.keys.push_back(std::string(120U, static_cast<char>('f' + i)));
+  details.node_id = std::string(120U, 'i');
+  details.instance_id = std::string(120U, 'j');
+  details.component_id = std::string(120U, 'm');
+  details.option_id = std::string(120U, 'o');
+  details.frame_id = std::string(120U, 'p');
+  details.key = std::string(120U, 'k');
+  details.diagnostic = std::make_unique<link::ErrorDetailsProgramNodeDiagnosticT>();
+  details.diagnostic->code = std::string(120U, 'c');
+  details.diagnostic->name = std::string(120U, 'n');
+  details.node_environment_digest =
+      std::make_unique<link::ErrorDetailsProgramNodeNodeEnvironmentDigestT>();
+  details.node_environment_digest->active = std::string(120U, 'x');
+  details.node_environment_digest->applied = std::string(120U, 'y');
+  auto error = core::MakeError("program_node_failed", link::ErrorReason::condition_false,
+                               std::move(details));
+  error.producer = std::string("program_engine");
+  core::SetExternalText(error, std::string(3200U, 'v'));
+  const auto record = NodeAttemptActivityRecord(
+      Attempt({{"outcome", Text("failed")},
+               {"error", core::ErrorCanonicalValue(error)}}));
+  const auto *kept_err = record.find_object_member("error");
+  ASSERT_NE(kept_err, nullptr);
+  const auto *kept = kept_err->find_object_member("details");
   ASSERT_NE(kept, nullptr);
-  EXPECT_EQ(*kept, CanonicalValue(details));
-}
-
-// OD-498 (e), OD-491: a cut error text is marked; an uncut one is as before.
-TEST(HistoryRecords, ACutErrorTextIsMarkedAndAWholeOneIsUnchanged) {
-  const auto error_of = [](const CanonicalValue &record) {
-    return *record.find_object_member("error");
-  };
-  const auto failed = [](Object error) {
-    return NodeAttemptActivityRecord(
-        Attempt({{"outcome", Text("failed")}, {"error", CanonicalValue(std::move(error))}}));
-  };
-  // A whole text at History's 2 KiB bound: no mark, the same members.
-  const auto whole = error_of(failed({{"code", Text("motion_plan_failed")},
-                                      {"message", CanonicalValue(std::string(2048U, 'm'))}}));
-  EXPECT_EQ(whole, CanonicalValue(Object{{"code", Text("motion_plan_failed")},
-                                         {"message", CanonicalValue(std::string(2048U, 'm'))}}));
-  // Over the bound: the first 2 KiB, marked.
-  const auto cut = failed({{"code", Text("motion_plan_failed")},
-                           {"message", CanonicalValue(std::string(3000U, 'm'))}});
-  EXPECT_EQ(error_of(cut).find_object_member("message")->as_string(), std::string(2048U, 'm'));
-  EXPECT_EQ(*error_of(cut).find_object_member("truncated"), CanonicalValue(true));
-  static_cast<void>(ActivityRecordEvent(cut, "3f9a0000000000a1", 1, "x"));
-  // Cut before History (its producer's mark): kept marked.
-  const auto marked = error_of(failed({{"code", Text("motion_plan_failed")},
-                                       {"message", Text("No path")},
-                                       {"truncated", CanonicalValue(true)}}));
-  EXPECT_EQ(*marked.find_object_member("truncated"), CanonicalValue(true));
-  // A reset error the same way.
-  const auto reset = ProgramResetActivityRecord(CanonicalValue(Object{
-      {"outcome", Text("failed")},
-      {"error", CanonicalValue(Object{{"code", Text("reset_failed")},
-                                      {"message", CanonicalValue(std::string(2049U, 'r'))}})},
-      {"reset", CanonicalValue(Object{{"program_run_id", CanonicalValue(7.0)}})}}));
-  EXPECT_EQ(*error_of(reset).find_object_member("truncated"), CanonicalValue(true));
-  // The mark is only ever true.
-  auto members = cut.as_object();
-  for (auto &[name, value] : members)
-    if (name == "error")
-      value = CanonicalValue(Object{{"code", Text("motion_plan_failed")},
-                                    {"truncated", CanonicalValue(false)}});
-  EXPECT_THROW(static_cast<void>(ActivityRecordEvent(CanonicalValue(std::move(members)),
-                                                     "3f9a0000000000a1", 1, "x")),
-               std::exception);
+  EXPECT_GT(content_identity::canonical_json(*kept).size(), 2048U);
+  ASSERT_EQ(kept->find_object_member("mismatched_fields")->as_array().size(), 3U);
+  ASSERT_EQ(kept->find_object_member("accepted")->as_array().size(), 5U);
+  const auto *external = kept_err->find_object_member("external_text");
+  ASSERT_NE(external, nullptr);
+  EXPECT_EQ(external->find_object_member("text")->as_string().size(), link::kExternalTextBytes);
+  EXPECT_TRUE(external->find_object_member("cut")->as_bool());
+  // The whole row is accepted (its details are the code's own arm).
+  static_cast<void>(ActivityRecordEvent(record, "3f9a0000000000a1", 1, "x"));
 }
 
 TEST(HistoryRecords, AnAttemptStoppedByAnEarlierFailureNamesItsCause) {
@@ -143,9 +154,13 @@ TEST(HistoryRecords, AnAttemptStoppedByAnEarlierFailureNamesItsCause) {
        {"caused_by", CanonicalValue(Object{{"node_attempt_id", CanonicalValue(4.0)},
                                            {"node_instance_id", Text("grip_1")}})}}));
   EXPECT_TRUE(record.find_object_member("error")->is_null());
-  EXPECT_EQ(Message(record),
-            "Node pick_1 (motion.move_to_pose) stopped by an earlier failure \xC2\xB7 run 3 attempt 12 "
-            "\xC2\xB7 1.24 s \xC2\xB7 stopped after node grip_1 failed");
+  EXPECT_EQ(record.find_object_member("outcome")->as_string(),
+            "stopped_by_earlier_failure");
+  EXPECT_EQ(record.find_object_member("attempt")
+                ->find_object_member("caused_by")
+                ->find_object_member("node_instance_id")
+                ->as_string(),
+            "grip_1");
   const auto event = ActivityRecordEvent(record, "3f9a0000000000a1", 1, "x");
   EXPECT_EQ(event.event_type, "program_node_attempt_finished");
   // A cause without that outcome is refused.
@@ -163,16 +178,13 @@ TEST(HistoryRecords, AnAttemptStoppedByAnEarlierFailureNamesItsCause) {
 TEST(HistoryRecords, AnAttemptNotStartedCarriesItsCause) {
   const auto record = NodeAttemptActivityRecord(Attempt(
       {{"outcome", Text("not_started")},
-       {"error", CanonicalValue(Object{
-                     {"code", Text("program_node_stop_fence_active")},
-                     {"message", Text("held by a Stop")},
-                     {"details", CanonicalValue(Object{{"hold_revision", CanonicalValue(2.0)}})}})}}));
-  EXPECT_EQ(Message(record),
-            "Node pick_1 (motion.move_to_pose) not started: program_node_stop_fence_active: "
-            "held by a Stop \xC2\xB7 run 3 attempt 12 \xC2\xB7 1.24 s");
+       {"error", TypedErrorValue("program_node_stop_fence_active", "held by a Stop")}}));
   const auto &error = *record.find_object_member("error");
   EXPECT_EQ(error.find_object_member("code")->as_string(), "program_node_stop_fence_active");
-  EXPECT_EQ(error.find_object_member("details")->find_object_member("hold_revision")->as_number(), 2.0);
+  EXPECT_EQ(error.find_object_member("external_text")
+                ->find_object_member("text")
+                ->as_string(),
+            "held by a Stop");
   const auto event = ActivityRecordEvent(record, "3f9a0000000000a1", 1, "x");
   EXPECT_EQ(event.event_type, "program_node_attempt_finished");
   EXPECT_EQ(event.severity, "INFO");
@@ -196,26 +208,32 @@ TEST(HistoryRecords, RunEventsLossesAndResetsReadAsBefore) {
                     {"program_revision", CanonicalValue("sha256:" + std::string(64U, 'a'))},
                     {"source_label", Text("composer_ui")}})}});
   const auto run = RunEventActivityRecord(started);
-  EXPECT_EQ(Message(run),
-            "Program run 12 started \xC2\xB7 scenario cell-pick \xC2\xB7 Program "
-            "sha256:aaaaaaaaaaaa \xC2\xB7 composer_ui");
+  EXPECT_EQ(run.find_object_member("message"), nullptr);
+  EXPECT_EQ(run.find_object_member("subject")->as_string(), "program_run_started");
   EXPECT_EQ(run.find_object_member("caller")->find_object_member("source_label")->as_string(),
             "composer_ui");
   const auto lost = RecordsLostActivityRecord(CanonicalValue(Object{
       {"count", CanonicalValue(1.0)},
       {"first_lost_wall", Text("2026-11-24T10:00:00.125000+00:00")},
       {"last_lost_wall", Text("2026-11-24T10:00:00.125000+00:00")}}));
-  EXPECT_EQ(Message(lost),
-            "Program Runner history lost 1 record at 2026-11-24T10:00:00.125000+00:00");
+  EXPECT_EQ(lost.find_object_member("message"), nullptr);
+  EXPECT_EQ(lost.find_object_member("outcome")->as_string(), "lost");
+  EXPECT_EQ(lost.find_object_member("records_lost")
+                ->find_object_member("lost_count")
+                ->as_number(),
+            1.0);
   const auto reset = ProgramResetActivityRecord(CanonicalValue(Object{
       {"outcome", Text("succeeded")},
       {"error", CanonicalValue(nullptr)},
       {"reset", CanonicalValue(Object{{"reload_initial_scene", CanonicalValue(true)},
                                       {"program_run_id", CanonicalValue(7.0)},
                                       {"scene_revision_id", CanonicalValue(10.0)}})}}));
-  EXPECT_EQ(Message(reset),
-            "Program reset succeeded \xC2\xB7 run 7 \xC2\xB7 reloaded initial scene "
-            "(scene revision 10)");
+  EXPECT_EQ(reset.find_object_member("message"), nullptr);
+  EXPECT_EQ(reset.find_object_member("subject")->as_string(), "program_reset");
+  EXPECT_EQ(reset.find_object_member("reset")
+                ->find_object_member("scene_revision_id")
+                ->as_number(),
+            10.0);
 }
 
 // OD-505 (71), OD-510 (4): a node attempt keeps its deciding F4 (typed)
@@ -248,7 +266,15 @@ TEST(HistoryRecords, ANodeAttemptKeepsItsDecidingAssessmentWhole) {
     static_cast<void>(ActivityRecordEvent(over, "3f9a0000000000a1", 1, "2026-11-24T10:00:02.000000000Z"));
     ADD_FAILURE() << "a row past History's record ceiling was accepted";
   } catch (const OperatorAlarmError &error) {
-    EXPECT_NE(std::string(error.what()).find("exceeds its byte bound"), std::string::npos) << error.what();
+    // The measured size and the ceiling, at the record's path (OD-516 (3.1)).
+    const auto *details = core::DetailsOf<link::ErrorDetailsSizeLimitT>(error.error());
+    ASSERT_NE(details, nullptr);
+    EXPECT_GE(*details->bytes, kMaximumHistorianPayloadBytes);
+    EXPECT_EQ(*details->maximum, kMaximumHistorianPayloadBytes);
+    ASSERT_TRUE(details->problem != nullptr);
+    EXPECT_EQ(details->problem->path, "record");
+    EXPECT_EQ(details->problem->problem, core::ProblemKind::too_large);
+    EXPECT_EQ(error.code(), "activity_record_invalid");
   }
 }
 
@@ -277,7 +303,8 @@ TEST(HistoryRecords, APtFourBatchIsItsEventsAndABadEntryIsCounted) {
 }
 
 // OD-501 (3), OD-506 (77) S3: a P4 record error that names the History
-// record keeping its refusal's whole text is stored with that id.
+// record keeping its refusal's whole text carries that id in the external
+// text it travelled with (OD-516 (3.5)).
 TEST(HistoryRecords, APtFourRecordErrorKeepsItsHistoryEventId) {
   const auto failed = Attempt(
       {{"outcome", Text("failed")},
@@ -285,9 +312,12 @@ TEST(HistoryRecords, APtFourRecordErrorKeepsItsHistoryEventId) {
        // producer required).
        {"error", CanonicalValue(Object{{"code", Text("manager_command_rejected")},
                                        {"details", CanonicalValue(Object{})},
-                                       {"history_event_id", Text("event-0123456789abcdef0123456789abcdef")},
-                                       {"message", Text("the Manager refused (cut)")},
-                                       {"producer", Text("manager")}})}});
+                                       {"producer", Text("manager")},
+                                       {"external_text", CanonicalValue(Object{
+                                                           {"cut", CanonicalValue(true)},
+                                                           {"history_event_id",
+                                                            Text("event-0123456789abcdef0123456789abcdef")},
+                                                           {"text", Text("the Manager refused")}})}})}});
   const CanonicalValue batch(Object{
       {"application_start_id", Text("3f9a0000000000a1")},
       {"attempts", CanonicalValue(CanonicalValue::Array{failed})},
@@ -302,23 +332,25 @@ TEST(HistoryRecords, APtFourRecordErrorKeepsItsHistoryEventId) {
   ASSERT_EQ(events.size(), 1U);
   EXPECT_TRUE(failures.empty());
   const auto &error = *events[0].payload.find_object_member("error");
-  ASSERT_NE(error.find_object_member("history_event_id"), nullptr);
-  EXPECT_EQ(error.find_object_member("history_event_id")->as_string(),
+  const auto &external = *error.find_object_member("external_text");
+  ASSERT_NE(external.find_object_member("history_event_id"), nullptr);
+  EXPECT_EQ(external.find_object_member("history_event_id")->as_string(),
             "event-0123456789abcdef0123456789abcdef");
+  EXPECT_EQ(*external.find_object_member("cut"), CanonicalValue(true));
   EXPECT_EQ(error.find_object_member("code")->as_string(), "manager_command_rejected");
-  // The display line is unchanged by the id.
-  EXPECT_EQ(Message(events[0].payload).find("event-0123"), std::string::npos);
+  // The row carries no rendered line and no peer producer.
+  EXPECT_EQ(events[0].payload.find_object_member("message"), nullptr);
+  EXPECT_EQ(error.find_object_member("producer"), nullptr);
   // An error without the id stores none.
   const auto plain = NodeAttemptActivityRecord(Attempt(
-      {{"outcome", Text("failed")},
-       {"error", CanonicalValue(Object{{"code", Text("motion_plan_failed")}})}}));
-  EXPECT_EQ(plain.find_object_member("error")->find_object_member("history_event_id"), nullptr);
+      {{"outcome", Text("failed")}, {"error", TypedErrorValue("motion_plan_failed")}}));
+  EXPECT_EQ(plain.find_object_member("error")->find_object_member("external_text"), nullptr);
 }
 
-// OD-506 (77) S2, OD-501 (3): a failed model attempt keeps its failure's
-// whole text up to History's record ceiling (was 4 KiB); the record as a
-// whole stays within that ceiling.
-CanonicalValue FailedModelAttempt(std::string error_message) {
+// OD-506 (77) S2, OD-501 (3): a failed model attempt carries its failure as
+// the one typed error (v3), whole; its outside text is cut once by the
+// producer, and the record as a whole stays within History's ceiling.
+CanonicalValue FailedModelAttempt(core::ErrorDTO error, const bool store_full_responses = false) {
   const auto digest = [](const char digit) { return Text(("sha256:" + std::string(64U, digit)).c_str()); };
   return CanonicalValue(Object{
       {"application_start_id", Text("3f9a0000000000a1")},
@@ -328,9 +360,10 @@ CanonicalValue FailedModelAttempt(std::string error_message) {
       {"attachment_digest", CanonicalValue(nullptr)},
       {"audit_policy", CanonicalValue(Object{{"redact_argument_values", CanonicalValue(true)},
                                              {"store_full_prompts", CanonicalValue(false)},
-                                             {"store_full_responses", CanonicalValue(false)}})},
+                                             {"store_full_responses",
+                                              CanonicalValue(store_full_responses)}})},
+      {"error", core::ErrorCanonicalValue(error)},
       {"error_code", Text("model_request_failed")},
-      {"error_message", CanonicalValue(std::move(error_message))},
       {"external_attempt_index", CanonicalValue(1.0)},
       {"external_resource_alias", Text("site_llm")},
       {"latency_ms", CanonicalValue(12.5)},
@@ -351,36 +384,50 @@ CanonicalValue FailedModelAttempt(std::string error_message) {
       {"prompt_template_version", Text("1")},
       {"response_digest", CanonicalValue(nullptr)},
       {"response_value", CanonicalValue(nullptr)},
-      {"schema_version", Text("manyforge.program_model_attempt.v2")},
+      {"schema_version", Text("manyforge.program_model_attempt.v3")},
       {"usage", CanonicalValue(nullptr)},
       {"validated_output_digest", CanonicalValue(nullptr)}});
 }
 
-TEST(HistoryRecords, AModelAttemptKeepsItsWholeFailureTextUpToTheRecordCeiling) {
-  const std::string long_text(64U * 1024U, 'e');
-  const auto attempt = ProgramModelAttemptEvent(FailedModelAttempt(long_text));
-  EXPECT_EQ(attempt.event.payload.find_object_member("error_message")->as_string(), long_text);
+TEST(HistoryRecords, AModelAttemptCarriesItsTypedFailureWithinTheRecordCeiling) {
+  auto error = core::MakeError("model_request_failed");
+  error.producer = std::string("model_receiver");
+  // The producer's record keeps its outside text whole (OD-547, OD-491):
+  // the wire copy's 1 KiB cut is not applied to the record.
+  core::SetExternalText(error, std::string(64U * 1024U, 'e'));
+  error.external_text->text = std::string(64U * 1024U, 'e');
+  error.external_text->cut = false;
+  const auto attempt = ProgramModelAttemptEvent(FailedModelAttempt(error));
+  // The failure is the typed error (no `error_message` member in a v3 row).
+  EXPECT_EQ(attempt.event.payload.find_object_member("error_message"), nullptr);
+  const auto &carried = *attempt.event.payload.find_object_member("error");
+  EXPECT_EQ(carried.find_object_member("code")->as_string(), "model_request_failed");
+  // The outside text kept whole in the record.
+  EXPECT_EQ(carried.find_object_member("external_text")
+                ->find_object_member("text")
+                ->as_string(),
+            std::string(64U * 1024U, 'e'));
   EXPECT_FALSE(attempt.event.event_id.empty());
   // The receipt names the record that keeps the text (the refusal carries it).
   const auto receipt = ProgramModelAttemptReceipt(attempt, IEventHistoryStore::AppendStatus::kStored);
   EXPECT_EQ(receipt.find_object_member("event_id")->as_string(), attempt.event.event_id);
-  // A text past History's record ceiling is kept up to it: cut at a
-  // character boundary so the record fits (here 2-byte characters).
-  std::string longer;
-  for (std::size_t i = 0U; i < kMaximumHistorianPayloadBytes; ++i) longer += "\xC3\xA9";
-  const auto fitted = ProgramModelAttemptEvent(FailedModelAttempt(longer));
-  EXPECT_LE(fitted.event.payload_json.size(), kMaximumHistorianPayloadBytes);
-  const auto &kept = fitted.event.payload.find_object_member("error_message")->as_string();
-  EXPECT_GE(kept.size(), kMaximumHistorianPayloadBytes - 4096U);
-  EXPECT_EQ(kept.size() % 2U, 0U);
-  EXPECT_EQ(longer.compare(0U, kept.size(), kept), 0);
-  // The same record resent is the same attempt (its identity is the attempt id).
-  EXPECT_EQ(ProgramModelAttemptEvent(FailedModelAttempt(longer)).event.event_id, fitted.event.event_id);
+  // Rows past History's ceiling are refused whole (no silent cut).
+  auto huge = core::MakeError("model_request_failed");
+  huge.producer = std::string("model_receiver");
+  auto over = FailedModelAttempt(huge, true);
+  auto members = over.as_object();
+  for (auto &[name, value] : members) {
+    if (name == "response_digest") value = Text(("sha256:" + std::string(64U, '5')).c_str());
+    if (name == "response_value")
+      value = CanonicalValue(std::string(kMaximumHistorianPayloadBytes, 'r'));
+  }
+  EXPECT_THROW(static_cast<void>(ProgramModelAttemptEvent(CanonicalValue(std::move(members)))),
+               OperatorAlarmError);
 }
 
 // OD-455 test 9: the engine's count and flight-recorder records (its real
 // History recorder, a manual clock) are one History event each, with their
-// type, severity, clock owner and row text; the deleted
+// type, severity, clock owner and catalog code; the deleted
 // `program_diagnostic.v5` is refused as an unknown P4 record.
 namespace engine = manyforge::program_engine;
 
@@ -438,7 +485,7 @@ TEST(HistoryRecords, HistoryAcceptsCountsAndFlightRecorder) {
     facts.node_id = kind;
     facts.outcome = outcome == "failed" ? link::P4AttemptOutcome::failed : link::P4AttemptOutcome::succeeded;
     if (outcome == "failed")
-      facts.error = engine::TypedError::Plain("program_node_failed", "condition is not true");
+      facts.error = engine::TypedError::Make("program_node_failed", link::ErrorReason::condition_false);
     history.AttemptFinished(std::move(facts), counted);
   };
   for (int i = 0; i < 1230; ++i) run("set_1", "logic.set_value", "succeeded", true);
@@ -457,17 +504,19 @@ TEST(HistoryRecords, HistoryAcceptsCountsAndFlightRecorder) {
   EXPECT_EQ(counts[0].severity, "INFO");
   EXPECT_EQ(counts[0].occurred_at_wall,
             RecordJson(sink.records[0]).find_object_member("window")->find_object_member("to_wall")->as_string());
-  EXPECT_EQ(Message(counts[0].payload),
-            "Program run 7 \xC2\xB7 instant nodes \xC2\xB7 1,230 succeeded, 1 failed (2 kinds) \xC2\xB7 "
-            "11:08:20.000 to 11:10:23.100 \xC2\xB7 run end");
+  // The catalog code replaces 0.4.2's rendered line (OD-520).
+  EXPECT_EQ(counts[0].payload.find_object_member("message"), nullptr);
+  EXPECT_EQ(counts[0].payload.find_object_member("code")->as_string(),
+            "program_run_node_counts");
   EXPECT_EQ(counts[0].payload.find_object_member("clock_owner")->as_string(), "program_runner:3f9a0000000000a1");
 
   const auto saved = EventsOf(sink.records[1], failures);
   ASSERT_EQ(saved.size(), 1U);
   EXPECT_EQ(saved[0].event_type, "program_flight_recorder");
   EXPECT_EQ(saved[0].severity, "WARN");
-  EXPECT_EQ(Message(saved[0].payload),
-            "Program run 7 \xC2\xB7 flight recorder at Halt \xC2\xB7 200 attempts (1,032 earlier) \xC2\xB7 Stop 12");
+  EXPECT_EQ(saved[0].payload.find_object_member("message"), nullptr);
+  EXPECT_EQ(saved[0].payload.find_object_member("code")->as_string(),
+            "program_run_flight_recorder_saved");
   EXPECT_TRUE(failures.empty());
 
   // Strict (OD-470 (s)): an unknown member, a count of the wrong type, and

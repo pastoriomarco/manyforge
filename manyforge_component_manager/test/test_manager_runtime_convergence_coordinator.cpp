@@ -392,8 +392,8 @@ public:
     ++read_calls;
     if ((fail_on_call > 0 && read_calls == fail_on_call) ||
         generation != receipt_.publication_generation) {
-      return Result<ActiveBundlePublicationReceiptDTO>::Err(ErrorDTO{
-          "publication_not_current", "publication is not current", {}});
+      return Result<ActiveBundlePublicationReceiptDTO>::Err(
+          core::MakeError("publication_not_current"));
     }
     return Result<ActiveBundlePublicationReceiptDTO>::Ok(receipt_);
   }
@@ -452,15 +452,12 @@ public:
     ++read_calls;
     if (fail_next_read) {
       fail_next_read = false;
-      return Result<ActiveBundlePublicationReceiptDTO>::Err(ErrorDTO{
-          "publication_read_uncertain",
-          "simulated unavailable publication read",
-          {},
-      });
+      return Result<ActiveBundlePublicationReceiptDTO>::Err(
+          core::MakeError("publication_read_uncertain"));
     }
     if (generation != current_.publication_generation) {
-      return Result<ActiveBundlePublicationReceiptDTO>::Err(ErrorDTO{
-          "publication_not_current", "publication is not current", {}});
+      return Result<ActiveBundlePublicationReceiptDTO>::Err(
+          core::MakeError("publication_not_current"));
     }
     return Result<ActiveBundlePublicationReceiptDTO>::Ok(current_);
   }
@@ -750,8 +747,7 @@ public:
               std::nullopt, true, "keep affected admission closed and reconcile the exact durable "
                                   "Kernel request ledger",
               ContentDigest(std::string(kDigestOne)),
-              ErrorDTO{"configuration_fence_request_conflict",
-                       "the durable request identity names another or already released fence outcome", {}}};
+              core::MakeError("configuration_fence_request_conflict")};
     }
     return {
         epoch, echoed,
@@ -903,7 +899,11 @@ public:
     if (throw_after_ensure_effect) {
       throw std::runtime_error("simulated lost process-start response");
     }
-    if (ensure_typed_error) throw core::TypedError(*ensure_typed_error, "component_manager");
+    if (ensure_typed_error) {
+      auto error = *ensure_typed_error;
+      error.producer = "component_manager";
+      throw core::TypedError(std::move(error));
+    }
     return Presence(query);
   }
 
@@ -1079,8 +1079,7 @@ NoInstalledProcesses(const ActiveBundlePublicationReceiptDTO &predecessor) {
   return [expected](const ManagerComponentProcessInventoryRequestDTO &request) {
     if (!request.valid() || request != expected) {
       return Result<ManagerComponentProcessInventoryResultDTO>::Err(
-          {"fixture_installed_inventory_foreign",
-           "installed process inspection does not name the fixture owner", {}});
+          core::MakeError("fixture_installed_inventory_foreign"));
     }
     return Result<ManagerComponentProcessInventoryResultDTO>::Ok(
         {request, {}, std::nullopt});
@@ -1143,7 +1142,7 @@ public:
     if (requests) requests->push_back("claim.release");
     if (refuse_release) {
       return core::Result<core::AuthoringAdmissionDTO>::Err(
-          {"fixture_release_rejected", "scripted admission release refused", {}});
+          core::MakeError("fixture_release_rejected"));
     }
     const auto earlier = std::find_if(earlier_held_.begin(), earlier_held_.end(), [&](const auto &claim) {
       return claim.intent.owner_transaction_id == release.owner_transaction_id;
@@ -1511,22 +1510,20 @@ TEST(ManagerApplyRuntimeConvergenceCoordinator,
   EXPECT_EQ(fixture.runtime_ports.status_reads, 1);
 }
 
-// OD-270: the adapter's typed answer keeps its code and details through the
+// OD-270: the adapter's typed answer keeps its code and producer through the
 // Ensure boundary, so it reaches the Apply record's cause.
 TEST(ManagerApplyRuntimeConvergenceCoordinator,
-     TypedEnsureFailureKeepsItsCodeAndDetails) {
+     TypedEnsureFailureKeepsItsCodeAndProducer) {
   ScopedPackageRoot root;
   CoordinatorFixture fixture(root.path());
-  fixture.runtime_ports.ensure_typed_error = ErrorDTO{
-      "application_stopping", "the application is stopping",
-      {{"exchange", "projection_prepare"}, {"effect", "none"}}};
+  // application_stopping has no details arm in the frozen catalog.
+  fixture.runtime_ports.ensure_typed_error =
+      core::MakeError("application_stopping");
   try {
     static_cast<void>(fixture.Run());
     FAIL() << "expected the typed Ensure failure";
   } catch (const core::TypedError &error) {
     EXPECT_EQ(error.code(), "application_stopping");
-    EXPECT_EQ(error.details().at("effect"), "none");
-    EXPECT_EQ(error.details().at("exchange"), "projection_prepare");
     EXPECT_EQ(error.producer(), "component_manager");
   }
 }
@@ -1623,10 +1620,8 @@ TEST(ManagerApplyRuntimeConvergenceCoordinator,
     static_cast<void>(fixture.Run());
     FAIL() << "expected terminal retained component loss";
   } catch (const ManagerRuntimeConvergenceCoordinatorError &error) {
-    EXPECT_NE(std::string(error.what()).find("not currently present"),
-              std::string::npos);
-    EXPECT_NE(std::string(error.what()).find("process-epoch-1"),
-              std::string::npos);
+    EXPECT_EQ(error.problem().path, "runtime_staged_ready.runtime_epoch");
+    EXPECT_EQ(error.problem().problem, core::ProblemKind::stale);
   }
   EXPECT_EQ(fixture.runtime_ports.ensure_calls, 1);
   EXPECT_EQ(fixture.runtime_ports.start_effect_calls, 1);
@@ -1795,13 +1790,15 @@ TEST(ManagerApplyRuntimeConvergenceCoordinator,
   ASSERT_FALSE(continuity.ok());
   EXPECT_EQ(continuity.error().code,
             "execution_host_incompatible");
-  EXPECT_EQ(continuity.error().details.at("expected_runtime_unit_id"),
+  const auto *continuity_link =
+      core::DetailsOf<link::ErrorDetailsLinkVersionT>(continuity.error());
+  ASSERT_NE(continuity_link, nullptr);
+  EXPECT_EQ(continuity_link->expected_runtime_unit_id,
             predecessor.bundle->value().cell_graph.runtime_units.front()
                 .runtime_unit_id.value());
-  EXPECT_EQ(continuity.error().details.at("candidate_runtime_unit_id"),
-            "<missing>");
-  EXPECT_EQ(continuity.error().details.at("reason"),
-            "candidate_native_host_missing");
+  EXPECT_EQ(continuity_link->candidate_runtime_unit_id, "<missing>");
+  EXPECT_TRUE(core::HasReason(continuity.error(),
+                              core::ErrorReason::candidate_native_host_missing));
   const auto database = state_root.path() / "native-host-removal.sqlite3";
   SqliteManagerApplyJournal journal(
       database, predecessor.bundle->value().cell_graph.cell_id);
@@ -1880,8 +1877,8 @@ TEST(ManagerApplyRuntimeConvergenceCoordinator,
         *predecessor.bundle, *candidate->bundle, *predecessor.artifact_source);
     ASSERT_FALSE(continuity.ok());
     EXPECT_EQ(continuity.error().code, "execution_host_incompatible");
-    EXPECT_EQ(continuity.error().details.at("reason"),
-              "candidate_native_host_missing");
+    EXPECT_TRUE(core::HasReason(continuity.error(),
+                                core::ErrorReason::candidate_native_host_missing));
     const auto database = state_root.path() /
         (candidate->bundle->retained_bundle_id().value().substr(7U) + ".sqlite3");
     SqliteManagerApplyJournal journal(database, intent.cell_id);
@@ -1927,9 +1924,12 @@ TEST(ManagerApplyRuntimeConvergenceCoordinator,
           ManagerApplyFenceExpectationDTO{
               0U, ConfigurationFenceGeneration(0U), {}}));
       ADD_FAILURE() << "unhosted motion-limit target reached the Apply fence";
-    } catch (const std::exception &error) {
-      EXPECT_NE(std::string(error.what()).find("TCP-speed maximum"),
-                std::string::npos)
+    } catch (const core::ProblemError &error) {
+      // The selected ROS runtime's TCP-speed rows must name exactly its hosted
+      // motion targets (ros2_control_execution_runtime_unit_internal.cpp):
+      // the table at its path, its set not the hosted one.
+      EXPECT_EQ(error.problem().path, "motion_target_limits") << error.what();
+      EXPECT_EQ(error.problem().problem, core::ProblemKind::mismatch)
           << error.what();
     }
     EXPECT_EQ(kernel.acquire_calls, 0);
@@ -2213,17 +2213,20 @@ TEST(ManagerNamedApplyCoordinator,
           ADD_FAILURE() << "pre-attempt refusal unexpectedly succeeded";
         } catch (const core::TypedError &error) {
           EXPECT_EQ(error.code(), code);
-          ASSERT_TRUE(error.details().contains("effect"));
-          EXPECT_EQ(error.details().at("effect"), "none");
           if (code == "fixture_lookup_refused") {
             EXPECT_EQ(error.producer(), "kernel");
+          } else {
+            const auto *details =
+                core::DetailsOf<link::ErrorDetailsComponentActionT>(error.error());
+            ASSERT_NE(details, nullptr);
+            EXPECT_EQ(details->effect, "none");
           }
         }
         EXPECT_FALSE(journal.ReadFailedApplyRelease(accepted.apply_id, accepted.apply_generation));
         EXPECT_EQ(fence.release_calls, 0);
         EXPECT_EQ(admission.release_calls, 0);
       };
-      admission.refuse_lookup = ErrorDTO{"fixture_lookup_refused", "Kernel lookup refused", {}};
+      admission.refuse_lookup = core::MakeError("fixture_lookup_refused");
       expect_refusal(acknowledgement_context.request_key, "fixture_lookup_refused");
       admission.refuse_lookup.reset();
       scene.foreign_current_projection = true;
@@ -2323,8 +2326,10 @@ TEST(ManagerNamedApplyCoordinator,
         FAIL() << "uncertain release unexpectedly succeeded";
       } catch (const core::TypedError &error) {
         EXPECT_EQ(error.code(), "apply_acknowledgement_outcome_unknown");
-        ASSERT_TRUE(error.details().contains("stage"));
-        EXPECT_EQ(error.details().at("stage"), scenario == 1 ? "fence_release" : "claim_release");
+        const auto *details =
+            core::DetailsOf<link::ErrorDetailsApplyT>(error.error());
+        ASSERT_NE(details, nullptr);
+        EXPECT_EQ(details->stage, scenario == 1 ? "fence_release" : "claim_release");
       }
       EXPECT_FALSE(admission.GetAuthoringAdmission().authoring_allowed);
       EXPECT_EQ(admission.release_calls, scenario == 1 ? 0 : 1);
@@ -2407,20 +2412,20 @@ public:
   NativeProjectionBootstrapStatusDTO BootstrapProjectionStatus(
       const NativeProjectionBootstrapStatusQueryDTO &) const override { throw std::logic_error("native bootstrap unused"); }
   Result<CollisionWorldLeaseInventory> RetainProjection(const ProjectionRevisionDTO &, ProjectionLeaseId) override {
-    return Result<CollisionWorldLeaseInventory>::Err({"unsupported_capability", "inventory unused", {}});
+    return Result<CollisionWorldLeaseInventory>::Err(core::MakeError("unsupported_capability"));
   }
   Result<ProjectionLeaseBindingDTO> RetainProjectionBinding(
       const ProjectionRevisionDTO &revision, ProjectionLeaseId lease) override {
     if (!health_.healthy_for_target(revision) || lease.empty() || !leases_.insert(lease).second)
-      return Result<ProjectionLeaseBindingDTO>::Err({"live_scene_snapshot_unavailable", "foreign lease", {}});
+      return Result<ProjectionLeaseBindingDTO>::Err(core::MakeError("live_scene_snapshot_unavailable"));
     return Result<ProjectionLeaseBindingDTO>::Ok({revision, std::move(lease)});
   }
   void ReleaseProjection(const ProjectionLeaseId &lease) override { leases_.erase(lease); }
   Result<SceneFrameResolutionReceiptDTO> ResolveSceneFrame(const SceneFrameResolutionQueryDTO &query) const override {
     if (!query.valid() || !leases_.contains(query.projection_binding.projection_lease_id))
-      return Result<SceneFrameResolutionReceiptDTO>::Err({"live_scene_snapshot_unavailable", "missing lease", {}});
+      return Result<SceneFrameResolutionReceiptDTO>::Err(core::MakeError("live_scene_snapshot_unavailable"));
     const auto *carrier = std::get_if<TargetCarrierSceneFrameRefDTO>(&query.selector);
-    if (!carrier) return Result<SceneFrameResolutionReceiptDTO>::Err({"missing_reference", "carrier required", {}});
+    if (!carrier) return Result<SceneFrameResolutionReceiptDTO>::Err(core::MakeError("missing_reference"));
     const SceneFrameResolutionReceiptDTO receipt{
         ResolvedComponentModelFrameDTO{carrier->controllable_component_id, ModelInstanceId("model.1"),
                                       FrameRoleId("asset_tool_frame"), "compiled_asset_tool_frame",
@@ -2457,7 +2462,7 @@ public:
       if (client->ProjectionHealth().execution_host_binding == binding)
         return Result<std::shared_ptr<IPlannerSceneProjection>>::Ok(client);
     }
-    return Result<std::shared_ptr<IPlannerSceneProjection>>::Err({"missing_reference", "foreign projection", {}});
+    return Result<std::shared_ptr<IPlannerSceneProjection>>::Err(core::MakeError("missing_reference"));
   }
   std::vector<std::shared_ptr<AdoptionProjection>> clients;
 };
@@ -2646,7 +2651,7 @@ TEST(ManagerNamedApplyCoordinator,
     ASSERT_TRUE(package.bundle->value().cell_graph.control_domains.empty());
     const auto continuity = VerifyExecutionHostContinuity(
         *actual_scene.empty.bundle, *package.bundle, *package.artifact_source);
-    ASSERT_TRUE(continuity.ok()) << continuity.error().message;
+    ASSERT_TRUE(continuity.ok()) << core::ErrorJson(continuity.error());
     FixedActiveRuntimePlanSource active_plan_source(
         predecessor, BuildVerifiedRuntimeConvergencePlan(
             *actual_scene.empty.bundle, *actual_scene.empty.artifact_source, "linux",
@@ -2689,8 +2694,7 @@ TEST(ManagerNamedApplyCoordinator,
             const ManagerComponentProcessInventoryRequestDTO &request) {
           if (!request.valid() || request != installed_scope) {
             return Result<ManagerComponentProcessInventoryResultDTO>::Err(
-                {"fixture_installed_inventory_foreign",
-                 "installed process inspection does not name the fixture owner", {}});
+                core::MakeError("fixture_installed_inventory_foreign"));
           }
           return Result<ManagerComponentProcessInventoryResultDTO>::Ok(
               {request, installed_processes, std::nullopt});
@@ -2981,8 +2985,7 @@ TEST(ManagerNamedApplyCoordinator,
     const auto failure_detail =
         completed->terminal_outcome.has_value() &&
                 completed->terminal_outcome->failure.has_value()
-            ? completed->terminal_outcome->failure->failure_code + ": " +
-                  completed->terminal_outcome->failure->failure_message
+            ? core::ErrorJson(completed->terminal_outcome->failure->error)
             : std::string("no terminal failure");
     SCOPED_TRACE(failure_detail);
     EXPECT_EQ(completed->state, ManagerNamedApplyResultState::kSucceeded);
@@ -3103,7 +3106,7 @@ TEST(ManagerNamedApplyCoordinator,
               release.owner_transaction_id == claim.intent.owner_transaction_id)
             return core::Result<void>::Ok();
           return core::Result<void>::Err(
-              core::ErrorDTO{"fixture_settlement_refused", "not this Manager Apply claim", {}});
+              core::MakeError("fixture_settlement_refused"));
         };
     auto cell_admission_heap_test_owner = manyforge::core::testing::make_heap_resource_addressed_kernel(
         {}, kernel_clock, kernel_scheduler, operation_journal, std::move(kernel_config));
@@ -3123,7 +3126,7 @@ TEST(ManagerNamedApplyCoordinator,
     ASSERT_TRUE(package.bundle->value().cell_graph.control_domains.empty());
     const auto continuity = VerifyExecutionHostContinuity(
         *actual_scene.empty.bundle, *package.bundle, *package.artifact_source);
-    ASSERT_TRUE(continuity.ok()) << continuity.error().message;
+    ASSERT_TRUE(continuity.ok()) << core::ErrorJson(continuity.error());
     FixedActiveRuntimePlanSource active_plan_source(
         predecessor, BuildVerifiedRuntimeConvergencePlan(
           *actual_scene.empty.bundle, *actual_scene.empty.artifact_source, "linux",
@@ -3165,8 +3168,7 @@ TEST(ManagerNamedApplyCoordinator,
             const ManagerComponentProcessInventoryRequestDTO &request) {
           if (!request.valid() || request != installed_scope) {
             return Result<ManagerComponentProcessInventoryResultDTO>::Err(
-                {"fixture_installed_inventory_foreign",
-                 "installed process inspection does not name the fixture owner", {}});
+                core::MakeError("fixture_installed_inventory_foreign"));
           }
           return Result<ManagerComponentProcessInventoryResultDTO>::Ok(
               {request, installed_processes, std::nullopt});
@@ -3176,30 +3178,37 @@ TEST(ManagerNamedApplyCoordinator,
     if (failing_call == 5)
       runtime_composition.result = HostApplyResult{
           HostApplyOutcome::kFailed,
-          core::ErrorDTO{"apply_requires_inactive_component",
-                         "configuration Apply cannot replace or remove enabled component arm.1",
-                         {{"component_id", "arm.1"}}}};
+          [] {
+            link::ErrorDetailsApplyT details;
+            details.component_id = "arm.1";
+            return core::MakeError("apply_requires_inactive_component",
+                                   std::move(details));
+          }()};
     if (failing_call == 6)
       runtime_composition.result = HostApplyResult{
           HostApplyOutcome::kFailed,
-          core::ErrorDTO{"selected_runtime_composition_request_failed",
-                         "Execution host: retained native owner differs from the planned predecessor",
-                         {{"effect", "none"}}}};
+          [] {
+            link::ErrorDetailsApplyT details;
+            details.effect = "none";
+            return core::MakeError(
+                "selected_runtime_composition_request_failed",
+                std::move(details));
+          }()};
     if (failing_call == 7 || failing_call == 8) {
-      core::ErrorDTO late{std::string(kExecutionHostLateCode),
-                          "the execution host has not answered an earlier host_apply "
-                          "request yet",
-                          {{"exchange", "host_apply"}}};
-      if (failing_call == 7) late.details.emplace("effect", "none");
+      // execution_host_late carries the peer_transport arm; refused before
+      // anything was sent (7) it names `effect: none`, a timed-out exchange
+      // (8) names no effect.
+      core::ErrorDTO late = core::MakeError(kExecutionHostLateCode);
+      if (failing_call == 7)
+        core::DetailsOf<link::ErrorDetailsPeerTransportT>(late)->effect =
+            link::ErrorDetailsControllerCallEffect::none;
       runtime_composition.error_result = std::move(late);
     }
-    if (failing_call == 4)
-      runtime_composition.failure_error = core::TypedError(
-          std::string(kScenarioCompositionRefusedCode),
-          "Scenario refused: RoboPlan addressed planner construction is inconsistent",
-          {{"cause", "RoboPlan addressed planner construction is inconsistent"},
-           {"component_id", "arm.1"}},
-          std::string(kExecutionHostProducer));
+    if (failing_call == 4) {
+      auto error = core::MakeError(kScenarioCompositionRefusedCode);
+      error.producer = std::string(kExecutionHostProducer);
+      runtime_composition.failure_error = core::TypedError(std::move(error));
+    }
     const auto original_admission = cell_admission.GetAuthoringAdmission();
     ASSERT_TRUE(original_admission.authoring_allowed);
     std::optional<HostApplyRequest> failed_request;
@@ -3261,32 +3270,25 @@ TEST(ManagerNamedApplyCoordinator,
     const auto &failure = *failed->terminal_outcome->failure;
     // Ordinary M preserves the single configuration-failure code. Exact
     // dispatch history and callback evidence identify the attempted stage.
-    EXPECT_EQ(failure.failure_code, "configuration_preservation_failed");
-    EXPECT_EQ(failure.failure_message,
-              failing_call == 3 ? "original observer transition could not be qualified"
-              : failing_call == 4
-                  ? "Scenario refused: RoboPlan addressed planner construction is inconsistent"
-              : failing_call == 5
-                  ? "configuration Apply cannot replace or remove enabled component arm.1"
-              : failing_call == 6
-                  ? "Execution host: retained native owner differs from the planned predecessor"
-              : failing_call == 7 || failing_call == 8
-                  ? "the execution host has not answered an earlier host_apply "
-                    "request yet"
-                  : "scripted exact host Apply failure");
+    EXPECT_EQ(failure.error.code, "configuration_preservation_failed");
+    // The inner failure is the phase error's typed cause (C18).
+    const auto cause_of = [&](const auto &evidence) -> std::optional<core::ErrorDTO> {
+      if (!evidence.error.cause) return std::nullopt;
+      return core::ErrorOf(*evidence.error.cause);
+    };
     if (failing_call == 7 || failing_call == 8) {
       // The late answer is the Manager adapter's own, never the host's.
-      EXPECT_EQ(failure.cause_code, kExecutionHostLateCode);
-      EXPECT_EQ(failure.producer, "component_manager");
+      const auto cause = cause_of(failure);
+      ASSERT_TRUE(cause.has_value());
+      EXPECT_EQ(cause->code, kExecutionHostLateCode);
+      EXPECT_EQ(failure.error.producer, "component_manager");
     }
     if (failing_call == 4) {
       EXPECT_EQ(failed->terminal_outcome->state, ManagerApplyTerminalOutcomeState::kFailed);
-      EXPECT_EQ(failure.cause_code, kScenarioCompositionRefusedCode);
-      EXPECT_EQ(failure.cause_details,
-                (std::map<std::string, std::string>{
-                    {"cause", "RoboPlan addressed planner construction is inconsistent"},
-                    {"component_id", "arm.1"}}));
-      EXPECT_EQ(failure.producer, kExecutionHostProducer);
+      const auto cause = cause_of(failure);
+      ASSERT_TRUE(cause.has_value());
+      EXPECT_EQ(cause->code, kScenarioCompositionRefusedCode);
+      EXPECT_EQ(cause->producer, kExecutionHostProducer);
     }
     // A host refusal changed nothing: it is before-effect and releases its
     // fence and claim at once, so authoring and New work again.
@@ -3294,10 +3296,10 @@ TEST(ManagerNamedApplyCoordinator,
                                              : ManagerApplyEffectBoundary::kUnknown);
     if (failing_call == 5) {
       EXPECT_EQ(failed->terminal_outcome->state, ManagerApplyTerminalOutcomeState::kFailed);
-      EXPECT_EQ(failure.cause_code, "apply_requires_inactive_component");
-      EXPECT_EQ(failure.cause_details,
-                (std::map<std::string, std::string>{{"component_id", "arm.1"}}));
-      EXPECT_EQ(failure.producer, kExecutionHostProducer);
+      const auto cause = cause_of(failure);
+      ASSERT_TRUE(cause.has_value());
+      EXPECT_EQ(cause->code, "apply_requires_inactive_component");
+      EXPECT_EQ(cause->producer, kExecutionHostProducer);
       EXPECT_EQ(publication_store.publish_calls, 0);
     }
     EXPECT_EQ(runtime_composition.calls, 1);
@@ -3456,7 +3458,7 @@ void ExerciseOriginalConfigurationScene(const bool lose_stage_response, const in
                                         Pose3DTO{}, CellSceneFrameRefDTO{journal.cell_id()}},
         cell_admission.GetAuthoringAdmission().admission_generation};
     const auto added = actual_scene.Commit(add);
-    ASSERT_TRUE(added.success) << (added.error ? added.error->message : "missing error");
+    ASSERT_TRUE(added.success) << (added.error ? core::ErrorJson(*added.error) : "missing error");
     ASSERT_TRUE(added.committed_projection_revision);
     current = *added.committed_projection_revision;
     SceneTransactionRequestDTO attach{
@@ -3470,7 +3472,7 @@ void ExerciseOriginalConfigurationScene(const bool lose_stage_response, const in
         ProgramRunNumber(2U), CellAdmissionClaimGeneration(9U),
         "attach", NodeAttemptNumber(1U), "scene.carried_attachment"};
     const auto attached = actual_scene.Commit(attach);
-    ASSERT_TRUE(attached.success) << (attached.error ? attached.error->message : "missing error");
+    ASSERT_TRUE(attached.success) << (attached.error ? core::ErrorJson(*attached.error) : "missing error");
     if (streaming) {
       SceneTransactionRequestDTO add_streamed{
           {TestRequestKey("actual-add-streamed"), "Manager regression"},
@@ -3479,7 +3481,7 @@ void ExerciseOriginalConfigurationScene(const bool lose_stage_response, const in
                               Pose3DTO{}, CellSceneFrameRefDTO{journal.cell_id()}},
           cell_admission.GetAuthoringAdmission().admission_generation};
       const auto streamed = actual_scene.Commit(add_streamed);
-      ASSERT_TRUE(streamed.success) << (streamed.error ? streamed.error->message : "missing error");
+      ASSERT_TRUE(streamed.success) << (streamed.error ? core::ErrorJson(*streamed.error) : "missing error");
     }
     cell_admission.last_release.reset();
     const auto preserved = actual_scene.LogicalSnapshot();
@@ -3505,7 +3507,7 @@ void ExerciseOriginalConfigurationScene(const bool lose_stage_response, const in
               false},
           std::nullopt};
       const auto committed = actual_scene.Commit(update);
-      ASSERT_TRUE(committed.success) << (committed.error ? committed.error->message : "missing error");
+      ASSERT_TRUE(committed.success) << (committed.error ? core::ErrorJson(*committed.error) : "missing error");
       preserved_bytes = scene::EncodeLogicalSceneSnapshot(*actual_scene.LogicalSnapshot());
     };
     FixedActiveRuntimePlanSource active_plan_source(
@@ -3569,8 +3571,7 @@ void ExerciseOriginalConfigurationScene(const bool lose_stage_response, const in
             const ManagerComponentProcessInventoryRequestDTO &request) {
           if (!request.valid() || request != installed_scope) {
             return Result<ManagerComponentProcessInventoryResultDTO>::Err(
-                {"fixture_installed_inventory_foreign",
-                 "installed process inspection does not name the fixture owner", {}});
+                core::MakeError("fixture_installed_inventory_foreign"));
           }
           return Result<ManagerComponentProcessInventoryResultDTO>::Ok(
               {request, installed_processes, std::nullopt, eligibility == 3
@@ -3666,15 +3667,14 @@ void ExerciseOriginalConfigurationScene(const bool lose_stage_response, const in
     const auto first = coordinator.RecoverIncompleteApply();
     ASSERT_TRUE(first);
     const auto failure_detail = first->terminal_outcome && first->terminal_outcome->failure
-        ? first->terminal_outcome->failure->failure_code + ": " +
-              first->terminal_outcome->failure->failure_message
+        ? core::ErrorJson(first->terminal_outcome->failure->error)
         : std::string("no terminal failure");
     SCOPED_TRACE(failure_detail);
     if (eligibility == 4) {
       // A component whose process is gone is replaced without a
       // clean Disable; the Apply passes the refusal and acquires its fence.
       EXPECT_FALSE(first->terminal_outcome && first->terminal_outcome->failure &&
-                   first->terminal_outcome->failure->failure_code ==
+                   first->terminal_outcome->failure->error.code ==
                        "apply_requires_inactive_component");
       EXPECT_TRUE(journal.ReadFenceAttempt(accepted.apply_id, accepted.apply_generation));
       return;
@@ -3685,7 +3685,7 @@ void ExerciseOriginalConfigurationScene(const bool lose_stage_response, const in
       // Both stop before any fence attempt: a known pre-effect failure that
       // releases the admission claim (core rule 3).
       EXPECT_EQ(first->state, ManagerNamedApplyResultState::kFailed);
-      EXPECT_EQ(first->terminal_outcome->failure->failure_code,
+      EXPECT_EQ(first->terminal_outcome->failure->error.code,
           expected_active ? "apply_requires_inactive_component" : "apply_fence_evidence_failed");
       EXPECT_EQ(first->terminal_outcome->failure->effect_disposition, ManagerApplyEffectDisposition::kKnown);
       EXPECT_EQ(kernel_fence.acquire_calls, 0);
@@ -3714,7 +3714,7 @@ void ExerciseOriginalConfigurationScene(const bool lose_stage_response, const in
     if (lose_stage_response) {
       ASSERT_EQ(first->state, ManagerNamedApplyResultState::kUnknownEffect);
       ASSERT_TRUE(first->terminal_outcome && first->terminal_outcome->failure);
-      EXPECT_EQ(first->terminal_outcome->failure->failure_code, "configuration_preservation_failed");
+      EXPECT_EQ(first->terminal_outcome->failure->error.code, "configuration_preservation_failed");
       EXPECT_EQ(first->terminal_outcome->failure->effect_disposition, ManagerApplyEffectDisposition::kUnknown);
       EXPECT_TRUE(coordinator.AcceptOrReplay(request).request_replayed);
       EXPECT_FALSE(coordinator.RecoverIncompleteApply());
@@ -3735,8 +3735,7 @@ void ExerciseOriginalConfigurationScene(const bool lose_stage_response, const in
       const auto progressed = coordinator.RecoverIncompleteApply();
       ASSERT_TRUE(progressed);
       const auto progressed_detail = progressed->terminal_outcome && progressed->terminal_outcome->failure
-          ? progressed->terminal_outcome->failure->failure_code + ": " +
-                progressed->terminal_outcome->failure->failure_message
+          ? core::ErrorJson(progressed->terminal_outcome->failure->error)
           : std::string("no terminal failure");
       SCOPED_TRACE(progressed_detail);
       // No Finalize or post-publication exchange: the Apply completes.
@@ -3978,7 +3977,7 @@ TEST(ManagerNamedApplyCoordinator, NoneFeedbackAliasRequiresItsExactVerifiedComm
   EXPECT_EQ(command->provider_runtime_unit_id, feedback->provider_runtime_unit_id);
   ASSERT_TRUE(row.valid());
   const auto validated = ValidateManagerPneumaticNoneProcessOwner(*package.bundle, {}, request, row);
-  ASSERT_TRUE(validated.ok()) << validated.error().message;
+  ASSERT_TRUE(validated.ok()) << core::ErrorJson(validated.error());
   EXPECT_EQ(row.process_presence, ProcessPresenceState::kAbsent);
   EXPECT_EQ(row.leader_pid, 0);
   EXPECT_TRUE(row.launch_identity.empty());
@@ -4098,7 +4097,7 @@ TEST(ManagerNamedApplyCoordinator, NoneInstalledOwnerRetainReplaceRemoveUsesExac
         : variant == 1 ? deployment::ApplyComponentDisposition::kReplace : deployment::ApplyComponentDisposition::kRemove);
     const auto continuity = VerifyExecutionHostContinuity(
         *previous.bundle, *candidate.bundle, *candidate.artifact_source);
-    ASSERT_TRUE(continuity.ok()) << continuity.error().message;
+    ASSERT_TRUE(continuity.ok()) << core::ErrorJson(continuity.error());
     const auto predecessor = PredecessorPublication(ApplyIntent(*previous.bundle));
     SqliteManagerApplyJournal journal(state.path() / "none.sqlite3", previous.bundle->value().cell_graph.cell_id);
     auto &reader = journal;
@@ -4139,7 +4138,7 @@ TEST(ManagerNamedApplyCoordinator, NoneInstalledOwnerRetainReplaceRemoveUsesExac
       auto expected = inventory;
       expected.include_component_lifecycles = true;
       if (request != expected) return Result<ManagerComponentProcessInventoryResultDTO>::Err(
-          {"fixture_foreign_inventory", "wrong original request", {}});
+          core::MakeError("fixture_foreign_inventory"));
       return Result<ManagerComponentProcessInventoryResultDTO>::Ok({request, {row}, std::nullopt, {{row.controllable_component_id, ComponentLifecycleGeneration(1U), ComponentLifecycleStateDTO::kDisabled}}});
     };
     ScriptedCellAdmissionPort admission;
@@ -4161,7 +4160,8 @@ TEST(ManagerNamedApplyCoordinator, NoneInstalledOwnerRetainReplaceRemoveUsesExac
     ASSERT_TRUE(progress);
     ASSERT_EQ(progress->state, ManagerNamedApplyResultState::kPending)
         << (progress->terminal_outcome && progress->terminal_outcome->failure
-            ? progress->terminal_outcome->failure->failure_message : "no failure");
+            ? core::ErrorJson(progress->terminal_outcome->failure->error)
+            : std::string("no failure"));
     const auto attempt = journal.ReadFenceAttempt(accepted.apply_id, accepted.apply_generation);
     ASSERT_TRUE(attempt);
     EXPECT_EQ(attempt->fence_intent.scope,
@@ -4232,7 +4232,7 @@ TEST(ManagerNamedApplyCoordinator, NoneInventoryForeignEpochOrBindingStopsBefore
     ASSERT_TRUE(result && result->terminal_outcome && result->terminal_outcome->failure);
     // Before a fence attempt nothing changed: known pre-effect, claim released.
     EXPECT_EQ(result->state, ManagerNamedApplyResultState::kFailed);
-    EXPECT_EQ(result->terminal_outcome->failure->failure_code, "apply_fence_evidence_failed");
+    EXPECT_EQ(result->terminal_outcome->failure->error.code, "apply_fence_evidence_failed");
     EXPECT_EQ(result->terminal_outcome->failure->effect_disposition, ManagerApplyEffectDisposition::kKnown);
     EXPECT_EQ(admission.release_calls, 1);
     EXPECT_TRUE(admission.GetAuthoringAdmission().authoring_allowed);
@@ -4309,7 +4309,7 @@ struct PendingAfterFenceFixture final {
       auto expected = inventory;
       expected.include_component_lifecycles = true;
       if (request != expected) return Result<ManagerComponentProcessInventoryResultDTO>::Err(
-          {"fixture_foreign_inventory", "wrong original request", {}});
+          core::MakeError("fixture_foreign_inventory"));
       return Result<ManagerComponentProcessInventoryResultDTO>::Ok({request, {row}, std::nullopt,
           {{row.controllable_component_id, ComponentLifecycleGeneration(1U), ComponentLifecycleStateDTO::kDisabled}}});
     };
@@ -4390,8 +4390,7 @@ TEST(ManagerNamedApplyCoordinator, ThrowingStepEndsTheApplyTypedAndNewClearsIt) 
   fixture.step_hook = {};
   ASSERT_TRUE(failed && failed->terminal_outcome && failed->terminal_outcome->failure);
   EXPECT_EQ(failed->state, ManagerNamedApplyResultState::kUnknownEffect);
-  EXPECT_EQ(failed->terminal_outcome->failure->failure_code, "apply_progression_failed");
-  EXPECT_EQ(failed->terminal_outcome->failure->failure_message, "scripted unexpected step failure");
+  EXPECT_EQ(failed->terminal_outcome->failure->error.code, "apply_progression_failed");
   EXPECT_FALSE(fixture.coordinator.RecoverIncompleteApply().has_value());
   ExpectNewReleasesAndALaterApplyIsAccepted(fixture, *failed);
 }
@@ -4427,7 +4426,9 @@ TEST(ManagerNamedApplyCoordinator, NewAndAcknowledgeDuringAStepAreBusyAtOnceWith
     const auto error = answered.get();
     ASSERT_TRUE(error.has_value());
     EXPECT_EQ(error->code, "apply_busy");
-    EXPECT_EQ(error->details.at("effect"), "none");
+    const auto *busy = core::DetailsOf<link::ErrorDetailsApplyT>(*error);
+    ASSERT_NE(busy, nullptr);
+    EXPECT_EQ(busy->effect, "none");
   };
   expect_busy([&] {
     static_cast<void>(fixture.coordinator.ReleaseFailedApplyForNew(
@@ -4477,7 +4478,7 @@ TEST(ManagerNamedApplyCoordinator, BeforeEffectReleaseThatFailsIsRetriedOnTheHea
   const auto failed = fixture.coordinator.RecoverIncompleteApply();
   ASSERT_TRUE(failed && failed->terminal_outcome && failed->terminal_outcome->failure);
   EXPECT_EQ(failed->state, ManagerNamedApplyResultState::kFailed);
-  EXPECT_EQ(failed->terminal_outcome->failure->failure_code, "apply_fence_evidence_failed");
+  EXPECT_EQ(failed->terminal_outcome->failure->error.code, "apply_fence_evidence_failed");
   EXPECT_EQ(fixture.admission.release_calls, 1);
   const auto pending = fixture.coordinator.PendingSettlementForHeartbeat();
   ASSERT_TRUE(pending.has_value());
@@ -4515,7 +4516,7 @@ TEST(ManagerNamedApplyCoordinator, ThrowBeforeTheFenceIsAKnownFailureThatRelease
   // Nothing outside the Manager's records changed before the fence attempt.
   EXPECT_FALSE(fixture.journal.ReadFenceAttempt(accepted.apply_id, accepted.apply_generation));
   EXPECT_EQ(failed->state, ManagerNamedApplyResultState::kFailed);
-  EXPECT_EQ(failed->terminal_outcome->failure->failure_code, "apply_progression_failed");
+  EXPECT_EQ(failed->terminal_outcome->failure->error.code, "apply_progression_failed");
   EXPECT_EQ(failed->terminal_outcome->failure->effect_disposition, ManagerApplyEffectDisposition::kKnown);
   EXPECT_EQ(failed->terminal_outcome->failure->effect_boundary, ManagerApplyEffectBoundary::kBeforeEffect);
   // The Manager released the claim itself; New needs no release.
@@ -4535,16 +4536,21 @@ TEST(ManagerNamedApplyCoordinator, LateHostRefusalAtAcceptanceIsAKnownBeforeEffe
     ScopedPackageRoot root;
     ScopedPackageRoot state;
     PendingAfterFenceFixture fixture(root.path(), state.path());
-    ErrorDTO late{std::string(core::error_codes::kExecutionHostLate),
-                  "the execution host did not answer within its bound", {{"exchange", "kernel"}}};
-    // A call meeting the late host is refused before sending; only the
-    // exchange that timed out itself has an unknown outcome.
-    if (refused_before_sending) late.details.emplace("effect", "none");
-    fixture.admission.refuse_lookup = late;
+    // The late host's refusal: the peer_transport arm, `effect: none` when the
+    // call met an outstanding exchange and was refused before sending.
+    link::ErrorDetailsPeerTransportT late_details;
+    late_details.operation = "kernel";
+    if (refused_before_sending)
+      late_details.effect = link::ErrorDetailsControllerCallEffect::none;
+    fixture.admission.refuse_lookup =
+        core::MakeError(core::error_codes::kExecutionHostLate,
+                        std::move(late_details));
     const auto ended = fixture.coordinator.AcceptOrReplay(fixture.Request("request.late-host"));
     ASSERT_TRUE(ended.terminal_outcome && ended.terminal_outcome->failure);
-    EXPECT_EQ(ended.terminal_outcome->failure->failure_code, "apply_admission_failed");
-    EXPECT_EQ(ended.terminal_outcome->failure->cause_code, "execution_host_late");
+    EXPECT_EQ(ended.terminal_outcome->failure->error.code, "apply_admission_failed");
+    ASSERT_TRUE(ended.terminal_outcome->failure->error.cause);
+    EXPECT_EQ(ended.terminal_outcome->failure->error.cause->code,
+              "execution_host_late");
     EXPECT_EQ(fixture.admission.acquire_calls, 0);
     EXPECT_EQ(fixture.admission.release_calls, 0);
     if (refused_before_sending) {
@@ -4594,8 +4600,10 @@ void ExpectAcknowledgementStillRefused(PendingAfterFenceFixture &fixture,
   });
   ASSERT_TRUE(refused.has_value());
   EXPECT_EQ(refused->code, "manager_command_rejected");
-  EXPECT_EQ(refused->message, "failed Apply is not eligible for before-effect acknowledgement");
-  EXPECT_EQ(refused->details.at("effect"), "none");
+  const auto *refused_details =
+      core::DetailsOf<link::ErrorDetailsComponentActionT>(*refused);
+  ASSERT_NE(refused_details, nullptr);
+  EXPECT_EQ(refused_details->effect, "none");
 }
 
 TEST(ManagerNamedApplyCoordinator, NewReleasesTheDeferredClaimOfAKnownFailureAndClearsItsSettlement) {
@@ -4666,7 +4674,7 @@ TEST(ManagerNamedApplyCoordinator, NewReleasesTheClaimWhenTheFenceAttemptWasNeve
   const auto accepted = fixture.coordinator.AcceptOrReplay(fixture.Request("request.not-committed"));
   const auto failed = fixture.coordinator.RecoverIncompleteApply();
   ASSERT_TRUE(failed && failed->terminal_outcome && failed->terminal_outcome->failure);
-  EXPECT_EQ(failed->terminal_outcome->failure->failure_code, "apply_fence_effect_unknown");
+  EXPECT_EQ(failed->terminal_outcome->failure->error.code, "apply_fence_effect_unknown");
   ASSERT_TRUE(fixture.journal.ReadFenceAttempt(accepted.apply_id, accepted.apply_generation));
   ASSERT_FALSE(fixture.journal.ReadFenceAcceptance(accepted.apply_id, accepted.apply_generation));
   ExpectAcknowledgementStillRefused(fixture, *failed);
@@ -4695,7 +4703,7 @@ TEST(ManagerNamedApplyCoordinator, NewReleasesAFenceWhoseAcceptanceWasNeverRecor
   const auto failed = fixture.coordinator.RecoverIncompleteApply();
   fixture.fence.lose_acquire_reply = false;
   ASSERT_TRUE(failed && failed->terminal_outcome && failed->terminal_outcome->failure);
-  EXPECT_EQ(failed->terminal_outcome->failure->failure_code, "apply_fence_effect_unknown");
+  EXPECT_EQ(failed->terminal_outcome->failure->error.code, "apply_fence_effect_unknown");
   ASSERT_FALSE(fixture.journal.ReadFenceAcceptance(accepted.apply_id, accepted.apply_generation));
   ExpectAcknowledgementStillRefused(fixture, *failed);
   std::vector<std::string> requests;
@@ -4731,7 +4739,11 @@ TEST(ManagerNamedApplyCoordinator, NewAsksTheKernelAgainAfterAnUncertainRelease)
     });
     ASSERT_TRUE(uncertain.has_value());
     EXPECT_EQ(uncertain->code, "apply_acknowledgement_outcome_unknown");
-    EXPECT_EQ(uncertain->details.at("stage"), scenario == 2 ? "claim_release" : "fence_release");
+    const auto *uncertain_details =
+        core::DetailsOf<link::ErrorDetailsApplyT>(*uncertain);
+    ASSERT_NE(uncertain_details, nullptr);
+    EXPECT_EQ(uncertain_details->stage,
+              scenario == 2 ? "claim_release" : "fence_release");
     const auto incomplete = fixture.journal.ReadFailedApplyRelease(failed.apply_id, failed.apply_generation);
     ASSERT_TRUE(incomplete);
     EXPECT_FALSE(incomplete->acknowledged);
@@ -4775,7 +4787,7 @@ TEST(ManagerNamedApplyCoordinator, NewReleasesTheClaimOfAnUncertainAdmissionFail
   fixture.admission.lose_acquire_reply_after_record = false;
   ASSERT_TRUE(ended.terminal_outcome && ended.terminal_outcome->failure);
   EXPECT_EQ(ended.state, ManagerNamedApplyResultState::kUnknownEffect);
-  EXPECT_EQ(ended.terminal_outcome->failure->failure_code, "apply_admission_failed");
+  EXPECT_EQ(ended.terminal_outcome->failure->error.code, "apply_admission_failed");
   ASSERT_FALSE(fixture.admission.GetAuthoringAdmission().authoring_allowed);
   std::vector<std::string> requests;
   fixture.fence.requests = &requests;
@@ -4854,7 +4866,7 @@ TEST(ManagerNamedApplyCoordinator, NewReleasesAFailureAfterThePublicationReceipt
   runtime_composition.installed_processes = [installed_scope](const auto &request) {
     if (request != installed_scope)
       return Result<ManagerComponentProcessInventoryResultDTO>::Err(
-          {"fixture_installed_inventory_foreign", "foreign installed inventory request", {}});
+          core::MakeError("fixture_installed_inventory_foreign"));
     return Result<ManagerComponentProcessInventoryResultDTO>::Ok({request, {}, std::nullopt});
   };
   AlwaysIdleMaintenanceGate maintenance_gate;
@@ -4879,7 +4891,7 @@ TEST(ManagerNamedApplyCoordinator, NewReleasesAFailureAfterThePublicationReceipt
   const auto failed = coordinator.RecoverIncompleteApply();
   ASSERT_TRUE(failed && failed->terminal_outcome && failed->terminal_outcome->failure);
   EXPECT_EQ(failed->state, ManagerNamedApplyResultState::kUnknownEffect);
-  EXPECT_EQ(failed->terminal_outcome->failure->failure_code, "configuration_settlement_failed");
+  EXPECT_EQ(failed->terminal_outcome->failure->error.code, "configuration_settlement_failed");
   ASSERT_TRUE(journal.ReadPublicationReceipt(failed->apply_id, failed->apply_generation));
   // OD-202: the failed Apply ended its Scene adoption with its publication;
   // the Scene reads work at once and name the published candidate.
@@ -4955,7 +4967,7 @@ TEST(ManagerNamedApplyCoordinator, FailureAfterTheSceneCompletionCommitEndsItsAd
   runtime_composition.installed_processes = [installed_scope](const auto &request) {
     if (request != installed_scope)
       return Result<ManagerComponentProcessInventoryResultDTO>::Err(
-          {"fixture_installed_inventory_foreign", "foreign installed inventory request", {}});
+          core::MakeError("fixture_installed_inventory_foreign"));
     return Result<ManagerComponentProcessInventoryResultDTO>::Ok({request, {}, std::nullopt});
   };
   AlwaysIdleMaintenanceGate maintenance_gate;
@@ -4981,7 +4993,7 @@ TEST(ManagerNamedApplyCoordinator, FailureAfterTheSceneCompletionCommitEndsItsAd
   const auto failed = coordinator.RecoverIncompleteApply();
   ASSERT_TRUE(failed && failed->terminal_outcome && failed->terminal_outcome->failure);
   EXPECT_EQ(failed->state, ManagerNamedApplyResultState::kUnknownEffect);
-  EXPECT_EQ(failed->terminal_outcome->failure->failure_code, "configuration_settlement_failed");
+  EXPECT_EQ(failed->terminal_outcome->failure->error.code, "configuration_settlement_failed");
   const auto receipt = journal.ReadPublicationReceipt(failed->apply_id, failed->apply_generation);
   ASSERT_TRUE(receipt);
   EXPECT_EQ(scene_owner.complete_calls, 1);

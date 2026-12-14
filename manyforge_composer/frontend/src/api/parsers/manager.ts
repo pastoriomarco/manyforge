@@ -25,6 +25,7 @@ import type {
   ManagerSourceMetadata,
   ManagerStatusProjection,
 } from '../../types/api';
+import { parseTypedError } from './components';
 import type { JsonObject } from './shared';
 import { isApplicationStartId, isRequestKey, type ApplicationStartId } from '../applicationIdentity';
 import {
@@ -47,7 +48,6 @@ import {
   sourceFreshnessAt,
   stringArrayAt,
   stringAt,
-  stringRecordAt,
 } from './shared';
 
 /** The application-start id `A`: 16 lowercase hex characters, not all zeros. */
@@ -467,13 +467,16 @@ export function parseManagerStatusProjection(
   };
 }
 
-/** OD-529: the Manager's own fault, raised once (its operator alarm shows it). */
+/**
+ * OD-529: the Manager's own fault, raised once (its operator alarm shows it):
+ * the typed error's canonical form (C19), its code and the limit's reason.
+ */
 function parseManagerFault(value: unknown, path: string): ManagerFault {
   const record = objectAt(value, path);
-  exactKeysAt(record, ['code', 'details'], path);
+  exactKeysAt(record, ['code', 'details', 'producer', 'reason'], path);
   return {
     code: stringAt(record.code, path + '.code'),
-    details: stringRecordAt(record.details, path + '.details'),
+    reason: stringAt(record.reason, path + '.reason'),
   };
 }
 
@@ -1031,20 +1034,11 @@ export function parseManagerApplyStatus(value: unknown): ManagerApplyStatus {
     : (() => {
       const failureRecord = objectAt(record.failure, 'managerApplyStatus.failure');
       exactKeysAt(failureRecord, [
-        'cause_code', 'cause_details', 'code', 'effect_boundary',
-        'effect_disposition', 'message', 'phase', 'producer',
+        'effect_boundary', 'effect_disposition', 'error', 'phase',
       ], 'managerApplyStatus.failure');
-      const causeDetailsRecord = objectAt(
-        failureRecord.cause_details,
-        'managerApplyStatus.failure.cause_details',
-      );
-      const causeDetails: Record<string, string> = {};
-      for (const [key, item] of Object.entries(causeDetailsRecord)) {
-        if (typeof item !== 'string') {
-          return fail(`managerApplyStatus.failure.cause_details.${key}`, 'a string');
-        }
-        causeDetails[key] = item;
-      }
+      const error = parseTypedError(failureRecord.error, 'managerApplyStatus.failure.error');
+      boundedText(error.code, 'managerApplyStatus.failure.error.code', 128);
+      boundedText(error.producer, 'managerApplyStatus.failure.error.producer', 64);
       // `before_effect`: no configuration, runtime, component or Scene change;
       // a claim, a fence and closed readiness may still exist.
       const effectBoundary = stringAt(
@@ -1069,29 +1063,9 @@ export function parseManagerApplyStatus(value: unknown): ManagerApplyStatus {
         );
       }
       return {
-        code: boundedText(
-          failureRecord.code,
-          'managerApplyStatus.failure.code',
-          128,
-        ),
-        message: boundedText(
-          failureRecord.message,
-          'managerApplyStatus.failure.message',
-          1024,
-        ),
+        error,
         phase: failurePhase,
         effectDisposition: effectDisposition as ManagerApplyFailure['effectDisposition'],
-        causeCode: boundedText(
-          failureRecord.cause_code,
-          'managerApplyStatus.failure.cause_code',
-          128,
-        ),
-        causeDetails,
-        producer: boundedText(
-          failureRecord.producer,
-          'managerApplyStatus.failure.producer',
-          64,
-        ),
         effectBoundary: effectBoundary as ManagerApplyFailure['effectBoundary'],
       };
     })();

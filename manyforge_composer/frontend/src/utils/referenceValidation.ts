@@ -1,3 +1,5 @@
+import { parseTypedError } from '../api/parsers/components';
+import type { TypedError } from '../types/components';
 /** The server hashes the exact authoring body using RFC 8785 canonical JSON. */
 export function canonical(value: unknown): string {
   if (value === null || typeof value === 'boolean' || typeof value === 'string') return JSON.stringify(value);
@@ -19,7 +21,7 @@ export interface ReferenceIssue {
 export interface CandidateTarget { component_id: string; command_target_id: string }
 export interface CandidateTcpEntry { target: CandidateTarget; frame: { component_id: string; frame_id: string } }
 export interface CandidateStopRoute { capability_id: string; control_binding_id: string; control_binding_revision: string; control_route_id: string;
-  available: boolean; reason: { code: string; message: string; details: Record<string, string> } | null;
+  available: boolean; reason: TypedError | null;
   stages: { stage_id: string; stage_kind: string; command_kind: string; stop_action_class: string }[] }
 export interface ReferenceSelectorFacts {
   components: { component_id: string }[];
@@ -109,10 +111,7 @@ function selectorFacts(value: unknown): ReferenceSelectorFacts {
         if (typeof route.available !== 'boolean') throw new Error('Invalid Stop route availability');
         let reason: CandidateStopRoute['reason'] = null;
         if (route.reason !== null) {
-          const refusal = object(route.reason, ['code', 'message', 'details']);
-          if (!refusal.details || typeof refusal.details !== 'object' || Array.isArray(refusal.details)
-            || Object.values(refusal.details).some((value) => typeof value !== 'string')) throw new Error('Invalid Stop route refusal');
-          reason = { code: text(refusal.code), message: text(refusal.message), details: refusal.details as Record<string, string> };
+          reason = parseTypedError(route.reason, 'stop_routes.reason');
         }
         return { capability_id: text(route.capability_id), control_binding_id: text(route.control_binding_id), control_binding_revision: text(route.control_binding_revision),
           control_route_id: text(route.control_route_id), available: route.available, reason, stages: list(route.stages, (item3) => {

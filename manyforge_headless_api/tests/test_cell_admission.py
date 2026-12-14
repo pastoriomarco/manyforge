@@ -111,7 +111,6 @@ def test_a_refusal_is_its_typed_error_with_a_known_outcome(
     error = {
         "code": "stale_generation",
         "details": {"reason": "expected_generation_stale"},
-        "message": "stale admission generation",
     }
     if producer is not None:
         error["producer"] = producer
@@ -122,7 +121,6 @@ def test_a_refusal_is_its_typed_error_with_a_known_outcome(
     with pytest.raises(CellAdmissionError) as refused:
         client.get()
     assert refused.value.code == "stale_generation"
-    assert str(refused.value) == "stale admission generation"
     assert refused.value.details == {"reason": "expected_generation_stale"}
     assert refused.value.producer == expected_producer
     assert refused.value.outcome_unknown is False
@@ -142,13 +140,12 @@ def test_a_core_failure_keeps_its_code_and_says_whether_it_was_sent(
     tmp_path, caplog, code, outcome_unknown
 ) -> None:
     def fail(_command: dict[str, Any]) -> dict[str, Any]:
-        raise GatewayError(code, "the host link failed")
+        raise GatewayError(code, None, {}, "headless_api")
 
     client, _gateway = _client(tmp_path, fail)
     with pytest.raises(CellAdmissionError) as failed:
         client.acquire(_intent())
     assert failed.value.code == code
-    assert str(failed.value) == "the host link failed"
     assert failed.value.outcome_unknown is outcome_unknown
     assert failed.value.producer == "headless_api"
     assert f"command=cell_admission_acquire code={code}" in caplog.text

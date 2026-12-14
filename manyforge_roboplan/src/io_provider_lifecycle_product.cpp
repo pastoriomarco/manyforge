@@ -12,6 +12,7 @@
 #include <set>
 #include <string_view>
 #include <tuple>
+#include <utility>
 #include <variant>
 #include <type_traits>
 
@@ -19,17 +20,14 @@ namespace manyforge::roboplan_backend::host_detail {
 namespace {
 using CachedInputContext = CachedRosContext;
 
-core::ErrorDTO error(std::string reason) {
-  return {"io_provider_lifecycle_unavailable",
-          "The actual I/O driver cannot satisfy this request",
-          {{"reason", std::move(reason)}}};
+core::ErrorDTO error(const core::ErrorReason reason) {
+  return core::MakeError("io_provider_lifecycle_unavailable", reason);
 }
 
 bool is_ros_owner_refusal(const core::ErrorDTO &error) {
   return error.code == "ros_transport_executor_failed" ||
          (error.code == "component_not_ready" &&
-          error.details.contains("reason") &&
-          error.details.at("reason") == "owner_closing");
+          core::HasReason(error, core::ErrorReason::owner_closing));
 }
 
 bool same_rows(
@@ -50,15 +48,20 @@ core::ActionResult action_result(core::ActionOutcome outcome,
                                  std::optional<core::ErrorDTO> error = std::nullopt) {
   core::ActionResult result;
   result.outcome = outcome;
-  if (error)
-    result.error = core::ActionError{std::move(error->code), std::move(error->message),
-                                     std::nullopt, std::nullopt};
+  if (error) {
+    core::ActionError action;
+    action.code = std::move(error->code);
+    if (error->reason.has_value()) action.reason = *error->reason;
+    if (error->external_text)
+      action.external_text = std::move(*error->external_text);
+    if (error->cause) action.cause = std::move(*error->cause);
+    result.error = std::move(action);
+  }
   return result;
 }
 
 core::ErrorDTO senders_gone() {
-  return {"io_device_senders_gone",
-          "Every sender of this I/O device's inputs has gone", {}};
+  return core::MakeError("io_device_senders_gone");
 }
 
 core::ComponentStream stream_of(const core::StreamHealthDTO &health) {
@@ -98,6 +101,10 @@ struct IoProviderDriverRecord::Driver final {
   mutable std::mutex mutex;
   std::vector<Input> inputs;
   std::vector<IoProviderOutputChannelInstallation> outputs;
+  /// The I/O write models in front of the outputs, one per declared
+  /// evidence; every output is in exactly one (OD-490, OD-495 (7),
+  /// OD-496 (16)).
+  std::vector<std::shared_ptr<IoScheduledDevice>> devices;
   std::function<void()> cancel_pending;
   InputLifecycleHook input_lifecycle;
   InputAcquisitionHook input_acquisition;
@@ -134,6 +141,10 @@ struct IoProviderDriverRecord::Driver final {
   bool senders_seen{};
   /// IO-1: every sender left while enabled; held until Recover or Disable.
   bool senders_lost{};
+  /// OD-498 (g): the first `fault` stream (IO-1 `inputs`, a GPIO
+  /// `gpio_state`) that went stale; held until Recover or Disable, as the
+  /// bank's and the xArm's stale fault.
+  std::optional<std::string> stale_stream;
   /// IO-1: the optional `inputs` stream, shared with the ROS input leaves.
   std::shared_ptr<core::StreamRecorder> inputs_stream;
 
@@ -183,16 +194,6 @@ struct IoProviderDriverRecord::Driver final {
     const auto source = process_fault_source;
     delivery.unlock();
     auto fault = (*source)();
-    if (fault) {
-      auto &reason = fault->message;
-      if (reason.size() > core::kMaxLifecycleErrorMessageBytes) {
-        auto end = core::kMaxLifecycleErrorMessageBytes;
-        while (end > 0U &&
-               (static_cast<unsigned char>(reason[end]) & 0xC0U) == 0x80U)
-          --end;
-        reason.resize(end);
-      }
-    }
     delivery.lock();
     if (retired || process_fault_source != source)
       return std::nullopt;
@@ -230,31 +231,19 @@ struct IoProviderDriverRecord::Driver final {
   std::optional<core::ErrorDTO> TransportDiagnostic() const {
     if (!installed || retired)
       return std::nullopt;
-    const auto missing =
-        [](const std::vector<deployment::RetainedIoSignalConfiguration> &rows,
-           const char *kind, const std::optional<std::string> &name)
+    const auto missing = [](const char *kind,
+                            const std::optional<std::string> &name)
         -> std::optional<core::ErrorDTO> {
       // State only what TransportReady() checked for this transport.
-      const bool input = std::string_view(kind) == "input_topic";
-      core::ErrorDTO diagnostic{
-          "io_provider_transport_unavailable",
-          input ? "The ROS context for input topic " + name.value_or("?") +
-                      " is not valid"
-          : name ? "ROS " + std::string(kind) + " " + *name +
-                       " is not available"
-                 : "The configured I/O output is not available",
-          {{"transport_kind", kind}}};
-      if (name)
-        diagnostic.details.emplace("ros_name", *name);
-      if (!rows.empty())
-        diagnostic.details.emplace("signal_name",
-                                   rows.front().descriptor.signal_id.name);
-      return diagnostic;
+      link::ErrorDetailsIoSignalT arm;
+      arm.transport_kind = kind;
+      if (name) arm.ros_name = *name;
+      return core::MakeError("io_provider_transport_unavailable", std::move(arm));
     };
     for (const auto &input : inputs)
       if (input.installation.node &&
           (!input.context || !input.context->valid()))
-        return missing(input.installation.rows, "input_topic",
+        return missing("input_topic",
                        input.installation.rows.empty()
                            ? std::nullopt
                            : input.installation.rows.front().provider.topic);
@@ -271,7 +260,7 @@ struct IoProviderDriverRecord::Driver final {
         continue;
       const auto *row = output.rows.empty() ? nullptr : &output.rows.front();
       const bool service = row && row->provider.service;
-      return missing(output.rows, service ? "service" : "topic",
+      return missing(service ? "service" : "topic",
                      !row       ? std::nullopt
                      : service ? row->provider.service
                                : row->provider.topic);
@@ -321,11 +310,11 @@ IoProviderDriverRecord::Create(
       !core::ProviderDomainMatchesOccurrence(
           domain.control_domain_id, domain.control_domain_revision,
           provider->provider, provider->provider_runtime_epoch, occurrence))
-    return Reply::Err(error("driver_occurrence_invalid"));
+    return Reply::Err(error(core::ErrorReason::driver_occurrence_invalid));
   if (manifest.provider_manifest_id != occurrence.provider_manifest_id ||
       manifest.provider_manifest_revision !=
           occurrence.provider_manifest_revision)
-    return Reply::Err(error("driver_manifest_not_exact"));
+    return Reply::Err(error(core::ErrorReason::driver_manifest_not_exact));
   auto state = std::make_unique<Driver>(std::move(domain), std::move(occurrence),
                                        std::move(manifest), std::move(clock));
   return Reply::Ok(std::shared_ptr<IoProviderDriverRecord>(
@@ -422,11 +411,11 @@ IoProviderDriverRecord::CloseAndCaptureRosOwnerRecovery(
   auto lock = AcquireDelivery();
   if (!UsesRosOwnerLocked(owner) && !(bridge_observer && stream_observer() &&
                                       state_->installed && !state_->retired))
-    return Reply::Err(error("driver_ros_owner_not_installed"));
+    return Reply::Err(error(core::ErrorReason::driver_ros_owner_not_installed));
   state_->ros_owner_recovery_closed = true;
   state_->output_admission_open = false;
   if (state_->generation == std::numeric_limits<std::uint64_t>::max())
-    return Reply::Err(error("driver_generation_exhausted"));
+    return Reply::Err(error(core::ErrorReason::driver_generation_exhausted));
   const auto inputs = state_->inputs;
   auto outputs = state_->outputs;
   const auto lifecycle = state_->input_lifecycle;
@@ -452,22 +441,22 @@ IoProviderDriverRecord::CloseAndCaptureRosOwnerRecovery(
   lock.lock();
   if (!same_inputs() || state_->generation != initial_generation) {
     lock.unlock();
-    return Reply::Err(error("driver_rebind_membership_changed"));
+    return Reply::Err(error(core::ErrorReason::driver_rebind_membership_changed));
   }
   if (!state_->Advance())
-    return Reply::Err(error("driver_generation_exhausted"));
+    return Reply::Err(error(core::ErrorReason::driver_generation_exhausted));
   const auto generation = state_->generation;
   lock.unlock();
   try {
     if (cancel_pending)
       cancel_pending();
   } catch (const std::exception &) {
-    failure = error("driver_timer_cancellation_failed");
+    failure = error(core::ErrorReason::driver_timer_cancellation_failed);
   }
   for (const auto &input : inputs)
     if (!std::visit([&](const auto &leaf) { return leaf->Pause(generation); },
                     input.leaf))
-      failure = error("driver_input_gate_failed");
+      failure = error(core::ErrorReason::driver_input_gate_failed);
   for (auto &output : outputs) {
     const auto paused = std::visit(
         [&](auto &provider) {
@@ -481,7 +470,7 @@ IoProviderDriverRecord::CloseAndCaptureRosOwnerRecovery(
   lock.lock();
   if (!same_inputs() || state_->generation != generation) {
     lock.unlock();
-    return Reply::Err(error("driver_rebind_membership_changed"));
+    return Reply::Err(error(core::ErrorReason::driver_rebind_membership_changed));
   }
   state_->enabled = false;
   if (failure)
@@ -512,7 +501,7 @@ IoProviderDriverRecord::StageRosOwnerRecovery(
     std::shared_ptr<ros2_control_execution::Ros2TransportResources> owner) {
   using Reply = core::Result<std::shared_ptr<RosOwnerRecoveryStage>>;
   if (!snapshot || !owner)
-    return Reply::Err(error("driver_ros_recovery_invalid"));
+    return Reply::Err(error(core::ErrorReason::driver_ros_recovery_invalid));
   auto stage = std::make_shared<RosOwnerRecoveryStage>();
   stage->snapshot = std::move(snapshot);
   stage->owner = owner;
@@ -626,14 +615,14 @@ core::Result<void> IoProviderDriverRecord::InstallResourcesLocked(
       input.node = owner->retain_entity(std::move(input.node));
   if (state_->installed || state_->retired ||
       (inputs.empty() && outputs.empty()))
-    return Reply::Err(error("driver_resources_already_installed_or_absent"));
+    return Reply::Err(error(core::ErrorReason::driver_resources_already_installed_or_absent));
   std::set<std::string> members;
   std::set<core::InterruptSourceId> sources;
   std::set<core::ResourceId> resources;
   for (const auto &input : inputs) {
     if (input.rows.empty() || !input.ingress || input.incarnation.empty() ||
         !sources.insert(input.rows.front().descriptor.source_id).second)
-      return Reply::Err(error("driver_input_source_invalid"));
+      return Reply::Err(error(core::ErrorReason::driver_input_source_invalid));
     const auto &first = input.rows.front();
     for (const auto &row : input.rows)
       if (!state_->Owns(row) ||
@@ -643,13 +632,13 @@ core::Result<void> IoProviderDriverRecord::InstallResourcesLocked(
           row.provider.ingress_depth != first.provider.ingress_depth ||
           row.provider.topic != first.provider.topic ||
           !members.insert(row.descriptor.signal_id.name).second)
-        return Reply::Err(error("driver_input_membership_invalid"));
+        return Reply::Err(error(core::ErrorReason::driver_input_membership_invalid));
   }
   for (const auto &output : outputs) {
     if (output.rows.empty() || !resources.insert(output.resource_id).second ||
         !std::visit([](const auto &p) { return static_cast<bool>(p); },
                     output.provider))
-      return Reply::Err(error("driver_output_channel_invalid"));
+      return Reply::Err(error(core::ErrorReason::driver_output_channel_invalid));
     for (const auto &row : output.rows)
       if (!state_->Owns(row) ||
           row.descriptor.direction != core::IoSignalDirection::kOutput ||
@@ -664,20 +653,20 @@ core::Result<void> IoProviderDriverRecord::InstallResourcesLocked(
                      std::shared_ptr<RosBooleanOutputProvider>>(output.provider)
                : true) ||
           !members.insert(row.descriptor.signal_id.name).second)
-        return Reply::Err(error("driver_output_membership_invalid"));
+        return Reply::Err(error(core::ErrorReason::driver_output_membership_invalid));
   }
   if (std::vector<std::string>(members.begin(), members.end()) !=
           state_->domain.provider()->provider.signal_names ||
       std::vector<core::ResourceId>(resources.begin(), resources.end()) !=
           state_->domain.resource_ids())
-    return Reply::Err(error("driver_resource_closure_not_exact"));
+    return Reply::Err(error(core::ErrorReason::driver_resource_closure_not_exact));
   bool uses_ros_owner = false;
   if (owner) {
     for (const auto &input : inputs) {
       const auto &profile = input.rows.front().provider.profile;
       if (profile == "ros_bool" || profile == "ros2_control_gpio") {
         if (input.node != owner->node())
-          return Reply::Err(error("driver_ros_owner_mismatch"));
+          return Reply::Err(error(core::ErrorReason::driver_ros_owner_mismatch));
         uses_ros_owner = true;
       }
     }
@@ -686,12 +675,12 @@ core::Result<void> IoProviderDriverRecord::InstallResourcesLocked(
               std::get_if<std::shared_ptr<RosBooleanOutputProvider>>(
                   &output.provider)) {
         if (!(*leaf)->BelongsToTransport(owner))
-          return Reply::Err(error("driver_ros_owner_mismatch"));
+          return Reply::Err(error(core::ErrorReason::driver_ros_owner_mismatch));
         uses_ros_owner = true;
       }
   }
   if (state_->generation == std::numeric_limits<std::uint64_t>::max())
-    return Reply::Err(error("driver_generation_exhausted"));
+    return Reply::Err(error(core::ErrorReason::driver_generation_exhausted));
   const auto initial_generation = state_->generation;
   const auto clock = state_->clock;
   delivery.unlock();
@@ -707,7 +696,7 @@ core::Result<void> IoProviderDriverRecord::InstallResourcesLocked(
       std::vector<MockBooleanInput> signals;
       for (const auto &row : input.rows) {
         if (!row.provider.initial_value)
-          return StageReply::Err(error("driver_mock_initial_value_absent"));
+          return StageReply::Err(error(core::ErrorReason::driver_mock_initial_value_absent));
         signals.push_back({row.descriptor, *row.provider.initial_value});
       }
       auto leaf = MockBooleanInputProvider::Create(
@@ -719,7 +708,7 @@ core::Result<void> IoProviderDriverRecord::InstallResourcesLocked(
       prepared_inputs.push_back({std::move(input), std::move(leaf.value()), std::move(input_context)});
     } else if (first.provider.profile == "ros_bool") {
       if (!input.node || input.rows.size() != 1U || !first.provider.topic)
-        return StageReply::Err(error("driver_ros_bool_group_unsupported"));
+        return StageReply::Err(error(core::ErrorReason::driver_ros_bool_group_unsupported));
       auto leaf = RosBooleanInputProvider::Create(
           input.node, input.ingress, clock,
           {first.descriptor.signal_id, first.descriptor.source_id,
@@ -732,7 +721,7 @@ core::Result<void> IoProviderDriverRecord::InstallResourcesLocked(
       prepared_inputs.push_back({std::move(input), std::move(leaf.value()), std::move(input_context)});
     } else if (first.provider.profile == "geometric_contact") {
       if (!input.geometric_contact || !input.geometric_contact->scheduler)
-        return StageReply::Err(error("driver_geometric_contact_binding_invalid"));
+        return StageReply::Err(error(core::ErrorReason::driver_geometric_contact_binding_invalid));
       auto binding = *input.geometric_contact;
       binding.incarnation = input.incarnation;
       binding.signals.clear();
@@ -747,12 +736,12 @@ core::Result<void> IoProviderDriverRecord::InstallResourcesLocked(
       prepared_inputs.push_back({std::move(input), std::move(leaf.value()), std::move(input_context)});
     } else if (first.provider.profile == "ros2_control_gpio") {
       if (!input.node || !first.provider.topic)
-        return StageReply::Err(error("driver_ros_mapped_source_invalid"));
+        return StageReply::Err(error(core::ErrorReason::driver_ros_mapped_source_invalid));
       std::vector<RosMappedBooleanInputSignal> signals;
       signals.reserve(input.rows.size());
       for (const auto &row : input.rows) {
         if (!row.provider.group || !row.provider.interface_name)
-          return StageReply::Err(error("driver_gpio_input_selector_absent"));
+          return StageReply::Err(error(core::ErrorReason::driver_gpio_input_selector_absent));
         signals.push_back(
             {row.descriptor,
              RosGpioBooleanInputSelector{*row.provider.group,
@@ -768,7 +757,7 @@ core::Result<void> IoProviderDriverRecord::InstallResourcesLocked(
         return StageReply::Err(leaf.error());
       prepared_inputs.push_back({std::move(input), std::move(leaf.value()), std::move(input_context)});
     } else
-      return StageReply::Err(error("driver_input_profile_unsupported"));
+      return StageReply::Err(error(core::ErrorReason::driver_input_profile_unsupported));
   }
     return StageReply::Ok(std::move(prepared_inputs));
   }();
@@ -787,11 +776,11 @@ core::Result<void> IoProviderDriverRecord::InstallResourcesLocked(
   }
   if (state_->retired || state_->installed || state_->generation != initial_generation) {
     delivery.unlock();
-    return Reply::Err(error("driver_rebind_membership_changed"));
+    return Reply::Err(error(core::ErrorReason::driver_rebind_membership_changed));
   }
   auto prepared_inputs = std::move(staged.value());
   if (!state_->Advance())
-    return Reply::Err(error("driver_generation_exhausted"));
+    return Reply::Err(error(core::ErrorReason::driver_generation_exhausted));
   state_->inputs = std::move(prepared_inputs);
   state_->outputs = std::move(outputs);
   state_->cancel_pending = std::move(cancel_pending_answers);
@@ -801,6 +790,11 @@ core::Result<void> IoProviderDriverRecord::InstallResourcesLocked(
   if (uses_ros_owner)
     state_->ros_owner.store(owner, std::memory_order_release);
   return Reply::Ok();
+}
+
+std::vector<std::shared_ptr<IoScheduledDevice>> IoProviderDriverRecord::ReplaceModelDevicesLocked(
+    std::vector<std::shared_ptr<IoScheduledDevice>> devices) {
+  return std::exchange(state_->devices, std::move(devices));
 }
 
 core::Result<MockBooleanInputSetReceipt>
@@ -815,7 +809,7 @@ IoProviderDriverRecord::SetMockValueLocked(const core::IoSignalId &signal,
                       }))
         return (*mock)->SetValue(signal, value);
   return core::Result<MockBooleanInputSetReceipt>::Err(
-      error("driver_mock_signal_not_owned"));
+      error(core::ErrorReason::driver_mock_signal_not_owned));
 }
 
 core::Result<void> IoProviderDriverRecord::RebindInputsLocked(
@@ -831,7 +825,7 @@ core::Result<void> IoProviderDriverRecord::RebindInputsLocked(
       input.node = owner->retain_entity(std::move(input.node));
   if (state_->retired || !state_->installed || state_->fault ||
       inputs.size() != state_->inputs.size())
-    return Reply::Err(error("driver_rebind_unavailable"));
+    return Reply::Err(error(core::ErrorReason::driver_rebind_unavailable));
   if (state_->last_rebind && state_->SameRebind(inputs, *state_->last_rebind)) {
     if (state_->last_rebind_error)
       return Reply::Err(*state_->last_rebind_error);
@@ -843,11 +837,11 @@ core::Result<void> IoProviderDriverRecord::RebindInputsLocked(
     if (!same_rows(inputs[i].rows, current.rows) ||
         inputs[i].node != current.node || !inputs[i].ingress ||
         inputs[i].incarnation.empty())
-      return Reply::Err(error("driver_rebind_membership_changed"));
+      return Reply::Err(error(core::ErrorReason::driver_rebind_membership_changed));
     changed = changed || inputs[i].incarnation != current.incarnation;
   }
   if (!changed)
-    return Reply::Err(error("driver_rebind_has_no_new_apply_identity"));
+    return Reply::Err(error(core::ErrorReason::driver_rebind_has_no_new_apply_identity));
   auto pinned = state_->inputs;
   std::vector<IoProviderInputSourceInstallation> retired_installations;
   retired_installations.reserve(pinned.size());
@@ -864,10 +858,10 @@ core::Result<void> IoProviderDriverRecord::RebindInputsLocked(
   delivery.lock();
   if (!same_leaves() || state_->generation != initial_generation) {
     delivery.unlock();
-    return Reply::Err(error("driver_rebind_membership_changed"));
+    return Reply::Err(error(core::ErrorReason::driver_rebind_membership_changed));
   }
   if (!state_->Advance())
-    return Reply::Err(error("driver_generation_exhausted"));
+    return Reply::Err(error(core::ErrorReason::driver_generation_exhausted));
   const auto generation = state_->generation;
   auto retired_rebind = std::move(state_->last_rebind);
   state_->last_rebind = inputs;
@@ -882,7 +876,7 @@ core::Result<void> IoProviderDriverRecord::RebindInputsLocked(
                               std::shared_ptr<GeometricContactInputProvider>>) {
               if (!inputs[i].geometric_contact)
                 return Reply::Err(
-                    error("driver_geometric_contact_binding_invalid"));
+                    error(core::ErrorReason::driver_geometric_contact_binding_invalid));
               auto binding = *inputs[i].geometric_contact;
               binding.incarnation = inputs[i].incarnation;
               binding.signals.clear();
@@ -907,7 +901,7 @@ core::Result<void> IoProviderDriverRecord::RebindInputsLocked(
     delivery.lock();
     if (!same_leaves() || state_->generation != generation) {
       delivery.unlock();
-      return Reply::Err(error("driver_rebind_membership_changed"));
+      return Reply::Err(error(core::ErrorReason::driver_rebind_membership_changed));
     }
     if (!rebound.ok()) {
       state_->last_rebind_error = rebound.error();
@@ -969,10 +963,10 @@ core::ComponentState IoProviderDriverRecord::State(const std::int64_t now_ns) co
       result.observed_at_ns = now_ns;
       result.lifecycle = core::ComponentLifecycle::kFault;
       result.activity = core::ComponentActivity::kUnknown;
-      result.fault = core::Fault{
-          core::FaultCode::kOwnerStalled,
-          "ROS transport owner " + stalled->owner + " stalled in " + stalled->task,
-          false, core::FaultOperatorAction::kNone, std::nullopt, std::nullopt, {}, now_ns};
+      core::Fault observed;
+      observed.code = core::FaultCode::kOwnerStalled;
+      observed.since_ns = now_ns;
+      result.fault = std::make_shared<const core::Fault>(std::move(observed));
       return result;
     }
   }
@@ -985,16 +979,17 @@ core::ComponentState IoProviderDriverRecord::State(const std::int64_t now_ns) co
     state.streams.push_back(stream_of(stream));
   auto lock = AcquireDelivery();
   const auto fault = [&](core::FaultCode code, const core::ErrorDTO &cause,
-                         core::FaultOperatorAction action) {
+                         core::FaultOperatorAction action,
+                         std::optional<core::ExternalText> external_text = std::nullopt) {
     state.lifecycle = core::ComponentLifecycle::kFault;
-    state.fault = core::Fault{code,
-                              cause.message,
-                              action != core::FaultOperatorAction::kNone,
-                              action,
-                              std::nullopt,
-                              std::nullopt,
-                              {},
-                              now_ns};
+    core::Fault observed;
+    observed.code = code;
+    if (cause.reason.has_value()) observed.reason = *cause.reason;
+    observed.clearable = action != core::FaultOperatorAction::kNone;
+    observed.operator_action = action;
+    observed.since_ns = now_ns;
+    observed.external_text = std::move(external_text);
+    state.fault = std::make_shared<const core::Fault>(std::move(observed));
     return state;
   };
   if (state_->retired || !state_->installed) {
@@ -1009,13 +1004,13 @@ core::ComponentState IoProviderDriverRecord::State(const std::int64_t now_ns) co
   }
   // Recover starts an exited process again where the host gave the restart.
   if (exited) {
-    auto faulted = fault(core::FaultCode::kProcessExited, *exited,
-                         state_->process_restart ? core::FaultOperatorAction::kRecover
-                                                 : core::FaultOperatorAction::kNone);
+    std::optional<core::ExternalText> external_text;
     // An exited observer's last output lines, moved from its typed error.
-    if (auto tail = exited->details.extract("output_tail"))
-      faulted.fault->details.insert(std::move(tail));
-    return faulted;
+    if (exited->external_text) external_text = std::move(*exited->external_text);
+    return fault(core::FaultCode::kProcessExited, *exited,
+                 state_->process_restart ? core::FaultOperatorAction::kRecover
+                                         : core::FaultOperatorAction::kNone,
+                 std::move(external_text));
   }
   if (state_->fault)
     return fault(core::FaultCode::kCommunication, *state_->fault,
@@ -1024,13 +1019,13 @@ core::ComponentState IoProviderDriverRecord::State(const std::int64_t now_ns) co
   if (state_->enabled && !transport)
     return fault(core::FaultCode::kCommunication,
                  state_->TransportDiagnostic().value_or(
-                     error("driver_transport_lost")),
+                     error(core::ErrorReason::driver_transport_lost)),
                  core::FaultOperatorAction::kRecover);
   if (!transport) {
     const auto diagnostic =
-        state_->TransportDiagnostic().value_or(error("driver_transport_unavailable"));
+        state_->TransportDiagnostic().value_or(error(core::ErrorReason::driver_transport_unavailable));
     state.lifecycle = core::ComponentLifecycle::kOffline;
-    state.reason = core::ComponentStateReason{diagnostic.code, diagnostic.message};
+    state.reason = core::ComponentStateReason{diagnostic.code};
     return state;
   }
   // IO-1: lost senders fault an enabled device until Recover; a device that
@@ -1045,18 +1040,41 @@ core::ComponentState IoProviderDriverRecord::State(const std::int64_t now_ns) co
                  core::FaultOperatorAction::kRecover);
   if (gone) {
     state.lifecycle = core::ComponentLifecycle::kOffline;
-    state.reason = core::ComponentStateReason{senders_gone().code, senders_gone().message};
+    state.reason = core::ComponentStateReason{senders_gone().code};
     return state;
   }
+  // A model device's inbox lost an answer or sample (C3, OD-498 (h),
+  // OD-499 (51) (a) `io_inbox_full`): its
+  // device tick stalled; Recover restarts its model.
+  for (const auto &device : state_->devices)
+    if (device->model().InboxOverflowed()) {
+      state.lifecycle = core::ComponentLifecycle::kFault;
+      core::Fault overflow;
+      overflow.code = core::FaultCode::kIoInboxFull;
+      overflow.clearable = true;
+      overflow.operator_action = core::FaultOperatorAction::kRecover;
+      overflow.since_ns = now_ns;
+      link::ErrorDetailsComponentFaultT details;
+      details.inbox_capacity = static_cast<std::int64_t>(device->model().inbox_capacity());
+      overflow.details.Set(std::move(details));
+      state.fault = std::make_shared<const core::Fault>(std::move(overflow));
+      return state;
+    }
   // Stream meaning by kind: only a `fault` stream going stale faults
   // the component; a pose source's or AI model's (`warning`) stream only
-  // shows in `streams[].freshness`.
-  for (const auto &stream : healths)
-    if (stream.state == core::StreamLivenessStateDTO::kStale &&
-        stream.severity == core::StreamSeverityDTO::kFault)
-      return fault(core::FaultCode::kStreamStale,
-                   {"fault_stream_stale", "Stream " + stream.stream_id + " stopped reporting", {}},
-                   core::FaultOperatorAction::kNone);
+  // shows in `streams[].freshness`. The fault latches until Recover or
+  // Disable, as the bank's and the xArm's (OD-498 (g)).
+  if (!state_->stale_stream)
+    for (const auto &stream : healths)
+      if (stream.state == core::StreamLivenessStateDTO::kStale &&
+          stream.severity == core::StreamSeverityDTO::kFault) {
+        state_->stale_stream = stream.stream_id;
+        state_->state = Lifecycle::kFaulted;
+        break;
+      }
+  if (state_->stale_stream)
+    return fault(core::FaultCode::kStreamStale, core::MakeError("fault_stream_stale"),
+                 core::FaultOperatorAction::kRecover);
   state.lifecycle = state_->state == Lifecycle::kActive     ? core::ComponentLifecycle::kEnabled
                     : state_->state == Lifecycle::kDeclared ? core::ComponentLifecycle::kNotPrepared
                                                             : core::ComponentLifecycle::kPrepared;
@@ -1066,10 +1084,14 @@ core::ComponentState IoProviderDriverRecord::State(const std::int64_t now_ns) co
 std::vector<core::Capability> IoProviderDriverRecord::capabilities() const {
   auto lock = AcquireDelivery();
   if (state_->outputs.empty()) return {};
-  // Mock outputs report the written value back.
+  // Mock outputs report the written value back; GPIO outputs linked to
+  // their state interface read it there (OD-497 (32) B7).
   if (std::any_of(state_->outputs.begin(), state_->outputs.end(), [](const auto &output) {
-        return std::holds_alternative<std::shared_ptr<MockBooleanOutputProvider>>(
-            output.provider);
+        if (std::holds_alternative<std::shared_ptr<MockBooleanOutputProvider>>(output.provider))
+          return true;
+        const auto &ros = std::get<std::shared_ptr<RosBooleanOutputProvider>>(output.provider);
+        const auto *gpio = ros ? std::get_if<RosGpioOutputAddress>(&ros->address()) : nullptr;
+        return gpio != nullptr && gpio->state.has_value();
       }))
     return {core::Capability::kIoManualWrite, core::Capability::kIoOutputReadback};
   return {core::Capability::kIoManualWrite};
@@ -1078,139 +1100,118 @@ std::vector<core::Capability> IoProviderDriverRecord::capabilities() const {
 SetOutputResult IoProviderDriverRecord::SetOutput(const std::string_view signal_name,
                                                  const std::variant<bool, double> value,
                                                  const std::stop_token stop) {
-  const auto failed = [&](std::string code, std::string message) {
-    return SetOutputResult{core::ActionOutcome::kFailed,
-                           core::ActionError{std::move(code), std::move(message),
-                                             std::nullopt, std::nullopt}};
-  };
-  if (!std::holds_alternative<bool>(value))
-    return failed("io_signal_type_mismatch",
-                  std::string(signal_name) + " is a digital output; its value is true or false");
-  const core::IoSignalId signal{state_->domain.provider()->provider.controllable_component_id,
-                                std::string(signal_name)};
-  std::variant<std::shared_ptr<MockBooleanOutputProvider>,
-               std::shared_ptr<RosBooleanOutputProvider>>
-      provider;
-  bool found = false;
-  bool controller_owned = false;
-  {
-    auto lock = AcquireDelivery();
-    if (state_->ros_owner_recovery_closed)
-      return failed("io_output_not_submitted",
-                    "the I/O transport is recovering; nothing was sent");
-    if (!state_->output_admission_open)
-      return failed("io_output_not_submitted",
-                    "the I/O component is disabling or disabled; nothing was sent");
-    for (const auto &output : state_->outputs)
-      for (const auto &row : output.rows)
-        if (row.descriptor.signal_id == signal) {
-          provider = output.provider;
-          found = true;
-          controller_owned = row.descriptor.controller_owned;
-        }
-  }
-  if (!found)
-    return failed("io_signal_unknown",
-                  "'" + signal.name + "' is not an output of this component");
-  // A controller-owned output is refused before sending.
-  if (controller_owned)
-    return failed("io_output_controller_owned",
-                  signal.name + " is driven by the controller; ManyForge can't set it");
-  // The provider answers outside the delivery barrier (a service write waits).
-  const bool written = std::get<bool>(value);
-  const auto *mock = std::get_if<std::shared_ptr<MockBooleanOutputProvider>>(&provider);
-  auto result = mock != nullptr
-                    ? (*mock)->WriteOutput(signal, written)
-                    : std::get<std::shared_ptr<RosBooleanOutputProvider>>(provider)->WriteOutput(
-                          signal, written, stop);
-  return result;
+  const OutputWrite write{std::string(signal_name), value};
+  return Write({&write, 1U}, stop, false);
 }
 
 SetOutputResult IoProviderDriverRecord::SetOutputs(const std::span<const OutputWrite> writes,
                                                   const std::stop_token stop) {
-  static_cast<void>(stop);
-  const auto failed = [&](std::string code, std::string message) {
-    return SetOutputResult{core::ActionOutcome::kFailed,
-                           core::ActionError{std::move(code), std::move(message), std::nullopt, std::nullopt}};
+  return Write(writes, stop, true);
+}
+
+SetOutputResult IoProviderDriverRecord::Write(const std::span<const OutputWrite> writes,
+                                             const std::stop_token stop, const bool several) {
+  const auto failed = [](core::ErrorDTO error) {
+    return SetOutputResult{core::ActionOutcome::kFailed, std::move(error)};
+  };
+  const auto unknown = [](const core::IoSignalId &signal) {
+    link::ErrorDetailsIoSignalT arm;
+    arm.signal_name = signal.name;
+    return core::MakeError("io_signal_unknown", std::move(arm));
   };
   if (writes.empty())
-    return failed("io_signal_unknown", "a multi-output write names no output");
-  struct Target {
-    std::shared_ptr<MockBooleanOutputProvider> provider;
-    core::IoSignalId signal;
-    bool value{};
-  };
-  std::vector<Target> targets;
+    return failed(core::MakeError("io_signal_unknown"));
+  std::shared_ptr<IoScheduledDevice> device;
+  IoWriteRequest request;
   {
     auto lock = AcquireDelivery();
     if (state_->ros_owner_recovery_closed)
-      return failed("io_output_not_submitted", "the I/O transport is recovering; nothing was sent");
+      return failed(core::MakeError("io_output_not_submitted"));
     if (!state_->output_admission_open)
-      return failed("io_output_not_submitted", "the I/O component is disabling or disabled; nothing was sent");
+      return failed(core::MakeError("io_output_not_submitted"));
     for (const auto &write : writes) {
-      if (!std::holds_alternative<bool>(write.value))
-        return failed("io_signal_type_mismatch",
-                      write.signal_name + " is a digital output; its value is true or false");
+      if (!std::holds_alternative<bool>(write.value)) {
+        link::ErrorDetailsIoSignalT arm;
+        arm.signal_name = write.signal_name;
+        return failed(core::MakeError("io_signal_type_mismatch", std::move(arm)));
+      }
       const core::IoSignalId signal{state_->domain.provider()->provider.controllable_component_id,
                                     write.signal_name};
-      for (const auto &target : targets)
-        if (target.signal == signal)
-          return failed("io_signal_unknown", "'" + signal.name + "' is named twice in one multi-output write");
       bool found = false;
       for (const auto &output : state_->outputs)
         for (const auto &row : output.rows)
           if (row.descriptor.signal_id == signal) {
             found = true;
+            // A controller-owned output is refused before sending.
             if (row.descriptor.controller_owned)
-              return failed("io_output_controller_owned",
-                            signal.name + " is driven by the controller; ManyForge can't set it");
-            const auto *mock = std::get_if<std::shared_ptr<MockBooleanOutputProvider>>(&output.provider);
-            if (mock == nullptr)
-              return failed("execution_component_command_unsupported",
-                            "this I/O device cannot set several outputs in one command");
-            targets.push_back(Target{*mock, signal, std::get<bool>(write.value)});
+              return failed(core::MakeError("io_output_controller_owned"));
           }
       if (!found)
-        return failed("io_signal_unknown", "'" + signal.name + "' is not an output of this component");
+        return failed(unknown(signal));
+      // The write model in front of the output (OD-490).
+      std::shared_ptr<IoScheduledDevice> holder;
+      std::optional<std::size_t> position;
+      for (const auto &candidate : state_->devices)
+        if ((position = candidate->model().Find(write.signal_name))) {
+          holder = candidate;
+          break;
+        }
+      if (!holder)
+        return failed(core::MakeError("io_output_not_submitted",
+                                      core::ErrorReason::output_write_not_prepared));
+      // OD-432: several outputs only in one command of one device that
+      // applies them together.
+      if (device && (holder != device || !device->multi_output()))
+        return failed(core::MakeError("execution_component_command_unsupported"));
+      device = holder;
+      request.Add(*position, std::get<bool>(write.value));
     }
   }
-  // Every output checked: the Mock model takes them together, without a
-  // wait between them (each write is a memory write).
-  for (const auto &target : targets) {
-    auto result = target.provider->WriteOutput(target.signal, target.value);
-    if (result.outcome != core::ActionOutcome::kSucceeded)
-      return result;
-  }
-  return {core::ActionOutcome::kSucceeded, std::nullopt};
+  if (several && !device->multi_output())
+    return failed(core::MakeError("execution_component_command_unsupported"));
+  // The model's writer waits outside the delivery barrier.
+  return device->model().Write(request, stop);
 }
 
 core::ActionResult IoProviderDriverRecord::Run(const core::ComponentAction action,
                                                const std::stop_token stop) {
   using Lifecycle = core::ComponentLifecycleStateDTO;
   using Outcome = core::ActionOutcome;
-  const auto refused = [](std::string reason) {
-    return action_result(Outcome::kFailed, error(std::move(reason)));
+  const auto refused = [](const core::ErrorReason reason) {
+    return action_result(Outcome::kFailed, error(reason));
   };
-  auto lock = AcquireDelivery();
-  if (stop.stop_requested())
-    return refused("driver_action_interrupted");
-  if (state_->retired || !state_->installed)
-    return refused("driver_resources_absent");
   const bool prepare = action == core::ComponentAction::kPrepare;
   const bool enable = action == core::ComponentAction::kEnable;
   const bool disable = action == core::ComponentAction::kDisable;
   const bool recover = action == core::ComponentAction::kRecover;
+  // Read before the delivery lock (the stream registry has its own).
+  const auto stale = prepare || enable || recover ? StaleFaultStream() : std::nullopt;
+  auto lock = AcquireDelivery();
+  if (stop.stop_requested())
+    return refused(core::ErrorReason::driver_action_interrupted);
+  if (state_->retired || !state_->installed)
+    return refused(core::ErrorReason::driver_resources_absent);
   if (!prepare && !enable && !disable && !recover)
-    return refused("driver_action_unsupported");
+    return refused(core::ErrorReason::driver_action_unsupported);
   if (!disable && state_->ros_owner_recovery_closed)
-    return refused("driver_ros_owner_recovery_in_progress");
+    return refused(core::ErrorReason::driver_ros_owner_recovery_in_progress);
+  // OD-498 (g): Prepare, Enable and Recover are refused while a `fault`
+  // stream is stale, as the bank's and the xArm's; its latched fault is
+  // cleared by Prepare or Recover once it reports again, not by Enable.
+  if (stale) {
+    link::ErrorDetailsComponentStreamT arm;
+    arm.stream_id = *stale;
+    return action_result(Outcome::kFailed, core::MakeError("fault_stream_stale", std::move(arm)));
+  }
   // An already satisfied Enable succeeds at once.
   if (enable && state_->state == Lifecycle::kActive)
     return action_result(Outcome::kSucceeded);
   if (enable && state_->state != Lifecycle::kPrepared && state_->state != Lifecycle::kDisabled)
-    return refused("driver_not_prepared");
+    return refused(core::ErrorReason::driver_not_prepared);
   if ((prepare || enable) && (state_->fault || state_->senders_lost))
-    return refused("driver_fault_present");
+    return refused(core::ErrorReason::driver_fault_present);
+  if (enable && state_->stale_stream)
+    return refused(core::ErrorReason::driver_fault_present);
   // As an xArm's driver: Prepare and Recover start an exited supervised
   // process again through the host's driver-restart entry, which waits for
   // it and installs its exit source here; then the action runs on it. The
@@ -1220,7 +1221,7 @@ core::ActionResult IoProviderDriverRecord::Run(const core::ComponentAction actio
   const bool restart_exited = (prepare || recover) && state_->process_restart &&
                               state_->ProcessFault(lock).has_value();
   if (state_->retired || !state_->installed)
-    return refused("driver_resources_absent");
+    return refused(core::ErrorReason::driver_resources_absent);
   if (restart_exited && state_->process_restart) {
     const auto restart = state_->process_restart;
     lock.unlock();
@@ -1229,22 +1230,22 @@ core::ActionResult IoProviderDriverRecord::Run(const core::ComponentAction actio
       return action_result(Outcome::kFailed, std::move(started.error()));
     lock.lock();
     if (state_->retired || !state_->installed)
-      return refused("driver_resources_absent");
+      return refused(core::ErrorReason::driver_resources_absent);
     restarted = true;
   }
   if (!disable) {
     const bool exited = state_->ProcessFault(lock).has_value();
     if (state_->retired || !state_->installed)
-      return refused("driver_resources_absent");
+      return refused(core::ErrorReason::driver_resources_absent);
     if (exited)
-      return refused("driver_process_exited");
+      return refused(core::ErrorReason::driver_process_exited);
   }
   if (!disable && !state_->TransportReady())
-    return refused("driver_transport_unavailable");
+    return refused(core::ErrorReason::driver_transport_unavailable);
   if (!disable && state_->SendersGone())
     return action_result(Outcome::kFailed, senders_gone());
   if (state_->generation == std::numeric_limits<std::uint64_t>::max())
-    return refused("driver_generation_exhausted");
+    return refused(core::ErrorReason::driver_generation_exhausted);
   if (disable) state_->output_admission_open = false;
   // Pin the admitted lifecycle's exact leaves across owner hand-offs. Delivery
   // callbacks must be able to acquire the data mutex while those run.
@@ -1271,10 +1272,13 @@ core::ActionResult IoProviderDriverRecord::Run(const core::ComponentAction actio
     lock.lock();
     if (!same_inputs() || state_->generation != initial_generation) {
       lock.unlock();
-      return action_result(Outcome::kUnknown, error("driver_rebind_membership_changed"));
+      return action_result(Outcome::kUnknown, error(core::ErrorReason::driver_rebind_membership_changed));
     }
     if (!planned.ok()) {
-      if (planned.error().details.contains("io_source_transition_effects")) {
+      const auto *effect =
+          core::DetailsOf<link::ErrorDetailsComponentActionT>(planned.error());
+      if (effect != nullptr &&
+          (effect->effect == "possible" || effect->effect == "observed")) {
         static_cast<void>(
             state_->Advance()); // Capacity was checked before the callback.
         state_->RecordFault(planned.error());
@@ -1288,11 +1292,11 @@ core::ActionResult IoProviderDriverRecord::Run(const core::ComponentAction actio
     lock.lock();
     if (!same_inputs() || state_->generation != initial_generation) {
       lock.unlock();
-      return refused("driver_rebind_membership_changed");
+      return refused(core::ErrorReason::driver_rebind_membership_changed);
     }
   }
   if (!state_->Advance())
-    return refused("driver_generation_exhausted");
+    return refused(core::ErrorReason::driver_generation_exhausted);
   const auto generation = state_->generation;
   lock.unlock();
   if (cancel_pending)
@@ -1336,11 +1340,7 @@ core::ActionResult IoProviderDriverRecord::Run(const core::ComponentAction actio
           },
           input.leaf);
     } catch (const core::TypedError &error) {
-      if (!(error.code() == "ros_transport_executor_failed" ||
-            (error.code() == "component_not_ready" &&
-             error.details().contains("reason") &&
-             error.details().at("reason") == "owner_closing")))
-        throw;
+      if (!is_ros_owner_refusal(error.error())) throw;
       owner_refusal = error.error();
       const bool ros_leaf =
           std::holds_alternative<std::shared_ptr<RosBooleanInputProvider>>(
@@ -1354,7 +1354,7 @@ core::ActionResult IoProviderDriverRecord::Run(const core::ComponentAction actio
         owner_refusal_origin.reset();
     }
     if (!accepted)
-      failure = error("driver_input_gate_failed");
+      failure = error(core::ErrorReason::driver_input_gate_failed);
   }
   if (enable && !failure && acquisition) {
     const auto acquired = acquisition(acquisition_baselines);
@@ -1388,7 +1388,7 @@ core::ActionResult IoProviderDriverRecord::Run(const core::ComponentAction actio
   lock.lock();
   if (!same_inputs() || state_->generation != generation) {
     lock.unlock();
-    return action_result(Outcome::kUnknown, error("driver_rebind_membership_changed"));
+    return action_result(Outcome::kUnknown, error(core::ErrorReason::driver_rebind_membership_changed));
   }
   if (failure) {
     state_->RecordFault(*failure, owner_refusal_origin);
@@ -1399,7 +1399,16 @@ core::ActionResult IoProviderDriverRecord::Run(const core::ComponentAction actio
   if (enable) state_->output_admission_open = true;
   state_->ClearFault();
   state_->senders_lost = false;
+  state_->stale_stream.reset();
   state_->state = enable ? Lifecycle::kActive : Lifecycle::kPrepared;
+  // Prepare and Recover restart a model whose inbox lost an item: the
+  // writes it concerned end unknown (OD-498 (h)). Outside the delivery lock.
+  std::vector<std::shared_ptr<IoScheduledDevice>> overflowed;
+  if (prepare || recover)
+    for (const auto &device : state_->devices)
+      if (device->model().InboxOverflowed()) overflowed.push_back(device);
+  lock.unlock();
+  for (const auto &device : overflowed) device->model().Restart();
   return action_result(Outcome::kSucceeded);
 }
 
@@ -1416,6 +1425,15 @@ void IoProviderDriverRecord::SetSupervisedProcessFaultSource(
 void IoProviderDriverRecord::SetSupervisedProcessRestart(ProcessRestartHook restart) {
   auto lock = AcquireDelivery();
   state_->process_restart = std::move(restart);
+}
+
+std::optional<std::string> IoProviderDriverRecord::StaleFaultStream() const {
+  const auto component = state_->domain.provider()->provider.controllable_component_id;
+  for (const auto &stream : host_component_stream_health()->Read(component))
+    if (stream.state == core::StreamLivenessStateDTO::kStale &&
+        stream.severity == core::StreamSeverityDTO::kFault)
+      return stream.stream_id;
+  return std::nullopt;
 }
 
 bool IoProviderDriverRecord::TransportReported() const {
@@ -1459,18 +1477,18 @@ core::Result<void> IoProviderDriverRecord::InstallObserverStreamsLocked(
     std::vector<std::unique_ptr<core::StreamRecorder>> streams) {
   using Reply = core::Result<void>;
   if (!stream_observer() || state_->installed || state_->retired)
-    return Reply::Err(error("driver_pose_source_install_invalid"));
+    return Reply::Err(error(core::ErrorReason::driver_pose_source_install_invalid));
   std::vector<std::string> ids;
   for (const auto &stream : streams) {
     if (!stream)
-      return Reply::Err(error("driver_pose_source_install_invalid"));
+      return Reply::Err(error(core::ErrorReason::driver_pose_source_install_invalid));
     ids.push_back(stream->stream_id());
   }
   std::sort(ids.begin(), ids.end());
   if (ids != state_->domain.provider()->provider.signal_names)
-    return Reply::Err(error("driver_resource_closure_not_exact"));
+    return Reply::Err(error(core::ErrorReason::driver_resource_closure_not_exact));
   if (!state_->Advance())
-    return Reply::Err(error("driver_generation_exhausted"));
+    return Reply::Err(error(core::ErrorReason::driver_generation_exhausted));
   state_->observer_streams = std::move(streams);
   state_->installed = true;
   state_->observer_installed.store(true, std::memory_order_release);
@@ -1488,6 +1506,7 @@ void IoProviderDriverRecord::Shutdown() {
   retired_owner = state_->ros_owner.exchange({}, std::memory_order_acq_rel);
   auto inputs = std::move(state_->inputs);
   auto outputs = std::move(state_->outputs);
+  auto devices = std::move(state_->devices);
   auto input_stream = std::move(state_->inputs_stream);
   auto observer_streams = std::move(state_->observer_streams);
   static_cast<void>(input_stream);
@@ -1495,17 +1514,18 @@ void IoProviderDriverRecord::Shutdown() {
   const auto cancel_pending = state_->cancel_pending;
   const auto occurrence = state_->occurrence;
   if (!state_->Advance())
-    state_->RecordFault(error("driver_generation_exhausted"));
+    state_->RecordFault(error(core::ErrorReason::driver_generation_exhausted));
   state_->enabled = false;
   state_->state = core::ComponentLifecycleStateDTO::kDisabled;
   lock.unlock();
+  for (const auto &device : devices) device->Shutdown();
   std::optional<core::ErrorDTO> failure;
   try {
     if (cancel_pending)
       cancel_pending();
   } catch (...) {
     // A faulty timer-cancellation hook cannot keep retired leaves accepting.
-    failure = error("driver_timer_cancellation_failed");
+    failure = error(core::ErrorReason::driver_timer_cancellation_failed);
   }
   for (auto &input : inputs)
     std::visit([](auto &leaf) { leaf->Shutdown(); }, input.leaf);

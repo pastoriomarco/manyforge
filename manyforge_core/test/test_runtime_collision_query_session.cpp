@@ -404,7 +404,7 @@ TEST(RuntimeCollisionQuerySessionTest,
   const TrajectoryDTO expanded{
       {}, {"j1", "j2"}, {{0.0, {0.0, 0.004}, {}, {}}}};
   auto projection = build_runtime_collision_state_projection(arm, expanded);
-  ASSERT_TRUE(projection.ok()) << projection.error().message;
+  ASSERT_TRUE(projection.ok()) << projection.error().code;
   CollisionPolicySnapshot policy;
   policy.revision = {1, "runtime-policy"};
   StaticRuntimePublisher publisher;
@@ -448,7 +448,7 @@ TEST(RuntimeCollisionQuerySessionTest, RuntimeTickPlacesAnotherComponentWhereItI
   const CellModelStateSources cell{{ControllableComponentId("robot_a"), own},
                                    {ControllableComponentId("robot_b"), other}};
   auto projection = build_runtime_collision_state_projection(arm, expanded, &cell);
-  ASSERT_TRUE(projection.ok()) << projection.error().message;
+  ASSERT_TRUE(projection.ok()) << projection.error().code;
   // The moving robot's own source is not bound: its positions come from the
   // check's own observed state.
   ASSERT_EQ(projection.value().live_sources.size(), 1U);
@@ -484,7 +484,7 @@ TEST(RuntimeCollisionQuerySessionTest, RuntimeTickReportsAnotherComponentsLostSt
   const auto other_stream = std::make_shared<ComponentStreamStaleFlag>();
   const CellModelStateSources cell{{ControllableComponentId("robot_b"), other, other_stream}};
   auto projection = build_runtime_collision_state_projection(arm, expanded, &cell);
-  ASSERT_TRUE(projection.ok()) << projection.error().message;
+  ASSERT_TRUE(projection.ok()) << projection.error().code;
   CollisionPolicySnapshot policy;
   policy.revision = {1, "runtime-policy"};
   StaticRuntimePublisher publisher;
@@ -530,7 +530,7 @@ TEST(RuntimeCollisionQuerySessionTest, WarmClearTickWithAnotherComponentHasZeroA
   const auto other_stream = std::make_shared<ComponentStreamStaleFlag>();
   const CellModelStateSources cell{{ControllableComponentId("robot_b"), other, other_stream}};
   auto projection = build_runtime_collision_state_projection(arm, expanded, &cell);
-  ASSERT_TRUE(projection.ok()) << projection.error().message;
+  ASSERT_TRUE(projection.ok()) << projection.error().code;
   CollisionPolicySnapshot policy;
   policy.revision = {1, "runtime-policy"};
   StaticRuntimePublisher publisher;
@@ -768,8 +768,7 @@ TEST(RuntimeCollisionQuerySessionTest,
   const auto error = session.prepare(publisher.bundle);
 
   ASSERT_TRUE(error.has_value());
-  EXPECT_EQ(error->details.at("reason"),
-            "runtime_collision_query_capability_unsupported");
+  EXPECT_TRUE(HasReason(*error, ErrorReason::runtime_collision_query_capability_unsupported));
   EXPECT_EQ(engine->query_count_, 0u);
 }
 
@@ -787,10 +786,10 @@ TEST(RuntimeCollisionQuerySessionTest,
   const auto error = session.prepare(publisher.bundle);
 
   ASSERT_TRUE(error.has_value());
-  EXPECT_EQ(error->details.at("reason"),
-            "runtime_collision_query_capability_unsupported");
-  EXPECT_EQ(error->details.at("capability_status"),
-            "invalid_distance_request_modes");
+  EXPECT_TRUE(HasReason(*error, ErrorReason::runtime_collision_query_capability_unsupported));
+  EXPECT_EQ(DetailsOf<ValidationCollisionDetails>(*error)->capability_status,
+            decltype(ValidationCollisionDetails::capability_status)::value_type::
+                invalid_distance_request_modes);
   EXPECT_EQ(engine->prepared_joint_count_, 0u);
   EXPECT_EQ(engine->query_count_, 0u);
 }
@@ -840,8 +839,7 @@ TEST(RuntimeCollisionQuerySessionTest,
   const auto error = session.prepare(publisher.bundle);
 
   ASSERT_TRUE(error.has_value());
-  EXPECT_EQ(error->details.at("reason"),
-            "runtime_collision_distance_request_mode_unsupported");
+  EXPECT_TRUE(HasReason(*error, ErrorReason::runtime_collision_distance_request_mode_unsupported));
   EXPECT_EQ(engine->prepared_joint_count_, 0u);
   EXPECT_EQ(engine->query_count_, 0u);
 }
@@ -864,10 +862,10 @@ TEST(RuntimeCollisionQuerySessionTest,
   const auto error = session.prepare(publisher.bundle);
 
   ASSERT_TRUE(error.has_value());
-  EXPECT_EQ(error->details.at("reason"),
-            "runtime_collision_required_capability_unsupported");
-  EXPECT_EQ(error->details.at("required_capability"),
-            "penetration_depth");
+  EXPECT_TRUE(HasReason(*error, ErrorReason::runtime_collision_required_capability_unsupported));
+  EXPECT_EQ(
+      DetailsOf<ValidationCollisionDetails>(*error)->required_capability,
+      decltype(ValidationCollisionDetails::required_capability)::value_type::penetration_depth);
   EXPECT_EQ(engine->prepared_joint_count_, 0u);
   EXPECT_EQ(engine->query_count_, 0u);
 }
@@ -921,8 +919,7 @@ TEST(RuntimeCollisionQuerySessionTest,
   const auto error = session.prepare(publisher.bundle);
 
   ASSERT_TRUE(error.has_value());
-  EXPECT_EQ(error->details.at("reason"),
-            "runtime_contact_release_policy_invalid");
+  EXPECT_TRUE(HasReason(*error, ErrorReason::runtime_contact_release_policy_invalid));
   EXPECT_EQ(engine->prepared_joint_count_, 0u);
   EXPECT_EQ(engine->query_count_, 0u);
 }
@@ -962,8 +959,7 @@ TEST(RuntimeCollisionQuerySessionTest,
   const auto error = session.prepare(publisher.bundle);
 
   ASSERT_TRUE(error.has_value());
-  EXPECT_EQ(error->details.at("reason"),
-            "runtime_collision_query_budget_below_qualified_wcet");
+  EXPECT_TRUE(HasReason(*error, ErrorReason::runtime_collision_query_budget_below_qualified_wcet));
   EXPECT_EQ(engine->query_count_, 0u);
 }
 
@@ -1010,8 +1006,9 @@ TEST(RuntimeCollisionQuerySessionTest,
   const auto error = session.prepare(publisher.bundle);
 
   ASSERT_TRUE(error.has_value());
-  EXPECT_EQ(error->details.at("capability_status"),
-            "snapshot_change_missing_wcet");
+  EXPECT_EQ(DetailsOf<ValidationCollisionDetails>(*error)->capability_status,
+            decltype(ValidationCollisionDetails::capability_status)::value_type::
+                snapshot_change_missing_wcet);
   EXPECT_EQ(engine->query_count_, 0u);
 }
 
@@ -1030,8 +1027,9 @@ TEST(RuntimeCollisionQuerySessionTest,
   const auto error = session.prepare(publisher.bundle);
 
   ASSERT_TRUE(error.has_value());
-  EXPECT_EQ(error->details.at("capability_status"),
-            "snapshot_change_declares_allocations_when_disabled");
+  EXPECT_EQ(DetailsOf<ValidationCollisionDetails>(*error)->capability_status,
+            decltype(ValidationCollisionDetails::capability_status)::value_type::
+                snapshot_change_declares_allocations_when_disabled);
   EXPECT_EQ(engine->query_count_, 0u);
 }
 
@@ -1055,8 +1053,7 @@ TEST(RuntimeCollisionQuerySessionTest,
   const auto error = session.prepare(publisher.bundle);
 
   ASSERT_TRUE(error.has_value());
-  EXPECT_EQ(error->details.at("reason"),
-            "runtime_collision_policy_index_mismatch");
+  EXPECT_TRUE(HasReason(*error, ErrorReason::runtime_collision_policy_index_mismatch));
   EXPECT_EQ(engine->prepared_joint_count_, 0u);
   EXPECT_EQ(engine->query_count_, 0u);
 }
@@ -1085,8 +1082,7 @@ TEST(RuntimeCollisionQuerySessionTest,
   const auto error = session.prepare(publisher.bundle);
 
   ASSERT_TRUE(error.has_value());
-  EXPECT_EQ(error->details.at("reason"),
-            "runtime_collision_policy_capacity_exceeded");
+  EXPECT_TRUE(HasReason(*error, ErrorReason::runtime_collision_policy_capacity_exceeded));
   EXPECT_EQ(engine->prepared_joint_count_, 0u);
   EXPECT_EQ(engine->query_count_, 0u);
 }
@@ -1106,8 +1102,7 @@ TEST(RuntimeCollisionQuerySessionTest,
   const auto error = session.prepare(publisher.bundle);
 
   ASSERT_TRUE(error.has_value());
-  EXPECT_EQ(error->details.at("reason"),
-            "runtime_collision_policy_index_mismatch");
+  EXPECT_TRUE(HasReason(*error, ErrorReason::runtime_collision_policy_index_mismatch));
   EXPECT_EQ(engine->prepared_joint_count_, 0u);
   EXPECT_EQ(engine->query_count_, 0u);
 }
@@ -1131,8 +1126,7 @@ TEST(RuntimeCollisionQuerySessionTest,
   const auto error = session.prepare(publisher.bundle);
 
   ASSERT_TRUE(error.has_value());
-  EXPECT_EQ(error->details.at("reason"),
-            "runtime_collision_policy_capacity_exceeded");
+  EXPECT_TRUE(HasReason(*error, ErrorReason::runtime_collision_policy_capacity_exceeded));
   EXPECT_EQ(engine->prepared_joint_count_, 0u);
   EXPECT_EQ(engine->query_count_, 0u);
 }
@@ -1151,8 +1145,7 @@ TEST(RuntimeCollisionQuerySessionTest,
   const auto error = session.prepare(publisher.bundle);
 
   ASSERT_TRUE(error.has_value());
-  EXPECT_EQ(error->details.at("reason"),
-            "runtime_collision_projection_invalid_mapping");
+  EXPECT_TRUE(HasReason(*error, ErrorReason::runtime_collision_projection_invalid_mapping));
   EXPECT_EQ(engine->prepared_joint_count_, 0u);
   EXPECT_EQ(engine->query_count_, 0u);
 }
@@ -1172,8 +1165,7 @@ TEST(RuntimeCollisionQuerySessionTest,
   const auto error = session.prepare(publisher.bundle);
 
   ASSERT_TRUE(error.has_value());
-  EXPECT_EQ(error->details.at("reason"),
-            "runtime_collision_projection_invalid_shape");
+  EXPECT_TRUE(HasReason(*error, ErrorReason::runtime_collision_projection_invalid_shape));
   EXPECT_EQ(engine->prepared_joint_count_, 0u);
   EXPECT_EQ(engine->query_count_, 0u);
 }
@@ -1875,16 +1867,14 @@ TEST(SpringContactSamples, EverySegmentGetsTheSameSubStepsAtMostOneMillimetreApa
 
   const auto over = densify_for_spring_contact(trajectory, tcp, 0.001, 4);
   ASSERT_FALSE(over.ok());
-  EXPECT_EQ(over.error().details.at("reason"), "spring_sample_budget_exceeded");
+  EXPECT_TRUE(HasReason(over.error(), ErrorReason::spring_sample_budget_exceeded));
 
   const auto no_fk = densify_for_spring_contact(
       trajectory,
-      [](const RobotStateDTO&) {
-        return Result<Vector3DTO>::Err(ErrorDTO{"fk_failed", "no FK", {}});
-      },
+      [](const RobotStateDTO&) { return Result<Vector3DTO>::Err(MakeError(kErrorInvalidRequest)); },
       0.001, 1000);
   ASSERT_FALSE(no_fk.ok());
-  EXPECT_EQ(no_fk.error().details.at("reason"), "spring_sample_densification_failed");
+  EXPECT_TRUE(HasReason(no_fk.error(), ErrorReason::spring_sample_densification_failed));
 }
 
 }  // namespace

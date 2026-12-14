@@ -13,9 +13,11 @@ namespace {
 namespace core = manyforge::core;
 namespace deployment = manyforge::deployment;
 
-void Require(const bool condition, const std::string &detail) {
+void Require(const bool condition, std::string path,
+             const core::ProblemKind kind) {
   if (!condition) {
-    throw ManagerSelectedRuntimeCompositionCoordinatorError(detail);
+    throw ManagerSelectedRuntimeCompositionCoordinatorError(std::move(path),
+                                                            kind);
   }
 }
 
@@ -36,10 +38,10 @@ HostApplyResult ManagerSelectedRuntimeCompositionCoordinator::ApplyOnHost(
   Require(status && status->affected_scope && status->fence_acceptance &&
               status->latest_runtime_staged_ready &&
               !status->terminal_outcome && !status->private_materialization,
-          "host Apply lacks its exact unpublished Apply, fence and staged host");
+          "journal.status", core::ProblemKind::missing);
   const auto &intent = status->intent.intent;
   Require(status->latest_runtime_staged_ready->staged_ready.runtime_units.size() == 1U,
-          "host Apply requires the sole staged execution host");
+          "journal.latest_runtime_staged_ready", core::ProblemKind::cardinality);
   Require(deployment::verify_retained_bundle_identity(predecessor) &&
               deployment::verify_retained_bundle_identity(candidate) &&
               predecessor.retained_bundle_id() ==
@@ -47,7 +49,7 @@ HostApplyResult ManagerSelectedRuntimeCompositionCoordinator::ApplyOnHost(
               candidate.retained_bundle_id() == intent.candidate_retained_bundle_id &&
               candidate.value().cell_graph.graph_revision == intent.candidate_graph_revision &&
               candidate.value().cell_graph.cell_id == apply_journal_.cell_id(),
-          "host Apply bundles differ from the durable Apply");
+          "retained_bundle", core::ProblemKind::mismatch);
   // The host loads the bound Program's products from these accepted facts.
   std::optional<HostApplyProgramSelection> program;
   if (const auto &binding = intent.prepared_activation.program_binding_id) {
@@ -56,7 +58,8 @@ HostApplyResult ManagerSelectedRuntimeCompositionCoordinator::ApplyOnHost(
     const auto text = [&](const std::string_view name) {
       const auto *value = receipt.find_object_member(name);
       Require(value != nullptr && value->is_string(),
-              "host Apply prepared activation lacks its bound Program");
+              "prepared_activation." + std::string(name),
+              core::ProblemKind::missing);
       return value->as_string();
     };
     program = HostApplyProgramSelection{
@@ -65,7 +68,8 @@ HostApplyResult ManagerSelectedRuntimeCompositionCoordinator::ApplyOnHost(
   const auto request = MakeHostApplyRequest(
       {apply_id, apply_generation}, predecessor, candidate,
       status->affected_scope->affected_scope.component_delta, std::move(program));
-  Require(request.valid(), "host Apply request is invalid");
+  Require(request.valid(), "host_apply_request",
+          core::ProblemKind::invalid_value);
   const auto &runtime_unit =
       status->latest_runtime_staged_ready->staged_ready.runtime_units.front();
   auto result = runtime_composition_.ApplyOnHost(runtime_unit.runtime_unit_id, request);
@@ -73,21 +77,27 @@ HostApplyResult ManagerSelectedRuntimeCompositionCoordinator::ApplyOnHost(
   // host's exit, the application's stop) is the Manager adapter's own, so
   // it names the Manager as producer, as the adapter does.
   if (!result.ok()) {
-    const auto &code = result.error().code;
-    throw core::TypedError(result.error(), code == kExecutionHostLateCode ||
-                                                   code == kExecutionHostExitedCode ||
-                                                   code == kApplicationStoppingCode
-                                               ? std::string("component_manager")
-                                               : std::string(kExecutionHostProducer));
+    auto error = result.error();
+    const auto &code = error.code;
+    error.producer = code == kExecutionHostLateCode ||
+                             code == kExecutionHostExitedCode ||
+                             code == kApplicationStoppingCode
+                         ? std::string("component_manager")
+                         : std::string(kExecutionHostProducer);
+    throw core::TypedError(std::move(error));
   }
-  Require(result.value().valid(), "execution host returned an invalid Apply result");
-  if (result.value().outcome == HostApplyOutcome::kFailed)
-    throw core::TypedError(*result.value().error, std::string(kExecutionHostProducer));
+  Require(result.value().valid(), "execution_host_result",
+          core::ProblemKind::invalid_value);
+  if (result.value().outcome == HostApplyOutcome::kFailed) {
+    auto error = *result.value().error;
+    error.producer = std::string(kExecutionHostProducer);
+    throw core::TypedError(std::move(error));
+  }
 
   const auto bytes = candidate.canonical_bytes();
   Require(!bytes.empty() &&
               bytes.size() <= static_cast<std::size_t>(std::numeric_limits<std::uint64_t>::max()),
-          "host Apply candidate byte extent is invalid");
+          "candidate_bundle", core::ProblemKind::invalid_value);
   // The Scene revision recorded by the Apply is evidence of the request; the
   // Scene owner adopts the latest Scene.
   const auto &request_scene = intent.expected_active_projection_revision.scene_revision;
@@ -99,7 +109,8 @@ HostApplyResult ManagerSelectedRuntimeCompositionCoordinator::ApplyOnHost(
       core::ContentDigest(deployment::sha256_digest(bytes)),
       static_cast<std::uint64_t>(bytes.size()),
   };
-  Require(materialization.valid(), "host Apply materialization is invalid");
+  Require(materialization.valid(), "materialization",
+          core::ProblemKind::invalid_value);
   static_cast<void>(apply_journal_.EnsurePrivateMaterialization(materialization));
   return result.value();
 }

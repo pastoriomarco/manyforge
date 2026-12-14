@@ -33,8 +33,7 @@ CanonicalValue EntryReordered(const std::string &tool) {
 }
 
 std::string Why(const LeafStep &step) {
-  return step.failure().has_value() ? std::string(step.failure()->code()) + " " + std::string(step.failure()->message())
-                                    : std::string();
+  return step.failure().has_value() ? ErrorJson(*step.failure()) : std::string();
 }
 
 TEST(Od499B3, AWaitOnTheActiveTcpKeyMatchesTheMirroredEntryInAnyMemberOrder) {
@@ -80,8 +79,13 @@ TEST(Od499B3, AnOrderingOperatorOnTheActiveTcpKeyIsRefused) {
   auto context = rig.Context();
   const LeafStep entered = action->Enter(context);
   ASSERT_TRUE(entered.failed()) << "expected a refusal";
-  EXPECT_NE(std::string(entered.failure()->message()).find("support only == and !="), std::string::npos)
-      << Why(entered);
+  EXPECT_EQ(entered.failure()->code(), "program_node_failed");
+  EXPECT_EQ(entered.failure()->reason(), std::optional<ErrorReason>(ErrorReason::comparison_failed));
+  const auto details = PresentedDetails(*entered.failure());
+  EXPECT_EQ(Member(details, "key"), Text(key));
+  const auto &problem = Member(details, "problem").as_object();
+  EXPECT_EQ(Member(problem, "problem"), Text("not_allowed"));
+  EXPECT_NE(Member(problem, "path").as_string().find(".parameters.operator"), std::string::npos) << Why(entered);
 }
 
 TEST(Od499B3, CheckValueStillRefusesTheActiveTcpKey) {
@@ -92,7 +96,13 @@ TEST(Od499B3, CheckValueStillRefusesTheActiveTcpKey) {
   auto context = rig.Context();
   const LeafStep entered = action->Enter(context);
   ASSERT_TRUE(entered.failed());
-  EXPECT_NE(std::string(entered.failure()->message()).find("cannot be compared"), std::string::npos) << Why(entered);
+  EXPECT_EQ(entered.failure()->code(), "program_node_failed");
+  EXPECT_EQ(entered.failure()->reason(), std::optional<ErrorReason>(ErrorReason::comparison_failed));
+  const auto details = PresentedDetails(*entered.failure());
+  EXPECT_EQ(Member(details, "key"), Text(key));
+  const auto &problem = Member(details, "problem").as_object();
+  EXPECT_EQ(Member(problem, "problem"), Text("not_allowed"));
+  EXPECT_NE(Member(problem, "path").as_string().find(".parameters.value"), std::string::npos) << Why(entered);
 }
 
 }  // namespace

@@ -25,6 +25,7 @@
 #include <vector>
 
 #include <manyforge_content_identity/content_identity.hpp>
+#include <manyforge_core/types/error_catalog.generated.hpp>
 #include <manyforge_private_stream/history_record.hpp>
 
 namespace manyforge::headless {
@@ -90,17 +91,20 @@ constexpr std::size_t kMaximumWallTimeBytes = 128U;
 constexpr std::size_t kMaximumHistorianQueueCapacity = 65536U;
 constexpr std::size_t kMaximumSummaryTraversalNodes = 2048U;
 constexpr std::size_t kMaximumSummaryTraversalDepth = 12U;
-constexpr std::size_t kMaximumSummaryTextCodePoints = 1024U;
 
-[[noreturn]] void HistorianFail(const std::string &code,
-                                const std::string &message) {
-  throw EventHistorianError(code, message);
+/// A refused History condition: `code` with the typed problem naming where
+/// and what (OD-516 (3.1)).
+[[noreturn]] void HistorianFail(
+    const std::string &code, const std::string &path,
+    const core::ProblemKind kind = core::ProblemKind::mismatch) {
+  throw EventHistorianError(core::ProblemError(path, kind).AsError(code));
 }
 
 void Require(const bool condition, const std::string &code,
-             const std::string &message) {
+             const std::string &path,
+             const core::ProblemKind kind = core::ProblemKind::mismatch) {
   if (!condition) {
-    HistorianFail(code, message);
+    HistorianFail(code, path, kind);
   }
 }
 
@@ -108,22 +112,22 @@ void ValidateText(const std::string &value, const std::string_view label,
                   const std::size_t maximum_bytes) {
   Require(!value.empty() && value.size() <= maximum_bytes &&
               content_identity::is_utf8_nfc(value),
-          "historian_event_invalid",
-          std::string(label) + " must be bounded NFC UTF-8");
+          "historian_event_invalid", std::string(label),
+          core::ProblemKind::invalid_value);
 }
 
 void ValidateSafeInteger(const std::uint64_t value,
                          const std::string_view label) {
   Require(value <= kMaximumSafeInteger, "historian_value_invalid",
-          std::string(label) + " exceeds the I-JSON safe integer range");
+          std::string(label), core::ProblemKind::out_of_range);
 }
 
 void ValidateSafeInteger(const std::int64_t value,
                          const std::string_view label) {
   Require(value >= 0 &&
               static_cast<std::uint64_t>(value) <= kMaximumSafeInteger,
-          "historian_value_invalid",
-          std::string(label) + " must be a nonnegative I-JSON safe integer");
+          "historian_value_invalid", std::string(label),
+          core::ProblemKind::out_of_range);
 }
 
 CanonicalValue Number(const std::uint64_t value, const std::string_view label) {
@@ -158,16 +162,18 @@ void ValidateEvent(const HistorianEvent &event) {
   Require(event.severity == "DEBUG" || event.severity == "INFO" ||
               event.severity == "WARN" || event.severity == "ERROR" ||
               event.severity == "CRITICAL",
-          "historian_event_invalid", "event severity is unsupported");
+          "historian_event_invalid", "event.severity",
+          core::ProblemKind::unsupported);
   Require(event.occurred_at_ns >= 0, "historian_value_invalid",
-          "occurred_at_ns must be nonnegative");
+          "event.occurred_at_ns", core::ProblemKind::out_of_range);
   ValidateText(event.occurred_at_wall, "occurred_at_wall",
                kMaximumWallTimeBytes);
   // M13: the bytes encoded when the event was made (never empty: canonical
   // JSON of any value has at least one byte).
   Require(!event.payload_json.empty() &&
               event.payload_json.size() <= kMaximumHistorianPayloadBytes,
-          "historian_event_invalid", "event payload exceeds 256 KiB");
+          "historian_event_invalid", "event.payload_json",
+          core::ProblemKind::too_large);
 }
 
 std::string Json(const CanonicalValue &value) {
@@ -209,14 +215,14 @@ DedicatedEventIdentity(const std::string &component,
       event_type != "program_model_attempt") {
     return std::nullopt;
   }
-  Require(payload.is_object(), "historian_event_invalid",
-          "Program model-attempt event payload must be an object");
+  Require(payload.is_object(), "historian_event_invalid", "payload",
+          core::ProblemKind::wrong_type);
   const auto member = [&](const char *name) {
     const auto *value = payload.find_object_member(name);
     const auto *text =
         value == nullptr ? nullptr : std::get_if<std::string>(&value->storage());
     Require(text != nullptr, "historian_event_invalid",
-            std::string("Program model-attempt event identity lacks ") + name);
+            std::string("payload.") + name, core::ProblemKind::missing);
     ValidateText(*text, name, kMaximumIdentityBytes);
     return CanonicalValue(*text);
   };
@@ -230,39 +236,6 @@ void Advance(std::uint64_t &value) noexcept {
   if (value < kMaximumSafeInteger) {
     ++value;
   }
-}
-
-std::string Utf8Prefix(const std::string &value,
-                       const std::size_t maximum_code_points) {
-  std::size_t code_points = 0U;
-  for (std::size_t index = 0U; index < value.size(); ++index) {
-    const auto byte = static_cast<unsigned char>(value[index]);
-    if ((byte & 0xc0U) == 0x80U) {
-      continue;
-    }
-    if (code_points == maximum_code_points) {
-      return value.substr(0U, index);
-    }
-    ++code_points;
-  }
-  return value;
-}
-
-std::string WordsFromIdentifier(const std::string &value,
-                                const bool capitalize) {
-  auto result = value;
-  for (auto &character : result) {
-    if (character == '_') {
-      character = ' ';
-    } else if (capitalize && character >= 'A' && character <= 'Z') {
-      character = static_cast<char>(character - 'A' + 'a');
-    }
-  }
-  if (capitalize && !result.empty() && result.front() >= 'a' &&
-      result.front() <= 'z') {
-    result.front() = static_cast<char>(result.front() - 'a' + 'A');
-  }
-  return result;
 }
 
 const std::string *StringMember(const CanonicalValue &value,
@@ -340,80 +313,77 @@ SummaryIdentities SummaryIdentityValues(const CanonicalValue &payload) {
   return result;
 }
 
-std::string SummaryMessage(const HistorianEvent &event) {
-  if (const auto *message = StringMember(event.payload, "message");
-      message != nullptr && !message->empty()) {
-    return Utf8Prefix(*message, kMaximumSummaryTextCodePoints);
+/// Where a record keeps its one typed error (C19, OD-547): `kind` is the
+/// record's event type, else its payload's schema version, else its alarm
+/// definition; `path` names members from the payload (none: the payload
+/// itself), and an array on the way stands for its first element (an
+/// operation's error is its first participant's terminal error, as the
+/// operation table names it). A kind not listed keeps no single error.
+struct SummaryErrorLocation final {
+  std::string_view kind;
+  std::array<std::string_view, 4U> path;
+};
+
+constexpr std::array kSummaryErrorLocations{
+    // The refusing writer's record: the refusal's error whole.
+    SummaryErrorLocation{"engine_request_refused", {"error"}},
+    SummaryErrorLocation{"carrier_stop_not_accepted", {"error"}},
+    SummaryErrorLocation{"execution_event_stream_failed", {"error"}},
+    SummaryErrorLocation{"execution_target_observation_unavailable", {"error"}},
+    // The refused alarm update's code, kept without a reason.
+    SummaryErrorLocation{"alarm_condition_rejected", {}},
+    SummaryErrorLocation{"program_model_attempt", {"error"}},
+    SummaryErrorLocation{"interrupt_rule_state_changed", {"journal_payload", "unavailable_reason"}},
+    SummaryErrorLocation{"manyforge.activity_event.v5", {"error"}},
+    SummaryErrorLocation{"manyforge.activity_event.v4", {"error"}},
+    SummaryErrorLocation{"manyforge.operation_history_event.v3",
+                         {"journal_payload", "operation_state", "participants", "terminal_error"}},
+    SummaryErrorLocation{"manyforge.operation_history_event.v2",
+                         {"journal_payload", "operation_state", "participants", "terminal_error"}},
+    SummaryErrorLocation{"manyforge.motion.execution_fault", {"details", "terminal_error"}},
+    SummaryErrorLocation{"manyforge.program.operation_failure", {"details", "failure"}},
+    SummaryErrorLocation{"manyforge.runtime.previous_session_unclean", {"details", "failure"}},
+    SummaryErrorLocation{"manyforge.runtime.program_runner_loss", {"details", "cause"}},
+    SummaryErrorLocation{"manyforge.runtime.operation_journal_write_fault", {"details", "error"}},
+    SummaryErrorLocation{"manyforge.runtime.disk_cannot_keep_records", {"details", "failure"}},
+    SummaryErrorLocation{"manyforge.runtime.component_fault", {"details", "failure"}},
+};
+
+/// The event types whose payload keeps its event token (a catalog row of kind
+/// `event`, OD-561) in its own `code` member: the summary's `code` for a record
+/// that is no error. An older stored row keeps no `code` and gets none.
+constexpr std::array<std::string_view, 4U> kSummaryEventTypes{
+    "clock_anchor", "historian_records_lost", "program_node_counts", "program_flight_recorder"};
+
+/// The record's one typed error: its code and, when it has one, its reason
+/// token; null when the record keeps none.
+const CanonicalValue *SummaryError(const HistorianEvent &event) {
+  const auto location = [](const std::string_view kind) -> const SummaryErrorLocation * {
+    const auto found = std::ranges::find(kSummaryErrorLocations, kind, &SummaryErrorLocation::kind);
+    return found == kSummaryErrorLocations.end() ? nullptr : &*found;
+  };
+  const auto *found = location(event.event_type);
+  for (const auto name : {"schema_version", "definition_id"}) {
+    if (const auto *kind = StringMember(event.payload, name); found == nullptr && kind != nullptr)
+      found = location(*kind);
   }
-  if (const auto *incident = StringMember(event.payload, "incident_kind");
-      incident != nullptr && !incident->empty()) {
-    auto message = WordsFromIdentifier(*incident, true);
-    if (const auto *phase = StringMember(event.payload, "phase");
-        phase != nullptr && *phase == "resolved") {
-      message += " resolved";
-    }
-    return Utf8Prefix(message, kMaximumSummaryTextCodePoints);
+  if (found == nullptr) return nullptr;
+  const CanonicalValue *value = &event.payload;
+  for (const auto name : found->path) {
+    if (name.empty()) break;
+    value = value->is_object() ? value->find_object_member(name) : nullptr;
+    if (value != nullptr && value->is_array())
+      value = value->as_array().empty() ? nullptr : &value->as_array().front();
+    if (value == nullptr) return nullptr;
   }
-  return Utf8Prefix(WordsFromIdentifier(event.event_type, false),
-                    kMaximumSummaryTextCodePoints);
+  return StringMember(*value, "code") == nullptr ? nullptr : value;
 }
 
 } // namespace
 
-std::string OperationFailureHistoryMessage(const CanonicalValue &state) {
-  const auto *participants =
-      state.is_object() ? state.find_object_member("participants") : nullptr;
-  if (participants == nullptr || !participants->is_array())
-    return {};
-  std::string result;
-  for (const auto &participant : participants->as_array()) {
-    if (!participant.is_object())
-      continue;
-    const auto *error = participant.find_object_member("terminal_error");
-    if (error == nullptr)
-      continue;
-    const auto *code = StringMember(*error, "code");
-    const auto *message = StringMember(*error, "message");
-    if (code == nullptr || code->empty() || message == nullptr ||
-        message->empty())
-      continue;
-    if (!result.empty())
-      result += "; ";
-    // Keep each participant's attribution beside its own error.
-    const auto *scope = participant.find_object_member("execution_scope");
-    if (scope != nullptr) {
-      const auto *node = StringMember(*scope, "node_instance_id");
-      const auto *attempt_member = scope->find_object_member("node_attempt_id");
-      const auto *attempt = attempt_member == nullptr
-                                ? nullptr
-                                : std::get_if<double>(&attempt_member->storage());
-      if (node != nullptr && attempt != nullptr) {
-        result += "[" + Utf8Prefix(*node, kMaximumSummaryTextCodePoints) +
-                  " / " +
-                  std::to_string(static_cast<std::uint64_t>(*attempt)) + "] ";
-      }
-    }
-    result += Utf8Prefix(*code, kMaximumSummaryTextCodePoints) + ": " +
-              Utf8Prefix(*message, kMaximumSummaryTextCodePoints);
-    // A runtime collision names both bodies in its details.
-    const auto *details = error->find_object_member("details");
-    const auto *contact_a =
-        details == nullptr ? nullptr : StringMember(*details, "contact_a");
-    const auto *contact_b =
-        details == nullptr ? nullptr : StringMember(*details, "contact_b");
-    if (contact_a != nullptr && contact_b != nullptr && !contact_a->empty() &&
-        !contact_b->empty())
-      result += " (" + Utf8Prefix(*contact_a, kMaximumSummaryTextCodePoints) +
-                " <-> " + Utf8Prefix(*contact_b, kMaximumSummaryTextCodePoints) +
-                ")";
-    if (result.size() >= kMaximumSummaryTextCodePoints)
-      return Utf8Prefix(result, kMaximumSummaryTextCodePoints);
-  }
-  return Utf8Prefix(result, kMaximumSummaryTextCodePoints);
-}
 
-EventHistorianError::EventHistorianError(std::string code, std::string message)
-    : manyforge::core::TypedError(code, code + ": " + message) {}
+EventHistorianError::EventHistorianError(core::ErrorDTO error)
+    : manyforge::core::TypedError(std::move(error)) {}
 
 const std::string &EventHistorianError::code() const noexcept {
   return manyforge::core::TypedError::code();
@@ -437,7 +407,8 @@ HistorianEvent MakeEvent(std::string component, std::string event_type, std::str
       ? payload.find_object_member("session_id") : nullptr;
   Require(!session_report || (session_id != nullptr &&
               std::holds_alternative<std::string>(session_id->storage())),
-          "historian_event_invalid", "previous-session report identity is absent");
+          "historian_event_invalid", "payload.session_id",
+          core::ProblemKind::missing);
   auto payload_json = encoded ? std::move(*encoded) : content_identity::canonical_json(payload);
   // The generic rule is the writers' shared one (history_record.hpp: the
   // execution host mints its records' ids by it too, OD-506 (77) S1).
@@ -562,14 +533,13 @@ CanonicalValue HistorianSummaryEventValue(const HistorianEvent& event,
                                           const std::optional<std::string>& clock_owner,
                                           bool wall_clock_regressed) {
   const auto identities = SummaryIdentityValues(event.payload);
-  return CanonicalValue(CanonicalValue::Object{
+  CanonicalValue::Object summary{
       {"component", CanonicalValue(event.component)},
       {"condition_id", OptionalString(identities.condition_id)},
       {"condition_severity", CanonicalValue(HistorianConditionSeverity(event))},
       {"clock_owner", OptionalString(clock_owner)},
       {"event_id", CanonicalValue(event.event_id)},
       {"event_type", CanonicalValue(event.event_type)},
-      {"message", CanonicalValue(SummaryMessage(event))},
       {"occurred_at_ns", CanonicalValue(std::to_string(event.occurred_at_ns))},
       {"occurred_at_wall", CanonicalValue(event.occurred_at_wall)},
       {"occurred_at_utc_ns", occurred_at_utc_ns
@@ -580,7 +550,19 @@ CanonicalValue HistorianSummaryEventValue(const HistorianEvent& event,
       {"program_run_id", OptionalString(identities.program_run_id)},
       {"schema_version", CanonicalValue(std::string(kHistorianEventSummarySchemaVersion))},
       {"severity", CanonicalValue(event.severity)},
-  });
+  };
+  // The row's catalog text (C19, OD-547, OD-561): the record's one typed
+  // error, its code and reason, or else its event token as `code` alone (an
+  // event has no reason); both absent when the record keeps neither (C20).
+  if (const auto *error = SummaryError(event)) {
+    summary.emplace_back("code", CanonicalValue(*StringMember(*error, "code")));
+    if (const auto *reason = StringMember(*error, "reason"))
+      summary.emplace_back("reason", CanonicalValue(*reason));
+  } else if (std::ranges::find(kSummaryEventTypes, event.event_type) != kSummaryEventTypes.end()) {
+    if (const auto *code = StringMember(event.payload, "code"))
+      summary.emplace_back("code", CanonicalValue(*code));
+  }
+  return CanonicalValue(std::move(summary));
 }
 
 CanonicalValue HistorianSummaryPageValue(const HistorianPage &page) {
@@ -660,7 +642,7 @@ CanonicalValue HistorianExportPageValue(const HistorianPage &page) {
 }
 
 CanonicalValue HistorianDetailValue(const HistorianStoredEvent &stored) {
-  ValidateSafeInteger(stored.sequence, "history detail sequence");
+  ValidateSafeInteger(stored.sequence, "sequence");
   ValidateEvent(stored.event);
   const auto section = [](const bool available, std::string reason,
                           CanonicalValue value) {
@@ -678,8 +660,12 @@ CanonicalValue HistorianDetailValue(const HistorianStoredEvent &stored) {
   const auto *schema_text = schema == nullptr
                                 ? nullptr
                                 : std::get_if<std::string>(&schema->storage());
+  // The 0.4.2 and the 0.5.0 operation events carry the same execution
+  // section and `application_start_id`; v3 drops only the failure line
+  // (OD-520). 0.4.2 rows keep their stored text (OD-510 (8)).
   const bool operation = schema_text != nullptr &&
-                         *schema_text == "manyforge.operation_history_event.v2";
+                         (*schema_text == "manyforge.operation_history_event.v2" ||
+                          *schema_text == "manyforge.operation_history_event.v3");
   const auto condition_severity = HistorianConditionSeverity(event);
   const bool incident = event.component == "manyforge.alarm" ||
                         condition_severity == "WARN" || condition_severity == "ERROR" ||
@@ -758,7 +744,7 @@ CanonicalValue HistorianDetailValue(const HistorianStoredEvent &stored) {
                               {"value", *latency},
                           }))},
        })},
-      {"sequence", Number(stored.sequence, "history detail sequence")},
+      {"sequence", Number(stored.sequence, "sequence")},
   });
 }
 
@@ -771,8 +757,9 @@ CanonicalValue AsyncHistorianHealthValue(const AsyncHistorianHealth &health) {
       {"delivery_failure_count",
        Number(health.delivery_failure_count, "delivery_failure_count")},
       {"duplicate_count", Number(health.duplicate_count, "duplicate_count")},
-      {"error_code", OptionalString(health.error_code)},
-      {"error_message", OptionalString(health.error_message)},
+      {"error", health.error.has_value()
+                    ? core::ErrorCanonicalValue(*health.error)
+                    : CanonicalValue(nullptr)},
       {"health_generation",
        Number(health.health_generation, "health_generation")},
       {"overflow_count", Number(health.overflow_count, "overflow_count")},
@@ -852,8 +839,14 @@ HistorianRecordTime HostHistorianRecordTime() {
 
 namespace {
 
-/// The History row that places one ended loss episode in the sequence.
-HistorianEvent LossRecord(const std::uint64_t lost, const std::string &cause,
+/// The catalog code of the loss row (a 0.5.0 row carries it where a 0.4.2
+/// row carried the rendered line, OD-516 (3.7)).
+constexpr std::string_view kHistorianRecordsLostCode = core::event_codes::kHistoryRecordsLost.token;
+
+/// The History row that places one ended loss episode in the sequence
+/// (0.5.0: the catalog `code` where 0.4.2 carried the line, and the cause's
+/// code; the episode's whole typed error is the health's, OD-520 (2)).
+HistorianEvent LossRecord(const std::uint64_t lost, const core::ErrorDTO &cause,
                           const std::pair<std::int64_t, std::int64_t> &first,
                           const std::pair<std::int64_t, std::int64_t> &last) {
   const auto now = HostTimes();
@@ -868,21 +861,23 @@ HistorianEvent LossRecord(const std::uint64_t lost, const std::string &cause,
            content_identity::nonnegative_int64_value(last.first)},
           {"last_lost_wall", CanonicalValue(UtcText(last.second))},
           {"lost_count", Number(lost, "lost_count")},
-          {"message", CanonicalValue("History lost " + std::to_string(lost) +
-                                     " records (" + cause + ")")},
-          {"reason_code", CanonicalValue(cause)},
+          {"code", CanonicalValue(std::string(kHistorianRecordsLostCode))},
+          {"reason_code", CanonicalValue(cause.code)},
       }));
 }
 
-std::pair<std::string, std::string> StoreFailure(const std::exception_ptr &failure) {
+/// The failure a store's batch raised, as the typed error History records:
+/// a History error whole; any other exception (outside ManyForge) as
+/// `historian_store_failure` with its text as external text.
+core::ErrorDTO StoreFailure(const std::exception_ptr &failure) {
   try {
     std::rethrow_exception(failure);
   } catch (const EventHistorianError &error) {
-    return {error.code(), error.what()};
+    return error.error();
   } catch (const std::exception &error) {
-    return {"historian_store_failure", error.what()};
+    return core::CauseOf(error, "historian_store_failure", "component_manager");
   } catch (...) {
-    return {"historian_store_failure", "historian store raised a non-standard exception"};
+    return core::MakeError("historian_store_failure");
   }
 }
 
@@ -892,15 +887,15 @@ AsyncEventHistorian::AsyncEventHistorian(
     std::shared_ptr<IEventHistoryStore> store, const std::size_t queue_capacity,
     const std::chrono::milliseconds commit_gap)
     : store_(std::move(store)), queue_capacity_(queue_capacity), commit_gap_(commit_gap) {
-  Require(store_ != nullptr, "historian_configuration_invalid",
-          "historian store is required");
+  Require(store_ != nullptr, "historian_configuration_invalid", "store",
+          core::ProblemKind::missing);
   Require(queue_capacity_ != 0U &&
               queue_capacity_ <= kMaximumHistorianQueueCapacity,
-          "historian_configuration_invalid",
-          "historian queue capacity must be between 1 and 65536");
+          "historian_configuration_invalid", "queue_capacity",
+          core::ProblemKind::out_of_range);
   Require(commit_gap_.count() >= 0 && commit_gap_ <= std::chrono::seconds(1),
-          "historian_configuration_invalid",
-          "historian commit gap must be between 0 and 1000 ms");
+          "historian_configuration_invalid", "commit_gap",
+          core::ProblemKind::out_of_range);
   worker_ = std::thread([this]() { Run(); });
 }
 
@@ -909,7 +904,8 @@ AsyncEventHistorian::~AsyncEventHistorian() { Shutdown(); }
 bool AsyncEventHistorian::TryEnqueue(HistorianEvent event) {
   ValidateEvent(event);
   std::lock_guard lock(mutex_);
-  Require(accepting_, "historian_closed", "historian no longer accepts events");
+  Require(accepting_, "historian_closed", "historian.queue",
+          core::ProblemKind::not_allowed);
   if (queued_ids_.contains(event.event_id)) {
     // Rare path: only a repeated identity walks the queue to compare content.
     const auto duplicate =
@@ -917,7 +913,7 @@ bool AsyncEventHistorian::TryEnqueue(HistorianEvent event) {
           return queued.event_id == event.event_id;
         });
     Require(duplicate != queue_.end(), "historian_internal_failure",
-            "queued historian identity index is inconsistent");
+            "historian.queue", core::ProblemKind::integrity_failed);
     // The same content: every member, the payload by its encoded bytes.
     Require(duplicate->component == event.component &&
                 duplicate->event_type == event.event_type &&
@@ -925,8 +921,8 @@ bool AsyncEventHistorian::TryEnqueue(HistorianEvent event) {
                 duplicate->occurred_at_ns == event.occurred_at_ns &&
                 duplicate->occurred_at_wall == event.occurred_at_wall &&
                 duplicate->payload_json == event.payload_json,
-            "historian_event_identity_conflict",
-            "one event identity names conflicting content");
+            "historian_event_identity_conflict", "event.event_id",
+            core::ProblemKind::duplicate);
     Advance(duplicate_count_);
     return true;
   }
@@ -936,8 +932,9 @@ bool AsyncEventHistorian::TryEnqueue(HistorianEvent event) {
       queue_capacity_ + (IsHistorianStopRecord(event) ? core::kJournalQueueStopReserve : 0U)) {
     Advance(overflow_count_);
     queue_full_ = true;
-    MarkLossLocked("historian_queue_overflow",
-                   "bounded historian delivery queue is full");
+    MarkLossLocked(core::ProblemError("historian.queue",
+                                      core::ProblemKind::too_large)
+                       .AsError("historian_queue_overflow"));
     return false;
   }
   queued_ids_.insert(event.event_id);
@@ -950,12 +947,11 @@ bool AsyncEventHistorian::TryEnqueue(HistorianEvent event) {
 AsyncHistorianHealth AsyncEventHistorian::Health() const {
   std::lock_guard lock(mutex_);
   return {
-      "manyforge.async_historian_health.v2",
+      "manyforge.async_historian_health.v3",
       !loss_active_,
       accepting_,
       health_generation_,
-      error_code_,
-      error_message_,
+      error_,
       queue_.size(),
       queue_capacity_ + core::kJournalQueueStopReserve,
       write_in_flight_,
@@ -970,19 +966,19 @@ AsyncHistorianHealth AsyncEventHistorian::Health() const {
 AsyncHistorianDiskSignals AsyncEventHistorian::DiskSignals() const {
   std::lock_guard lock(mutex_);
   return {queue_full_,
-          loss_active_ && error_code_ == "historian_storage_full"};
+          loss_active_ && error_ && error_->code == "historian_storage_full"};
 }
 
-void AsyncEventHistorian::ReportDeliveryFailure(std::string code, std::string message) {
+void AsyncEventHistorian::ReportDeliveryFailure(core::ErrorDTO error) {
   std::lock_guard lock(mutex_);
   Advance(delivery_failure_count_);
-  MarkLossLocked(std::move(code), std::move(message));
+  MarkLossLocked(std::move(error));
 }
 
 bool AsyncEventHistorian::WaitUntilIdle(
     const std::chrono::milliseconds timeout) const {
-  Require(timeout.count() >= 0, "historian_timeout_invalid",
-          "historian idle timeout must be nonnegative");
+  Require(timeout.count() >= 0, "historian_timeout_invalid", "timeout",
+          core::ProblemKind::out_of_range);
   std::unique_lock lock(mutex_);
   return idle_condition_.wait_for(
       lock, timeout, [this]() { return queue_.empty() && !write_in_flight_; });
@@ -1003,18 +999,16 @@ void AsyncEventHistorian::Shutdown() {
   }
 }
 
-void AsyncEventHistorian::MarkLossLocked(std::string code,
-                                         std::string message) {
+void AsyncEventHistorian::MarkLossLocked(core::ErrorDTO error) {
   last_loss_ = HostTimes();
   if (!loss_active_) {
     loss_active_ = true;
     first_loss_ = last_loss_;
-    unlogged_loss_ = "code=" + code + " detail=" + message;
+    unlogged_loss_ = core::ErrorJson(error);
     condition_.notify_one();
   }
-  if (error_code_ != code || error_message_ != message) {
-    error_code_ = std::move(code);
-    error_message_ = std::move(message);
+  if (!error_ || !(*error_ == error)) {
+    error_ = std::move(error);
     Advance(health_generation_);
   }
 }
@@ -1068,8 +1062,9 @@ void AsyncEventHistorian::Run() {
       // (its transaction bound); the rest waits for the next commit.
       if (result.statuses.size() + (result.failure ? 1U : 0U) > batch.size() ||
           (!result.failure && result.statuses.empty())) {
-        throw EventHistorianError("historian_store_failure",
-                                  "historian store reported an inconsistent batch result");
+        throw EventHistorianError(
+            core::ProblemError("historian.batch", core::ProblemKind::integrity_failed)
+                .AsError("historian_store_failure"));
       }
     } catch (...) {
       result = {{}, std::current_exception()};
@@ -1109,10 +1104,9 @@ void AsyncEventHistorian::Run() {
           const auto losses = overflow_count_ + delivery_failure_count_;
           const auto lost = losses - reported_losses_;
           reported_losses_ = losses;
-          const auto cause = error_code_.value_or("historian_store_failure");
+          const auto cause = error_.value_or(core::MakeError("historian_store_failure"));
           const auto first = first_loss_, last = last_loss_;
-          error_code_.reset();
-          error_message_.reset();
+          error_.reset();
           Advance(health_generation_);
           // This thread places the episode in the sequence with one row,
           // made outside the lock; it is written with the next commit.
@@ -1130,8 +1124,7 @@ void AsyncEventHistorian::Run() {
       continue;
     }
 
-    auto [error_code, error_message] = StoreFailure(result.failure);
-    MarkLossLocked(std::move(error_code), std::move(error_message));
+    MarkLossLocked(StoreFailure(result.failure));
     idle_condition_.notify_all();
     if (stop_requested_) {
       queue_.clear();

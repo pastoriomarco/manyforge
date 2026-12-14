@@ -64,15 +64,14 @@ TEST_F(HostRuleEvidenceWakeupTest, OriginalProcessingErrorDoesNotScheduleRetry) 
   unsigned calls{};
   runtime->SetRuleEvidenceProcessor([&] {
     ++calls;
-    return core::Result<bool>::Err(
-        {"persistence_degraded", "actual owner error", {{"reason", "test"}}});
+    return core::Result<bool>::Err(core::MakeError("persistence_degraded"));
   });
   runtime->Start();
   testing::internal::CaptureStderr();
   Advance();
   const auto diagnostic = testing::internal::GetCapturedStderr();
-  EXPECT_NE(diagnostic.find("persistence_degraded actual owner error"),
-            std::string::npos);
+  // The one diagnostic line carries the processor's typed error.
+  EXPECT_NE(diagnostic.find("\"code\":\"persistence_degraded\""), std::string::npos);
   EXPECT_EQ(calls, 1U);
   EXPECT_EQ(scheduler->pending_count(core::SchedulerPriority::RuntimeSafety), 0U);
   Advance();

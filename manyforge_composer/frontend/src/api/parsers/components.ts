@@ -25,58 +25,131 @@ import {
   type ComponentState,
   type ComponentStop,
   type EffectiveValues,
+  type ExternalText,
   type Fault,
+  type FaultProcessExitedDetails,
   type ProgramRunEnd,
   type RecoveryCause,
+  type ReasonCode,
   type RecoveryPreflight,
   type RunBlockedReason,
   type RunReadiness,
   type SetOutputResult,
   type SignalSample,
+  type TypedCause,
+  type TypedError,
 } from '../../types/components';
 import {
+  allowedKeysAt,
   arrayAt,
   booleanAt,
   exactKeysAt,
   fail,
   int64NumberOrTextAt,
+  nonEmptyStringAt,
+  nullableStringAt,
   numberAt,
   objectAt,
+  oneOf,
   stringArrayAt,
   stringAt,
   type JsonObject,
 } from './shared';
-
-function oneOf<T extends string>(values: readonly T[], value: unknown, path: string): T {
-  if (typeof value !== 'string' || !(values as readonly string[]).includes(value)) {
-    return fail(path, `one of ${values.join(', ')}`);
-  }
-  return value as T;
-}
 
 function optionalString(record: JsonObject, key: string, path: string): string | undefined {
   return record[key] === undefined || record[key] === null
     ? undefined : stringAt(record[key], `${path}.${key}`);
 }
 
-export function parseCodedError(value: unknown, path: string): CodedError {
+/** The Composer's ApplyResult rows: a code and the Composer's composed text (apply_orchestration.py run_apply). */
+function parseApplyCodedError(value: unknown, path: string): CodedError {
   const record = objectAt(value, path);
   return { code: stringAt(record.code, `${path}.code`), message: stringAt(record.message, `${path}.message`) };
 }
 
-function optionalCodedError(record: JsonObject, key: string, path: string): CodedError | undefined {
+function optionalApplyCodedError(record: JsonObject, key: string, path: string): CodedError | undefined {
   return record[key] === undefined || record[key] === null
-    ? undefined : parseCodedError(record[key], `${path}.${key}`);
+    ? undefined : parseApplyCodedError(record[key], `${path}.${key}`);
 }
 
-function withVendor<T extends object>(record: JsonObject, path: string, base: T): T & { vendor_code?: string; vendor_text?: string } {
-  const vendorCode = optionalString(record, 'vendor_code', path);
-  const vendorText = optionalString(record, 'vendor_text', path);
+/** An optional typed error (LinkError) member. */
+function optionalTypedError(record: JsonObject, key: string, path: string): TypedError | undefined {
+  return record[key] === undefined || record[key] === null
+    ? undefined : parseTypedError(record[key], `${path}.${key}`);
+}
+
+function omit<K extends string, V>(key: K, value: V | undefined): { [P in K]?: V } {
+  return (value === undefined ? {} : { [key]: value }) as { [P in K]?: V };
+}
+
+function optionalBoolean(record: JsonObject, key: string, path: string): boolean | undefined {
+  return record[key] === undefined || record[key] === null
+    ? undefined : booleanAt(record[key], `${path}.${key}`);
+}
+
+function optionalNumber(record: JsonObject, key: string, path: string): number | undefined {
+  return record[key] === undefined || record[key] === null
+    ? undefined : numberAt(record[key], `${path}.${key}`);
+}
+
+function optionalStringArray(record: JsonObject, key: string, path: string): string[] | undefined {
+  return record[key] === undefined || record[key] === null
+    ? undefined : stringArrayAt(record[key], `${path}.${key}`);
+}
+
+function parseExternalText(value: unknown, path: string): ExternalText {
+  const record = objectAt(value, path);
+  const historyEventId = optionalNumber(record, 'history_event_id', path);
   return {
-    ...base,
-    ...(vendorCode === undefined ? {} : { vendor_code: vendorCode }),
-    ...(vendorText === undefined ? {} : { vendor_text: vendorText }),
+    text: stringAt(record.text, `${path}.text`),
+    cut: booleanAt(record.cut, `${path}.cut`),
+    ...omit('history_event_id', historyEventId),
   };
+}
+
+function optionalExternalText(record: JsonObject, path: string): { external_text?: ExternalText } {
+  return record.external_text === undefined || record.external_text === null
+    ? {} : { external_text: parseExternalText(record.external_text, `${path}.external_text`) };
+}
+
+function parseReasonCode(value: unknown, path: string): ReasonCode {
+  return { code: stringAt(objectAt(value, path).code, `${path}.code`) };
+}
+
+function optionalReasonCode(record: JsonObject, key: string, path: string): ReasonCode | undefined {
+  return record[key] === undefined || record[key] === null
+    ? undefined : parseReasonCode(record[key], `${path}.${key}`);
+}
+
+/** One ErrorCause (C18): code and producer, optional reason, external_text and reference; no details. */
+export function parseTypedCause(value: unknown, path: string): TypedCause {
+  const record = objectAt(value, path);
+  allowedKeysAt(record, ['code', 'producer'], ['reason', 'external_text', 'reference'], path);
+  return {
+    code: nonEmptyStringAt(record.code, `${path}.code`),
+    ...(record.reason === undefined ? {} : { reason: nullableStringAt(record.reason, `${path}.reason`) }),
+    producer: nonEmptyStringAt(record.producer, `${path}.producer`),
+    ...optionalExternalText(record, path),
+    ...(record.reference === undefined || record.reference === null
+      ? {} : { reference: objectAt(record.reference, `${path}.reference`) }),
+  };
+}
+
+/** One LinkError: an ErrorCause's members plus its typed details and an optional cause. */
+export function parseTypedError(value: unknown, path: string): TypedError {
+  const record = objectAt(value, path);
+  allowedKeysAt(record, ['code', 'details', 'producer'], ['reason', 'external_text', 'reference', 'cause'], path);
+  const { details, cause, ...members } = record;
+  return {
+    ...parseTypedCause(members, path),
+    details: objectAt(details, `${path}.details`),
+    ...optionalTypedCause({ cause }, path),
+  };
+}
+
+function optionalTypedCause(record: JsonObject, path: string): { cause?: TypedCause } {
+  return record.cause === undefined || record.cause === null
+    ? {} : { cause: parseTypedCause(record.cause, `${path}.cause`) };
 }
 
 /** The UTC time of `since_ns`, when the owner sends it. */
@@ -85,35 +158,50 @@ function sinceUtc(record: JsonObject, path: string): { since_utc_ns?: string } {
     ? {} : { since_utc_ns: int64NumberOrTextAt(record.since_utc_ns, `${path}.since_utc_ns`) };
 }
 
+function parseFaultProcessExitedDetails(value: unknown, path: string): FaultProcessExitedDetails {
+  const record = objectAt(value, path);
+  return {
+    ...omit('component_id', optionalString(record, 'component_id', path)),
+    ...omit('controllers_sha256', optionalString(record, 'controllers_sha256', path)),
+    ...omit('core_dumped', optionalBoolean(record, 'core_dumped', path)),
+    ...omit('exit_status', optionalNumber(record, 'exit_status', path)),
+    ...omit('fault_code', optionalString(record, 'fault_code', path)),
+    ...omit('fault_reason', optionalString(record, 'fault_reason', path)),
+    ...omit('missing_services', optionalStringArray(record, 'missing_services', path)),
+    ...omit('missing_topic_samples', optionalStringArray(record, 'missing_topic_samples', path)),
+    ...omit('pid', optionalNumber(record, 'pid', path)),
+    ...omit('robot_description_sha256', optionalString(record, 'robot_description_sha256', path)),
+  };
+}
+
 export function parseFault(value: unknown, path: string): Fault {
   const record = objectAt(value, path);
-  // A launch fault's details carry the launched process's last output lines.
-  const details = record.details === undefined || record.details === null
-    ? undefined : objectAt(record.details, `${path}.details`);
-  const outputTail = details === undefined ? undefined : optionalString(details, 'output_tail', `${path}.details`);
-  return withVendor(record, path, {
+  return {
     code: stringAt(record.code, `${path}.code`),
-    message: stringAt(record.message, `${path}.message`),
+    ...omit('reason', optionalString(record, 'reason', path)),
     clearable: booleanAt(record.clearable, `${path}.clearable`),
     operator_action: oneOf(FAULT_OPERATOR_ACTIONS, record.operator_action, `${path}.operator_action`),
-    ...(record.concerns === undefined || record.concerns === null
-      ? {} : { concerns: stringArrayAt(record.concerns, `${path}.concerns`) }),
+    ...omit('vendor_code', optionalString(record, 'vendor_code', path)),
+    ...optionalExternalText(record, path),
+    ...omit('concerns', optionalStringArray(record, 'concerns', path)),
     // An integer, or its decimal text above 2^53 - 1 (kept as a number).
     since_ns: Number(int64NumberOrTextAt(record.since_ns, `${path}.since_ns`)),
     ...sinceUtc(record, path),
-    ...(outputTail === undefined || outputTail === '' ? {} : { output_tail: outputTail }),
-  });
+    ...(record.details === undefined || record.details === null ? {}
+      : { details: parseFaultProcessExitedDetails(record.details, `${path}.details`) }),
+  };
 }
 
 export function parseComponentStop(value: unknown, path: string): ComponentStop {
   const record = objectAt(value, path);
-  return withVendor(record, path, {
+  return {
     code: oneOf(['estop'] as const, record.code, `${path}.code`),
-    message: stringAt(record.message, `${path}.message`),
+    ...omit('vendor_code', optionalString(record, 'vendor_code', path)),
+    ...optionalExternalText(record, path),
     // An integer, or its decimal text above 2^53 - 1 (kept as a number).
     since_ns: Number(int64NumberOrTextAt(record.since_ns, `${path}.since_ns`)),
     ...sinceUtc(record, path),
-  });
+  };
 }
 
 function optionalStop(record: JsonObject, key: string, path: string): ComponentStop | undefined {
@@ -123,7 +211,13 @@ function optionalStop(record: JsonObject, key: string, path: string): ComponentS
 
 function parseActionError(value: unknown, path: string): ActionError {
   const record = objectAt(value, path);
-  return withVendor(record, path, parseCodedError(record, path));
+  return {
+    code: stringAt(record.code, `${path}.code`),
+    ...omit('reason', optionalString(record, 'reason', path)),
+    ...omit('vendor_code', optionalString(record, 'vendor_code', path)),
+    ...optionalExternalText(record, path),
+    ...optionalTypedCause(record, path),
+  };
 }
 
 function parseActionPhase(value: unknown, path: string): ActionPhase {
@@ -159,7 +253,7 @@ export function parseComponentState(value: unknown, path: string): ComponentStat
   const fault = record.fault === undefined || record.fault === null
     ? undefined : parseFault(record.fault, `${path}.fault`);
   const stop = optionalStop(record, 'stop', path);
-  const reason = optionalCodedError(record, 'reason', path);
+  const reason = optionalReasonCode(record, 'reason', path);
   const action = record.action === undefined || record.action === null ? undefined : (() => {
     const row = objectAt(record.action, `${path}.action`);
     return {
@@ -224,7 +318,7 @@ export function parseCellLatch(value: unknown, path = 'cell_latch'): CellLatch {
     causes: arrayAt(record.causes, `${path}.causes`).map((item, index) => {
       const row = objectAt(item, `${path}.causes[${index}]`);
       const stop = optionalStop(row, 'stop', `${path}.causes[${index}]`);
-      const reason = optionalCodedError(row, 'reason', `${path}.causes[${index}]`);
+      const reason = optionalReasonCode(row, 'reason', `${path}.causes[${index}]`);
       return {
         component_id: stringAt(row.component_id, `${path}.causes[${index}].component_id`),
         kind: oneOf(LATCH_CAUSE_KINDS, row.kind, `${path}.causes[${index}].kind`),
@@ -237,7 +331,7 @@ export function parseCellLatch(value: unknown, path = 'cell_latch'): CellLatch {
   };
 }
 
-function nullableVendor(record: JsonObject, key: string, path: string): string | null {
+function nullableOwner(record: JsonObject, key: string, path: string): string | null {
   return record[key] === undefined || record[key] === null ? null : stringAt(record[key], `${path}.${key}`);
 }
 
@@ -245,12 +339,11 @@ function parseRecoveryCause(value: unknown, path: string): RecoveryCause {
   const record = objectAt(value, path);
   return {
     code: stringAt(record.code, `${path}.code`),
-    message: stringAt(record.message, `${path}.message`),
-    vendor_code: nullableVendor(record, 'vendor_code', path),
-    vendor_text: nullableVendor(record, 'vendor_text', path),
     clearable: booleanAt(record.clearable, `${path}.clearable`),
     operator_action: oneOf(FAULT_OPERATOR_ACTIONS, record.operator_action, `${path}.operator_action`),
     concerns: stringArrayAt(record.concerns, `${path}.concerns`),
+    ...omit('vendor_code', optionalString(record, 'vendor_code', path)),
+    ...optionalExternalText(record, path),
   };
 }
 
@@ -261,7 +354,7 @@ export function parseRecoveryPreflight(value: unknown, path = 'recovery_prefligh
     const row = objectAt(item, at);
     return {
       component_id: stringAt(row.component_id, `${at}.component_id`),
-      owner_id: nullableVendor(row, 'owner_id', at),
+      owner_id: nullableOwner(row, 'owner_id', at),
       cause: row.cause === null || row.cause === undefined ? null : parseRecoveryCause(row.cause, `${at}.cause`),
       stop: optionalStop(row, 'stop', at) ?? null,
       eligibility: oneOf(RECOVERY_ELIGIBILITIES, row.eligibility, `${at}.eligibility`),
@@ -295,7 +388,7 @@ export function parseSignalSamples(value: unknown, path = 'io_signals'): SignalS
 
 export function parseSetOutputResult(value: unknown, path = 'set_output'): SetOutputResult {
   const record = objectAt(value, path);
-  const error = optionalCodedError(record, 'error', path);
+  const error = optionalTypedError(record, 'error', path);
   return {
     outcome: oneOf(ACTION_OUTCOMES, record.outcome, `${path}.outcome`),
     ...(error === undefined ? {} : { error }),
@@ -311,7 +404,8 @@ export function parseRunReadiness(value: unknown, path = 'run_readiness'): RunRe
     blocked_reasons: arrayAt(record.blocked_reasons, `${path}.blocked_reasons`).map((item, index) => {
       const at = `${path}.blocked_reasons[${index}]`;
       const row = objectAt(item, at);
-      const reason: RunBlockedReason = parseCodedError(row, at);
+      // The REST rendering's `message` is not read: the GUI renders from the catalogue.
+      const reason: RunBlockedReason = { code: stringAt(row.code, `${at}.code`), ...optionalTypedCause(row, at) };
       for (const key of ['component_id', 'rule_id', 'signal_id', 'scope'] as const) {
         const id = optionalString(row, key, at);
         if (id !== undefined) reason[key] = id;
@@ -328,7 +422,7 @@ export function parseRunReadiness(value: unknown, path = 'run_readiness'): RunRe
 export function parseProgramRunEnd(value: unknown, path = 'run_end'): ProgramRunEnd {
   const record = objectAt(value, path);
   const details = objectAt(record.details, `${path}.details`);
-  const error = optionalCodedError(details, 'error', `${path}.details`);
+  const error = optionalTypedError(details, 'error', `${path}.details`);
   const stoppedBy = details.stopped_by === undefined || details.stopped_by === null
     ? undefined : oneOf(['operator', 'rule'] as const, details.stopped_by, `${path}.details.stopped_by`);
   const parsed: ProgramRunEnd['details'] = {
@@ -349,9 +443,7 @@ export function parseApplyPreview(value: unknown, path = 'apply_preview'): Apply
     components: arrayAt(record.components, `${path}.components`).map((item, index) => {
       const at = `${path}.components[${index}]`;
       const row = objectAt(item, at);
-      const rowError = optionalCodedError(row, 'error', at);
       return {
-        ...(rowError === undefined ? {} : { error: rowError }),
         component_id: stringAt(row.component_id, `${at}.component_id`),
         disposition: oneOf(APPLY_DISPOSITIONS, row.disposition, `${at}.disposition`),
         reasons: stringArrayAt(row.reasons, `${at}.reasons`),
@@ -460,7 +552,7 @@ function parseCollisionRuleChange(value: unknown, path: string): ApplyCollisionR
 
 export function parseApplyResult(value: unknown, path = 'apply_result'): ApplyResult {
   const record = objectAt(value, path);
-  const error = optionalCodedError(record, 'error', path);
+  const error = optionalApplyCodedError(record, 'error', path);
   return {
     outcome: oneOf(['succeeded', 'failed'] as const, record.outcome, `${path}.outcome`),
     components: parseApplyResultComponents(record.components, `${path}.components`),
@@ -473,7 +565,7 @@ export function parseApplyResultComponents(value: unknown, path: string): ApplyR
   return arrayAt(value, path).map((item, index) => {
     const at = `${path}[${index}]`;
     const row = objectAt(item, at);
-    const rowError = optionalCodedError(row, 'error', at);
+    const rowError = optionalApplyCodedError(row, 'error', at);
     return {
       component_id: stringAt(row.component_id, `${at}.component_id`),
       disposition: oneOf(APPLY_DISPOSITIONS, row.disposition, `${at}.disposition`),

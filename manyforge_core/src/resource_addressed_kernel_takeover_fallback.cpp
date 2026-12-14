@@ -26,22 +26,20 @@ namespace {
 
 Result<void> ResourceAddressedExecutionKernel::begin_motion_takeover_fallback(
     const OperationNumber& incumbent_id, const OperationNumber& candidate_id, ErrorDTO cause) {
-  // Obtained before the Kernel lock: the thread's first Stop reserves it.
-  StopHandoff& handoff = thread_stop_handoff();
+  auto scratch = acquire_stop_scratch();
+  StopHandoff& handoff = scratch.handoff();
   Result<void> rules_removed = Result<void>::Ok();
   {
     std::lock_guard lock(state_mutex_);
     auto* source = find_active_operation_locked(incumbent_id);
     if (!source || source->pending_motion_takeover.empty() ||
         source->pending_motion_takeover.key() != candidate_id)
-      return reject<void>("Takeover fallback lost its accepted candidate",
-                          "motion_takeover_candidate_stale");
+      return reject<void>(ErrorReason::motion_takeover_candidate_stale);
     auto& candidate = *source->pending_motion_takeover.mapped();
     if (candidate.motion_takeover_spring_fallback) return Result<void>::Ok();
     if (source->participants.size() != 1U || source->state.stop_event_id ||
         source->stop_effect_in_flight)
-      return reject<void>("Another Stop already owns the takeover source",
-                          "motion_takeover_stop_selection_stale");
+      return reject<void>(ErrorReason::motion_takeover_stop_selection_stale);
     // The candidate's rule, registered at its send, ends with this hand-over
     // attempt (OD-223); a successor started from rest registers its own at
     // the ordinary dispatch barrier.
@@ -110,12 +108,10 @@ Result<void> ResourceAddressedExecutionKernel::advance_motion_takeover_fallback(
       return Result<void>::Ok();
     auto& candidate = *source->pending_motion_takeover.mapped();
     if (!candidate.motion_takeover_spring_fallback || candidate.participants.size() != 1U)
-      return reject<void>("Takeover fallback lost its immutable context",
-                          "motion_takeover_fallback_context_missing");
+      return reject<void>(ErrorReason::motion_takeover_fallback_context_missing);
     const auto& fallback = *candidate.motion_takeover_spring_fallback;
     if (source->takeover_cancelled)
-      return reject<void>("A newer Stop superseded takeover fallback",
-                          "motion_takeover_stop_selection_stale");
+      return reject<void>(ErrorReason::motion_takeover_stop_selection_stale);
     auto& participant = candidate.participants.front();
     engine = participant.prepared_motion_engine;
     preparation_id = participant.preparation_id;
@@ -130,9 +126,7 @@ Result<void> ResourceAddressedExecutionKernel::advance_motion_takeover_fallback(
       refusal = fallback.smooth_failure;
     if (engine == nullptr || !participant.takeover_preparation ||
         !participant.takeover_preparation_budget_ns)
-      refusal = error(std::string(kErrorExecutionRejected),
-                      "Spring return has no admitted successor preparation authority",
-                      "motion_takeover_fallback_preparation_unavailable");
+      refusal = MakeError(kErrorExecutionRejected, ErrorReason::motion_takeover_fallback_preparation_unavailable);
     // Reserve while the conservative submission-gate fact still describes the
     // old key. Only the settled owner CAS may publish this future authority.
     // Cleanup can precede point publication; key reservation needs no point.
@@ -164,9 +158,7 @@ Result<void> ResourceAddressedExecutionKernel::advance_motion_takeover_fallback(
           cold.state == ResolvedPreparedMotionExecutionStateDTO::kCancelledPreDispatch) {
         const auto failed = fail_pending_motion_takeover(
             incumbent_id, candidate_id,
-            cold.error.value_or(error(std::string(kErrorExecutionRejected),
-                                      "Attached spring successor computation failed",
-                                      "motion_takeover_fallback_preparation_failed")));
+            cold.error.value_or(MakeError(kErrorExecutionRejected, ErrorReason::motion_takeover_fallback_preparation_failed)));
         return failed.ok() ? Result<void>::Ok() : Result<void>::Err(failed.error());
       }
       if (!settled || cold.state != ResolvedPreparedMotionExecutionStateDTO::kColdPrepared)
@@ -179,8 +171,7 @@ Result<void> ResourceAddressedExecutionKernel::advance_motion_takeover_fallback(
           return Result<void>::Ok();
         auto& candidate = *source->pending_motion_takeover.mapped();
         if (source->takeover_cancelled)
-          return reject<void>("A newer Stop superseded cold retirement",
-                              "motion_takeover_stop_selection_stale");
+          return reject<void>(ErrorReason::motion_takeover_stop_selection_stale);
         auto& participant = candidate.participants.front();
         if (participant.prepare_in_flight) return Result<void>::Ok();
         participant.prepare_in_flight = true;
@@ -194,9 +185,7 @@ Result<void> ResourceAddressedExecutionKernel::advance_motion_takeover_fallback(
         auto* source = find_active_operation_locked(incumbent_id);
         if (!source || source->pending_motion_takeover.empty() ||
             source->pending_motion_takeover.key() != candidate_id) {
-          return reject<void>("Borrowed spring retirement lost its owner",
-                              "motion_takeover_preparation_owner_lost",
-                              ErrorCode::kInvariantViolation);
+          return reject<void>(ErrorReason::motion_takeover_preparation_owner_lost, ErrorCode::kInvariantViolation);
         }
         auto& candidate = *source->pending_motion_takeover.mapped();
         auto& participant = candidate.participants.front();
@@ -220,8 +209,7 @@ Result<void> ResourceAddressedExecutionKernel::advance_motion_takeover_fallback(
       if (superseded) {
         const auto failed = fail_pending_motion_takeover(
             incumbent_id, candidate_id,
-            error(std::string(kErrorExecutionRejected), "Operator Stop superseded cold promotion",
-                  "motion_takeover_stop_selection_stale"));
+            MakeError(kErrorExecutionRejected, ErrorReason::motion_takeover_stop_selection_stale));
         return failed.ok() ? Result<void>::Ok() : Result<void>::Err(failed.error());
       }
       return advance_motion_takeover_fallback(incumbent_id, candidate_id);
@@ -238,8 +226,7 @@ Result<void> ResourceAddressedExecutionKernel::advance_motion_takeover_fallback(
       if (!fallback.stage || !fallback.return_point || participant.prepare_in_flight)
         return Result<void>::Ok();
       if (source->takeover_cancelled)
-        return reject<void>("A newer Stop superseded cold admission",
-                            "motion_takeover_stop_selection_stale");
+        return reject<void>(ErrorReason::motion_takeover_stop_selection_stale);
       prepare = *participant.takeover_preparation;
       prepare->replacement = ResolvedPreparedMotionReplacementContextDTO{
           {},
@@ -261,8 +248,7 @@ Result<void> ResourceAddressedExecutionKernel::advance_motion_takeover_fallback(
           return Result<void>::Ok();
         auto& participant = source->pending_motion_takeover.mapped()->participants.front();
         if (participant.preparation_id != preparation_id)
-          return reject<void>("Takeover preparation changed while its cleanup returned",
-                              "motion_takeover_preparation_stale");
+          return reject<void>(ErrorReason::motion_takeover_preparation_stale);
         participant.preparation_id = 0U;
         participant.subordinate_id = 0U;
         participant.prepared_participant.reset();
@@ -280,8 +266,7 @@ Result<void> ResourceAddressedExecutionKernel::advance_motion_takeover_fallback(
       try {
         return engine->PrepareMotion(std::move(*prepare));
       } catch (...) {
-        return reject<std::uint64_t>("Spring successor preparation raised before dispatch",
-                                     "motion_takeover_fallback_prepare_exception");
+        return reject<std::uint64_t>(ErrorReason::motion_takeover_fallback_prepare_exception);
       }
     }();
     {
@@ -290,9 +275,7 @@ Result<void> ResourceAddressedExecutionKernel::advance_motion_takeover_fallback(
       if (!source || source->pending_motion_takeover.empty() ||
           source->pending_motion_takeover.key() != candidate_id) {
         // The parent advancement borrow must retain this owner until return.
-        return reject<void>("Borrowed takeover preparation lost its owner",
-                            "motion_takeover_preparation_owner_lost",
-                            ErrorCode::kInvariantViolation);
+        return reject<void>(ErrorReason::motion_takeover_preparation_owner_lost, ErrorCode::kInvariantViolation);
       }
       auto& participant = source->pending_motion_takeover.mapped()->participants.front();
       participant.prepare_in_flight = false;
@@ -316,9 +299,7 @@ Result<void> ResourceAddressedExecutionKernel::advance_motion_takeover_fallback(
   if (observed.value().state == ResolvedPreparedMotionExecutionStateDTO::kPreparationFailed ||
       observed.value().state == ResolvedPreparedMotionExecutionStateDTO::kCancelledPreDispatch) {
     const auto failure = observed.value().error.value_or(
-        error(std::string(kErrorExecutionRejected),
-              "Spring successor preparation ended without dispatch authority",
-              "motion_takeover_fallback_preparation_failed"));
+        MakeError(kErrorExecutionRejected, ErrorReason::motion_takeover_fallback_preparation_failed));
     const auto failed = fail_pending_motion_takeover(incumbent_id, candidate_id, failure);
     return failed.ok() ? Result<void>::Ok() : Result<void>::Err(failed.error());
   }

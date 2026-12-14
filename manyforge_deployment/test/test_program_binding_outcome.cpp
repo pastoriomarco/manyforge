@@ -1,5 +1,6 @@
 #include <gtest/gtest.h>
 
+#include <manyforge_core/types/typed_error.hpp>
 #include <manyforge_deployment/program_binding_outcome.hpp>
 
 #include <string>
@@ -42,13 +43,13 @@ TEST(ProgramBindingOutcome, RoundTripsExactDirectTargetsAndDigest) {
   EXPECT_EQ(encoded.find("role_assignment"), std::string::npos);
   EXPECT_THROW(
       static_cast<void>(DecodeProgramNonExecutableOutcome(encoded + " ")),
-      ProgramBindingOutcomeError);
+      manyforge::core::ProblemError);
   auto unknown = encoded;
   const auto position = unknown.find("component_missing");
   ASSERT_NE(position, std::string::npos);
   unknown.replace(position, 17U, "component_absent_");
   EXPECT_THROW(static_cast<void>(DecodeProgramNonExecutableOutcome(unknown)),
-               ProgramBindingOutcomeError);
+               manyforge::core::ProblemError);
 }
 
 TEST(ProgramBindingOutcome, RequiresUniqueSortedTargetsAndBoundedDetails) {

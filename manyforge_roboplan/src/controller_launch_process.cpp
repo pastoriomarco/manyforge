@@ -3,6 +3,8 @@
 #include <manyforge_content_identity/content_identity.hpp>
 
 #include <manyforge_core/time/ischeduler.hpp>
+#include <manyforge_core/types/typed_error.hpp>
+#include <manyforge_link_schema/external_text.hpp>
 
 #include <atomic>
 #include <cerrno>
@@ -37,8 +39,17 @@ extern char **environ;
 namespace manyforge::roboplan_backend {
 namespace {
 
-[[noreturn]] void fail(const std::string &message) {
-  throw ControllerLaunchProcessError("controller launch: " + message);
+[[noreturn]] void fail_closing() {
+  auto error = core::MakeError("component_not_ready", core::ErrorReason::owner_closing);
+  error.producer = "execution_host";
+  throw core::TypedError(std::move(error));
+}
+
+[[noreturn]] void fail_spawn(const int error_number) {
+  auto error = core::MakeError("component_process_start_failed");
+  error.producer = "execution_host";
+  core::SetExternalText(error, std::strerror(error_number));
+  throw core::TypedError(std::move(error));
 }
 
 constexpr std::string_view kRos2 = "ros2";
@@ -77,7 +88,7 @@ constexpr std::string_view kAiModelLaunchFile = "ai_model.launch.py";
   // value is an omitted argument, never `name:=`.
   if (separator == std::string::npos || separator == 0U ||
       separator + 2U == argument.size()) {
-    fail("launch argument '" + argument + "' is not one name:=value pair");
+    throw core::ProblemError(argument, core::ProblemKind::syntax);
   }
   return argument.substr(0U, separator);
 }
@@ -108,8 +119,8 @@ void require_artifacts(const ControllerLaunchArtifacts &artifacts,
       artifacts.controllers_file.empty() ||
       artifacts.robot_description_sha256.empty() ||
       artifacts.controllers_sha256.empty()) {
-    fail("component '" + artifacts.controllable_component_id +
-         "' has no complete written artifacts for this lane");
+    throw core::ProblemError("artifacts." + artifacts.controllable_component_id,
+                             core::ProblemKind::incomplete);
   }
 }
 
@@ -288,23 +299,26 @@ resolve_executable(const std::string &name) {
 void prepare_upstream_log_directory(
     const std::filesystem::path &artifacts_root) {
   if (artifacts_root.empty() || !artifacts_root.is_absolute())
-    fail("the artifacts root must be a nonempty absolute directory");
+    throw core::ProblemError("artifacts_root", core::ProblemKind::invalid_value);
   const auto upstream_logs = artifacts_root / "ros";
   const auto ros_home = artifacts_root / "ros-home";
   std::error_code directory_error;
   for (const auto &directory : {upstream_logs, ros_home}) {
     std::filesystem::create_directories(directory, directory_error);
     if (directory_error)
-      fail("cannot prepare upstream directory " + directory.string() + ": " +
-           directory_error.message());
+      throw core::ProblemError(directory.string(), core::ProblemKind::unavailable,
+                               directory_error.message());
   }
   for (const auto &directory : {artifacts_root, upstream_logs, ros_home}) {
-    if (!std::filesystem::is_directory(directory, directory_error) ||
-        directory_error)
-      fail("not a usable artifact directory: " + directory.string());
+    if (!std::filesystem::is_directory(directory, directory_error)) {
+      if (directory_error)
+        throw core::ProblemError(directory.string(), core::ProblemKind::unavailable,
+                                 directory_error.message());
+      throw core::ProblemError(directory.string(), core::ProblemKind::wrong_type);
+    }
     if (::faccessat(AT_FDCWD, directory.c_str(), W_OK | X_OK, AT_EACCESS) != 0)
-      fail("artifact directory is not writable/searchable: " +
-           directory.string() + ": " + std::strerror(errno));
+      throw core::ProblemError(directory.string(), core::ProblemKind::unavailable,
+                               std::strerror(errno));
   }
 }
 
@@ -329,10 +343,11 @@ struct SpawnRequest final {
 spawn_now(const std::vector<std::string> &argv,
           const std::filesystem::path &artifacts_root,
           const int parent_death_signal) {
-  if (argv.empty()) fail("empty command");
+  if (argv.empty())
+    throw core::ProblemError("argv", core::ProblemKind::empty);
   const auto executable = resolve_executable(argv.front());
   if (!executable.has_value()) {
-    fail("'" + argv.front() + "' is not an executable on PATH");
+    throw core::ProblemError(argv.front(), core::ProblemKind::missing);
   }
   const auto upstream_logs = artifacts_root / "ros";
   // Prepare complete private exec inputs before fork; never mutate host
@@ -352,20 +367,22 @@ spawn_now(const std::vector<std::string> &argv,
   environment_args.push_back(nullptr);
   int output[2];
   if (::pipe2(output, O_CLOEXEC) != 0)
-    fail("cannot prepare the child's output pipe");
+    fail_spawn(errno);
   // Only the read end is nonblocking. Child writes retain normal ROS semantics.
   if (::fcntl(output[0], F_SETFL, O_NONBLOCK) < 0) {
+    const int reader_errno = errno;
     ::close(output[0]);
     ::close(output[1]);
-    fail("cannot prepare the child's output reader");
+    fail_spawn(reader_errno);
   }
   const int null_fd = ::open("/dev/null", O_RDONLY | O_CLOEXEC);
   int report[2];
   if (null_fd < 0 || ::pipe2(report, O_CLOEXEC) != 0) {
+    const int descriptor_errno = errno;
     ::close(output[0]);
     ::close(output[1]);
     if (null_fd >= 0) ::close(null_fd);
-    fail("cannot prepare the child's descriptors");
+    fail_spawn(descriptor_errno);
   }
   std::vector<char *> args;
   for (const auto &argument : argv) {
@@ -414,7 +431,7 @@ spawn_now(const std::vector<std::string> &argv,
   if (child < 0) {
     ::close(output[0]);
     ::close(report[0]);
-    fail(std::string("fork failed: ") + std::strerror(fork_errno));
+    fail_spawn(fork_errno);
   }
   int child_errno = 0;
   ssize_t read_bytes = 0;
@@ -426,8 +443,7 @@ spawn_now(const std::vector<std::string> &argv,
     ::close(output[0]);
     while (::waitpid(child, nullptr, 0) < 0 && errno == EINTR) {
     }
-    fail("'" + *executable + "' could not be started: " +
-         std::strerror(child_errno));
+    fail_spawn(child_errno);
   }
   // The leader is this thread's unreaped child, so its pid names it exactly.
   const int exit_fd = static_cast<int>(::syscall(SYS_pidfd_open, child, 0));
@@ -437,8 +453,7 @@ spawn_now(const std::vector<std::string> &argv,
     ::close(output[0]);
     while (::waitpid(child, nullptr, 0) < 0 && errno == EINTR) {
     }
-    fail("'" + *executable + "' could not be watched for its exit: " +
-         std::strerror(pidfd_errno));
+    fail_spawn(pidfd_errno);
   }
   return SpawnResult{child, output[0], exit_fd};
 }
@@ -449,8 +464,8 @@ ControllerLaunchCommand
 ros2_control_launch_command(const ControllerLaunchArtifacts &artifacts) {
   require_artifacts(artifacts, ControllerLaunchLane::kRos2Control);
   if (artifacts.launch_arguments.empty()) {
-    fail("component '" + artifacts.controllable_component_id +
-         "' has no launch arguments");
+    throw core::ProblemError("launch_arguments." + artifacts.controllable_component_id,
+                             core::ProblemKind::missing);
   }
   ControllerLaunchCommand command;
   command.controllable_component_id = artifacts.controllable_component_id;
@@ -463,7 +478,7 @@ ros2_control_launch_command(const ControllerLaunchArtifacts &artifacts) {
   std::vector<std::string> hardware;
   for (const auto &argument : artifacts.launch_arguments) {
     if (!names.insert(argument_name(argument)).second) {
-      fail("ros2_control launch argument repeated: " + argument);
+      throw core::ProblemError(argument_name(argument), core::ProblemKind::duplicate);
     }
     if (argument.starts_with("hardware_")) hardware.push_back(argument);
     command.argv.push_back(argument);
@@ -492,8 +507,8 @@ isaac_gripper_launch_command(const ControllerLaunchArtifacts &artifacts,
       artifacts.robot_description_file.empty() ||
       artifacts.robot_description_sha256.empty() ||
       bridge.has_value() != gripper_state_freshness_timeout_s.has_value()) {
-    fail("Isaac tool '" + artifacts.controllable_component_id +
-         "' has no complete description or bridge feedback budget");
+    throw core::ProblemError("artifacts." + artifacts.controllable_component_id,
+                             core::ProblemKind::incomplete);
   }
   std::vector<std::string> arguments{
       "robot_description_file:=" + artifacts.robot_description_file.string(),
@@ -965,25 +980,34 @@ ControllerLaunchProcess::output_snapshot() const {
   return output_->read();
 }
 
-std::string LaunchOutputTailDetail(std::string_view retained) {
+core::ExternalText LaunchOutputTailDetail(std::string_view retained) {
+  core::ExternalText tail;
   while (!retained.empty() && (retained.back() == '\n' || retained.back() == '\r' ||
                                retained.back() == ' '))
     retained.remove_suffix(1U);
-  if (retained.size() > kLaunchOutputTailBytes)
-    retained.remove_prefix(retained.size() - kLaunchOutputTailBytes);
+  // OD-552: the output is kept, never dropped: each invalid byte as `\xNN`,
+  // the rest NFC; the tail's bounds then cut it from the front.
+  const std::string escaped = content_identity::utf8_nfc_escaping_invalid(retained);
+  std::size_t start = 0U;
+  if (escaped.size() > kLaunchOutputTailBytes) {
+    start = escaped.size() - kLaunchOutputTailBytes;
+    tail.cut = true;
+  }
   std::size_t lines = 1U;
-  for (auto index = retained.size(); index > 0U; --index)
-    if (retained[index - 1U] == '\n' && ++lines > kLaunchOutputTailLines) {
-      retained.remove_prefix(index);
+  for (auto index = escaped.size(); index > start; --index)
+    if (escaped[index - 1U] == '\n' && ++lines > kLaunchOutputTailLines) {
+      start = index;
+      tail.cut = true;
       break;
     }
-  while (!retained.empty() &&
-         (static_cast<unsigned char>(retained.front()) & 0xC0U) == 0x80U)
-    retained.remove_prefix(1U);
-  return content_identity::is_utf8_nfc(retained) ? std::string(retained) : std::string();
+  // The kept part starts at a UTF-8 lead byte, and never inside an escape.
+  while (start < escaped.size() && (static_cast<unsigned char>(escaped[start]) & 0xC0U) == 0x80U) ++start;
+  if (const std::size_t escape = link::EscapeBegin(escaped, start); escape != start) start = escape + 4U;
+  tail.text = escaped.substr(std::min(start, escaped.size()));
+  return tail;
 }
 
-std::string ControllerLaunchProcess::output_tail_detail() const {
+core::ExternalText ControllerLaunchProcess::output_tail_detail() const {
   std::lock_guard lock(output_->mutex);
   return LaunchOutputTailDetail(output_->snapshot.tail);
 }
@@ -1196,7 +1220,7 @@ struct ControllerLaunchSupervisor::Spawner final {
   explicit Spawner(ControllerLaunchSupervisor &supervisor) : owner(supervisor) {
     wake_fd = ::eventfd(0U, EFD_CLOEXEC | EFD_NONBLOCK);
     if (wake_fd < 0)
-      fail("cannot prepare the spawner wake descriptor");
+      fail_spawn(errno);
     try {
       host_output = std::make_shared<ControllerLaunchProcess::Output>(
           "", ::getpid(), true);
@@ -1406,7 +1430,7 @@ struct ControllerLaunchSupervisor::Spawner final {
     auto result = request.result.get_future();
     {
       std::lock_guard lock(mutex);
-      if (closing) fail("the supervisor is closing");
+      if (closing) fail_closing();
       queue.push_back(&request);
     }
     notify();
@@ -1474,10 +1498,11 @@ ControllerLaunchSupervisor::ensure(const ControllerLaunchCommand &command,
                                    std::string context) {
   if (command.controllable_component_id.empty() || command.argv.empty() ||
       command.identity.empty()) {
-    fail("incomplete launch command");
+    throw core::ProblemError("launch_command", core::ProblemKind::incomplete);
   }
+  // Refused before any predecessor wait or stop, as before.
   if (artifacts_root.empty() || !artifacts_root.is_absolute())
-    fail("the artifacts root must be a nonempty absolute directory");
+    throw core::ProblemError("artifacts_root", core::ProblemKind::invalid_value);
   const auto &component = command.controllable_component_id;
   const auto not_starting = [&] { return !starting_.contains(component); };
   while (true) {
@@ -1487,8 +1512,7 @@ ControllerLaunchSupervisor::ensure(const ControllerLaunchCommand &command,
       // A start of this component in progress is awaited (lock released) and
       // its result read, as the map lock was awaited across its spawn before.
       start_done_.wait(lock, not_starting);
-      if (host_shutdown_started_)
-        fail("controller launch submission is closed for host shutdown");
+      if (host_shutdown_started_) fail_closing();
       const auto found = processes_.find(command.controllable_component_id);
       if (found != processes_.end())
         predecessor = found->second.current;
@@ -1511,8 +1535,7 @@ ControllerLaunchSupervisor::ensure(const ControllerLaunchCommand &command,
         predecessor->stop(stop_grace_);
     }
     std::unique_lock lock(mutex_);
-    if (host_shutdown_started_)
-      fail("controller launch submission is closed for host shutdown");
+    if (host_shutdown_started_) fail_closing();
     if (!not_starting()) {
       // Another caller began this component's start meanwhile: await it, then
       // reconsider, as for any concurrent ownership change.
@@ -1577,7 +1600,8 @@ ControllerLaunchSupervisor::ensure(const ControllerLaunchCommand &command,
 ControllerLaunchSupervisor::Ensured
 ControllerLaunchSupervisor::restart(const std::shared_ptr<ControllerLaunchProcess> &current,
                                     std::string context) {
-  if (!current) fail("no controller launch to restart");
+  if (!current)
+    throw core::ProblemError("process", core::ProblemKind::missing);
   // The stopped occurrence is no longer running: `ensure` starts its command
   // again (the artifacts root is the parent of its ROS_LOG_DIR).
   current->stop(stop_grace_);
@@ -1805,12 +1829,25 @@ std::optional<std::string> ProjectControllerLaunchFault(
   return DescribeControllerLaunchFault(*state.exit_evidence);
 }
 
+std::optional<Ros2ControlProcessExit> ControllerLaunchProcessExit(
+    const ControllerLaunchCachedFaultState &state) {
+  if (!ProjectControllerLaunchFault(state)) return std::nullopt;
+  Ros2ControlProcessExit exit;
+  if (state.exit_evidence) {
+    exit.pid = state.exit_evidence->pid;
+    exit.core_dumped = state.exit_evidence->core_dumped;
+    exit.robot_description_sha256 = state.exit_evidence->robot_description_sha256;
+    exit.controllers_sha256 = state.exit_evidence->controllers_sha256;
+  }
+  return exit;
+}
+
 std::function<std::optional<std::string>()>
 ControllerLaunchSupervisor::fault_source(
     std::shared_ptr<ControllerLaunchProcess> process,
     std::function<ControllerLaunchReadinessEvidence()> readiness) {
   if (process == nullptr)
-    fail("fault source has no process");
+    throw core::ProblemError("process", core::ProblemKind::missing);
   if (readiness) {
     // The exit cleanup (requested at the exit itself) captures the same.
     std::lock_guard lock(process->mutex_);

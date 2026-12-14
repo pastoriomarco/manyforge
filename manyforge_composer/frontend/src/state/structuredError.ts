@@ -1,5 +1,6 @@
-import type { StructuredError } from '../types/api';
-import { ageText } from './componentPresentation';
+import type { FailureDetails, FailureOrigin, ProgramRunStatus, StructuredError } from '../types/api';
+import type { HistorianEventSummary } from '../types/headless';
+import { ageText, codedErrorText, typedErrorText } from './componentPresentation';
 import { refusalMembershipConditionIds } from './operatorAlarmRefusal';
 
 /**
@@ -169,4 +170,45 @@ export function structuredErrorText(error: StructuredError): string {
   const { title, message, rows } = formatStructuredError(error);
   const lead = message || title;
   return rows.length === 0 ? lead : `${lead} (${rowsText(rows)})`;
+}
+
+/** A typed error's details as display details: the scalar values only (never shown raw). */
+export function scalarDetails(details: Record<string, unknown> | null): FailureDetails | null {
+  return details === null ? null : Object.fromEntries(Object.entries(details).filter(
+    (entry): entry is [string, string | number | boolean | null] => entry[1] === null
+      || ['string', 'number', 'boolean'].includes(typeof entry[1]),
+  )) as FailureDetails;
+}
+
+/**
+ * A typed error for display: the catalogue text of its code and reason, its
+ * marked external text and its cause (`typedErrorText`), the scalar details
+ * and the origin.
+ */
+export function typedErrorDisplay(
+  error: Parameters<typeof typedErrorText>[0] & { code: string; details: Record<string, unknown> | null },
+  origin: FailureOrigin | null,
+): StructuredError {
+  return { code: error.code, message: typedErrorText(error), details: scalarDetails(error.details), origin };
+}
+
+/**
+ * Why the run is in its state, for display: the run's typed error, or the
+ * hold's reason code alone; null when it names none.
+ */
+export function runReason(
+  run: Pick<ProgramRunStatus, 'error' | 'reasonCode' | 'origin'>,
+): StructuredError | null {
+  if (run.error !== null) return typedErrorDisplay(run.error, run.origin);
+  return run.reasonCode === null ? null : typedErrorDisplay({ code: run.reasonCode, details: null }, run.origin);
+}
+
+/**
+ * A History row's text: the catalogue text of the record's typed error (its code and reason) or
+ * of its event token (its code alone, OD-561), else its humanized event type.
+ */
+export function historianEventText(event: Pick<HistorianEventSummary, 'eventType' | 'code' | 'reason'>): string {
+  return event.code === undefined
+    ? humanizeReasonCode(event.eventType)
+    : codedErrorText({ code: event.code, reason: event.reason });
 }

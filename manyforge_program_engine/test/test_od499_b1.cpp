@@ -46,11 +46,9 @@ void PostFailedAssessment(OwnerRig &rig, const std::uint64_t request) {
             {"resident", CanonicalValue(true)}}));
 }
 
-Object Failed(const std::string &node) {
+Object Failed() {
   return {{"outcome", Text("failed")},
-          {"terminal_error", Obj({{"code", Text("planning_failed")},
-                                  {"message", Text("no path for " + node)},
-                                  {"details", Obj({})}})}};
+          {"terminal_error", Obj({{"code", Text("planning_failed")}, {"details", Obj({})}})}};
 }
 
 /// Both motions of the Parallel `all` hold their failures; `one_frame`
@@ -68,7 +66,7 @@ std::unique_ptr<OwnerRig> TwoFailures(const bool one_frame) {
   }
   rig->engine.Settle();
   for (const auto &node : kBoth) {
-    rig->Arrive(rig->Submit(node), Failed(node));
+    rig->Arrive(rig->Submit(node), Failed());
     if (!one_frame)
       rig->engine.Settle();  // the next failure comes after the first is held
   }

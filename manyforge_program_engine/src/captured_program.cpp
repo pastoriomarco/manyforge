@@ -52,20 +52,14 @@ template <class Rule>
   return std::find(std::begin(set), std::end(set), value) != std::end(set);
 }
 
-[[nodiscard]] TypedError Unresolved(const std::string &path, const std::string &problem) {
-  link::HistErrorDetailsProgramCaptureResolutionFailedIn details;
-  details.path = path;
-  const std::string message = "the captured Program cannot be read: " + path + ": " + problem;
-  return TypedError::Encode(codes::kProgramCaptureResolutionFailed, message, details);
-}
-
-/// A code without a details shape of its own (error_details.fbs): the
-/// fallback arm's text members, in key order.
-[[nodiscard]] TypedError PlainWith(const std::string_view code, const std::string &message,
-                                   std::vector<link::ExecutionErrorDetailEntryIn> members) {
-  std::sort(members.begin(), members.end(),
-            [](const link::ExecutionErrorDetailEntryIn &a, const link::ExecutionErrorDetailEntryIn &b) { return a.key < b.key; });
-  return TypedError::Plain(code, message, {}, {members.data(), members.size()});
+[[nodiscard]] TypedError Unresolved(const std::string &path, const ProblemKind kind) {
+  link::ValidationProblemIn problem;
+  problem.path = path;
+  problem.problem = kind;
+  link::ErrorDetailsProgramNodeIn details;
+  details.problem = &problem;
+  return TypedError::Encode(codes::kProgramCaptureResolutionFailed, ErrorReason::captured_program_unreadable,
+                            details);
 }
 
 [[nodiscard]] std::string Text(const flatbuffers::String *text) {
@@ -95,7 +89,7 @@ class Compiler {
     row.parent = inherited.parent;
     const NodeKindExecution *execution = catalog_.Execution(row.kind);
     if (execution == nullptr)
-      return Unresolved("program.tree." + row.instance_id, "node kind " + row.node_id + " is not in the catalog");
+      return Unresolved("program.tree." + row.instance_id, ProblemKind::unknown_reference);
     const auto &children = *node.children();
     row.leaf = children.size() == 0U && execution->owner_api != "orchestration.control_flow";
     row.owner_api = execution->owner_api;
@@ -209,7 +203,7 @@ class Compiler {
         return refused;
     }
     if (!ids_.insert(row.instance_id).second)
-      return Unresolved("program.tree." + row.instance_id, "instance_id " + row.instance_id + " is duplicated");
+      return Unresolved("program.tree." + row.instance_id, ProblemKind::duplicate);
     program_.nodes.push_back(std::move(row));
     return std::nullopt;
   }
@@ -256,16 +250,12 @@ std::variant<CapturedProgram, TypedError> CompileCapturedProgram(
     const link::ProgramDocument &program, const CatalogParameterRules &catalog,
     const std::vector<std::string> &deployment_rule_keys) {
   const std::string version = Text(program.api_version());
-  if (version != kProgramApiVersion)
-    return PlainWith(codes::kProgramFormatUnsupported,
-                     "Program format '" + version + "' is unsupported; expected '" +
-                         std::string(kProgramApiVersion) +
-                         "'. A Scenario saved by an earlier version is converted by Upgrade and "
-                         "load in the Composer's Load dialog.",
-                     {{"actual_api_version", version}, {"supported_api_version", kProgramApiVersion}});
-  if (program.catalog()->api_version()->string_view() != kNodeCatalogApiVersion)
-    return Unresolved("program.catalog", "the catalog selector is not " +
-                                             std::string(kNodeCatalogApiVersion));
+  if (version != kProgramApiVersion) {
+    link::ErrorDetailsLinkVersionIn details;
+    details.actual_api_version = version;
+    details.supported_api_version = kProgramApiVersion;
+    return TypedError::Encode(codes::kProgramFormatUnsupported, details);
+  }
   Compiler compiler(catalog);
   CapturedProgram &captured = compiler.program();
   captured.program_revision = Text(program.program_revision());
@@ -285,8 +275,11 @@ std::optional<TypedError> RequireKnownRules(const CapturedProgram &program,
                                             const std::vector<std::string> &deployment_rule_ids) {
   for (const auto &rule : program.activated_rules)
     if (std::find(deployment_rule_ids.begin(), deployment_rule_ids.end(), rule) ==
-        deployment_rule_ids.end())
-      return PlainWith(codes::kRuleUnknown, "Rule " + rule + " is not in the Deployment", {{"rule_id", rule}});
+        deployment_rule_ids.end()) {
+      link::ErrorDetailsIoSignalIn details;
+      details.rule_id = rule;
+      return TypedError::Encode(codes::kRuleUnknown, details);
+    }
   return std::nullopt;
 }
 

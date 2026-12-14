@@ -11,6 +11,8 @@
 #include <set>
 #include <string>
 #include <utility>
+#include <memory>
+#include <string_view>
 #include <vector>
 
 namespace manyforge::headless {
@@ -22,8 +24,17 @@ namespace deployment = manyforge::deployment;
 
 using content_identity::CanonicalValue;
 
-[[noreturn]] void Fail(const std::string& code, const std::string& detail) {
-  throw AssistantModeProjectionError(code, "assistant mode projection: " + detail);
+/// One projection refusal: `code` with the typed problem of the field it
+/// refused (`path` names the schema location with the mode id filled in).
+[[noreturn]] void Fail(const std::string_view code,
+                       core::ValidationProblem problem) {
+  throw AssistantModeProjectionError(
+      core::ProblemError(std::move(problem)).AsError(code));
+}
+
+[[noreturn]] void Fail(const std::string_view code, std::string path,
+                       const core::ProblemKind kind) {
+  Fail(code, core::ProblemError::Problem(std::move(path), kind));
 }
 
 template <typename DTO, typename Accessor>
@@ -106,10 +117,11 @@ std::optional<deployment::QualifiedAssistantSettings> VerifyAssistantSettings(
   }
   try {
     return deployment::verify_retained_assistant_projection(*retained_assistant);
-  } catch (const deployment::AssistantSettingsCodecError& error) {
-    Fail("assistant_mode_projection_invalid",
-         "retained assistant settings failed independent verification: " +
-             std::string(error.what()));
+  } catch (const core::ProblemError& error) {
+    Fail("assistant_mode_projection_invalid", error.Within("assistant").problem());
+  } catch (const deployment::AssistantSettingsCodecError&) {
+    Fail("assistant_mode_projection_invalid", "assistant",
+         core::ProblemKind::invalid_value);
   }
 }
 
@@ -137,7 +149,13 @@ std::optional<deployment::RetainedAiModelConfiguration> AiModel(
     const core::AssistantModelEndpointAliasDTO& alias) {
   const auto models = deployment::ResolveRetainedAiModels(active_bundle.value().cell_graph);
   if (!models.ok()) {
-    Fail("assistant_mode_projection_invalid", "retained AI model rows are invalid");
+    auto error =
+        core::ProblemError(core::ProblemError::Problem(
+                               "cell_graph.controllable_components",
+                               core::ProblemKind::invalid_value))
+            .AsError("assistant_mode_projection_invalid");
+    core::SetCause(error, models.error());
+    throw AssistantModeProjectionError(std::move(error));
   }
   for (const auto& row : models.value()) {
     if (row.controllable_component_id.value() == alias.external_resource_alias.value()) {
@@ -154,30 +172,39 @@ CanonicalValue ProjectAssistantMode(const deployment::RetainedBundle& active_bun
   const auto& bundle = active_bundle.value();
   const auto verified = VerifyAssistantSettings(active_bundle);
   if (!verified.has_value() || !HasAssistantComponent(active_bundle)) {
-    Fail("assistant_component_absent", "the selected bundle has no assistant component");
+    Fail("assistant_component_absent", "assistant_component_id",
+         core::ProblemKind::missing);
   }
   const auto& qualified = *verified;
   const auto& settings = qualified.value();
   const auto* mode = Find(settings.modes, mode_id,
                           [](const auto& row) -> const std::string& { return row.mode_id; });
   if (mode == nullptr) {
-    Fail("assistant_mode_not_found", "the requested mode is absent from the selected bundle");
+    Fail("assistant_mode_not_found", "modes." + std::string(mode_id),
+         core::ProblemKind::missing);
   }
   if (!mode->enabled) {
     Fail("assistant_mode_projection_unavailable",
-         "the requested mode is disabled in the selected bundle");
+         "modes." + std::string(mode_id) + ".enabled",
+         core::ProblemKind::not_allowed);
   }
 
   const auto* model =
       Find(settings.model_endpoint_aliases, mode->model_endpoint_alias,
            [](const auto& row) -> const std::string& { return row.model_endpoint_alias; });
   if (model == nullptr) {
-    Fail("assistant_mode_projection_invalid",
-         "verified mode aliases are not closed over retained settings");
+    Fail("assistant_mode_projection_invalid", "model_endpoint_aliases",
+         core::ProblemKind::missing);
   }
   const auto ai_model = AiModel(active_bundle, *model);
   if (!ai_model.has_value()) {
-    Fail("assistant_ai_model_absent", "the selected bundle has no AI model component");
+    link::ErrorDetailsAssistantT details;
+    details.endpoint_alias = model->model_endpoint_alias;
+    details.problem =
+        std::make_unique<core::ValidationProblem>(core::ProblemError::Problem(
+            "model_endpoint_aliases", core::ProblemKind::missing));
+    throw AssistantModeProjectionError(
+        core::MakeError("assistant_ai_model_absent", std::move(details)));
   }
 
   const auto& registry = qualified.instruments();
@@ -188,7 +215,8 @@ CanonicalValue ProjectAssistantMode(const deployment::RetainedBundle& active_bun
     const auto* tool = Find(registry.tools, tool_id,
                             [](const auto& row) -> const std::string& { return row.tool_id; });
     if (tool == nullptr) {
-      Fail("assistant_mode_projection_invalid", "verified mode names an absent tool");
+      Fail("assistant_mode_projection_invalid", "catalog.tool_ids",
+           core::ProblemKind::missing);
     }
     visible_tool_ids.insert(tool_id);
     tools.emplace_back(CanonicalValue::Object{
@@ -203,7 +231,8 @@ CanonicalValue ProjectAssistantMode(const deployment::RetainedBundle& active_bun
     const auto* skill = Find(registry.skills, skill_id,
                              [](const auto& row) -> const std::string& { return row.skill_id; });
     if (skill == nullptr) {
-      Fail("assistant_mode_projection_invalid", "verified mode names an absent skill");
+      Fail("assistant_mode_projection_invalid", "catalog.skill_ids",
+           core::ProblemKind::missing);
     }
     if (!std::all_of(
             skill->requires_tools.begin(), skill->requires_tools.end(),
@@ -256,7 +285,8 @@ CanonicalValue ProjectAssistantMode(const deployment::RetainedBundle& active_bun
       {"tools", CanonicalValue(std::move(tools))},
   });
   if (content_identity::canonical_json(result).size() > kMaximumAssistantModeProjectionBytes) {
-    Fail("assistant_mode_projection_invalid", "projection exceeds its public byte bound");
+    Fail("assistant_mode_projection_invalid", "projection",
+         core::ProblemKind::too_large);
   }
   return result;
 }
@@ -317,7 +347,8 @@ CanonicalValue ProjectAssistantModeIndex(const deployment::RetainedBundle& activ
       {"schema_version", CanonicalValue(std::string(kAssistantModeIndexApiVersion))},
   });
   if (content_identity::canonical_json(result).size() > kMaximumAssistantModeIndexBytes) {
-    Fail("assistant_mode_projection_invalid", "mode index exceeds its public byte bound");
+    Fail("assistant_mode_projection_invalid", "mode_index",
+         core::ProblemKind::too_large);
   }
   return result;
 }

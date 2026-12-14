@@ -17,7 +17,10 @@ export type ViewerModelSynchronizingReason =
   | 'identity_mismatch';
 
 /** Why a retained robot model cannot currently be verified. */
-export type ViewerModelRetainedReason = 'transport_delayed' | 'transport_stale';
+export type ViewerModelRetainedReason =
+  | 'transport_delayed'
+  | 'transport_stale'
+  | 'semantic_synchronizing';
 
 export type ViewerModelPresentation =
   | { status: 'ready'; manifest: SceneUrdfManifest }
@@ -25,7 +28,8 @@ export type ViewerModelPresentation =
       /**
        * The model verified against this control session's last accepted
        * snapshot stays mounted, but it is not current: the control transport
-       * is delayed or stale, so its Manager identity cannot be reconfirmed.
+       * is delayed or stale, or Headless reports the control projection as
+       * synchronizing, so its Manager identity cannot be reconfirmed.
        */
       status: 'retained';
       manifest: SceneUrdfManifest;
@@ -134,16 +138,18 @@ function resourceStateMessage<T>(
  * Admit robot geometry only when the current Manager publication, source
  * projection, and cached URDF all name the same ready composition.
  *
- * A delayed or stale control transport keeps the same control session (an
- * actual close moves it to ``disconnected`` with a new snapshot barrier). In
- * that case the robot model that the session's last accepted snapshot
- * verifies is retained, mounted and marked not current (``retained``),
- * instead of being unmounted and rebuilt on recovery: commands are disabled
- * by the transport condition itself, and the not-verified notice keeps the
- * view from being presented as healthy. Geometry stays hidden
- * for a new or closed session (``connecting``/``disconnected``), semantic
- * synchronization, an accepted or Manager transition, a stale projection, an
- * identity mismatch and every unavailable case.
+ * A delayed or stale control transport, or a semantic ``synchronizing``
+ * status on a connected transport (for example the one heartbeat after
+ * Execute whose cached Program facts lag the newest cycle), keeps the same
+ * control session (an actual close moves it to ``disconnected`` with a new
+ * snapshot barrier). In those cases the robot model that the session's last
+ * accepted snapshot verifies is retained, mounted and marked not current
+ * (``retained``), instead of being unmounted and rebuilt on recovery: the
+ * not-verified notice keeps the view from being presented as healthy. The
+ * composition identity checks below still apply. Geometry stays hidden
+ * for a new or closed session (``connecting``/``disconnected``), an accepted
+ * or Manager transition, a stale projection, an identity mismatch and every
+ * unavailable case.
  */
 export function viewerModelPresentation(
   snapshot: ComposerHeadlessState | null,
@@ -163,8 +169,7 @@ export function viewerModelPresentation(
   const transportUnverified = transportStatus === 'delayed'
     || transportStatus === 'stale';
   if (snapshot === null
-      || (transportStatus !== 'connected' && !transportUnverified)
-      || semanticStatus === 'synchronizing') {
+      || (transportStatus !== 'connected' && !transportUnverified)) {
     return {
       status: 'synchronizing',
       reason: 'connecting',
@@ -277,6 +282,14 @@ export function viewerModelPresentation(
       status: 'synchronizing',
       reason: 'identity_mismatch',
       message: 'The robot model identity does not match the active Manager composition. The previous model is hidden while it refreshes.',
+    };
+  }
+  if (!transportUnverified && semanticStatus === 'synchronizing') {
+    return {
+      status: 'retained',
+      manifest: manifest.data,
+      reason: 'semantic_synchronizing',
+      message: 'Synchronizing with Manager: the last verified robot model is shown, but its current Manager identity is not yet confirmed.',
     };
   }
   if (transportUnverified) {

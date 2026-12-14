@@ -314,7 +314,7 @@ def test_preparer_failure_retains_bounded_diagnostic_and_input_identity(
 def test_typed_preparer_refusal_carries_its_cause_code(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # SMALL3: the preparer prints a typed refusal's catalog code on stdout;
+    # SMALL3: the preparer prints a typed refusal's full ErrorJson on stdout;
     # the operator text on stderr is kept as it was.
     preparer = _preparer(tmp_path)
     diagnostic = (
@@ -324,7 +324,10 @@ def test_typed_preparer_refusal_carries_its_cause_code(
     )
 
     def run(_command, **kwargs):
-        kwargs["stdout"].write(b'{"cause_code":"pneumatic_io_presets_coincident"}\n')
+        kwargs["stdout"].write(json.dumps({
+            "code": "pneumatic_io_presets_coincident", "details": {},
+            "producer": "deployment",
+        }).encode() + b"\n")
         kwargs["stderr"].write(diagnostic.encode())
         return SimpleNamespace(returncode=2)
 
@@ -340,9 +343,12 @@ def test_typed_preparer_refusal_carries_its_cause_code(
             program=None,
         )
     assert raised.value.code == "activation_preparation_failed"
-    assert raised.value.details == {
-        "preparer_detail": diagnostic,
-        "cause_code": "pneumatic_io_presets_coincident",
+    # The typed cause is the one form; no second `cause_code` detail.
+    assert raised.value.details == {"preparer_detail": diagnostic}
+    # The preparer's refusal is kept whole as the cause (C18, OD-491).
+    assert raised.value.cause == {
+        "code": "pneumatic_io_presets_coincident", "details": {},
+        "producer": "deployment",
     }
 
 
@@ -381,15 +387,22 @@ def test_reference_refusal_rejects_inconsistent_truncation() -> None:
     assert activation_preparer._reference_refusal(output) is None
 
 
+def _contract_refusal(error: dict) -> tuple[str, dict] | None:
+    """The contract refusal the preparer reads from this ErrorJson on stdout."""
+
+    return activation_preparer._contract_refusal(
+        activation_preparer._typed_refusal(json.dumps(error).encode()))
+
+
 def test_format_refusal_keeps_typed_versions() -> None:
     details = {"actual_api_version": "manyforge.program.v2",
                "supported_api_version": "manyforge.program.v5"}
-    assert activation_preparer._contract_refusal(json.dumps({
-        "code": "program_format_unsupported", "details": details,
-    }).encode()) == ("program_format_unsupported", details)
-    assert activation_preparer._contract_refusal(json.dumps({
-        "code": "program_format_unsupported", "details": {**details, "extra": "x"},
-    }).encode()) is None
+    assert _contract_refusal({
+        "code": "program_format_unsupported", "details": details, "producer": "deployment",
+    }) == ("program_format_unsupported", details)
+    assert _contract_refusal({
+        "code": "program_format_unsupported", "details": {**details, "extra": "x"}, "producer": "deployment",
+    }) is None
 
 
 def test_timing_refusal_keeps_its_typed_details() -> None:
@@ -398,15 +411,15 @@ def test_timing_refusal_keeps_its_typed_details() -> None:
 
     details = {"node_id": "io.set_output", "instance_id": "glue", "timing": "stop_here",
                "accepted": ["blocking", "in_flow"]}
-    assert activation_preparer._contract_refusal(json.dumps({
-        "code": "node_timing_unsupported", "details": details,
-    }).encode()) == ("node_timing_unsupported", details)
-    assert activation_preparer._contract_refusal(json.dumps({
-        "code": "node_timing_unsupported", "details": {**details, "accepted": "blocking"},
-    }).encode()) is None
-    assert activation_preparer._contract_refusal(json.dumps({
-        "code": "program_node_invalid", "details": details,
-    }).encode()) is None
+    assert _contract_refusal({
+        "code": "node_timing_unsupported", "details": details, "producer": "deployment",
+    }) == ("node_timing_unsupported", details)
+    assert _contract_refusal({
+        "code": "node_timing_unsupported", "details": {**details, "accepted": "blocking"}, "producer": "deployment",
+    }) is None
+    assert _contract_refusal({
+        "code": "program_node_invalid", "details": details, "producer": "deployment",
+    }) is None
 
 
 def test_preparer_propagates_format_refusal(
@@ -419,6 +432,7 @@ def test_preparer_propagates_format_refusal(
     def run(_command, **kwargs):
         kwargs["stdout"].write(json.dumps({
             "code": "program_format_unsupported", "details": details,
+            "producer": "deployment",
         }).encode())
         return SimpleNamespace(returncode=2)
 
@@ -464,13 +478,12 @@ def test_reference_candidate_uses_server_config_and_preserves_empty_result(
     monkeypatch.setattr(activation_preparer, "_validate_raw_reference_program", lambda *_args: None)
     calls = []
     class CandidateError(RuntimeError): pass
-    class ContractError(ValueError): pass
     class Incomplete(RuntimeError): pass
     class Candidate:
         def validate_program_references(self, program, draft):
             calls.append(("validate", json.loads(program), draft))
             return json.dumps({"code": "program_reference_validation_failed", "diagnostics": [],
-                               "total_count": 0, "truncated": False})
+                               "total_count": 0, "truncated": False}), None
         def selector_facts_json(self):
             return json.dumps({key: [] for key in ("components", "targets", "signals", "frames", "bodies", "rules")})
     def factory(*args):
@@ -478,7 +491,7 @@ def test_reference_candidate_uses_server_config_and_preserves_empty_result(
         return Candidate()
     monkeypatch.setitem(sys.modules, "manyforge_core_py", SimpleNamespace(
         prepare_activation_candidate=factory, PreparedActivationCandidateError=CandidateError,
-        ProgramContractError=ContractError, ProgramReferenceValidationIncomplete=Incomplete,
+        ProgramReferenceValidationIncomplete=Incomplete,
     ))
     program = {"schema_version": "forest", "forest": []}
     digest = "sha256:" + hashlib.sha256(rfc8785.dumps(program)).hexdigest()
@@ -501,14 +514,13 @@ def test_reference_candidate_is_reused_until_the_deployment_or_sources_change(
     monkeypatch.setattr(activation_preparer, "_prepare_model_closure", lambda **_kwargs: {})
     prepared: list[tuple] = []
     class CandidateError(RuntimeError): pass
-    class ContractError(ValueError): pass
     class Incomplete(RuntimeError): pass
     class Candidate:
         def __init__(self, deployment: str) -> None:
             self.deployment = deployment
         def validate_program_references(self, program, _draft):
             return json.dumps({"code": "program_reference_validation_failed",
-                               "diagnostics": [], "total_count": 0, "truncated": False})
+                               "diagnostics": [], "total_count": 0, "truncated": False}), None
         def selector_facts_json(self):
             return json.dumps({key: [self.deployment] if key == "components" else []
                                for key in ("components", "targets", "signals", "frames", "bodies", "rules")})
@@ -517,7 +529,7 @@ def test_reference_candidate_is_reused_until_the_deployment_or_sources_change(
         return Candidate(deployment)
     monkeypatch.setitem(sys.modules, "manyforge_core_py", SimpleNamespace(
         prepare_activation_candidate=factory, PreparedActivationCandidateError=CandidateError,
-        ProgramContractError=ContractError, ProgramReferenceValidationIncomplete=Incomplete,
+        ProgramReferenceValidationIncomplete=Incomplete,
     ))
 
     def validate(deployment, program, closure=_CLOSURE):
@@ -546,14 +558,13 @@ def test_reference_candidate_digest_only_hits_the_held_candidate_or_is_refused(
     monkeypatch.setattr(activation_preparer, "_prepare_model_closure", lambda **_kwargs: {})
     prepared: list[str] = []
     class CandidateError(RuntimeError): pass
-    class ContractError(ValueError): pass
     class Incomplete(RuntimeError): pass
     class Candidate:
         def __init__(self, deployment: str) -> None:
             self.deployment = deployment
         def validate_program_references(self, program, _draft):
             return json.dumps({"code": "program_reference_validation_failed",
-                               "diagnostics": [], "total_count": 0, "truncated": False})
+                               "diagnostics": [], "total_count": 0, "truncated": False}), None
         def selector_facts_json(self):
             return json.dumps({key: [self.deployment] if key == "components" else []
                                for key in ("components", "targets", "signals", "frames", "bodies", "rules")})
@@ -562,7 +573,7 @@ def test_reference_candidate_digest_only_hits_the_held_candidate_or_is_refused(
         return Candidate(deployment)
     monkeypatch.setitem(sys.modules, "manyforge_core_py", SimpleNamespace(
         prepare_activation_candidate=factory, PreparedActivationCandidateError=CandidateError,
-        ProgramContractError=ContractError, ProgramReferenceValidationIncomplete=Incomplete,
+        ProgramReferenceValidationIncomplete=Incomplete,
     ))
     closure_digest = "sha256:" + hashlib.sha256(rfc8785.dumps(_CLOSURE)).hexdigest()
 
@@ -598,14 +609,13 @@ def test_reference_candidate_incomplete_is_not_valid(
     preparer = _preparer(tmp_path)
     monkeypatch.setattr(activation_preparer, "_validate_raw_reference_program", lambda *_args: None)
     class CandidateError(RuntimeError): pass
-    class ContractError(ValueError): pass
     class Incomplete(RuntimeError): pass
     class Candidate:
         def validate_program_references(self, _program, _draft):
             raise Incomplete("unfinished")
     monkeypatch.setitem(sys.modules, "manyforge_core_py", SimpleNamespace(
         prepare_activation_candidate=lambda *_args: Candidate(),
-        PreparedActivationCandidateError=CandidateError, ProgramContractError=ContractError,
+        PreparedActivationCandidateError=CandidateError,
         ProgramReferenceValidationIncomplete=Incomplete,
     ))
     program = {"forest": []}
@@ -616,6 +626,42 @@ def test_reference_candidate_incomplete_is_not_valid(
             program=program, program_content_digest=digest, draft=True,
         )
     assert caught.value.code == "activation_preparer_unavailable"
+
+
+def test_reference_check_refusal_from_its_helper_is_the_typed_cause(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # OD-549 (1): a refusal of the checker's own helpers (formerly an uncaught
+    # ValueError) comes back as a value and becomes activation_preparation_failed
+    # with it whole as the typed cause, as the subprocess path keeps its own;
+    # no selector facts are read.
+    preparer = _preparer(tmp_path)
+    monkeypatch.setattr(activation_preparer, "_validate_raw_reference_program", lambda *_args: None)
+    class CandidateError(RuntimeError): pass
+    class Incomplete(RuntimeError): pass
+    refusal = {"code": "program_reference_validation_failed",
+               "details": {"problem": {"path": "program.scene", "problem": "wrong_type"}},
+               "producer": "program_reference_validator",
+               "cause": {"code": "invalid_request"}}
+    class Candidate:
+        def validate_program_references(self, _program, _draft):
+            return None, json.dumps(refusal)
+        def selector_facts_json(self):
+            raise AssertionError("selector facts read after a refusal")
+    monkeypatch.setitem(sys.modules, "manyforge_core_py", SimpleNamespace(
+        prepare_activation_candidate=lambda *_args: Candidate(),
+        PreparedActivationCandidateError=CandidateError,
+        ProgramReferenceValidationIncomplete=Incomplete,
+    ))
+    program = {"forest": []}
+    digest = "sha256:" + hashlib.sha256(rfc8785.dumps(program)).hexdigest()
+    with pytest.raises(HeadlessApiError) as caught:
+        preparer.validate_program_references(
+            deployment={"components": []}, model_source_closure=_CLOSURE,
+            program=program, program_content_digest=digest, draft=True,
+        )
+    assert caught.value.code == "activation_preparation_failed"
+    assert caught.value.cause == refusal
 
 
 def test_reference_candidate_rejects_false_program_digest_before_builder(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1040,17 +1086,16 @@ def test_candidate_selector_facts_are_forwarded_from_same_candidate(tmp_path: Pa
              "frames": [{"reference": {"component_id": "tool", "frame_id": "tip"},
                          "ambiguous": True, "moving_targets": []}], "bodies": [], "rules": []}
     class CandidateError(RuntimeError): pass
-    class ContractError(ValueError): pass
     class Incomplete(RuntimeError): pass
     class Candidate:
         def validate_program_references(self, _program, _draft):
             return json.dumps({"code": "program_reference_validation_failed", "diagnostics": [],
-                               "total_count": 0, "truncated": False})
+                               "total_count": 0, "truncated": False}), None
         def selector_facts_json(self):
             return json.dumps(facts)
     monkeypatch.setitem(sys.modules, "manyforge_core_py", SimpleNamespace(
         prepare_activation_candidate=lambda *_args: Candidate(),
-        PreparedActivationCandidateError=CandidateError, ProgramContractError=ContractError,
+        PreparedActivationCandidateError=CandidateError,
         ProgramReferenceValidationIncomplete=Incomplete))
     program = {"forest": []}
     digest = "sha256:" + hashlib.sha256(rfc8785.dumps(program)).hexdigest()

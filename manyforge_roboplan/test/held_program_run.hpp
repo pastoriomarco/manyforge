@@ -7,6 +7,7 @@
 // the run names that node in its participants' execution scope.
 
 #include <manyforge_core/resource_addressed_execution_kernel.hpp>
+#include <manyforge_core/types/typed_error.hpp>
 #include <manyforge_core/runtime_participant_binding.hpp>
 #include <manyforge_core/testing/request_key_fixture.hpp>
 #include <manyforge_core/types/cell_admission.hpp>
@@ -51,7 +52,7 @@ inline void HoldProgramRun(core::ResourceAddressedExecutionKernel &kernel,
   const auto require = [](const auto &result, const char *step) {
     if (!result.ok())
       throw std::logic_error(std::string("held Program run: ") + step + ": " +
-                             result.error().message);
+                             core::ErrorJson(result.error()));
   };
   const core::CellAdmissionReadinessSnapshotDTO ready{
       true,

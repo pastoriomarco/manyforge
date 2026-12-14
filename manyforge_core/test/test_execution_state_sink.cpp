@@ -14,16 +14,10 @@ using manyforge::core::ExecutionStateSinkResult;
 using manyforge::core::ExecutionStateSinkStatus;
 using manyforge::core::ExecutionStateUpdateMode;
 using manyforge::core::IExecutionStateSink;
-using manyforge::core::execution_state_sink_status_reason;
 
 static_assert(std::is_trivially_copyable_v<ExecutionStateSinkResult>);
 static_assert(sizeof(ExecutionStateSinkResult) == sizeof(ExecutionStateSinkStatus));
 static_assert(noexcept(std::declval<ExecutionStateSinkResult>().applied()));
-static_assert(noexcept(execution_state_sink_status_reason(
-    ExecutionStateSinkStatus::kApplied)));
-static_assert(std::is_same_v<decltype(execution_state_sink_status_reason(
-                                 ExecutionStateSinkStatus::kApplied)),
-                             std::string_view>);
 static_assert(std::has_virtual_destructor_v<IExecutionStateSink>);
 static_assert(std::is_abstract_v<IExecutionStateSink>);
 
@@ -79,30 +73,9 @@ TEST(ExecutionStateSinkResult, ReportsAppliedFromEnumOnlyStatus) {
       ExecutionStateSinkResult{ExecutionStateSinkStatus::kException}.applied());
 }
 
-TEST(ExecutionStateSinkStatusReason, ProvidesStableStaticTokens) {
-  EXPECT_EQ(execution_state_sink_status_reason(ExecutionStateSinkStatus::kApplied),
-            "applied");
-  EXPECT_EQ(execution_state_sink_status_reason(ExecutionStateSinkStatus::kBusy),
-            "scene_sink_busy");
-  EXPECT_EQ(
-      execution_state_sink_status_reason(ExecutionStateSinkStatus::kInvalidGroup),
-      "invalid_group");
-  EXPECT_EQ(
-      execution_state_sink_status_reason(ExecutionStateSinkStatus::kInvalidJoint),
-      "invalid_joint");
-  EXPECT_EQ(execution_state_sink_status_reason(
-                ExecutionStateSinkStatus::kInvalidPositions),
-            "invalid_positions");
-  EXPECT_EQ(execution_state_sink_status_reason(
-                ExecutionStateSinkStatus::kStateUnavailable),
-            "scene_state_unavailable");
-  EXPECT_EQ(
-      execution_state_sink_status_reason(ExecutionStateSinkStatus::kException),
-      "scene_sink_exception");
-  EXPECT_EQ(execution_state_sink_status_reason(
-                static_cast<ExecutionStateSinkStatus>(999)),
-            "unknown_execution_state_sink_status");
-}
+// CHANGED-BY: error-text slice (OD-516/518): ExecutionStateSinkStatusReason
+// (ProvidesStableStaticTokens) is deleted with execution_state_sink_status_reason
+// (OD-518 C-6); the status enum itself is tested below.
 
 TEST(FakeExecutionStateSink, PropagatesGroupPositionModeAndStatus) {
   FakeExecutionStateSink sink;

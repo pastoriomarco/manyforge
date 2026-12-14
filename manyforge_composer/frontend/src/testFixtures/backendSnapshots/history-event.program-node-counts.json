@@ -1,13 +1,13 @@
 {
   "component": "manyforge.program_runner",
-  "event_id": "event-acab1b34bfabbbaef1cbf7212503f9d9",
+  "event_id": "event-d6e60c8432e0194250c05a9dc4151e9a",
   "event_type": "program_node_counts",
   "occurred_at_ns": "105700000000",
   "occurred_at_wall": "2026-11-18T11:08:25.700000+00:00",
   "payload": {
     "application_start_id": "3f9a0000000000a1",
     "clock_owner": "program_runner:3f9a0000000000a1",
-    "message": "Program run 7 · instant nodes · 6 succeeded, 1 failed (2 kinds) · 11:08:20.000 to 11:08:25.700",
+    "code": "program_run_node_counts",
     "nodes": [
       {
         "failed": 1,

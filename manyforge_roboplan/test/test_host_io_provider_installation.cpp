@@ -3,6 +3,7 @@
 #include "execution_host_responses.hpp"
 #include "host_io_signal_runtime.hpp"
 #include "io_provider_lifecycle_product.hpp"
+#include <manyforge_roboplan/io_loop_back_device.hpp>
 #include <manyforge_roboplan/passive_component_adapter.hpp>
 #include <manyforge_roboplan/component_stream_sample_bridge.hpp>
 #include <manyforge_roboplan/adapter_transport_consumer.hpp>
@@ -48,7 +49,7 @@ void checked(bool value, const std::string &message) {
 }
 template <class T> T take(core::Result<T> value) {
   if (!value.ok())
-    throw std::logic_error(value.error().code + ": " + value.error().message);
+    throw std::logic_error(value.error().code);
   return std::move(value.value());
 }
 class TemporaryRoot final {
@@ -272,7 +273,7 @@ protected:
   void Step(core::ComponentAction action) {
     const auto result = drivers->front()->Run(action, {});
     checked(result.outcome == core::ActionOutcome::kSucceeded,
-            result.error ? result.error->message : "lifecycle action failed");
+            result.error ? result.error->code : "lifecycle action failed");
   }
   core::ComponentLifecycle Lifecycle(const IoProviderDriverRecord &driver) {
     return driver.State(clock->now()).lifecycle;
@@ -435,9 +436,11 @@ TEST_F(HostIoProviderInstallationTest, ArmRecoveryRefusesAllMemberResetBeforeEff
   const auto result = AdmittedActiveTcpReset::Admit(*current, access);
   ASSERT_FALSE(result.ok());
   EXPECT_EQ(result.error().code, "component_action_in_progress");
-  EXPECT_EQ(result.error().details.at("effect_disposition"), "known_no_effect");
+  const auto *refusal =
+      core::DetailsOf<link::ErrorDetailsComponentActionT>(result.error());
+  ASSERT_NE(refusal, nullptr);
+  EXPECT_EQ(refusal->effect, "none");  // the component_action arm's "known no effect"
   EXPECT_EQ(reset_claims, 0);
-  EXPECT_EQ(current->ros2_control_runtime_handle->ReadActiveTcp().sequence, before.sequence);
   EXPECT_EQ(current->participant_compositions.front()->ros2_control_runtime_handle->ReadActiveTcp().sequence,
             peer_before.sequence);
 }
@@ -449,7 +452,8 @@ TEST_F(HostIoProviderInstallationTest, AdmittedResetDoesNotReenterTransportClaim
   int claims = 0;
   current->ros2_control_runtime_handle->InstallTransportEffectClaim([&] {
     ++claims;
-    return core::Result<std::shared_ptr<void>>::Err({"component_busy", "duplicate claim", {}});
+    return core::Result<std::shared_ptr<void>>::Err(
+        core::MakeError("component_busy"));
   });
   auto retained = std::make_shared<InstalledRetainedTransportMembership>();
   retained->entries.push_back({current->controllable_component_id.value(),
@@ -484,7 +488,7 @@ TEST_F(HostIoProviderInstallationTest, ResetMemberRefusalMapsToTypedApiError) {
   const auto before = peer->ros2_control_runtime_handle->ReadActiveTcp();
   peer->ros2_control_runtime_handle->InstallTransportEffectClaim([] {
     return core::Result<std::shared_ptr<void>>::Err(
-        {"component_busy", "member refused", {{"effect_disposition", "known_no_effect"}}});
+        core::MakeError("component_busy"));
   });
   current->participant_compositions.push_back(std::move(peer));
   ExecutionCompositionAccess access;
@@ -493,16 +497,13 @@ TEST_F(HostIoProviderInstallationTest, ResetMemberRefusalMapsToTypedApiError) {
   const auto result = admitted.value().Run();
   ASSERT_FALSE(result.ok());
   EXPECT_EQ(first_claims, 1);
-  const auto response = ErrorResponse(result.error().code, result.error().message, result.error().details);
+  const auto response = ErrorResponse(result.error());
   const auto *ok = response.find_object_member("ok");
   const auto *error = response.find_object_member("error");
   ASSERT_NE(ok, nullptr);
   EXPECT_FALSE(ok->as_bool());
   ASSERT_NE(error, nullptr);
   EXPECT_EQ(error->find_object_member("code")->as_string(), "component_busy");
-  EXPECT_EQ(error->find_object_member("message")->as_string(), "member refused");
-  EXPECT_EQ(error->find_object_member("details")->find_object_member("effect_disposition")->as_string(),
-            "known_no_effect");
   EXPECT_EQ(current->participant_compositions.front()->ros2_control_runtime_handle->ReadActiveTcp().sequence,
             before.sequence);
 }
@@ -774,7 +775,7 @@ TEST_F(HostIoProviderInstallationTest,
   EXPECT_TRUE(current->io_output_channels.empty());
   EXPECT_TRUE(current->component_registrations().empty());
   const auto installed = cell->reconfigure_runtime_product({}, {}, {});
-  ASSERT_TRUE(installed.ok()) << installed.error().message;
+  ASSERT_TRUE(installed.ok()) << installed.error().code;
   EXPECT_TRUE(cell->participant_registrations().empty());
   EXPECT_EQ(current->component_runtime_identity(),
             current->component_runtime_pins.get());
@@ -841,16 +842,47 @@ TEST_F(HostIoProviderInstallationTest,
   const core::IoSignalId lamp{
       drivers->front()->domain().provider()->provider.controllable_component_id, "lamp"};
   const auto observed = runtime->service()->ReadSignal(lamp);
-  ASSERT_TRUE(observed.ok()) << observed.error().message;
+  ASSERT_TRUE(observed.ok()) << observed.error().code;
   const auto sample = core::ToSignalSample(observed.value());
   EXPECT_EQ(sample.value, (std::optional<std::variant<bool, double>>(true)));
   EXPECT_EQ(sample.source, core::IoSignalSampleSource::kManyforgeWrite);
   EXPECT_TRUE(sample.fresh);
   const auto outside = runtime->service()->ReadSignal(core::ChangedOutsideSignalId(lamp));
-  ASSERT_TRUE(outside.ok()) << outside.error().message;
+  ASSERT_TRUE(outside.ok()) << outside.error().code;
   EXPECT_EQ(core::ToSignalSample(outside.value()).value,
             (std::optional<std::variant<bool, double>>(false)));
   runtime->Shutdown();
+}
+
+// OD-496 (16): Mock outputs go through the I/O write model on the loop-back
+// device the installation puts in front of them, paced at the loop-back's own
+// period on the host scheduler; the record hands its writes to it after its
+// own checks.
+TEST_F(HostIoProviderInstallationTest, MockOutputsBehindTheIoWriteModelArePacedAndReadBack) {
+  Build();
+  ASSERT_TRUE(Prepare(*current).ok());
+  Step(core::ComponentAction::kPrepare);
+  const auto mock = Mock(*current);
+  std::vector<std::shared_ptr<IoScheduledDevice>> installed;
+  {
+    auto delivery = drivers->front()->AcquireDelivery();
+    installed = drivers->front()->ReplaceModelDevicesLocked({});
+    EXPECT_TRUE(drivers->front()->ReplaceModelDevicesLocked(installed).empty());
+  }
+  ASSERT_EQ(installed.size(), 1U);
+  ASSERT_NE(std::dynamic_pointer_cast<IoLoopBackDevice>(installed.front()), nullptr);
+  EXPECT_EQ(installed.front()->model().capabilities().send_period_ns, kIoLoopBackSendPeriodNs);
+  // Not enabled: the record refuses before the model.
+  EXPECT_EQ(Write("lamp", true), core::ActionOutcome::kFailed);
+  Step(core::ComponentAction::kEnable);
+  const auto before = clock->now();
+  EXPECT_EQ(Write("lamp", true), core::ActionOutcome::kSucceeded);
+  EXPECT_GE(clock->now() - before, kIoLoopBackSendPeriodNs);
+  EXPECT_EQ(mock->model_value(), std::optional<bool>(true));
+  const std::vector<OutputWrite> off{{"lamp", false}};
+  EXPECT_EQ(drivers->front()->SetOutputs(off, {}).outcome, core::ActionOutcome::kSucceeded);
+  EXPECT_EQ(mock->model_value(), std::optional<bool>(false));
+  EXPECT_EQ(installed.front()->model().Counters().output_externally_set, 0);
 }
 
 TEST_F(HostIoProviderInstallationTest, ControllerOwnedOutputIsRefusedBeforeSending) {

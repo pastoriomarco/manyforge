@@ -10,15 +10,19 @@
 #include <manyforge_core/types/error_code.hpp>
 #include <manyforge_link_schema/execution_reply_generated.h>
 
+#include "execution_host_history_record.hpp"
+
 #include <flatbuffers/flatbuffers.h>
 
 #include <cstdint>
 #include <map>
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
 #include <variant>
+#include <vector>
 
 namespace manyforge::roboplan_backend::host_detail {
 
@@ -36,14 +40,17 @@ struct ReplyValue {
 /// the same builder by the producer when present.
 struct ReplyRefusal {
   core::ErrorDTO error;
-  /// The error's `producer` member; empty: none (ErrorValue(error)), as
-  /// today's refusal of the same site writes it.
+  /// The producer written when the error's own `producer` is empty (empty:
+  /// WriteLinkError's default, "kernel").
   std::string_view producer{};
   std::optional<link::RefusedCommand> refused_command;
   std::optional<std::uint64_t> admission_generation;
   flatbuffers::Offset<flatbuffers::Vector<flatbuffers::Offset<link::ActiveTcpRobot>>> active_tcp{};
   flatbuffers::Offset<link::MotionPathPreview> diagnostic_preview{};
   flatbuffers::Offset<link::EventsRefusalFacts> events_facts{};
+  /// The refusal's History records (OD-521 (1)), whose ids the error
+  /// carries; written once the refusal went out (SendResponse), never before.
+  std::vector<std::shared_ptr<HostHistoryRecord>> history;
 };
 
 using ReplyOutcome = std::variant<ReplyValue, ReplyRefusal>;
@@ -54,7 +61,7 @@ template <class T>
   return ReplyValue{type, value.Union()};
 }
 
-/// A refusal of the owner's error, without producer (ErrorValue(error)).
+/// A refusal of the owner's error (its own producer, else `producer`).
 [[nodiscard]] inline ReplyOutcome Refuse(core::ErrorDTO error, const std::string_view producer = {}) {
   ReplyRefusal refusal;
   refusal.error = std::move(error);
@@ -62,10 +69,9 @@ template <class T>
   return refusal;
 }
 
-/// A refusal the host itself writes (ErrorResponse: producer "kernel").
-[[nodiscard]] inline ReplyOutcome RefuseKernel(std::string code, std::string message,
-                                               std::map<std::string, std::string> details = {}) {
-  return Refuse(core::ErrorDTO{std::move(code), std::move(message), std::move(details)}, "kernel");
+/// A refusal the host itself writes (producer "kernel").
+[[nodiscard]] inline ReplyOutcome RefuseKernel(core::ErrorDTO error) {
+  return Refuse(std::move(error), "kernel");
 }
 
 [[nodiscard]] inline bool Accepted(const ReplyOutcome &outcome) noexcept {

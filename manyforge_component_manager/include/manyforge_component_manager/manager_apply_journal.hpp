@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <manyforge_component_manager/apply_completion.hpp>
+#include <manyforge_component_manager/manager_problem.hpp>
 #include <manyforge_component_manager/runtime_convergence.hpp>
 #include <manyforge_component_manager/selected_bundle_transition.hpp>
 #include <manyforge_component_manager/selected_runtime_composition.hpp>
@@ -31,12 +32,14 @@ class SqliteRecordWriter;
 namespace manyforge::component_manager {
 
 inline constexpr std::string_view kManagerApplyJournalSchemaId =
-    "manyforge.internal.component-manager.apply-journal.v26";
+    "manyforge.internal.component-manager.apply-journal.v27";
+/// v27: the retained failure is one typed error (code, reason, typed details,
+/// typed cause, outside text), not a code/message/cause-details column set.
 /// v26: record digests use the shared content-identity scheme (OD-470).
 /// v25: no Deployment artifact id (OD-369).
 /// v24: metadata `records_lost`, set by the record writer when records of this
 /// start were not written.
-inline constexpr std::int64_t kManagerApplyJournalSchemaVersion = 26;
+inline constexpr std::int64_t kManagerApplyJournalSchemaVersion = 27;
 inline constexpr std::int64_t kManagerApplyJournalSqliteApplicationId =
     1296450128;
 inline constexpr std::size_t kMaximumManagerApplyIntents = 256U;
@@ -70,9 +73,9 @@ inline constexpr std::int64_t
 inline constexpr std::int64_t kManagerApplyJournalReservedFileBytes =
     1024LL * 1024LL;
 
-class ManagerApplyJournalError : public std::runtime_error {
+class ManagerApplyJournalError : public ManagerProblemError {
 public:
-  using std::runtime_error::runtime_error;
+  using ManagerProblemError::ManagerProblemError;
 };
 
 class ManagerApplyJournalConflictError final : public ManagerApplyJournalError {

@@ -90,6 +90,7 @@ class Gate {
 struct Refusal {
   std::uint64_t request_id{};
   std::string code;
+  std::optional<link::ErrorReason> reason;
 };
 
 /// A request's `result` frame as its element encodes it (the routing never
@@ -121,7 +122,7 @@ struct Link {
           return true;
         },
         [this](std::uint64_t id, const engine_link::LinkErrorIn &error) {
-          refusals.Push(Refusal{id, std::string(error.code)});
+          refusals.Push(Refusal{id, std::string(error.code), error.reason});
           return true;
         },
         [this](const std::string &device) { stalled.Push(device); },
@@ -399,6 +400,7 @@ TEST_F(RouterTest, AFrameBeyondItsCapacityIsRefusedAndAnAnswerFreesIt) {
   ASSERT_TRUE(refusal.has_value());
   EXPECT_EQ(refusal->request_id, 10U);
   EXPECT_EQ(refusal->code, core::error_codes::kEngineLinkCapacityExceeded);
+  EXPECT_EQ(refusal->reason, link::ErrorReason::element_capacity_reached);
   // The engine sees a result only after its capacity was returned.
   ASSERT_TRUE(held_.Answer(1U));
   router_->Route(Robot(11U, Body::robot_stop, "r1"));
@@ -406,11 +408,13 @@ TEST_F(RouterTest, AFrameBeyondItsCapacityIsRefusedAndAnAnswerFreesIt) {
   // A robot no node names, and a run never opened, have no capacity.
   router_->Route(Robot(12U, Body::robot_stop, "r9"));
   router_->Route(Robot(13U, Body::robot_stop, "r1", std::nullopt, 99U));
-  for (const std::uint64_t id : {12U, 13U}) {
+  for (const auto &[id, reason] : {std::pair{12U, link::ErrorReason::element_capacity_reached},
+                                    std::pair{13U, link::ErrorReason::run_capacities_not_open}}) {
     const auto refused = link_.refusals.Pop();
     ASSERT_TRUE(refused.has_value());
     EXPECT_EQ(refused->request_id, id);
     EXPECT_EQ(refused->code, core::error_codes::kEngineLinkCapacityExceeded);
+    EXPECT_EQ(refused->reason, reason);
   }
   // `open_run` is the run's first frame and counted nowhere.
   router_->Route(Kind(14U, Body::run_open_run, std::nullopt, 8U));
@@ -428,6 +432,7 @@ TEST_F(RouterTest, CloseRunDropsTheRunsRows) {
   const auto refusal = link_.refusals.Pop();
   ASSERT_TRUE(refusal.has_value());
   EXPECT_EQ(refusal->code, core::error_codes::kEngineLinkCapacityExceeded);
+  EXPECT_EQ(refusal->reason, link::ErrorReason::run_capacities_not_open);
 }
 
 TEST_F(RouterTest, AThirdWriteOfOneWriterStallsTheDeviceUntilItsWritesEnd) {
@@ -579,9 +584,7 @@ TEST_F(RouterTest, AQueuedRequestIsWithdrawnAndARunningOneStopped) {
   ASSERT_TRUE(withdrawn.has_value());
   EXPECT_EQ(withdrawn->second.request_id(), 2U);
   EXPECT_FALSE(router_->Withdraw(2U).has_value());
-  const engine_link::PlainError cancelled("operation_cancelled_pre_dispatch", "cancelled before it started",
-                                          "kernel");
-  EXPECT_TRUE(withdrawn->second.Refuse(cancelled.in()));
+  EXPECT_TRUE(withdrawn->second.Refuse(engine_link::CodeError("operation_cancelled_pre_dispatch", std::nullopt, "kernel")));
   EXPECT_FALSE(Answer(withdrawn->second));  // one end only
   EXPECT_TRUE(router_->StopInFlight(1U));
   EXPECT_EQ(stop_seen.Pop(), std::optional<bool>(true));

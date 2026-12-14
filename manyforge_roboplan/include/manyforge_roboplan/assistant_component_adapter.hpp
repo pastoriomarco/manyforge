@@ -80,7 +80,7 @@ class IAssistantHostLink {
 /// `stale` otherwise. `endpoints` carries the bridge's URL only while enabled.
 [[nodiscard]] core::ComponentState AssistantComponentState(
     bool process_started, const std::optional<std::string> &exit_reason,
-    std::string output_tail, bool serving, const AssistantHostObservation &observed, std::int64_t stream_budget_ns,
+    const core::ExternalText &output_tail, bool serving, const AssistantHostObservation &observed, std::int64_t stream_budget_ns,
     std::int64_t now_ns);
 
 /// The adapter: `prepare`/`recover` (re)start the host with serving off;

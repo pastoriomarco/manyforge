@@ -4,6 +4,7 @@
 #include <manyforge_content_identity/content_identity.hpp>
 #include <manyforge_core/types/cell_admission.hpp>
 #include <manyforge_core/types/error_code.hpp>
+#include <manyforge_core/types/typed_error.hpp>
 #include <manyforge_link_schema/host_management_generated.h>
 #include <chrono>
 #include <cstdint>
@@ -18,15 +19,19 @@
 namespace manyforge::component_manager::detail {
 
 /// The host's `rejected` answer to a liveness renewal (host_liveness.fbs
-/// HostLivenessRejection); `reason()` is the reason's schema name.
-class ManagerLivenessRpcRejection final : public std::invalid_argument {
+/// HostLivenessRejection): its typed problem, and the reason the host named.
+class ManagerLivenessRpcRejection final : public manyforge::core::ProblemError {
  public:
-  explicit ManagerLivenessRpcRejection(std::string reason);
+  explicit ManagerLivenessRpcRejection(
+      manyforge::link::HostLivenessRejectionReason reason);
 
-  [[nodiscard]] const std::string& reason() const noexcept { return reason_; }
+  [[nodiscard]] manyforge::link::HostLivenessRejectionReason reason()
+      const noexcept {
+    return reason_;
+  }
 
  private:
-  std::string reason_;
+  manyforge::link::HostLivenessRejectionReason reason_;
 };
 
 // Private child-exit projection on the existing dedicated channel. A response
@@ -167,7 +172,8 @@ class ChildOwnedManagerLivenessReceiver final {
       manyforge::core::ManagerLivenessReceiverConfig config,
       manyforge::core::IManagerLivenessObservationPort& observation_port) {
     if (receiver_ != nullptr) {
-      throw std::logic_error("Manager liveness receiver is already installed");
+      throw manyforge::core::ProblemError("receiver",
+                                          manyforge::core::ProblemKind::not_allowed);
     }
     receiver_ = std::make_unique<manyforge::core::ManagerLivenessReceiver>(
         std::move(config), observation_port);
@@ -190,7 +196,7 @@ class ChildOwnedManagerLivenessReceiver final {
 // side (OD-470 (ax)), cold (catalog::k<Root>ReservedUpFront); the frame is
 // returned as its bytes. A frame that cannot be encoded (over the root's byte
 // bound, a missing required member) or a value that breaks its DTO's rules
-// throws std::invalid_argument, as the text codecs did.
+// throws a typed problem (OD-516 (3.1)).
 // =========================================================================
 
 /// The verified frame of `bytes` (its file identifier, the root's verifier
@@ -249,7 +255,7 @@ EncodeManagerLivenessRejection(manyforge::link::HostLivenessRejectionReason reas
 [[nodiscard]] manyforge::core::ManagerLivenessObservationDTO
 ReadManagerLivenessObservation(const manyforge::link::HostLivenessObservation &observation);
 /// A renewal's reply: its observation; ManagerLivenessRpcRejection for the
-/// host's rejection; std::invalid_argument for any other bytes.
+/// host's rejection; a typed problem for any other bytes.
 [[nodiscard]] manyforge::core::ManagerLivenessObservationDTO
 DecodeManagerLivenessRenewalReply(std::string_view bytes);
 
@@ -271,13 +277,13 @@ using LivenessAdmissionReply =
 [[nodiscard]] std::string
 EncodeLivenessAdmissionReply(manyforge::link::HostLivenessAdmissionCommand command,
                              const LivenessAdmissionReply &reply);
-/// The answer to `command`; std::invalid_argument for any other bytes (a
+/// The answer to `command`; a typed problem for any other bytes (a
 /// rejection, the other command's answer, a malformed frame).
 [[nodiscard]] LivenessAdmissionReply
 DecodeLivenessAdmissionReply(std::string_view bytes,
                              manyforge::link::HostLivenessAdmissionCommand command);
 
 [[nodiscard]] manyforge::core::ErrorDTO
-ReadExecutionError(const manyforge::link::ExecutionError &error);
+ReadExecutionError(const manyforge::link::LinkError &error);
 
 }  // namespace manyforge::component_manager::detail

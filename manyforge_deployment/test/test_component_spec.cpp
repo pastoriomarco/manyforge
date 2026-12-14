@@ -70,11 +70,18 @@ struct Example final {
     for (const auto &entry : std::filesystem::directory_iterator(MANYFORGE_EXAMPLE_BUNDLE_ROOT))
       if (entry.path().extension() == ".json") files.push_back(entry.path());
     std::sort(files.begin(), files.end());
+    // Scenario programs can differ while supplying byte-identical bundles.
+    // Only the bundle is input to these properties. Keep every name in traces.
+    std::map<std::string, std::size_t> by_bytes;
     for (const auto &file : files) {
       std::ifstream stream(file, std::ios::binary);
       std::ostringstream bytes;
       bytes << stream.rdbuf();
-      result.push_back({file.stem().string(), Reload(bytes.str())});
+      const auto [it, first] = by_bytes.emplace(std::move(bytes).str(), result.size());
+      if (first)
+        result.push_back({file.stem().string(), Reload(it->first)});
+      else
+        result[it->second].name += ", " + file.stem().string();
     }
     if (result.empty()) throw std::logic_error("no example bundle was produced");
     return result;
@@ -213,10 +220,10 @@ enum class Kind {
          kind != Kind::kInitialPosition;
 }
 
-constexpr std::array<Kind, 10> kKinds{
+constexpr std::array<Kind, 9> kKinds{
     Kind::kTakeoverBudgets, Kind::kPoseSources,         Kind::kRules,
     Kind::kPlanner,         Kind::kDefaultTcp,          Kind::kBasePose,
-    Kind::kCollisionExclusions, Kind::kKernelScalar,    Kind::kChildCustomTcp,
+    Kind::kKernelScalar,    Kind::kChildCustomTcp,
     Kind::kInitialPosition};
 
 /// The edited root, or nullopt when the example has nothing of this kind.
@@ -431,15 +438,16 @@ TEST(ComponentSpec, ContextEditsLeaveEverySpecAndSpecEditsOnlyTheirComponent) {
     const auto &bundle = *example.bundle;
     const auto specs = SpecBytes(bundle);
     const auto owners = Owners(bundle);
+    const auto context = cell_context(bundle).value();
     for (const auto kind : kKinds) {
       SCOPED_TRACE(example.name + ": " + std::string(Name(kind)));
-      const auto edited_root = Edit(bundle.normalized_root(), kind);
+      auto edited_root = Edit(bundle.normalized_root(), kind);
       if (!edited_root) continue;
-      const auto edited = Reseal(bundle, [&](const auto &) { return *edited_root; });
+      const auto edited = Reseal(bundle, [&](const auto &) { return std::move(*edited_root); });
       const auto edited_specs = SpecBytes(*edited);
       if (IsContext(kind)) {
         EXPECT_EQ(edited_specs, specs);
-        EXPECT_NE(cell_context(*edited).value(), cell_context(bundle).value());
+        EXPECT_NE(cell_context(*edited).value(), context);
         for (const auto &row : derive_apply_component_delta(bundle, *edited, kNoSite).components)
           EXPECT_EQ(row.disposition, ApplyComponentDisposition::kRetain)
               << row.controllable_component_id.value();
@@ -528,6 +536,8 @@ TEST(ComponentSpec, ACollisionExclusionEditRetainsArmAndTool) {
     if (!edited_root) continue;
     exercised = true;
     const auto edited = Reseal(bundle, [&](const auto &) { return *edited_root; });
+    EXPECT_EQ(SpecBytes(*edited), SpecBytes(bundle));
+    EXPECT_NE(cell_context(*edited).value(), cell_context(bundle).value());
     const auto delta = derive_apply_component_delta(bundle, *edited, kNoSite);
     ASSERT_TRUE(delta.valid());
     for (const auto &row : delta.components)

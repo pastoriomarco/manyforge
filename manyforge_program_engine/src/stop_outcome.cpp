@@ -81,7 +81,7 @@ namespace {
 
 /// production_ports.py `_terminal_error`: the first participant's typed
 /// terminal error.
-[[nodiscard]] const link::ExecutionError *TerminalError(const link::OperationState &operation) {
+[[nodiscard]] const link::LinkError *TerminalError(const link::OperationState &operation) {
   if (operation.participants() == nullptr)
     return nullptr;
   for (const auto *participant : *operation.participants()) {
@@ -136,10 +136,11 @@ std::optional<OperationState> OperationStateOf(const RequestFacts &facts) {
   return operation != nullptr ? StateOf(operation->state()) : std::nullopt;
 }
 
-StopOutcome HeldBeforeAdmission(const std::optional<std::uint64_t> hold_revision, const std::string_view message) {
+StopOutcome HeldBeforeAdmission(const std::optional<std::uint64_t> hold_revision, const link::LinkError *cause) {
   StopOutcome outcome;
   outcome.kind = StopOutcomeKind::kHoldAdmission;
-  outcome.message = std::string(message);
+  if (cause != nullptr)
+    outcome.cause = TypedError::CopyOf(*cause);
   outcome.hold_revision = hold_revision;
   return outcome;
 }
@@ -170,29 +171,6 @@ bool StoppedUnstarted(const OperationSnapshot &snapshot) {
   return any && settled;
 }
 
-std::string DescribedMessage(const OperationSnapshot &snapshot) {
-  if (!snapshot.described)
-    return std::string(snapshot.message);
-  // Presentation (types.hpp DescribeOwnerFailure): the cause's details as
-  // today's JSON, read once when the outcome is recorded.
-  namespace sj = link::schema_json;
-  CanonicalValue::Object details;
-  if (snapshot.cause != nullptr) {
-    const CanonicalValue json = sj::ToCanonicalValue(reinterpret_cast<const flatbuffers::Table *>(snapshot.cause),
-                                                     sj::TableIndex("ExecutionError"));
-    if (const CanonicalValue *member = json.is_object() ? json.find_object_member("details") : nullptr;
-        member != nullptr && member->is_object())
-      details = member->as_object();
-  } else if (snapshot.result_cause != nullptr) {
-    const CanonicalValue json = sj::ToCanonicalValue(
-        reinterpret_cast<const flatbuffers::Table *>(snapshot.result_cause), sj::TableIndex("ExecutionError"));
-    if (const CanonicalValue *member = json.is_object() ? json.find_object_member("details") : nullptr;
-        member != nullptr && member->is_object())
-      details = member->as_object();
-  }
-  return DescribeOwnerFailure(std::string(snapshot.message), details);
-}
-
 StopOutcome ClassifyStopOutcome(const NodeStopFacts &facts, const StopScope &scope) {
   // D9: B's withdrawn-start branch (L214-222) is deleted. A request that is
   // not answered (none, sent) has nothing to record: the element's table
@@ -217,7 +195,8 @@ StopOutcome ClassifyStopOutcome(const NodeStopFacts &facts, const StopScope &sco
     StopOutcome outcome = base(StopOutcomeKind::kHoldIntervention);
     outcome.reason_code = snapshot.reason_code.empty() ? std::string("operator_intervention_required")
                                                        : std::string(snapshot.reason_code);
-    outcome.message = DescribedMessage(snapshot);
+    if (snapshot.cause != nullptr)
+      outcome.cause = TypedError::CopyOf(*snapshot.cause);
     outcome.policy_parameter = std::string(kOperatorStopPolicy);
     return outcome;
   };
@@ -229,19 +208,19 @@ StopOutcome ClassifyStopOutcome(const NodeStopFacts &facts, const StopScope &sco
     if (!ValidStopEvent(snapshot)) {
       StopOutcome outcome = base(StopOutcomeKind::kFail);
       outcome.reason_code = "owner_stop_identity_missing";
-      outcome.message = "ordinary operator Stop omitted its Stop event";
       return outcome;
     }
     return hold();
   }
   if (StoppedUnstarted(snapshot) && scope.held_nodes.contains(facts.node_instance_id)) {
-    StopOutcome outcome = HeldBeforeAdmission(scope.hold_revision, snapshot.message);
+    StopOutcome outcome = HeldBeforeAdmission(scope.hold_revision, snapshot.cause);
     outcome.stop_event_id = snapshot.stop_event_id;
     return outcome;
   }
   StopOutcome outcome = base(StopOutcomeKind::kFail);
   outcome.reason_code = std::string(snapshot.reason_code);
-  outcome.message = DescribedMessage(snapshot);
+  if (snapshot.cause != nullptr)
+    outcome.cause = TypedError::CopyOf(*snapshot.cause);
   return outcome;
 }
 
@@ -276,7 +255,6 @@ std::optional<OperationSnapshot> OperationSnapshotFromFacts(const std::uint64_t 
       assessment = nullptr;
   }
   snapshot.reason_code = StateReason(operation->state());
-  snapshot.message = kInterruptedMessage;
   snapshot.assessment = assessment;
   const link::RecoveryClass recovery_class =
       assessment != nullptr ? assessment->recovery_class() : link::RecoveryClass::unknown;
@@ -288,8 +266,8 @@ std::optional<OperationSnapshot> OperationSnapshotFromFacts(const std::uint64_t 
                                            recovery_class == link::RecoveryClass::runtime_collision))) {
     // Ordinary failure and Program/collision Stop carry the exact cause of
     // their own operation. The result can supply the error when F4 has none.
-    const link::ExecutionError *terminal = TerminalError(*operation);
-    const link::ExecutionError *carried = nullptr;
+    const link::LinkError *terminal = TerminalError(*operation);
+    const link::LinkError *carried = nullptr;
     if (terminal == nullptr && facts.result != nullptr)
       if (const auto *error = facts.result->terminal_error(); error != nullptr && error->code()->size() > 0U)
         carried = error;
@@ -297,15 +275,9 @@ std::optional<OperationSnapshot> OperationSnapshotFromFacts(const std::uint64_t 
         terminal != nullptr ? View(terminal->code()) : carried != nullptr ? View(carried->code()) : std::string_view();
     if ((terminal != nullptr || carried != nullptr) && (failed || code != "operation_failed")) {
       snapshot.reason_code = code;
-      snapshot.message = terminal != nullptr ? View(terminal->message()) : View(carried->message());
-      snapshot.cause = terminal;
-      snapshot.result_cause = carried;
-      // 0.4.1 described a failed cause that carried details (an error
-      // without its `details` member was not).
-      snapshot.described = failed && (terminal != nullptr || carried->details() != nullptr);
+      snapshot.cause = terminal != nullptr ? terminal : carried;
     } else if (failed) {
       snapshot.reason_code = "operation_failed";
-      snapshot.message = "native operation did not succeed";
     }
   }
   return snapshot;

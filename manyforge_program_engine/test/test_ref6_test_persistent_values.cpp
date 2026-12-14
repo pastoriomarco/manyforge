@@ -83,9 +83,9 @@ class P1Port {
   };
   class Latch final : public PublicationFaultLatch {
    public:
-    std::optional<std::string> LatchPublicationFault(std::string) override { return std::nullopt; }
+    std::optional<std::string> LatchPublicationFault(const TypedError &) override { return std::nullopt; }
     bool ClearPublicationFault(std::string_view) override { return false; }
-    void LatchLinkFault(LinkId, std::string) override {}
+    void LatchLinkFault(LinkId, const TypedError &) override {}
   };
   class Sequence final : public StatusSequence {
    public:
@@ -299,12 +299,12 @@ TEST(PersistentValuesRef6, PersistentPoseUsesExactCommittedFrameSnapshot) {
   const auto ambiguous = values.check(*decl, pose("ambiguous"));
   ASSERT_TRUE(ambiguous.has_value());
   EXPECT_EQ(ambiguous->code(), codes::kPersistentKeyValueInvalid);
-  EXPECT_EQ(Member(PresentedDetails(*ambiguous), "reason"), Text("reference_ambiguous"));
+  EXPECT_EQ(ambiguous->reason(), std::optional<ErrorReason>(ErrorReason::reference_ambiguous));
 
   const auto missing = values.check(*decl, pose("missing"));
   ASSERT_TRUE(missing.has_value());
   EXPECT_EQ(missing->code(), codes::kPersistentKeyValueInvalid);
-  EXPECT_EQ(Member(PresentedDetails(*missing), "reason"), Text("frame_missing"));
+  EXPECT_EQ(missing->reason(), std::optional<ErrorReason>(ErrorReason::frame_missing));
 
   const CanonicalValue stale_facts = CanonicalValue(Object{
       {"applied_record_digest", Text("sha256:" + std::string(64U, 'f'))},

@@ -12,6 +12,7 @@
 // lane.
 
 #include <manyforge_content_identity/canonical_value.hpp>
+#include <manyforge_core/types/typed_error.hpp>
 #include <manyforge_private_stream/private_stream_server.hpp>
 
 #include <sys/eventfd.h>
@@ -93,10 +94,12 @@ class CommandClientSlots final {
   explicit CommandClientSlots(const std::size_t capacity)
       : capacity_(capacity), released_fd_(::eventfd(0U, EFD_CLOEXEC | EFD_NONBLOCK)) {
     if (capacity_ == 0U)
-      throw std::invalid_argument(
-          "the Manager's descriptor ceiling leaves no command client capacity");
+      // The Manager's descriptor ceiling leaves no command client capacity.
+      throw core::ProblemError("manager.command_clients.capacity", core::ProblemKind::out_of_range);
     if (released_fd_ < 0)
-      throw std::system_error(errno, std::generic_category(), "create the command client release signal");
+      throw core::ProblemError("manager.command_clients.release_signal",
+                               core::ProblemKind::invalid_value,
+                               std::system_error(errno, std::generic_category()).what());
   }
   ~CommandClientSlots() { static_cast<void>(::close(released_fd_)); }
   CommandClientSlots(const CommandClientSlots &) = delete;
@@ -171,7 +174,8 @@ struct AcceptedCommandClient final {
     }
     if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR || errno == ECONNABORTED)
       return accepted;
-    throw std::system_error(errno, std::generic_category(), "accept Manager command client");
+    throw core::ProblemError("manager.command_lane.accept", core::ProblemKind::invalid_value,
+                             std::system_error(errno, std::generic_category()).what());
   }
   if (!private_stream::PeerIsSameUser(client)) {
     static_cast<void>(::close(client));
@@ -195,18 +199,13 @@ struct AcceptedCommandClient final {
 
 /// OD-529: the Manager section's `fault` member for a full descriptor table
 /// at the command listener (`error`: EMFILE, the process's own limit, or
-/// ENFILE, the system's).
+/// ENFILE, the system's): the typed error, its reason naming the limit.
 [[nodiscard]] inline content_identity::CanonicalValue ManagerDescriptorsExhaustedFault(
     const int error) {
-  using content_identity::CanonicalValue;
-  return CanonicalValue(CanonicalValue::Object{
-      {"code", CanonicalValue("manager_descriptors_exhausted")},
-      {"details",
-       CanonicalValue(CanonicalValue::Object{
-           {"cause", CanonicalValue(error == ENFILE ? "system_limit" : "process_limit")},
-           {"listener", CanonicalValue("manager_command")},
-       })},
-  });
+  return core::ErrorCanonicalValue(core::MakeError(
+      "manager_descriptors_exhausted", error == ENFILE
+                                           ? core::ErrorReason::system_descriptor_limit
+                                           : core::ErrorReason::process_descriptor_limit));
 }
 
 }  // namespace manyforge::headless::detail

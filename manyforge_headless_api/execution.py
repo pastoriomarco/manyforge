@@ -45,6 +45,7 @@ from .models import (
     TargetObservationQuery,
 )
 from .activity_history import component_action_record, record_activity
+from .error_render import error_json, typed_error
 from .global_rule_status import GlobalRuleStatusModel
 from .motion_trace_history import MotionTraceCapture
 from .native import HeadlessApiError, HeadlessCorePort, strict_json_object
@@ -607,12 +608,10 @@ def _motion_trace_file_metadata(metadata: Any, allowance_bytes: int) -> dict[str
 
 
 def gateway_api_error(error: Any) -> HeadlessApiError:
-    """A core ``GatewayError`` as the stable Headless error (same code,
-    message, details and producer)."""
+    """A core ``GatewayError`` as the stable Headless error (the same typed
+    members)."""
 
-    return HeadlessApiError(
-        error.code, error.message, details=error.details, producer=error.producer
-    )
+    return HeadlessApiError.from_typed(error)
 
 
 class ExecutionCommandClient:
@@ -656,18 +655,15 @@ class ExecutionCommandClient:
             return self._gateway.host(command, members or {}, trusted_principal_id)
         except self._gateway_error as error:
             _LOGGER.warning(
-                "Execution host call failed: command=%s code=%s message=%s",
-                command, error.code, error.message,
+                "Execution host call failed: command=%s code=%s reason=%s",
+                command, error.code, error.reason,
             )
             raise gateway_api_error(error) from error
 
     @staticmethod
     def _raise_error_response(response: dict[str, Any]) -> None:
         error = response["error"]
-        raise HeadlessApiError(
-            error["code"], error["message"], details=error.get("details"),
-            producer=error.get("producer", "kernel"),
-        )
+        raise HeadlessApiError.from_typed({"producer": "kernel", **error})
 
     @classmethod
     def require_success(cls, response: dict[str, Any]) -> dict[str, Any]:
@@ -736,9 +732,15 @@ class ExecutionCommandClient:
         accepted it but ingress failed. A null cursor is not a failure.
         """
 
-        return self.require_success(
+        response = self.require_success(
             self._host("set_mock_io_input", {"request": request.model_dump(mode="json")})
         )
+        if "publication_error" in response:
+            # The host's typed error, with its text rendered here (C19).
+            response["publication_error"] = error_json(
+                typed_error(response["publication_error"])
+            )
+        return response
 
     def submit(
         self,
@@ -1366,7 +1368,6 @@ class StreamedExecutionEvents:
             "ok": False,
             "error": {
                 "code": "execution_owner_not_ready",
-                "message": "the managed execution owner has no active physical product",
                 "details": {"application_start_id": self._application_start_id},
             },
         }
@@ -1672,8 +1673,6 @@ class ExecutionEventPump:
         if (
             not isinstance(error, dict)
             or error.get("code") != "execution_owner_not_ready"
-            or not isinstance(error.get("message"), str)
-            or not error["message"]
             or not isinstance(details, dict)
             or set(details) != {"application_start_id"}
             or not isinstance(start_id, str)

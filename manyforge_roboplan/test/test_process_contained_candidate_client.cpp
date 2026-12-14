@@ -36,6 +36,18 @@ namespace {
 using namespace manyforge::core;
 using namespace std::chrono_literals;
 
+/// The typed arm of the refusal a plan or IK path reports.
+[[nodiscard]] const link::ErrorDetailsPlanningFailureT *
+planning_failure(const ErrorDTO &error) {
+  return DetailsOf<link::ErrorDetailsPlanningFailureT>(error);
+}
+
+/// The typed arm of the refusal a moving replacement reports.
+[[nodiscard]] const link::ErrorDetailsPlanningJobT *
+planning_job(const ErrorDTO &error) {
+  return DetailsOf<link::ErrorDetailsPlanningJobT>(error);
+}
+
 constexpr std::string_view kDigestZero =
     "sha256:0000000000000000000000000000000000000000000000000000000000000000";
 constexpr std::string_view kDigestOne =
@@ -370,7 +382,7 @@ frame_relative_collision_projection(const ProcessFixture &fixture) {
                    .add_body(std::move(witness))
                    .build_shared();
   if (!world.ok()) {
-    throw std::runtime_error(world.error().message);
+    throw std::runtime_error(core::ErrorJson(world.error()));
   }
   return RoboPlanCandidateProjectionDTO{
       ProjectionLeaseBindingDTO{
@@ -447,7 +459,7 @@ projection(std::uint64_t world_revision = 1U,
                              scene_body_x_m))
           .build_shared();
   if (!world.ok()) {
-    throw std::runtime_error(world.error().message);
+    throw std::runtime_error(core::ErrorJson(world.error()));
   }
   return RoboPlanCandidateProjectionDTO{
       ProjectionLeaseBindingDTO{
@@ -472,7 +484,7 @@ TEST(ProcessContainedCandidateClientTest,
       config(MANYFORGE_ROBOPLAN_CANDIDATE_WORKER_PATH));
 
   const auto planned = client.compute(request(fixture));
-  ASSERT_TRUE(planned.ok()) << planned.error().message;
+  ASSERT_TRUE(planned.ok()) << core::ErrorJson(planned.error());
   EXPECT_EQ(planned.value().resources, fixture.binding.resources);
   EXPECT_EQ(planned.value().joint_names, fixture.binding.compiled_joint_names);
   EXPECT_EQ(planned.value().waypoints.front().positions_rad,
@@ -485,7 +497,7 @@ TEST(ProcessContainedCandidateClientTest,
   const auto ik =
       client.solve_ik(goal_pose, fixture.binding.permitted_frames[0],
                       fixture.binding.permitted_frames[1], state(fixture), 3.0);
-  ASSERT_TRUE(ik.ok()) << ik.error().message;
+  ASSERT_TRUE(ik.ok()) << core::ErrorJson(ik.error());
   EXPECT_EQ(ik.value().size(), fixture.binding.resources.size());
 }
 
@@ -532,10 +544,10 @@ TEST(ProcessContainedCandidateClientTest,
   const auto expect_refused = [](const ErrorDTO &error, const char *code,
                                  const std::string_view reason) {
     EXPECT_EQ(error.code, code);
-    ASSERT_TRUE(error.details.contains("reason"));
-    EXPECT_EQ(error.details.at("reason"), reason);
-    ASSERT_TRUE(error.details.contains("peer_component_id"));
-    EXPECT_EQ(error.details.at("peer_component_id"), "peer_robot");
+    ASSERT_TRUE(error.reason.has_value());
+    EXPECT_EQ(std::string(link::EnumNameErrorReason(*error.reason)), reason);
+    ASSERT_TRUE(planning_failure(error)->peer_component_id.empty() == false);
+    EXPECT_EQ(planning_failure(error)->peer_component_id, "peer_robot");
   };
   const auto expect_all_refused = [&](const std::string_view reason) {
     const auto planned = client.compute(request(fixture));
@@ -563,19 +575,19 @@ TEST(ProcessContainedCandidateClientTest,
   other.stream_stale->value.store(true);
   expect_all_refused("component_stream_stale");
 
-  // Live: its coordinate is not a joint of this planner's model. Refused with
-  // a typed reason by the client, never sent for the worker to fail on.
+  // Live: its coordinate is not a joint of this planner's model. Refused by
+  // the client with that code, never sent for the worker to fail on.
   other.stream_stale->value.store(false);
   const auto unknown = client.compute(request(fixture));
   ASSERT_FALSE(unknown.ok());
-  expect_refused(unknown.error(), "planning_failed", "kinematic_coordinate_missing");
-  EXPECT_EQ(unknown.error().details.at("joint"), "peer_joint");
+  EXPECT_EQ(unknown.error().code, "kinematic_coordinate_missing");
+  EXPECT_FALSE(unknown.error().reason.has_value());
 
   // The worker was never involved: without that component the same request
   // plans.
   other.cell->Replace(nullptr);
   const auto planned = client.compute(request(fixture));
-  ASSERT_TRUE(planned.ok()) << planned.error().message;
+  ASSERT_TRUE(planned.ok()) << core::ErrorJson(planned.error());
 }
 
 TEST(ProcessContainedCandidateClientTest, DiagnosticDeadlineAndQualifiedTargetCrossProcess) {
@@ -595,7 +607,7 @@ TEST(ProcessContainedCandidateClientTest, DiagnosticDeadlineAndQualifiedTargetCr
   std::optional<ControlledStateDTO> returned;
   const auto result = client.compute_with_target(input, &returned);
   ASSERT_FALSE(result.ok());
-  EXPECT_EQ(result.error().details.at("reason"), "test_failure");
+  EXPECT_TRUE(core::HasReason(result.error(), core::ErrorReason::validation_failed));
   ASSERT_TRUE(returned);
   EXPECT_EQ(*returned, target);
 }
@@ -621,7 +633,7 @@ TEST(ProcessContainedCandidateClientTest, CartesianDiagnosticWithoutJointTargetC
   std::optional<ControlledStateDTO> returned;
   const auto result = client.compute_with_target(input, &returned);
   ASSERT_FALSE(result.ok());
-  EXPECT_EQ(result.error().details.at("reason"), "test_failure");
+  EXPECT_TRUE(core::HasReason(result.error(), core::ErrorReason::validation_failed));
   EXPECT_FALSE(returned);
 }
 
@@ -690,24 +702,23 @@ TEST(ProcessContainedCandidateClientTest,
 
   const auto unselected = client.compute(request(fixture));
   ASSERT_FALSE(unselected.ok());
-  EXPECT_EQ(unselected.error().details.at("reason"),
-            "native_planner_projection_not_selected");
+  EXPECT_TRUE(core::HasReason(unselected.error(), core::ErrorReason::native_planner_projection_not_selected));
   EXPECT_FALSE(std::filesystem::exists(generation_counter));
 
   const auto first_projection = projection();
   const auto first_selection =
       client.select_retained_projection(first_projection);
-  ASSERT_TRUE(first_selection.ok()) << first_selection.error().message;
+  ASSERT_TRUE(first_selection.ok()) << core::ErrorJson(first_selection.error());
   const auto first = client.compute(request(fixture));
-  ASSERT_TRUE(first.ok()) << first.error().message;
+  ASSERT_TRUE(first.ok()) << core::ErrorJson(first.error());
   ASSERT_TRUE(std::filesystem::exists(generation_counter));
   EXPECT_EQ(std::filesystem::file_size(generation_counter), 1U);
 
   const auto repeated_selection =
       client.select_retained_projection(first_projection);
-  ASSERT_TRUE(repeated_selection.ok()) << repeated_selection.error().message;
+  ASSERT_TRUE(repeated_selection.ok()) << core::ErrorJson(repeated_selection.error());
   const auto repeated = client.compute(request(fixture));
-  ASSERT_TRUE(repeated.ok()) << repeated.error().message;
+  ASSERT_TRUE(repeated.ok()) << core::ErrorJson(repeated.error());
   EXPECT_EQ(std::filesystem::file_size(generation_counter), 1U);
 
   // New scene/world revisions and a contact allowance that relaxes no pair
@@ -716,9 +727,9 @@ TEST(ProcessContainedCandidateClientTest,
     for (const bool allowed : {false, true}) {
       same_content.end_contact_pairs_allowed = allowed;
       const auto kept = client.select_retained_projection(same_content);
-      ASSERT_TRUE(kept.ok()) << kept.error().message;
+      ASSERT_TRUE(kept.ok()) << core::ErrorJson(kept.error());
       const auto planned = client.compute(request(fixture));
-      ASSERT_TRUE(planned.ok()) << planned.error().message;
+      ASSERT_TRUE(planned.ok()) << core::ErrorJson(planned.error());
       EXPECT_EQ(planned.value().waypoints.back().positions_rad,
                 first.value().waypoints.back().positions_rad);
       EXPECT_EQ(std::filesystem::file_size(generation_counter), 1U);
@@ -729,9 +740,9 @@ TEST(ProcessContainedCandidateClientTest,
   const auto next_projection = projection(1U, 2U, false, std::nullopt, 101.0);
   const auto next_selection =
       client.select_retained_projection(next_projection);
-  ASSERT_TRUE(next_selection.ok()) << next_selection.error().message;
+  ASSERT_TRUE(next_selection.ok()) << core::ErrorJson(next_selection.error());
   const auto next = client.compute(request(fixture));
-  ASSERT_TRUE(next.ok()) << next.error().message;
+  ASSERT_TRUE(next.ok()) << core::ErrorJson(next.error());
   EXPECT_EQ(std::filesystem::file_size(generation_counter), 2U);
 
   auto invalid_projection = projection(2U, 3U);
@@ -745,8 +756,7 @@ TEST(ProcessContainedCandidateClientTest,
   invalid_projection.policy = std::move(invalid_policy);
   const auto rejected = client.select_retained_projection(invalid_projection);
   ASSERT_FALSE(rejected.ok());
-  EXPECT_EQ(rejected.error().details.at("reason"),
-            "native_planner_projection_selection_failed");
+  EXPECT_TRUE(core::HasReason(rejected.error(), core::ErrorReason::native_planner_projection_selection_failed));
   EXPECT_EQ(std::filesystem::file_size(generation_counter), 2U);
   std::filesystem::remove(generation_counter, ignored);
 }
@@ -762,9 +772,9 @@ TEST(ProcessContainedCandidateClientTest,
       std::move(process_config));
 
   const auto selected = client.select_retained_projection(projection());
-  ASSERT_TRUE(selected.ok()) << selected.error().message;
+  ASSERT_TRUE(selected.ok()) << core::ErrorJson(selected.error());
   const auto planned = client.compute(request(fixture));
-  ASSERT_TRUE(planned.ok()) << planned.error().message;
+  ASSERT_TRUE(planned.ok()) << core::ErrorJson(planned.error());
   EXPECT_EQ(planned.value().waypoints.front().positions_rad,
             values(fixture.start));
   EXPECT_EQ(planned.value().waypoints.back().positions_rad,
@@ -857,7 +867,7 @@ scene_mesh_projection(const std::uint64_t revision, const std::string &uri,
           .add_body(std::move(body))
           .build_shared();
   if (!world.ok()) {
-    throw std::runtime_error(world.error().message);
+    throw std::runtime_error(core::ErrorJson(world.error()));
   }
   return RoboPlanCandidateProjectionDTO{
       ProjectionLeaseBindingDTO{
@@ -937,16 +947,16 @@ TEST(ProcessContainedCandidateClientTest,
 
   const auto selected = client.select_retained_projection(
       scene_mesh_projection(1U, std::string(kSceneMeshUri), digest, scales));
-  ASSERT_TRUE(selected.ok()) << selected.error().message;
+  ASSERT_TRUE(selected.ok()) << core::ErrorJson(selected.error());
   const auto planned = client.compute(request(fixture));
-  ASSERT_TRUE(planned.ok()) << planned.error().message;
+  ASSERT_TRUE(planned.ok()) << core::ErrorJson(planned.error());
 
   // An absolute URI follows the same rule: read by digest, never opened.
   const auto absolute = client.select_retained_projection(scene_mesh_projection(
       2U, std::string(kAbsoluteSceneMeshUri), digest, scales));
-  ASSERT_TRUE(absolute.ok()) << absolute.error().message;
+  ASSERT_TRUE(absolute.ok()) << core::ErrorJson(absolute.error());
   const auto absolute_planned = client.compute(request(fixture));
-  ASSERT_TRUE(absolute_planned.ok()) << absolute_planned.error().message;
+  ASSERT_TRUE(absolute_planned.ok()) << core::ErrorJson(absolute_planned.error());
 
   // Rename the content root and put an empty tree at its old path. The
   // descriptor still names the original directory and its exact bytes.
@@ -955,9 +965,9 @@ TEST(ProcessContainedCandidateClientTest,
   std::filesystem::create_directories(roots.content_root);
   const auto reselected = client.select_retained_projection(
       scene_mesh_projection(3U, std::string(kSceneMeshUri), digest, scales));
-  ASSERT_TRUE(reselected.ok()) << reselected.error().message;
+  ASSERT_TRUE(reselected.ok()) << core::ErrorJson(reselected.error());
   const auto replanned = client.compute(request(fixture));
-  ASSERT_TRUE(replanned.ok()) << replanned.error().message;
+  ASSERT_TRUE(replanned.ok()) << core::ErrorJson(replanned.error());
 }
 
 TEST(ProcessContainedCandidateClientTest,
@@ -979,7 +989,7 @@ TEST(ProcessContainedCandidateClientTest,
                       mesh_digest(kTriangleObj)))
                   .ok());
   const auto first = client.compute(request(fixture));
-  ASSERT_TRUE(first.ok()) << first.error().message;
+  ASSERT_TRUE(first.ok()) << core::ErrorJson(first.error());
 
   // Same URI captured again with other bytes (a re-Apply): the next worker
   // generation loads the new content; nothing is pinned per URI.
@@ -988,7 +998,7 @@ TEST(ProcessContainedCandidateClientTest,
                       2U, std::string(kSceneMeshUri), changed_digest))
                   .ok());
   const auto second = client.compute(request(fixture));
-  ASSERT_TRUE(second.ok()) << second.error().message;
+  ASSERT_TRUE(second.ok()) << core::ErrorJson(second.error());
 }
 
 TEST(ProcessContainedCandidateClientTest,
@@ -998,13 +1008,16 @@ TEST(ProcessContainedCandidateClientTest,
   ScopedPackageRootDescriptor package_root(roots.package_root);
   ScopedDirectoryDescriptor content_root(roots.content_root);
   const auto digest = mesh_digest(kTriangleObj);
+  // The projection's refusal is typed; the caught explanation travels with it
+  // as its outside text.
   const auto refused = [](const Result<void> &result,
-                          std::string_view message) {
+                          std::string_view explanation) {
     ASSERT_FALSE(result.ok());
-    EXPECT_EQ(result.error().details.at("reason"),
-              "native_planner_projection_selection_failed");
-    EXPECT_NE(result.error().message.find(message), std::string::npos)
-        << result.error().message;
+    EXPECT_TRUE(core::HasReason(result.error(), core::ErrorReason::native_planner_projection_selection_failed));
+    ASSERT_TRUE(result.error().external_text != nullptr);
+    EXPECT_NE(result.error().external_text->text.find(explanation),
+              std::string::npos)
+        << result.error().external_text->text;
   };
   const auto worker_refused = [&](ProcessContainedRoboPlanCandidateClient &client,
                                   const RoboPlanCandidateProjectionDTO &selected) {
@@ -1014,10 +1027,10 @@ TEST(ProcessContainedCandidateClientTest,
     // The worker's own refusal arrives typed, naming the mesh.
     EXPECT_EQ(planned.error().code,
               std::string(to_string(ErrorCode::kPlanningFailed)));
-    EXPECT_EQ(planned.error().details.at("reason"), "scene_mesh_unavailable");
-    EXPECT_NE(planned.error().details.at("detail").find(kSceneMeshUri),
+    EXPECT_TRUE(core::HasReason(planned.error(), core::ErrorReason::scene_mesh_unavailable));
+    EXPECT_NE(planning_failure(planned.error())->mesh.find(kSceneMeshUri),
               std::string::npos)
-        << planned.error().details.at("detail");
+        << planning_failure(planned.error())->mesh;
   };
 
   {
@@ -1028,8 +1041,8 @@ TEST(ProcessContainedCandidateClientTest,
         RoboPlanCandidateComputerConfig{0x1234U, 65'536U, 0.01},
         scene_mesh_config(MANYFORGE_ROBOPLAN_CANDIDATE_WORKER_PATH,
                           std::nullopt));
-    refused(unconfigured.select_retained_projection(scene_mesh_projection(
-                1U, std::string(kSceneMeshUri), digest)),
+    refused(unconfigured.select_retained_projection(
+                scene_mesh_projection(1U, std::string(kSceneMeshUri), digest)),
             "has no scene content root");
   }
 
@@ -1039,8 +1052,8 @@ TEST(ProcessContainedCandidateClientTest,
       scene_mesh_config(MANYFORGE_ROBOPLAN_CANDIDATE_WORKER_PATH,
                         content_root.get()));
   // A scene mesh without its captured digest never reaches the worker.
-  refused(client.select_retained_projection(scene_mesh_projection(
-              2U, std::string(kSceneMeshUri), std::nullopt)),
+  refused(client.select_retained_projection(
+              scene_mesh_projection(2U, std::string(kSceneMeshUri), std::nullopt)),
           "has no captured content digest");
 
   // A digest whose blob is missing from the store.
@@ -1095,7 +1108,7 @@ TEST(ProcessContainedCandidateClientTest,
                           roots.parent / "content-displaced");
   ASSERT_TRUE(std::filesystem::create_directory(roots.content_root));
   const auto planned = client.compute(request(fixture));
-  ASSERT_TRUE(planned.ok()) << planned.error().message;
+  ASSERT_TRUE(planned.ok()) << core::ErrorJson(planned.error());
 }
 
 TEST(ProcessContainedCandidateClientTest,
@@ -1110,9 +1123,9 @@ TEST(ProcessContainedCandidateClientTest,
 
   const auto selected = client.select_retained_projection(
       projection(1U, 1U, true));
-  ASSERT_TRUE(selected.ok()) << selected.error().message;
+  ASSERT_TRUE(selected.ok()) << core::ErrorJson(selected.error());
   const auto planned = client.compute(request(fixture));
-  ASSERT_TRUE(planned.ok()) << planned.error().message;
+  ASSERT_TRUE(planned.ok()) << core::ErrorJson(planned.error());
   EXPECT_EQ(planned.value().waypoints.front().positions_rad,
             values(fixture.start));
   EXPECT_EQ(planned.value().waypoints.back().positions_rad,
@@ -1131,18 +1144,17 @@ TEST(ProcessContainedCandidateClientTest,
 
   const auto selected =
       client.select_retained_projection(frame_relative_collision_projection(fixture));
-  ASSERT_TRUE(selected.ok()) << selected.error().message;
+  ASSERT_TRUE(selected.ok()) << core::ErrorJson(selected.error());
   const auto planned = client.compute(request(fixture));
   ASSERT_FALSE(planned.ok());
-  EXPECT_EQ(planned.error().details.at("reason"),
-            "native_start_state_collision");
-  EXPECT_NE(planned.error().details.at("collision_body_a")
-                .find("manyforge_scene_"),
+  EXPECT_TRUE(core::HasReason(planned.error(), core::ErrorReason::native_start_state_collision));
+  EXPECT_NE(planning_failure(planned.error())->collision_body_a.find(
+                "manyforge_scene_"),
             std::string::npos);
-  EXPECT_NE(planned.error().details.at("collision_body_b")
-                .find("manyforge_scene_"),
+  EXPECT_NE(planning_failure(planned.error())->collision_body_b.find(
+                "manyforge_scene_"),
             std::string::npos);
-  EXPECT_NE(planned.error().message.find("manyforge_scene_"),
+  EXPECT_NE(core::ErrorJson(planned.error()).find("manyforge_scene_"),
             std::string::npos);
 }
 
@@ -1157,7 +1169,8 @@ TEST(ProcessContainedCandidateClientTest,
   auto input = request(fixture);
   const auto before = client.compute(input);
   ASSERT_FALSE(before.ok());
-  ASSERT_EQ(before.error().details.at("reason"), "native_start_state_collision");
+  ASSERT_TRUE(
+      core::HasReason(before.error(), core::ErrorReason::native_start_state_collision));
   auto target = state(fixture);
   target.positions.clear();
   for (double position : values(fixture.goal))
@@ -1166,17 +1179,19 @@ TEST(ProcessContainedCandidateClientTest,
   input.diagnostic_qualified_target = target;
   input.planning_timeout_s = 10.0;
   const auto diagnostic = client.compute(input);
-  ASSERT_TRUE(diagnostic.ok()) << diagnostic.error().message;
+  ASSERT_TRUE(diagnostic.ok()) << core::ErrorJson(diagnostic.error());
   EXPECT_EQ(diagnostic.value().waypoints.back().positions_rad, values(fixture.goal));
   const auto goal_pose = pose(fixture.reference_scene->forwardKinematics(fixture.goal, "tool0", "base"));
   const auto ik = client.solve_ik_diagnostic(goal_pose, fixture.binding.permitted_frames[0],
       fixture.binding.permitted_frames[1], state(fixture), 10.0, TolerancesDTO{1e-4, 5e-3, 1e-2});
-  ASSERT_TRUE(ik.ok()) << ik.error().message;
+  ASSERT_TRUE(ik.ok()) << core::ErrorJson(ik.error());
   const auto after = client.compute(request(fixture));
   ASSERT_FALSE(after.ok());
-  EXPECT_EQ(after.error().details.at("reason"), before.error().details.at("reason"));
-  EXPECT_EQ(after.error().details.at("collision_body_a"), before.error().details.at("collision_body_a"));
-  EXPECT_EQ(after.error().details.at("collision_body_b"), before.error().details.at("collision_body_b"));
+  EXPECT_EQ(after.error().reason, before.error().reason);
+  EXPECT_EQ(planning_failure(after.error())->collision_body_a,
+            planning_failure(before.error())->collision_body_a);
+  EXPECT_EQ(planning_failure(after.error())->collision_body_b,
+            planning_failure(before.error())->collision_body_b);
 }
 
 // A retained planner keeps its worker client across an Apply whose candidate
@@ -1228,14 +1243,13 @@ TEST(ProcessContainedCandidateClientTest,
       std::move(process_config));
   ASSERT_TRUE(client.select_retained_projection(projection()).ok());
   const auto first = client.compute(request(fixture));
-  ASSERT_TRUE(first.ok()) << first.error().message;
+  ASSERT_TRUE(first.ok()) << core::ErrorJson(first.error());
 
   const auto replaced = client.replace_retained_model(replacement);
-  ASSERT_TRUE(replaced.ok()) << replaced.error().message;
+  ASSERT_TRUE(replaced.ok()) << core::ErrorJson(replaced.error());
   const auto unselected = client.compute(request(fixture));
   ASSERT_FALSE(unselected.ok());
-  EXPECT_EQ(unselected.error().details.at("reason"),
-            "native_planner_projection_not_selected");
+  EXPECT_TRUE(core::HasReason(unselected.error(), core::ErrorReason::native_planner_projection_not_selected));
   ASSERT_TRUE(client.select_retained_projection(projection()).ok());
   const auto blocked = client.compute(request(fixture));
   EXPECT_FALSE(blocked.ok());
@@ -1243,7 +1257,7 @@ TEST(ProcessContainedCandidateClientTest,
   ASSERT_TRUE(client.replace_retained_model(fixture.model).ok());
   ASSERT_TRUE(client.select_retained_projection(projection()).ok());
   const auto restored = client.compute(request(fixture));
-  ASSERT_TRUE(restored.ok()) << restored.error().message;
+  ASSERT_TRUE(restored.ok()) << core::ErrorJson(restored.error());
   EXPECT_EQ(restored.value().waypoints.back().positions_rad,
             values(fixture.goal));
 
@@ -1253,8 +1267,7 @@ TEST(ProcessContainedCandidateClientTest,
       std::nullopt});
   const auto rejected = client.replace_retained_model(projected);
   ASSERT_FALSE(rejected.ok());
-  EXPECT_EQ(rejected.error().details.at("reason"),
-            "native_planner_model_replacement_invalid");
+  EXPECT_TRUE(core::HasReason(rejected.error(), core::ErrorReason::native_planner_model_replacement_invalid));
   std::filesystem::remove_all(model_root, ignored);
 }
 
@@ -1267,8 +1280,7 @@ TEST(ProcessContainedCandidateClientTest,
       config(MANYFORGE_ROBOPLAN_FAKE_WORKER_PATH));
   const auto rejected = client.replace_retained_model(fixture.model);
   ASSERT_FALSE(rejected.ok());
-  EXPECT_EQ(rejected.error().details.at("reason"),
-            "native_planner_model_replacement_unavailable");
+  EXPECT_TRUE(core::HasReason(rejected.error(), core::ErrorReason::native_planner_model_replacement_unavailable));
 }
 
 TEST(ProcessContainedCandidateClientTest,
@@ -1299,17 +1311,15 @@ TEST(ProcessContainedCandidateClientTest,
   ASSERT_TRUE(std::filesystem::exists(marker));
   const auto concurrent = client.compute(request(fixture));
   ASSERT_FALSE(concurrent.ok());
-  EXPECT_EQ(concurrent.error().details.at("reason"),
-            "native_planner_concurrent_request_rejected");
+  EXPECT_TRUE(core::HasReason(concurrent.error(), core::ErrorReason::native_planner_concurrent_request_rejected));
   client.request_cancel();
   ASSERT_EQ(first.wait_for(2s), std::future_status::ready);
   const auto cancelled = first.get();
   ASSERT_FALSE(cancelled.ok());
-  EXPECT_EQ(cancelled.error().details.at("reason"),
-            "planning_cancelled_by_interrupt");
+  EXPECT_TRUE(core::HasReason(cancelled.error(), core::ErrorReason::planning_cancelled_by_interrupt));
 
   const auto recovered = client.compute(request(fixture));
-  ASSERT_TRUE(recovered.ok()) << recovered.error().message;
+  ASSERT_TRUE(recovered.ok()) << core::ErrorJson(recovered.error());
   EXPECT_EQ(recovered.value().resources, fixture.binding.resources);
   EXPECT_EQ(recovered.value().waypoints.back().positions_rad,
             values(fixture.goal));
@@ -1336,10 +1346,10 @@ TEST(ProcessContainedCandidateClientTest,
   timed_request.planning_timeout_s = 0.025;
   const auto timed_out = client.compute(timed_request);
   ASSERT_FALSE(timed_out.ok());
-  EXPECT_EQ(timed_out.error().details.at("reason"), "planning_timeout");
+  EXPECT_TRUE(core::HasReason(timed_out.error(), core::ErrorReason::planning_timeout));
 
   const auto recovered = client.compute(request(fixture));
-  ASSERT_TRUE(recovered.ok()) << recovered.error().message;
+  ASSERT_TRUE(recovered.ok()) << core::ErrorJson(recovered.error());
   EXPECT_EQ(recovered.value().waypoints.back().positions_rad,
             values(fixture.goal));
   std::filesystem::remove(marker, ignored);
@@ -1380,7 +1390,7 @@ TEST(ProcessContainedCandidateClientTest,
   auto input = moving_request(fixture, 3.0);
   input.planning_timeout_s = 0.000001;
   const auto result = client.compute(input);
-  ASSERT_TRUE(result.ok()) << result.error().message;
+  ASSERT_TRUE(result.ok()) << core::ErrorJson(result.error());
   EXPECT_EQ(result.value().waypoints.back().positions_rad,
             values(fixture.goal));
   std::error_code ignored;
@@ -1400,7 +1410,7 @@ TEST(ProcessContainedCandidateClientTest,
   // The fake peer checks both decremented budgets, their unchanged difference,
   // and the absolute deadline against its own same-host steady clock.
   const auto result = client.compute(input);
-  ASSERT_TRUE(result.ok()) << result.error().message;
+  ASSERT_TRUE(result.ok()) << core::ErrorJson(result.error());
   EXPECT_EQ(result.value().waypoints.back().positions_rad, values(fixture.goal));
 }
 
@@ -1416,7 +1426,7 @@ TEST(ProcessContainedCandidateClientTest,
   input.moving_replacement->remaining_planning_budget_s = 1e-300;
   const auto expired = client.compute(input);
   ASSERT_FALSE(expired.ok());
-  EXPECT_EQ(expired.error().details.at("reason"), "planning_timeout");
+  EXPECT_TRUE(core::HasReason(expired.error(), core::ErrorReason::planning_timeout));
 }
 
 TEST(ProcessContainedCandidateClientTest,
@@ -1433,8 +1443,7 @@ TEST(ProcessContainedCandidateClientTest,
         std::numeric_limits<double>::max()}) {
     const auto result = client.compute(moving_request(fixture, budget));
     ASSERT_FALSE(result.ok());
-    EXPECT_EQ(result.error().details.at("reason"),
-              "native_planner_worker_protocol_failure");
+    EXPECT_TRUE(core::HasReason(result.error(), core::ErrorReason::native_planner_worker_protocol_failure));
   }
 }
 
@@ -1464,12 +1473,11 @@ TEST(ProcessContainedCandidateClientTest,
   ASSERT_EQ(ready, std::future_status::ready);
   const auto expired = result.get();
   ASSERT_FALSE(expired.ok());
-  EXPECT_EQ(expired.error().details.at("reason"), "planning_timeout");
-  const auto &details = expired.error().details;
-  EXPECT_FALSE(details.at("moving_worker_phase").empty());
-  EXPECT_GT(std::stoll(details.at("moving_worker_request_elapsed_ns")), 0);
-  EXPECT_TRUE(details.contains("moving_worker_lock_wait_ns"));
-  EXPECT_TRUE(details.contains("moving_worker_pid"));
+  EXPECT_TRUE(core::HasReason(expired.error(), core::ErrorReason::planning_timeout));
+  EXPECT_FALSE(planning_job(expired.error())->failure_stage.empty());
+  EXPECT_GT(*planning_job(expired.error())->worker_request_elapsed_ns, 0U);
+  EXPECT_TRUE(planning_job(expired.error())->worker_lock_wait_ns.has_value());
+  EXPECT_TRUE(planning_job(expired.error())->worker_pid.has_value());
   std::filesystem::remove(marker, ignored);
 }
 
@@ -1493,8 +1501,7 @@ TEST(ProcessContainedCandidateClientTest,
       std::string(4U * 1024U * 1024U, 'x');
   const auto result = client.compute(input);
   ASSERT_FALSE(result.ok());
-  EXPECT_EQ(result.error().details.at("reason"),
-            "native_planner_worker_protocol_failure");
+  EXPECT_TRUE(core::HasReason(result.error(), core::ErrorReason::native_planner_worker_protocol_failure));
   std::error_code ignored;
   std::filesystem::remove(marker, ignored);
 }
@@ -1514,11 +1521,10 @@ TEST(ProcessContainedCandidateClientTest,
 
   const auto crashed = client.compute(request(fixture));
   ASSERT_FALSE(crashed.ok());
-  EXPECT_EQ(crashed.error().details.at("reason"),
-            "native_planner_worker_unavailable");
+  EXPECT_TRUE(core::HasReason(crashed.error(), core::ErrorReason::native_planner_worker_unavailable));
 
   const auto recovered = client.compute(request(fixture));
-  ASSERT_TRUE(recovered.ok()) << recovered.error().message;
+  ASSERT_TRUE(recovered.ok()) << core::ErrorJson(recovered.error());
   EXPECT_EQ(recovered.value().waypoints.back().positions_rad,
             values(fixture.goal));
   std::filesystem::remove(marker, ignored);
@@ -1630,7 +1636,7 @@ contact_projection(const std::optional<std::string> &active_rule,
     builder.add_body(object_body("probe-object-extra", true));
   auto world = builder.build_shared();
   if (!world.ok())
-    throw std::runtime_error(world.error().message);
+    throw std::runtime_error(core::ErrorJson(world.error()));
   return {projection().projection_binding, std::move(world.value()),
           std::move(policy), active_rule.has_value()};
 }
@@ -1654,7 +1660,7 @@ TEST(ProcessContainedCandidateClientTest,
               0.001, 1e-12);
   ASSERT_TRUE(client.select_retained_projection(selected).ok());
   auto result = client.compute(request(fixture));
-  ASSERT_TRUE(result.ok()) << result.error().message;
+  ASSERT_TRUE(result.ok()) << core::ErrorJson(result.error());
   EXPECT_EQ(result.value().waypoints.back().positions_rad,
             values(fixture.goal));
 
@@ -1668,13 +1674,12 @@ TEST(ProcessContainedCandidateClientTest,
     ASSERT_TRUE(client.select_retained_projection(selected).ok());
     const auto strict = client.compute(request(fixture));
     ASSERT_FALSE(strict.ok()) << "rule=" << id.value_or("<none>");
-    EXPECT_EQ(strict.error().details.at("reason"),
-              "native_goal_state_collision");
+    EXPECT_TRUE(core::HasReason(strict.error(), core::ErrorReason::native_goal_state_collision));
   }
   selected = contact_projection("finger-contact");
   ASSERT_TRUE(client.select_retained_projection(selected).ok());
   result = client.compute(request(fixture));
-  ASSERT_TRUE(result.ok()) << result.error().message;
+  ASSERT_TRUE(result.ok()) << core::ErrorJson(result.error());
 }
 
 /// This process's live child PIDs (the spawned workers): every process whose
@@ -1734,7 +1739,7 @@ TEST(ProcessContainedCandidateClientTest,
                         revision, std::string(kSceneMeshUri), digest))
                     .ok());
     const auto planned = client.compute(request(fixture));
-    EXPECT_TRUE(planned.ok()) << planned.error().message;
+    EXPECT_TRUE(planned.ok()) << core::ErrorJson(planned.error());
     std::ifstream input(starts);
     return std::string(std::istreambuf_iterator<char>(input), {});
   };
@@ -1792,9 +1797,8 @@ TEST(ProcessContainedCandidateClientTest,
     } else {
       // Same failure, naming the same colliding pair.
       EXPECT_EQ(result.error().code, expected.error().code);
-      EXPECT_EQ(result.error().message, expected.error().message);
-      EXPECT_EQ(result.error().details, expected.error().details);
-      EXPECT_TRUE(result.error().details.contains("collision_body_a"));
+      EXPECT_EQ(core::ErrorJson(result.error()), core::ErrorJson(expected.error()));
+      EXPECT_TRUE(planning_failure(result.error())->collision_body_a.empty() == false);
     }
   }
 }
@@ -1811,11 +1815,10 @@ TEST(ProcessContainedCandidateClientTest,
   const auto assert_goal_collision =
       [&](const RoboPlanCandidateProjectionDTO &selected) {
         const auto selection = client.select_retained_projection(selected);
-        ASSERT_TRUE(selection.ok()) << selection.error().message;
+        ASSERT_TRUE(selection.ok()) << core::ErrorJson(selection.error());
         const auto strict = client.compute(request(fixture));
         ASSERT_FALSE(strict.ok());
-        EXPECT_EQ(strict.error().details.at("reason"),
-                  "native_goal_state_collision");
+        EXPECT_TRUE(core::HasReason(strict.error(), core::ErrorReason::native_goal_state_collision));
       };
   // Same rule and object, but collision belongs to the unlisted palm.
   assert_goal_collision(

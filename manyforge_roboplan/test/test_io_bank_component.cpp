@@ -1,29 +1,45 @@
 // Copyright 2026 Marco Pastorio
 // SPDX-License-Identifier: Apache-2.0
 
-// The `ros_io_bank` component with a fake link: reading and freshness, the
-// command's decision in the state (accepted, refused per output, unset), its
-// unknown ends (K samples, stale stream, device restart) for every write in
-// it, a late effect, the sequence start, outside changes, refusals before
-// sending, Stop before and after the send, merging of waiting writes, the
-// lifecycle and the family's row check.
+// The `ros_io_bank` adapter of the I/O write model with a fake link
+// (IO_BANK_DESIGN.md §11.0, §11.9): reading and freshness, a write carried
+// as one `IoBankCommand` (`value` + `mask`) on the device tick's paced send
+// and ended by `applied_seq`, a rejection's fields, refusals before sending,
+// numbering at Prepare, the lifecycle, a full inbox and the family's row
+// check. Samples reach the model through the device tick (OD-498 (h)): a
+// manual scheduler runs it. The end rule itself is tested on the model
+// (`test_io_write_model.cpp`).
 
+#include <manyforge_core/types/typed_error.hpp>
+#include <cstdint>
 #include <gtest/gtest.h>
 
 #include <algorithm>
-#include <functional>
-#include <optional>
+#include <atomic>
+#include <chrono>
+#include <future>
 #include <memory>
 #include <mutex>
-#include <utility>
+#include <optional>
 #include <stdexcept>
 #include <stop_token>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include <manyforge_core/time/fake_clock.hpp>
+#include <manyforge_core/time/manual_scheduler.hpp>
 #include <manyforge_roboplan/io_bank_component.hpp>
+
+namespace {
+/// A write the device refused: its typed cause is `io_output_write_failed`, a
+/// lean cause (OD-547 phase 1; the device's return comes back with phase 2).
+bool RefusedByTheDevice(const manyforge::core::ErrorDTO &error) {
+  return error.reason == manyforge::core::ErrorReason::output_refused_by_device && error.cause &&
+         error.cause->code == "io_output_write_failed";
+}
+} // namespace
 
 namespace manyforge::roboplan_backend {
 namespace {
@@ -31,47 +47,38 @@ namespace {
 using content_identity::CanonicalValue;
 using core::ActionOutcome;
 using core::ComponentAction;
-using core::ComponentActivity;
 using core::ComponentLifecycle;
 using core::IoSignalDirection;
-using Source = core::IoSignalSampleSource;
 
 constexpr std::int64_t kMs = 1'000'000;
 /// Ten periods at 100 Hz.
 constexpr std::int64_t kStale = 100 * kMs;
+constexpr std::uint64_t Bit(const int index) { return std::uint64_t{1} << index; }
 
 class FakeLink final : public IIoBankLink {
 public:
   bool Send(const IoBankCommandMessage &command) override {
-    {
-      std::lock_guard lock(mutex);
-      commands.push_back(command);
-    }
-    if (on_send) on_send(command);
-    return sends;
+    const std::lock_guard lock(mutex);
+    commands.push_back(command);
+    return true;
   }
-  void Record(const IoBankWriteRecord &record) override {
-    std::lock_guard lock(mutex);
+  void Record(const IoCommandRecord &record) override {
+    const std::lock_guard lock(mutex);
     records.push_back(record);
   }
-  /// The outputs a command sets: index -> value.
-  static std::vector<std::pair<int, bool>> Set(const IoBankCommandMessage &command) {
-    std::vector<std::pair<int, bool>> set;
-    for (std::size_t index = 0U; index < command.values.size(); ++index)
-      if (command.values[index] != kIoBankOutputKeep)
-        set.emplace_back(static_cast<int>(index), command.values[index] == kIoBankOutputOn);
-    return set;
-  }
-
   std::mutex mutex;
-
-  std::function<void(const IoBankCommandMessage &)> on_send;
-  bool sends{true};
   std::vector<IoBankCommandMessage> commands;
-  std::vector<IoBankWriteRecord> records;
+  std::vector<IoCommandRecord> records;
 };
 
-using roboplan_backend::OutputWrite;
+bool WaitUntil(const std::function<bool()> &condition) {
+  const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+  while (!condition()) {
+    if (std::chrono::steady_clock::now() > until) return false;
+    std::this_thread::sleep_for(std::chrono::microseconds(200));
+  }
+  return true;
+}
 
 struct World final {
   World() {
@@ -79,9 +86,19 @@ struct World final {
     std::vector<IoBankSignal> signals{{"I0", IoSignalDirection::kInput, 0}};
     for (int index = 0; index < 16; ++index)
       signals.push_back({"Q" + std::to_string(index), IoSignalDirection::kOutput, index});
-    IoBankComponentConfig config{"plc_io", signals, 100.0,
-                                 std::chrono::milliseconds(100),
-                                 [this] { clock.advance(20 * kMs); }};
+    IoBankComponentConfig config;
+    config.component_id = "plc_io";
+    config.signals = signals;
+    config.rate_hz = 100.0;
+    config.action_timeout = std::chrono::milliseconds(100);
+    config.pause = [this] { clock.advance(20 * kMs); };
+    config.scheduler = scheduler;
+    config.updates = [this](const std::string &id, const std::vector<core::IoSignalUpdateDTO> &updates,
+                            const std::int64_t at_ns) {
+      EXPECT_EQ(id, "plc_io");
+      EXPECT_EQ(at_ns, clock.now());
+      last = updates;
+    };
     bank = std::make_shared<IoBankComponent>(std::move(config), clock);
     link = std::make_shared<FakeLink>();
     bank->Attach(link);
@@ -89,486 +106,210 @@ struct World final {
 
   /// One state sample now; `cycle` grows unless given.
   std::vector<core::IoSignalUpdateDTO> Sample(const std::uint64_t outputs,
-                                              const std::uint32_t applied_seq,
-                                              const std::uint8_t result = kIoBankResultAccepted,
-                                              const std::uint16_t code = 0,
+                                              const std::uint16_t applied_seq,
                                               std::optional<std::uint32_t> at_cycle = {},
                                               const std::uint64_t inputs = 0U,
-                                              const std::uint64_t refused = 0U) {
+                                              const std::uint64_t refused = 0U,
+                                              const std::uint16_t device_code = 0U) {
     cycle = at_cycle.value_or(cycle + 1U);
-    return bank->OnState(
-        {cycle, applied_seq, result, code, inputs, outputs, refused, clock.now()});
+    IoBankStateSample sample;
+    sample.cycle = cycle;
+    sample.applied_seq = applied_seq;
+    sample.seq_errors = seq_errors;
+    sample.seq_error_expected = expected;
+    sample.seq_error_received = received;
+    sample.inputs = inputs;
+    sample.outputs = outputs;
+    sample.refused = refused;
+    for (std::size_t i = 0U; i < kIoDeviceOutputs; ++i) {
+      if ((refused & Bit(static_cast<int>(i))) != 0U) sample.device_code[i] = device_code;
+    }
+    sample.received_at_ns = clock.now();
+    last.clear();
+    bank->OnState(sample);
+    // The device tick drains it.
+    scheduler->advance_to(clock.now(), core::SchedulerPriority::ControllerCommand);
+    return last;
   }
 
-  /// Starts a write on its own thread and waits until it is waiting.
-  void Background(const std::string &name, const bool value) {
-    const auto before = bank->WaitingWrites();
-    threads.emplace_back([this, name, value] {
-      auto result = bank->SetOutput(name, value, {});
-      std::lock_guard lock(results_mutex);
-      results.emplace_back(name, result);
-    });
-    while (bank->WaitingWrites() == before) std::this_thread::yield();
-  }
-  void Join() {
-    for (auto &thread : threads) thread.join();
-    threads.clear();
+  /// The paced send tick is due.
+  [[nodiscard]] bool Armed() const {
+    return scheduler->pending_count(core::SchedulerPriority::ControllerCommand) > 0U;
   }
 
-  void Enable(const std::uint32_t applied_seq = 0U) {
+  void Enable(const std::uint16_t applied_seq = 0U) {
     static_cast<void>(Sample(0U, applied_seq));
     ASSERT_EQ(bank->Run(ComponentAction::kEnable, {}).outcome, ActionOutcome::kSucceeded);
   }
 
-  [[nodiscard]] core::SignalSample Read(const std::string &name) const {
-    for (auto &sample : bank->Samples(clock.now()))
-      if (sample.signal_id.name == name) return sample;
-    throw std::runtime_error("no sample " + name);
+  /// One write on its own thread.
+  std::future<SetOutputResult> Write(const std::string &name, const bool value) {
+    return std::async(std::launch::async,
+                      [this, name, value] { return bank->SetOutput(name, value, {}); });
   }
-  [[nodiscard]] bool Value(const std::string &name) const {
-    return std::get<bool>(*Read(name).value);
+
+  /// The device tick's send once a write waits; the command it sent.
+  IoBankCommandMessage Tick() {
+    EXPECT_TRUE(WaitUntil([&] { return Armed(); }));
+    const auto before = link->commands.size();
+    scheduler->advance_to(clock.now() + 10 * kMs, core::SchedulerPriority::ControllerCommand);
+    EXPECT_EQ(link->commands.size(), before + 1U);
+    return link->commands.back();
+  }
+
+  /// The signal's update in the latest sample (the host's view).
+  [[nodiscard]] core::IoSignalUpdateDTO Read(const std::string &name) const {
+    for (const auto &update : last)
+      if (update.signal_id.name == name) return update;
+    throw std::runtime_error("no update " + name);
   }
 
   core::FakeClock clock;
+  std::shared_ptr<core::ManualScheduler> scheduler = std::make_shared<core::ManualScheduler>();
   std::shared_ptr<IoBankComponent> bank;
   std::shared_ptr<FakeLink> link;
+  std::vector<core::IoSignalUpdateDTO> last;
   std::uint32_t cycle{100U};
-  std::vector<std::thread> threads;
-  std::mutex results_mutex;
-  std::vector<std::pair<std::string, roboplan_backend::SetOutputResult>> results;
+  std::uint16_t seq_errors{0U};
+  std::uint16_t expected{0U};
+  std::uint16_t received{0U};
 };
 
 TEST(IoBankComponent, SamplesGiveInputsAndOutputsAndARepeatedCycleIsNotFresh) {
   World world;
-  auto updates = world.Sample(1U << 5U, 0U, 0U, 0U, std::nullopt, 1U);
+  auto updates = world.Sample(Bit(5), 0U, std::nullopt, 1U);
   ASSERT_EQ(updates.size(), 17U);
   EXPECT_EQ(updates[0].value, true);   // I0
   EXPECT_EQ(updates[1].value, false);  // Q0
   EXPECT_EQ(updates[6].value, true);   // Q5
   world.clock.advance(60 * kMs);
-  EXPECT_TRUE(world.Sample(0U, 0U, 0U, 0U, world.cycle).empty());  // repeat: not fresh
+  EXPECT_TRUE(world.Sample(0U, 0U, world.cycle).empty());  // repeat: not fresh
   world.clock.advance(60 * kMs);
-  EXPECT_FALSE(world.Read("Q5").fresh);
+  EXPECT_EQ(world.bank->State(world.clock.now()).streams[0].freshness,
+            core::StreamFreshness::kStale);
   EXPECT_EQ(world.bank->capabilities(),
             (std::vector<core::Capability>{core::Capability::kIoManualWrite,
                                            core::Capability::kIoOutputReadback}));
 }
 
-TEST(IoBankComponent, AnAcceptedWriteEndsOnItsSequenceAndIgnoresEarlierSamples) {
+TEST(IoBankComponent, AWriteGoesOutAsOneCommandOnTheTickAndEndsOnItsSequence) {
   World world;
   world.Enable(41U);
-  world.link->on_send = [&](const IoBankCommandMessage &command) {
-    // The value shows before the sequence (the device's order): ignored.
-    static_cast<void>(world.Sample(1U, 41U));
-    EXPECT_FALSE(world.Value("Q0"));
-    EXPECT_EQ(world.Read("Q0").source, Source::kDevice);
-    world.clock.advance(5 * kMs);
-    static_cast<void>(world.Sample(1U, command.seq));
-  };
-  const auto written = world.bank->SetOutput("Q0", true, {});
-  EXPECT_EQ(written.outcome, ActionOutcome::kSucceeded);
-  ASSERT_EQ(world.link->commands.size(), 1U);
-  EXPECT_EQ(world.link->commands[0].seq, 42U);  // the first sample's applied_seq + 1
-  EXPECT_EQ(FakeLink::Set(world.link->commands[0]),
-            (std::vector<std::pair<int, bool>>{{0, true}}));
-  EXPECT_TRUE(world.Value("Q0"));
-  EXPECT_EQ(world.Read("Q0").source, Source::kManyforgeWrite);
+  auto write = world.Write("Q3", true);
+  ASSERT_TRUE(WaitUntil([&] { return world.Armed(); }));
+  EXPECT_EQ(world.scheduler->last_priority(), core::SchedulerPriority::ControllerCommand);
+  const auto command = world.Tick();
+  EXPECT_EQ(command.seq, 42U);
+  EXPECT_EQ(command.mask, Bit(3));
+  EXPECT_EQ(command.value, Bit(3));
+  EXPECT_EQ(world.bank->State(world.clock.now()).activity, core::ComponentActivity::kBusy);
+  static_cast<void>(world.Sample(0U, 41U));
+  static_cast<void>(world.Sample(Bit(3), 42U));
+  const auto result = write.get();
+  EXPECT_EQ(result.outcome, ActionOutcome::kSucceeded);
+  // The next sample reports our write.
+  static_cast<void>(world.Sample(Bit(3), 42U));
+  EXPECT_EQ(world.Read("Q3").value, true);
+  EXPECT_EQ(world.Read("Q3").source, core::IoSignalSampleSource::kManyforgeWrite);
+  EXPECT_EQ(world.bank->State(world.clock.now()).activity, core::ComponentActivity::kIdle);
+  // The latency record.
   ASSERT_EQ(world.link->records.size(), 1U);
-  EXPECT_EQ(*world.link->records[0].decided_at_ns - world.link->records[0].sent_at_ns, 5 * kMs);
   EXPECT_EQ(world.link->records[0].seq, 42U);
-  EXPECT_EQ(world.link->records[0].outputs, 1U);
   EXPECT_EQ(world.link->records[0].outcome, ActionOutcome::kSucceeded);
-  EXPECT_EQ(world.bank->State(world.clock.now()).activity, ComponentActivity::kIdle);
-  // The next write takes the next number.
-  world.link->on_send = [&](const IoBankCommandMessage &command) {
-    static_cast<void>(world.Sample(1U | (1U << 5U), command.seq));
-  };
-  EXPECT_EQ(world.bank->SetOutput("Q5", true, {}).outcome, ActionOutcome::kSucceeded);
-  EXPECT_EQ(world.link->commands[1].seq, 43U);
-  EXPECT_EQ(FakeLink::Set(world.link->commands[1]),
-            (std::vector<std::pair<int, bool>>{{5, true}}));
+  // Nothing waits: no tick is due, and none sends.
+  EXPECT_FALSE(world.Armed());
+  world.scheduler->advance_to(world.clock.now() + 100 * kMs);
+  EXPECT_EQ(world.link->commands.size(), 1U);
 }
 
-TEST(IoBankComponent, TheSequenceNeverTakesTheDevicesLastAppliedNumber) {
+TEST(IoBankComponent, TheStateCarriesRefusalsAndRejections) {
   World world;
-  world.Enable(0xFFFFFFFFU);
-  world.link->on_send = [&](const IoBankCommandMessage &command) {
-    static_cast<void>(world.Sample(1U, command.seq));
-  };
-  ASSERT_EQ(world.bank->SetOutput("Q0", true, {}).outcome, ActionOutcome::kSucceeded);
-  EXPECT_EQ(world.link->commands[0].seq, 0U);  // wraps
-  // The device applied 0; a restart-free run keeps counting.
-  ASSERT_EQ(world.bank->SetOutput("Q0", true, {}).outcome, ActionOutcome::kSucceeded);
-  EXPECT_EQ(world.link->commands[1].seq, 1U);
+  world.Enable(9U);
+  auto refused = world.Write("Q2", true);
+  auto command = world.Tick();
+  static_cast<void>(world.Sample(0U, command.seq, std::nullopt, 0U, Bit(2), 4U));
+  const auto refusal = refused.get();
+  EXPECT_EQ(refusal.error->code, "io_output_source_rejected");
+  EXPECT_TRUE(RefusedByTheDevice(*refusal.error));
+  auto rejected = world.Write("Q1", true);
+  command = world.Tick();
+  world.seq_errors = 1U;
+  world.expected = static_cast<std::uint16_t>(command.seq - 1U);
+  world.received = command.seq;
+  static_cast<void>(world.Sample(0U, static_cast<std::uint16_t>(command.seq - 2U)));
+  EXPECT_EQ(rejected.get().error->code, "io_output_not_applied");
+  EXPECT_EQ(world.bank->model().Counters().wrong_io_seq_number, 1);
+  auto next = world.Write("Q1", true);
+  EXPECT_EQ(world.Tick().seq, world.expected);
+  static_cast<void>(world.Sample(Bit(1), world.expected));
+  EXPECT_EQ(next.get().outcome, ActionOutcome::kSucceeded);
 }
 
-TEST(IoBankComponent, AnAcceptedWriteWhoseSampleShowsAnotherValueIsAnOutsideChange) {
+TEST(IoBankComponent, AMultiOutputWriteGoesOutAsOneCommandWithOneResult) {
   World world;
-  world.Enable();
-  world.link->on_send = [&](const IoBankCommandMessage &command) {
-    static_cast<void>(world.Sample(0U, command.seq));
-  };
-  EXPECT_EQ(world.bank->SetOutput("Q0", true, {}).outcome, ActionOutcome::kSucceeded);
-  EXPECT_FALSE(world.Value("Q0"));
-  EXPECT_EQ(world.Read("Q0").source, Source::kOutside);
-}
-
-TEST(IoBankComponent, ARefusalFailsWithTheDevicesCode) {
-  World world;
-  world.Enable();
-  world.link->on_send = [&](const IoBankCommandMessage &command) {
-    static_cast<void>(world.Sample(0U, command.seq, kIoBankResultRefused, 7U, std::nullopt, 0U, 1U));
-  };
-  const auto refused = world.bank->SetOutput("Q0", true, {});
-  EXPECT_EQ(refused.outcome, ActionOutcome::kFailed);
-  EXPECT_EQ(refused.error->code, "io_output_source_rejected");
-  EXPECT_EQ(refused.error->vendor_code, "device_code=7");
-  EXPECT_FALSE(world.Value("Q0"));
-  EXPECT_EQ(world.Read("Q0").source, Source::kDevice);
-  // Refused, yet a sample in flight showed the value: something else set it.
-  world.link->on_send = [&](const IoBankCommandMessage &command) {
-    static_cast<void>(world.Sample(1U, command.seq - 1U, kIoBankResultRefused, 7U, std::nullopt, 0U, 1U));
-    static_cast<void>(world.Sample(1U, command.seq, kIoBankResultRefused, 7U, std::nullopt, 0U, 1U));
-  };
-  EXPECT_EQ(world.bank->SetOutput("Q0", true, {}).outcome, ActionOutcome::kFailed);
-  EXPECT_TRUE(world.Value("Q0"));
-  EXPECT_EQ(world.Read("Q0").source, Source::kOutside);
-}
-
-TEST(IoBankComponent, AnUnsetResultIsUnknown) {
-  World world;
-  world.Enable();
-  world.link->on_send = [&](const IoBankCommandMessage &command) {
-    static_cast<void>(world.Sample(0U, command.seq, kIoBankResultUnset));
-  };
-  const auto written = world.bank->SetOutput("Q0", true, {});
-  EXPECT_EQ(written.outcome, ActionOutcome::kUnknown);
-  EXPECT_EQ(written.error->code, "io_output_acceptance_unknown");
-  EXPECT_EQ(world.bank->State(world.clock.now()).activity, ComponentActivity::kUnknown);
-}
-
-TEST(IoBankComponent, NoDecisionWithinKSamplesIsUnknownUntilTheNextSample) {
-  World world;
-  world.Enable();
-  world.link->on_send = [&](const IoBankCommandMessage &) {
-    for (std::uint32_t sample = 1U; sample < kIoBankUnansweredSamples; ++sample)
-      static_cast<void>(world.Sample(0U, 0U));
-    EXPECT_EQ(world.bank->State(world.clock.now()).activity, ComponentActivity::kBusy);
-    static_cast<void>(world.Sample(0U, 0U));  // the K-th
-  };
-  const auto written = world.bank->SetOutput("Q0", true, {});
-  EXPECT_EQ(written.outcome, ActionOutcome::kUnknown);
-  EXPECT_EQ(written.error->code, "io_output_acceptance_unknown");
-  EXPECT_FALSE(world.link->records[0].decided_at_ns.has_value());
-  EXPECT_EQ(world.bank->State(world.clock.now()).activity, ComponentActivity::kUnknown);
-  static_cast<void>(world.Sample(0U, 0U));
-  EXPECT_EQ(world.bank->State(world.clock.now()).activity, ComponentActivity::kIdle);
-  EXPECT_FALSE(world.Value("Q0"));
-  EXPECT_EQ(world.Read("Q0").source, Source::kDevice);
-  EXPECT_EQ(world.link->commands.size(), 1U);  // never resent
-}
-
-TEST(IoBankComponent, AStaleStreamEndsTheWriteUnknownAndALateEffectIsItsOwn) {
-  World world;
-  world.Enable();
-  std::uint32_t seq = 0U;
-  world.link->on_send = [&](const IoBankCommandMessage &command) {
-    seq = command.seq;
-    world.clock.advance(kStale + 1);
-  };
-  const auto written = world.bank->SetOutput("Q0", true, {});
-  EXPECT_EQ(written.outcome, ActionOutcome::kUnknown);
-  EXPECT_EQ(written.error->code, "io_output_acceptance_unknown");
-  EXPECT_EQ(world.bank->State(world.clock.now()).fault->code, core::FaultCode::kStreamStale);
-  // The stream returns; the device applied it late.
-  static_cast<void>(world.Sample(0U, 0U));
-  EXPECT_EQ(world.Read("Q0").source, Source::kDevice);
-  static_cast<void>(world.Sample(1U, seq));
-  EXPECT_TRUE(world.Value("Q0"));
-  EXPECT_EQ(world.Read("Q0").source, Source::kManyforgeWrite);
-}
-
-TEST(IoBankComponent, ADeviceRestartEndsAPendingWriteUnknownAndRestartsTheSequence) {
-  World world;
-  world.Enable(10U);
-  world.link->on_send = [&](const IoBankCommandMessage &) {
-    // The cycle goes back: a new epoch; the values are the device's.
-    static_cast<void>(world.Sample(0U, 3U, kIoBankResultUnset, 0U, 1U));
-  };
-  const auto written = world.bank->SetOutput("Q0", true, {});
-  EXPECT_EQ(written.outcome, ActionOutcome::kUnknown);
-  EXPECT_EQ(world.Read("Q0").source, Source::kDevice);
-  EXPECT_EQ(world.bank->State(world.clock.now()).activity, ComponentActivity::kIdle);
-  world.link->on_send = [&](const IoBankCommandMessage &command) {
-    static_cast<void>(world.Sample(1U, command.seq));
-  };
-  EXPECT_EQ(world.bank->SetOutput("Q0", true, {}).outcome, ActionOutcome::kSucceeded);
-  EXPECT_EQ(world.link->commands.back().seq, 4U);  // the new epoch's applied_seq + 1
-}
-
-TEST(IoBankComponent, AnOutputChangedWithoutAWriteIsAnOutsideChange) {
-  World world;
-  world.Enable();
-  static_cast<void>(world.Sample(1U << 5U, 0U));
-  EXPECT_TRUE(world.Value("Q5"));
-  EXPECT_EQ(world.Read("Q5").source, Source::kOutside);
-  EXPECT_FALSE(world.bank->State(world.clock.now()).fault.has_value());
+  world.Enable(0U);
+  auto write = std::async(std::launch::async, [&] {
+    const std::vector<OutputWrite> writes{{"Q1", true}, {"Q4", false}, {"Q9", true}};
+    return world.bank->SetOutputs(writes, {});
+  });
+  const auto command = world.Tick();
+  EXPECT_EQ(command.mask, Bit(1) | Bit(4) | Bit(9));
+  EXPECT_EQ(command.value, Bit(1) | Bit(9));
+  static_cast<void>(world.Sample(Bit(1) | Bit(9), command.seq));
+  EXPECT_EQ(write.get().outcome, ActionOutcome::kSucceeded);
 }
 
 TEST(IoBankComponent, WritesAreRefusedBeforeSendingWhenTheyCannotBeSent) {
   World world;
   static_cast<void>(world.Sample(0U, 0U));
-  EXPECT_EQ(world.bank->SetOutput("Q0", true, {}).error->code, "io_output_not_submitted");
-  ASSERT_EQ(world.bank->Run(ComponentAction::kEnable, {}).outcome, ActionOutcome::kSucceeded);
-  EXPECT_EQ(world.bank->SetOutput("Q99", true, {}).error->code, "io_signal_unknown");
+  EXPECT_EQ(world.bank->SetOutput("Q1", true, {}).error->code, "io_output_not_submitted");
+  world.Enable(0U);
   EXPECT_EQ(world.bank->SetOutput("I0", true, {}).error->code, "io_signal_unknown");
-  EXPECT_EQ(world.bank->SetOutput("Q0", 1.0, {}).error->code, "io_signal_type_mismatch");
-  std::stop_source stop;
-  stop.request_stop();
-  EXPECT_EQ(world.bank->SetOutput("Q0", true, stop.get_token()).error->code,
-            "component_action_interrupted_by_stop");
-  EXPECT_TRUE(world.link->commands.empty());
-  world.link->sends = false;
-  EXPECT_EQ(world.bank->SetOutput("Q0", true, {}).error->code, "io_output_not_submitted");
-  world.link->sends = true;
+  EXPECT_EQ(world.bank->SetOutput("Q99", true, {}).error->code, "io_signal_unknown");
+  EXPECT_EQ(world.bank->SetOutput("Q1", 1.0, {}).error->code, "io_signal_type_mismatch");
+  const std::vector<OutputWrite> twice{{"Q1", true}, {"Q1", false}};
+  const auto duplicate = world.bank->SetOutputs(twice, {});
+  EXPECT_EQ(duplicate.error->code, "io_signal_unknown");
+  EXPECT_EQ(duplicate.error->reason, core::ErrorReason::multi_output_write_duplicate);
+  EXPECT_EQ(world.bank->SetOutputs({}, {}).error->code, "io_signal_unknown");
   world.clock.advance(kStale + 1);
-  EXPECT_EQ(world.bank->SetOutput("Q0", true, {}).error->code, "io_output_not_submitted");
-  EXPECT_EQ(world.link->commands.size(), 1U);  // only the one the link refused
-}
-
-TEST(IoBankComponent, AStopAfterTheSendLetsTheWriteComplete) {
-  World world;
-  world.Enable();
-  std::stop_source stop;
-  world.link->on_send = [&](const IoBankCommandMessage &command) {
-    stop.request_stop();
-    static_cast<void>(world.Sample(1U, command.seq));
-  };
-  EXPECT_EQ(world.bank->SetOutput("Q0", true, stop.get_token()).outcome,
-            ActionOutcome::kSucceeded);
-}
-
-TEST(IoBankComponent, WritesWaitingDuringACommandGoOutAsOneCommand) {
-  World world;
-  world.Enable();
-  world.link->on_send = [&](const IoBankCommandMessage &command) {
-    if (command.values[0] != kIoBankOutputKeep) {
-      // Twelve writes arrive while the first command is in flight: they wait.
-      for (int index = 1; index <= 12; ++index) world.Background("Q" + std::to_string(index), true);
-      EXPECT_EQ(world.link->commands.size(), 1U);
-      EXPECT_EQ(world.bank->State(world.clock.now()).activity, ComponentActivity::kBusy);
-      static_cast<void>(world.Sample(1U, command.seq));
-    } else {
-      static_cast<void>(world.Sample(0x1FFFU, command.seq));
-    }
-  };
-  EXPECT_EQ(world.bank->SetOutput("Q0", true, {}).outcome, ActionOutcome::kSucceeded);
-  world.Join();
-  ASSERT_EQ(world.link->commands.size(), 2U);
-  EXPECT_EQ(world.link->commands[1].seq, world.link->commands[0].seq + 1U);
-  EXPECT_EQ(FakeLink::Set(world.link->commands[1]).size(), 12U);
-  ASSERT_EQ(world.results.size(), 12U);
-  for (const auto &[name, result] : world.results) {
-    EXPECT_EQ(result.outcome, ActionOutcome::kSucceeded) << name;
-    EXPECT_TRUE(world.Value(name)) << name;
-    EXPECT_EQ(world.Read(name).source, Source::kManyforgeWrite) << name;
-  }
-  // One record per command.
-  ASSERT_EQ(world.link->records.size(), 2U);
-  EXPECT_EQ(world.link->records[0].outputs + world.link->records[1].outputs, 13U);
-}
-
-TEST(IoBankComponent, TheSameOutputTwiceGoesOutInTwoCommandsInOrder) {
-  World world;
-  world.Enable();
-  world.link->on_send = [&](const IoBankCommandMessage &command) {
-    if (command.values[5] != kIoBankOutputKeep) {
-      // A pulse on Q0 (on, then off) and Q1 meanwhile.
-      world.Background("Q0", true);
-      world.Background("Q0", false);
-      world.Background("Q1", true);
-    }
-    const bool q0 = command.values[0] == kIoBankOutputOn;
-    static_cast<void>(world.Sample((q0 ? 1U : 0U) | (1U << 5U) | 2U, command.seq));
-  };
-  EXPECT_EQ(world.bank->SetOutput("Q5", true, {}).outcome, ActionOutcome::kSucceeded);
-  world.Join();
-  ASSERT_EQ(world.link->commands.size(), 3U);
-  EXPECT_EQ(FakeLink::Set(world.link->commands[1]),
-            (std::vector<std::pair<int, bool>>{{0, true}, {1, true}}));
-  EXPECT_EQ(FakeLink::Set(world.link->commands[2]),
-            (std::vector<std::pair<int, bool>>{{0, false}}));
-  for (const auto &[name, result] : world.results)
-    EXPECT_EQ(result.outcome, ActionOutcome::kSucceeded) << name;
-  EXPECT_FALSE(world.Value("Q0"));
-}
-
-TEST(IoBankComponent, APartialRefusalFailsOnlyTheRefusedOutputs) {
-  World world;
-  world.Enable();
-  world.link->on_send = [&](const IoBankCommandMessage &command) {
-    if (command.values[0] != kIoBankOutputKeep && FakeLink::Set(command).size() == 1U) {
-      world.Background("Q1", true);
-      world.Background("Q2", true);
-      static_cast<void>(world.Sample(1U, command.seq));
-    } else {
-      // Q2 refused (code 9); Q1 accepted.
-      static_cast<void>(world.Sample(1U | 2U, command.seq, kIoBankResultRefused, 9U,
-                                     std::nullopt, 0U, 4U));
-    }
-  };
-  EXPECT_EQ(world.bank->SetOutput("Q0", true, {}).outcome, ActionOutcome::kSucceeded);
-  world.Join();
-  ASSERT_EQ(world.results.size(), 2U);
-  for (const auto &[name, result] : world.results) {
-    if (name == "Q1") {
-      EXPECT_EQ(result.outcome, ActionOutcome::kSucceeded);
-      EXPECT_EQ(world.Read("Q1").source, Source::kManyforgeWrite);
-    } else {
-      EXPECT_EQ(result.outcome, ActionOutcome::kFailed);
-      EXPECT_EQ(result.error->code, "io_output_source_rejected");
-      EXPECT_EQ(result.error->vendor_code, "device_code=9");
-      EXPECT_FALSE(world.Value("Q2"));
-    }
-  }
-  EXPECT_EQ(world.link->records.back().outcome, ActionOutcome::kFailed);
-}
-
-// OD-432: several outputs in one command, applied in one device cycle.
-TEST(IoBankComponent, AMultiOutputWriteGoesOutAsOneCommandWithOneResult) {
-  World world;
-  world.Enable();
-  world.link->on_send = [&](const IoBankCommandMessage &command) {
-    static_cast<void>(world.Sample((1U << 3U) | (1U << 7U), command.seq));
-  };
-  const std::vector<OutputWrite> writes{{"Q3", true}, {"Q4", false}, {"Q7", true}};
-  EXPECT_EQ(world.bank->SetOutputs(writes, {}).outcome, ActionOutcome::kSucceeded);
-  ASSERT_EQ(world.link->commands.size(), 1U);
-  EXPECT_EQ(FakeLink::Set(world.link->commands[0]),
-            (std::vector<std::pair<int, bool>>{{3, true}, {4, false}, {7, true}}));
-  EXPECT_TRUE(world.Value("Q3"));
-  EXPECT_FALSE(world.Value("Q4"));
-  EXPECT_TRUE(world.Value("Q7"));
-  ASSERT_EQ(world.link->records.size(), 1U);
-  EXPECT_EQ(world.link->records[0].outputs, 3U);
-}
-
-TEST(IoBankComponent, AMultiOutputWriteIsNeverSplitAcrossCommands) {
-  World world;
-  world.Enable();
-  world.link->on_send = [&](const IoBankCommandMessage &command) {
-    if (FakeLink::Set(command) == std::vector<std::pair<int, bool>>{{0, true}}) {
-      // While Q0 is in flight: a single write to Q5, then a group that also
-      // names Q5. The group cannot join Q5's command, so it waits whole.
-      world.Background("Q5", true);
-      const auto before = world.bank->WaitingWrites();
-      world.threads.emplace_back([&world] {
-        const std::vector<OutputWrite> writes{{"Q5", false}, {"Q6", true}};
-        auto result = world.bank->SetOutputs(writes, {});
-        std::lock_guard lock(world.results_mutex);
-        world.results.emplace_back("group", result);
-      });
-      while (world.bank->WaitingWrites() == before) std::this_thread::yield();
-    }
-    std::uint64_t outputs = 1U;
-    for (const auto &[bit, value] : FakeLink::Set(command))
-      if (value) outputs |= std::uint64_t{1} << bit;
-    static_cast<void>(world.Sample(outputs, command.seq));
-  };
-  EXPECT_EQ(world.bank->SetOutput("Q0", true, {}).outcome, ActionOutcome::kSucceeded);
-  world.Join();
-  ASSERT_EQ(world.link->commands.size(), 3U);
-  EXPECT_EQ(FakeLink::Set(world.link->commands[1]), (std::vector<std::pair<int, bool>>{{5, true}}));
-  EXPECT_EQ(FakeLink::Set(world.link->commands[2]),
-            (std::vector<std::pair<int, bool>>{{5, false}, {6, true}}));
-  for (const auto &[name, result] : world.results) EXPECT_EQ(result.outcome, ActionOutcome::kSucceeded) << name;
-}
-
-TEST(IoBankComponent, AMultiOutputWriteIsRefusedWholeBeforeSending) {
-  World world;
-  world.Enable();
-  const std::vector<OutputWrite> unknown{{"Q3", true}, {"Q99", true}};
-  EXPECT_EQ(world.bank->SetOutputs(unknown, {}).error->code, "io_signal_unknown");
-  const std::vector<OutputWrite> twice{{"Q3", true}, {"Q3", false}};
-  EXPECT_EQ(world.bank->SetOutputs(twice, {}).error->code, "io_signal_unknown");
-  const std::vector<OutputWrite> input{{"I0", true}};
-  EXPECT_EQ(world.bank->SetOutputs(input, {}).error->code, "io_signal_unknown");
-  EXPECT_EQ(world.bank->SetOutputs({}, {}).outcome, ActionOutcome::kFailed);
+  EXPECT_EQ(world.bank->SetOutput("Q1", true, {}).error->code, "io_output_not_submitted");
   EXPECT_TRUE(world.link->commands.empty());
 }
 
-TEST(IoBankComponent, AMultiOutputWriteWithARefusedOutputFailsWithTheDevicesCode) {
+TEST(IoBankComponent, PrepareRestartsTheNumbering) {
   World world;
-  world.Enable();
-  world.link->on_send = [&](const IoBankCommandMessage &command) {
-    // Q4 refused (code 9); Q3 applied in the same cycle.
-    static_cast<void>(world.Sample(1U << 3U, command.seq, kIoBankResultRefused, 9U, std::nullopt, 0U, 1U << 4U));
-  };
-  const std::vector<OutputWrite> writes{{"Q3", true}, {"Q4", true}};
-  const auto result = world.bank->SetOutputs(writes, {});
-  EXPECT_EQ(result.outcome, ActionOutcome::kFailed);
-  EXPECT_EQ(result.error->code, "io_output_source_rejected");
-  EXPECT_TRUE(world.Value("Q3"));
+  world.Enable(20U);
+  ASSERT_EQ(world.bank->Run(ComponentAction::kDisable, {}).outcome, ActionOutcome::kSucceeded);
+  static_cast<void>(world.Sample(0U, 300U));
+  ASSERT_EQ(world.bank->Run(ComponentAction::kPrepare, {}).outcome, ActionOutcome::kSucceeded);
+  // Numbering from the next fresh sample after Prepare.
+  world.Enable(300U);
+  auto write = world.Write("Q0", true);
+  EXPECT_EQ(world.Tick().seq, 301U);
+  static_cast<void>(world.Sample(Bit(0), 301U));
+  EXPECT_EQ(write.get().outcome, ActionOutcome::kSucceeded);
 }
 
-TEST(IoBankComponent, EveryWriteOfAnUnansweredCommandIsUnknown) {
-  World world;
-  world.Enable();
-  world.link->on_send = [&](const IoBankCommandMessage &command) {
-    if (FakeLink::Set(command).size() == 1U && command.values[0] != kIoBankOutputKeep) {
-      world.Background("Q1", true);
-      world.Background("Q2", true);
-      static_cast<void>(world.Sample(1U, command.seq));
-    } else {
-      for (std::uint32_t sample = 0U; sample < kIoBankUnansweredSamples; ++sample)
-        static_cast<void>(world.Sample(1U, command.seq - 1U));
-    }
-  };
-  EXPECT_EQ(world.bank->SetOutput("Q0", true, {}).outcome, ActionOutcome::kSucceeded);
-  world.Join();
-  ASSERT_EQ(world.results.size(), 2U);
-  for (const auto &[name, result] : world.results) {
-    EXPECT_EQ(result.outcome, ActionOutcome::kUnknown) << name;
-    EXPECT_EQ(result.error->code, "io_output_acceptance_unknown") << name;
-  }
-  EXPECT_EQ(world.link->commands.size(), 2U);  // never resent
+TEST(IoBankComponent, TheSendPeriodIsTheFactorOverTheRate) {
+  IoBankComponentConfig config;
+  config.rate_hz = 200.0;
+  EXPECT_EQ(io_bank_capabilities(config).send_period_ns, 5 * kMs);
+  config.send_period_factor = 3;
+  EXPECT_EQ(io_bank_capabilities(config).send_period_ns, 15 * kMs);
+  EXPECT_TRUE(io_bank_capabilities(config).command_numbering);
+  config.send_period_factor = 0;
+  EXPECT_THROW(static_cast<void>(io_bank_capabilities(config)), manyforge::core::ProblemError);
+  config.send_period_factor = 11;
+  EXPECT_THROW(static_cast<void>(io_bank_capabilities(config)), manyforge::core::ProblemError);
 }
 
-TEST(IoBankComponent, AStopBeforeTheSendRemovesOnlyThatWrite) {
-  World world;
-  world.Enable();
-  std::stop_source stop;
-  std::optional<roboplan_backend::SetOutputResult> stopped;
-  std::thread stopped_writer;
-  world.link->on_send = [&](const IoBankCommandMessage &command) {
-    if (FakeLink::Set(command).size() == 1U && command.values[0] != kIoBankOutputKeep) {
-      world.Background("Q1", true);
-      stopped_writer = std::thread([&] { stopped = world.bank->SetOutput("Q2", true, stop.get_token()); });
-      while (world.bank->WaitingWrites() < 2U) std::this_thread::yield();
-      stop.request_stop();
-      while (world.bank->WaitingWrites() > 1U) std::this_thread::yield();
-      static_cast<void>(world.Sample(1U, command.seq));
-    } else {
-      static_cast<void>(world.Sample(3U, command.seq));
-    }
-  };
-  EXPECT_EQ(world.bank->SetOutput("Q0", true, {}).outcome, ActionOutcome::kSucceeded);
-  stopped_writer.join();
-  world.Join();
-  ASSERT_TRUE(stopped.has_value());
-  EXPECT_EQ(stopped->error->code, "component_action_interrupted_by_stop");
-  ASSERT_EQ(world.link->commands.size(), 2U);
-  EXPECT_EQ(FakeLink::Set(world.link->commands[1]),
-            (std::vector<std::pair<int, bool>>{{1, true}}));
-  EXPECT_EQ(world.results.front().second.outcome, ActionOutcome::kSucceeded);
-}
-
-TEST(IoBankComponent, LifecycleWaitsForAFreshSampleAndAStaleStreamIsAFault) {
+TEST(IoBankComponent, LifecycleWaitsForAFirstSampleAndAStaleStreamIsAFaultRefusedAtOnce) {
   World world;
   const auto refused = world.bank->Run(ComponentAction::kPrepare, {});
   EXPECT_EQ(refused.outcome, ActionOutcome::kFailed);
   EXPECT_EQ(refused.error->code, "fault_stream_stale");
-  EXPECT_FALSE(world.bank->State(world.clock.now()).fault.has_value());  // not prepared
+  EXPECT_FALSE(world.bank->State(world.clock.now()).fault != nullptr);  // not prepared
   static_cast<void>(world.Sample(0U, 0U));
   ASSERT_EQ(world.bank->Run(ComponentAction::kPrepare, {}).outcome, ActionOutcome::kSucceeded);
   EXPECT_EQ(world.bank->State(world.clock.now()).lifecycle, ComponentLifecycle::kPrepared);
@@ -579,16 +320,52 @@ TEST(IoBankComponent, LifecycleWaitsForAFreshSampleAndAStaleStreamIsAFault) {
   EXPECT_EQ(state.lifecycle, ComponentLifecycle::kFault);
   EXPECT_EQ(state.fault->code, core::FaultCode::kStreamStale);
   EXPECT_EQ(state.fault->operator_action, core::FaultOperatorAction::kRecover);
-  EXPECT_FALSE(state.fault->vendor_code.has_value());
+  EXPECT_FALSE(state.fault->reason.has_value());
   // Samples still arrive, with a frozen cycle: the device's program stopped.
-  static_cast<void>(world.Sample(0U, 0U, 0U, 0U, world.cycle));
+  static_cast<void>(world.Sample(0U, 0U, world.cycle));
   state = world.bank->State(world.clock.now());
-  EXPECT_EQ(state.fault->vendor_code, "cycle_stopped");
+  EXPECT_EQ(state.fault->reason, core::ErrorReason::cycle_stopped);
+  // OD-499 (51) (c): a stale stream (it reported, then stopped) is refused
+  // at once; only a stream that has not reported yet is waited for.
+  const auto before = world.clock.now();
+  const auto stale = world.bank->Run(ComponentAction::kRecover, {});
+  EXPECT_EQ(stale.outcome, ActionOutcome::kFailed);
+  EXPECT_EQ(stale.error->code, "fault_stream_stale");
+  EXPECT_EQ(world.clock.now(), before);  // no pause
   // Fresh again: the fault ends by itself.
   static_cast<void>(world.Sample(0U, 0U));
-  EXPECT_FALSE(world.bank->State(world.clock.now()).fault.has_value());
+  EXPECT_FALSE(world.bank->State(world.clock.now()).fault != nullptr);
   EXPECT_EQ(world.bank->Run(ComponentAction::kReboot, {}).error->code,
             "component_action_unsupported");
+}
+
+// C3, OD-498 (h): samples the device tick hasn't drained wait in the inbox,
+// sized at configuration (two stale bounds of samples); one more is lost and
+// latches the component's fault until Recover, which restarts the model.
+TEST(IoBankComponent, AFullInboxIsAFaultUntilRecover) {
+  World world;
+  world.Enable(0U);
+  const auto capacity = world.bank->model().inbox_capacity();
+  EXPECT_EQ(capacity, 32U);  // 2 x 10 periods, rounded up to a power of two
+  // The device tick stalls: nothing drains.
+  for (std::size_t nth = 0U; nth <= capacity; ++nth) {
+    IoBankStateSample sample;
+    sample.cycle = ++world.cycle;
+    sample.received_at_ns = world.clock.now();
+    world.bank->OnState(sample);
+  }
+  auto state = world.bank->State(world.clock.now());
+  ASSERT_EQ(state.lifecycle, ComponentLifecycle::kFault);
+  EXPECT_EQ(state.fault->code, core::FaultCode::kIoInboxFull);  // OD-499 (51) (a)
+  EXPECT_EQ(state.fault->operator_action, core::FaultOperatorAction::kRecover);
+  ASSERT_NE(state.fault->details.Ascomponent_fault(), nullptr);
+  EXPECT_EQ(state.fault->details.Ascomponent_fault()->inbox_capacity, 32);
+  // The tick runs again: still a fault until Recover.
+  world.scheduler->advance_to(world.clock.now(), core::SchedulerPriority::ControllerCommand);
+  static_cast<void>(world.Sample(0U, 0U));
+  EXPECT_EQ(world.bank->State(world.clock.now()).fault->code, core::FaultCode::kIoInboxFull);
+  ASSERT_EQ(world.bank->Run(ComponentAction::kRecover, {}).outcome, ActionOutcome::kSucceeded);
+  EXPECT_FALSE(world.bank->State(world.clock.now()).fault != nullptr);
 }
 
 CanonicalValue Row(CanonicalValue::Object fields) { return CanonicalValue(std::move(fields)); }
@@ -618,31 +395,75 @@ TEST(IoBankComponent, TheFamilyChecksItsRow) {
   EXPECT_THROW(static_cast<void>(io_bank_config_from_row(
                    "plc_io", with("indexes", CanonicalValue(CanonicalValue::Object{
                                                  {"I0", CanonicalValue(0.0)}})))),
-               std::invalid_argument);
+               manyforge::core::ProblemError);
   EXPECT_THROW(static_cast<void>(io_bank_config_from_row(
                    "plc_io", with("indexes", CanonicalValue(CanonicalValue::Object{
                                                  {"I0", CanonicalValue(0.0)},
                                                  {"Q0", CanonicalValue(64.0)}})))),
-               std::invalid_argument);
+               manyforge::core::ProblemError);
   EXPECT_THROW(static_cast<void>(io_bank_config_from_row(
                    "plc_io", with("indexes", CanonicalValue(CanonicalValue::Object{
                                                  {"I0", CanonicalValue(0.5)},
                                                  {"Q0", CanonicalValue(1.0)}})))),
-               std::invalid_argument);
+               manyforge::core::ProblemError);
   EXPECT_THROW(static_cast<void>(io_bank_config_from_row("plc_io", with("rate_hz", CanonicalValue(0.0)))),
-               std::invalid_argument);
+               manyforge::core::ProblemError);
   EXPECT_THROW(static_cast<void>(io_bank_config_from_row("plc_io", with("adapter", CanonicalValue("xarm")))),
-               std::invalid_argument);
+               manyforge::core::ProblemError);
   EXPECT_THROW(static_cast<void>(io_bank_config_from_row("plc_io", with("bank", CanonicalValue("tool")))),
-               std::invalid_argument);
+               manyforge::core::ProblemError);
   // Unique per direction: the same index for an input and an output is fine.
   core::FakeClock clock;
   auto twice = io_bank_config_from_row(
       "plc_io", with("indexes", CanonicalValue(CanonicalValue::Object{
                                     {"I0", CanonicalValue(3.0)}, {"Q0", CanonicalValue(3.0)}})));
+  twice.scheduler = std::make_shared<core::ManualScheduler>();
   EXPECT_NO_THROW(static_cast<void>(IoBankComponent(twice, clock)));
   twice.signals.push_back({"Q1", IoSignalDirection::kOutput, 3});
-  EXPECT_THROW(static_cast<void>(IoBankComponent(twice, clock)), std::invalid_argument);
+  EXPECT_THROW(static_cast<void>(IoBankComponent(twice, clock)), manyforge::core::ProblemError);
+}
+
+// OD-494 (9): the device settings of its Deployment row ride on its row; the
+// send period its Mock stand-in uses comes from the same check.
+TEST(IoBankComponent, TheFamilyReadsTheDeviceSettings) {
+  CanonicalValue::Object row{
+      {"adapter", CanonicalValue("ros_io_bank")},
+      {"rate_hz", CanonicalValue(200.0)},
+      {"outputs", CanonicalValue(CanonicalValue::Array{CanonicalValue("Q0")})},
+      {"indexes", CanonicalValue(CanonicalValue::Object{{"Q0", CanonicalValue(0.0)}})},
+      {"send_period_factor", CanonicalValue(2.0)},
+      {"anomaly_reactions",
+       CanonicalValue(CanonicalValue::Object{
+           {"output_externally_set", CanonicalValue("fail_node")},
+           {"wrong_io_seq_number", CanonicalValue("alarm")}})}};
+  const auto config = io_bank_config_from_row("plc_io", Row(row));
+  EXPECT_EQ(config.send_period_factor, 2);
+  EXPECT_EQ(config.anomaly_reactions.output_externally_set, IoAnomalyReaction::kFailNode);
+  EXPECT_EQ(config.anomaly_reactions.wrong_io_seq_number, IoAnomalyReaction::kAlarm);
+  EXPECT_EQ(config.anomaly_reactions.output_overwritten, IoAnomalyReaction::kRecord);
+  // The Mock stand-in's period: the real lane row and the settings only.
+  EXPECT_EQ(io_bank_send_period_ns(Row({{"adapter", CanonicalValue("ros_io_bank")},
+                                        {"rate_hz", CanonicalValue(200.0)},
+                                        {"send_period_factor", CanonicalValue(2.0)}})),
+            10'000'000);
+  EXPECT_EQ(io_bank_send_period_ns(
+                Row({{"adapter", CanonicalValue("ros_io_bank")}, {"rate_hz", CanonicalValue(200.0)}})),
+            5'000'000);
+  for (const auto &bad : {CanonicalValue(0.0), CanonicalValue(11.0), CanonicalValue(1.5),
+                          CanonicalValue("2")}) {
+    auto fields = row;
+    for (auto &[name, field] : fields)
+      if (name == "send_period_factor") field = bad;
+    EXPECT_THROW(static_cast<void>(io_bank_config_from_row("plc_io", Row(fields))),
+                 manyforge::core::ProblemError);
+  }
+  auto fields = row;
+  for (auto &[name, field] : fields)
+    if (name == "anomaly_reactions")
+      field = CanonicalValue(
+          CanonicalValue::Object{{"wrong_io_seq_number", CanonicalValue("fail_node")}});
+  EXPECT_THROW(static_cast<void>(io_bank_config_from_row("plc_io", Row(fields))),
+               manyforge::core::ProblemError);
 }
 
 } // namespace

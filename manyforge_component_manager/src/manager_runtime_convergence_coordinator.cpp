@@ -32,17 +32,23 @@ using manyforge::deployment::RetainedBundle;
 }
 
 using Error = ManagerRuntimeConvergenceCoordinatorError;
-constexpr std::string_view kScope = "runtime convergence";
 
-[[noreturn]] void Fail(const std::string &detail) { throw Error(detail); }
+[[noreturn]] void Fail(std::string path, const core::ProblemKind kind,
+                       std::optional<core::ErrorDTO> cause = std::nullopt) {
+  throw Error(std::move(path), kind, std::nullopt, {}, std::move(cause));
+}
 
 void VerifyApplyInputs(const ManagerApplyIntentDTO &apply_intent,
                        const RetainedBundle &predecessor,
                        const RetainedBundle &candidate) {
-  if (!apply_intent.valid() ||
-      !manyforge::deployment::verify_retained_bundle_identity(predecessor) ||
-      !manyforge::deployment::verify_retained_bundle_identity(candidate)) {
-    Fail("runtime convergence received an invalid Apply or retained bundle");
+  if (!apply_intent.valid()) {
+    Fail("apply_intent", core::ProblemKind::invalid_value);
+  }
+  if (!manyforge::deployment::verify_retained_bundle_identity(predecessor)) {
+    Fail("predecessor_bundle", core::ProblemKind::integrity_failed);
+  }
+  if (!manyforge::deployment::verify_retained_bundle_identity(candidate)) {
+    Fail("candidate_bundle", core::ProblemKind::integrity_failed);
   }
   const auto &predecessor_graph = predecessor.value().cell_graph;
   const auto &candidate_graph = candidate.value().cell_graph;
@@ -55,7 +61,7 @@ void VerifyApplyInputs(const ManagerApplyIntentDTO &apply_intent,
       apply_intent.candidate_retained_bundle_id !=
           candidate.retained_bundle_id() ||
       apply_intent.candidate_graph_revision != candidate_graph.graph_revision) {
-    Fail("runtime convergence bundles do not match the exact Apply intent");
+    Fail("retained_bundle", core::ProblemKind::mismatch);
   }
 }
 
@@ -69,13 +75,14 @@ void VerifyApplyInputs(const ManagerApplyIntentDTO &apply_intent,
   try {
     read = reader.ReadActiveBundlePublication(publication_generation);
   } catch (const std::exception &error) {
-    Fail("current predecessor publication read failed: " +
-         std::string(error.what()));
+    Fail("active_publication", core::ProblemKind::integrity_failed,
+         ManagerCauseOf(error, "planned_maintenance_initialization_failed",
+                        "component_manager"));
   } catch (...) {
-    Fail("current predecessor publication read failed");
+    Fail("active_publication", core::ProblemKind::integrity_failed);
   }
   if (!read.ok()) {
-    Fail("expected predecessor publication is not the current public head");
+    Fail("active_publication", core::ProblemKind::missing);
   }
   const auto &receipt = read.value();
   if (!receipt.valid() ||
@@ -87,7 +94,7 @@ void VerifyApplyInputs(const ManagerApplyIntentDTO &apply_intent,
           apply_intent.expected_active_projection_revision.retained_bundle_id ||
       receipt.request.candidate_graph_revision !=
           apply_intent.expected_active_projection_revision.graph_revision) {
-    Fail("current predecessor publication differs from the Apply intent");
+    Fail("active_publication", core::ProblemKind::mismatch);
   }
   return receipt;
 }
@@ -128,7 +135,7 @@ void VerifyApplyInputs(const ManagerApplyIntentDTO &apply_intent,
       offer_digest,
   };
   if (!row.valid()) {
-    Fail("verified runtime product produced an invalid convergence row");
+    Fail("runtime_unit_plan", core::ProblemKind::invalid_value);
   }
   return row;
 }
@@ -145,19 +152,16 @@ VerifyRuntimeProducts(
     const auto product = manyforge::deployment::verify_runtime_unit_product(
         bundle, runtime_unit.runtime_unit_id, artifact_source);
     if (!product.has_value()) {
-      Fail("runtime unit has no qualified process adapter product: " +
-           runtime_unit.runtime_unit_id.value());
+      Fail("runtime_units.product", core::ProblemKind::unknown_reference);
     }
     if (product->operating_system() != operating_system) {
-      Fail("runtime unit product is incompatible with the selected host OS: " +
-           runtime_unit.runtime_unit_id.value());
+      Fail("runtime_units.operating_system", core::ProblemKind::mismatch);
     }
     if (!std::binary_search(launch_environment_contracts.begin(),
                             launch_environment_contracts.end(),
                             product->launch_environment_contract())) {
-      Fail("runtime product is incompatible with the selected host launch "
-           "environment: " +
-           runtime_unit.runtime_unit_id.value());
+      Fail("runtime_units.launch_environment_contract",
+           core::ProblemKind::unsupported);
     }
     const auto requirement_row = std::find_if(
         bundle.value().runtime_contract_requirements.begin(),
@@ -166,8 +170,8 @@ VerifyRuntimeProducts(
           return candidate.runtime_unit_id == runtime_unit.runtime_unit_id;
         });
     if (requirement_row == bundle.value().runtime_contract_requirements.end()) {
-      Fail("runtime unit has no retained contract-manifest requirement: " +
-           runtime_unit.runtime_unit_id.value());
+      Fail("runtime_units.runtime_contract_requirement",
+           core::ProblemKind::missing);
     }
     const auto *contract =
         manyforge::deployment::runtime_contract_declaration_registry().find(
@@ -176,15 +180,14 @@ VerifyRuntimeProducts(
             product->product_contract_id(),
             product->product_contract_revision());
     if (contract == nullptr) {
-      Fail("runtime unit has no selected component contract offer: " +
-           runtime_unit.runtime_unit_id.value());
+      Fail("runtime_units.product_contract_id",
+           core::ProblemKind::unknown_reference);
     }
     const auto compatible = manyforge::core::CheckRuntimeContractCompatibility(
         contract->offer(), requirement_row->requirement);
     if (!compatible.ok()) {
-      Fail("runtime unit retained contract requirement is incompatible with "
-           "its selected offer: " +
-           runtime_unit.runtime_unit_id.value());
+      Fail("runtime_units.runtime_contract_requirement",
+           core::ProblemKind::mismatch);
     }
     auto row = MakeVerifiedPlanRow(
         runtime_unit, *product, requirement_row->requirement,
@@ -192,7 +195,7 @@ VerifyRuntimeProducts(
         RuntimeUnitCandidateDisposition::kRetainedExact);
     if (!plans.emplace(runtime_unit.runtime_unit_id.value(), std::move(row))
              .second) {
-      Fail("retained bundle contains a duplicate runtime-unit identity");
+      Fail("runtime_units.runtime_unit_id", core::ProblemKind::duplicate);
     }
   }
   return plans;
@@ -231,8 +234,8 @@ CompatibleRuntimeSuccessor(const RuntimeUnitConvergencePlanRowDTO &predecessor,
           RuntimeUnitCandidateDisposition::kAdded;
     } else if (!CompatibleRuntimeSuccessor(predecessor_row->second,
                                            candidate_row)) {
-      Fail("runtime-unit replacement is not qualified: " +
-           runtime_id);
+      Fail("runtime_units.lifecycle_control",
+           core::ProblemKind::not_allowed);
     }
     result.push_back(std::move(candidate_row));
   }
@@ -245,9 +248,11 @@ EnsuredReadinessSafely(IRuntimeUnitProgressPort &port,
   try {
     return port.EnsuredReadiness(query);
   } catch (const std::exception &error) {
-    Fail("runtime progress observation failed: " + std::string(error.what()));
+    Fail("runtime_units.process", core::ProblemKind::integrity_failed,
+         ManagerCauseOf(error, "planned_maintenance_initialization_failed",
+                        "component_manager"));
   } catch (...) {
-    Fail("runtime progress observation failed");
+    Fail("runtime_units.process", core::ProblemKind::integrity_failed);
   }
 }
 
@@ -266,7 +271,7 @@ MakeStagedEvidence(const RuntimeUnitConvergencePlanRowDTO &plan,
       !observation.progress_age_ns().has_value() ||
       observation.observed_runtime_contract_offer_digest() !=
           plan.runtime_contract_offer_digest.value()) {
-    Fail("converged runtime observation lacks complete staged-ready evidence");
+    Fail("runtime_units.source_report", core::ProblemKind::incomplete);
   }
   std::vector<RuntimeRoleId> roles;
   roles.reserve(observation.ready_runtime_role_ids().size());
@@ -303,7 +308,7 @@ MakeStagedEvidence(const RuntimeUnitConvergencePlanRowDTO &plan,
           observation.observed_runtime_contract_offer_digest()),
   };
   if (!evidence.valid()) {
-    Fail("Manager produced invalid staged-ready runtime evidence");
+    Fail("runtime_units.staged_ready", core::ProblemKind::invalid_value);
   }
   return evidence;
 }
@@ -319,15 +324,24 @@ BuildVerifiedRuntimeConvergencePlan(
     std::vector<std::string> launch_environment_contracts) {
   std::sort(launch_environment_contracts.begin(),
             launch_environment_contracts.end());
-  if (operating_system.empty() || launch_environment_contracts.empty() ||
-      std::any_of(launch_environment_contracts.begin(),
+  if (operating_system.empty()) {
+    throw core::ProblemError("operating_system", core::ProblemKind::empty);
+  }
+  if (launch_environment_contracts.empty()) {
+    throw core::ProblemError("launch_environment_contracts",
+                             core::ProblemKind::empty);
+  }
+  if (std::any_of(launch_environment_contracts.begin(),
                   launch_environment_contracts.end(),
-                  [](const auto &value) { return value.empty(); }) ||
-      std::adjacent_find(launch_environment_contracts.begin(),
+                  [](const auto &value) { return value.empty(); })) {
+    throw core::ProblemError("launch_environment_contracts",
+                             core::ProblemKind::invalid_value);
+  }
+  if (std::adjacent_find(launch_environment_contracts.begin(),
                          launch_environment_contracts.end()) !=
-          launch_environment_contracts.end()) {
-    throw std::invalid_argument(
-        "runtime convergence plan host contracts are invalid");
+      launch_environment_contracts.end()) {
+    throw core::ProblemError("launch_environment_contracts",
+                             core::ProblemKind::duplicate);
   }
   auto plans = VerifyRuntimeProducts(bundle, artifact_source, operating_system,
                                      launch_environment_contracts);
@@ -349,23 +363,16 @@ manyforge::core::Result<void> VerifyExecutionHostContinuity(
 
   const auto reject = [](const std::string &expected_runtime_unit_id,
                          const std::string &candidate_runtime_unit_id,
-                         const std::string &reason,
-                         const std::string &verification_detail = {}) {
-    const auto bounded_detail = verification_detail.substr(0U, 256U);
-    return manyforge::core::Result<void>::Err(ErrorDTO{
-        "execution_host_incompatible",
-        "candidate execution host is incompatible with the current "
-        "host [expected_runtime_unit_id=" + expected_runtime_unit_id +
-            ", candidate_runtime_unit_id=" + candidate_runtime_unit_id +
-            ", reason=" + reason +
-            (bounded_detail.empty() ? std::string{} :
-                                      ", verification_detail=" +
-                                          bounded_detail) +
-            "]",
-        {{"expected_runtime_unit_id", expected_runtime_unit_id},
-         {"candidate_runtime_unit_id", candidate_runtime_unit_id},
-         {"reason", reason},
-         {"verification_detail", bounded_detail}}});
+                         const manyforge::core::ErrorReason reason,
+                         std::optional<ErrorDTO> cause = std::nullopt) {
+    link::ErrorDetailsLinkVersionT details;
+    details.expected_runtime_unit_id = expected_runtime_unit_id;
+    details.candidate_runtime_unit_id = candidate_runtime_unit_id;
+    auto error = manyforge::core::MakeError("execution_host_incompatible",
+                                            reason, std::move(details));
+    // The peer-caused verification failure keeps its typed error (C18).
+    if (cause) manyforge::core::SetCause(error, std::move(*cause));
+    return manyforge::core::Result<void>::Err(std::move(error));
   };
   const auto is_execution_host = [](const RuntimeUnitDTO &unit) {
     return unit.runtime_profile_id.value() ==
@@ -414,31 +421,31 @@ manyforge::core::Result<void> VerifyExecutionHostContinuity(
   };
   if (predecessor.value().cell_graph.cell_id !=
       candidate.value().cell_graph.cell_id) {
-    return reject(expected_id, candidate_id(), "cell_id_changed");
+    return reject(expected_id, candidate_id(), manyforge::core::ErrorReason::cell_id_changed);
   }
   if (predecessor_hosts.size() != 1U) {
     return reject(expected_id, candidate_id(),
-                  "predecessor_native_host_ambiguous");
+                  manyforge::core::ErrorReason::predecessor_native_host_ambiguous);
   }
   if (candidate_hosts.size() != 1U) {
     return reject(expected_id, candidate_id(),
-                  candidate_hosts.empty() ? "candidate_native_host_missing"
-                                           : "candidate_native_host_ambiguous");
+                  candidate_hosts.empty() ? manyforge::core::ErrorReason::candidate_native_host_missing
+                                           : manyforge::core::ErrorReason::candidate_native_host_ambiguous);
   }
   const auto &expected = *predecessor_hosts.front();
   const auto &actual = *candidate_hosts.front();
   const auto actual_id = actual.runtime_unit_id.value();
   if (expected.runtime_unit_id != actual.runtime_unit_id) {
-    return reject(expected_id, actual_id, "runtime_unit_id_changed");
+    return reject(expected_id, actual_id, manyforge::core::ErrorReason::runtime_unit_id_changed);
   }
   if (expected.runtime_profile_id != actual.runtime_profile_id ||
       expected.runtime_profile_revision != actual.runtime_profile_revision) {
-    return reject(expected_id, actual_id, "runtime_profile_changed");
+    return reject(expected_id, actual_id, manyforge::core::ErrorReason::runtime_profile_changed);
   }
   if (expected.dependency_runtime_unit_ids !=
       actual.dependency_runtime_unit_ids) {
     return reject(expected_id, actual_id,
-                  "runtime_dependencies_changed");
+                  manyforge::core::ErrorReason::runtime_dependencies_changed);
   }
 
   std::optional<manyforge::deployment::VerifiedRetainedRuntimeUnitProduct>
@@ -452,14 +459,18 @@ manyforge::core::Result<void> VerifyExecutionHostContinuity(
         candidate, actual.runtime_unit_id, artifact_source);
   } catch (const std::exception &error) {
     return reject(expected_id, actual_id,
-                  "execution_host_product_verification_failed", error.what());
+                  manyforge::core::ErrorReason::
+                      execution_host_product_verification_failed,
+                  manyforge::core::CauseOf(error, "execution_host_incompatible",
+                                           "component_manager"));
   } catch (...) {
     return reject(expected_id, actual_id,
-                  "execution_host_product_verification_failed");
+                  manyforge::core::ErrorReason::
+                      execution_host_product_verification_failed);
   }
   if (!expected_product.has_value() || !candidate_product.has_value()) {
     return reject(expected_id, actual_id,
-                  "execution_host_product_missing");
+                  manyforge::core::ErrorReason::execution_host_product_missing);
   }
 
   const auto *expected_contract =
@@ -474,7 +485,7 @@ manyforge::core::Result<void> VerifyExecutionHostContinuity(
           candidate_product->product_contract_revision());
   if (expected_contract == nullptr || candidate_contract == nullptr) {
     return reject(expected_id, actual_id,
-                  "execution_host_contract_offer_missing");
+                  manyforge::core::ErrorReason::execution_host_contract_offer_missing);
   }
 
   if (expected_product->product_id() != candidate_product->product_id() ||
@@ -482,7 +493,7 @@ manyforge::core::Result<void> VerifyExecutionHostContinuity(
           candidate_product->product_contract_id() ||
       expected_product->product_contract_revision() !=
           candidate_product->product_contract_revision()) {
-    return reject(expected_id, actual_id, "native_product_contract_changed");
+    return reject(expected_id, actual_id, manyforge::core::ErrorReason::native_product_contract_changed);
   }
   // These are the exact identities SameChildProduct uses for adapter reuse.
   // In the v2 native manifest they encode infrastructure-only product and
@@ -490,32 +501,35 @@ manyforge::core::Result<void> VerifyExecutionHostContinuity(
   // graph and is deliberately not compared here.
   if (expected_product->product_identity() !=
       candidate_product->product_identity()) {
-    return reject(expected_id, actual_id, "native_product_identity_changed");
+    return reject(expected_id, actual_id, manyforge::core::ErrorReason::native_product_identity_changed);
   }
   if (expected_product->configuration_identity() !=
       candidate_product->configuration_identity()) {
     return reject(expected_id, actual_id,
-                  "native_infrastructure_configuration_changed");
+                  manyforge::core::ErrorReason::native_infrastructure_configuration_changed);
   }
   if (expected_product->process_adapter_contract_id() !=
           candidate_product->process_adapter_contract_id() ||
       expected_product->process_adapter_contract_revision() !=
           candidate_product->process_adapter_contract_revision()) {
     return reject(expected_id, actual_id,
-                  "native_process_adapter_contract_changed");
+                  manyforge::core::ErrorReason::native_process_adapter_contract_changed);
   }
   if (expected_contract->offer().offer_digest !=
       candidate_contract->offer().offer_digest) {
     return reject(expected_id, actual_id,
-                  "execution_host_contract_offer_changed");
+                  manyforge::core::ErrorReason::execution_host_contract_offer_changed);
   }
   return manyforge::core::Result<void>::Ok();
 }
 
 ManagerRuntimeProcessEffectUncertainError::
     ManagerRuntimeProcessEffectUncertainError(
-        std::string detail, RuntimeUnitConvergenceQueryDTO recovery_query)
-    : ManagerRuntimeConvergenceCoordinatorError(std::move(detail)),
+        std::string path, const core::ProblemKind kind,
+        RuntimeUnitConvergenceQueryDTO recovery_query,
+        std::optional<core::ErrorDTO> cause)
+    : ManagerRuntimeConvergenceCoordinatorError(std::move(path), kind, std::nullopt, {},
+                                                std::move(cause)),
       recovery_query_(std::move(recovery_query)) {}
 
 const RuntimeUnitConvergenceQueryDTO &
@@ -562,16 +576,27 @@ ManagerApplyRuntimeConvergenceCoordinator::
       pre_start_guard_(std::move(pre_start_guard)) {
   std::sort(launch_environment_contracts_.begin(),
             launch_environment_contracts_.end());
-  if (operating_system_.empty() || launch_environment_contracts_.empty() ||
-      std::any_of(launch_environment_contracts_.begin(),
+  if (operating_system_.empty()) {
+    throw core::ProblemError("operating_system", core::ProblemKind::empty);
+  }
+  if (launch_environment_contracts_.empty()) {
+    throw core::ProblemError("launch_environment_contracts",
+                             core::ProblemKind::empty);
+  }
+  if (std::any_of(launch_environment_contracts_.begin(),
                   launch_environment_contracts_.end(),
-                  [](const auto &value) { return value.empty(); }) ||
-      std::adjacent_find(launch_environment_contracts_.begin(),
+                  [](const auto &value) { return value.empty(); })) {
+    throw core::ProblemError("launch_environment_contracts",
+                             core::ProblemKind::invalid_value);
+  }
+  if (std::adjacent_find(launch_environment_contracts_.begin(),
                          launch_environment_contracts_.end()) !=
-          launch_environment_contracts_.end() ||
-      !clock_ns_) {
-    throw std::invalid_argument(
-        "runtime convergence coordinator dependencies are invalid");
+      launch_environment_contracts_.end()) {
+    throw core::ProblemError("launch_environment_contracts",
+                             core::ProblemKind::duplicate);
+  }
+  if (!clock_ns_) {
+    throw core::ProblemError("clock_ns", core::ProblemKind::missing);
   }
   if (!pre_start_guard_) {
     pre_start_guard_ = [] {};
@@ -590,7 +615,8 @@ ManagerApplyRuntimeConvergenceCoordinator::ConvergeOrRecover(
   const auto host_continuity = VerifyExecutionHostContinuity(
       predecessor, candidate, artifact_source_);
   if (!host_continuity.ok()) {
-    Fail(host_continuity.error().message);
+    Fail("runtime_host_continuity", core::ProblemKind::mismatch,
+         host_continuity.error());
   }
   const auto initial_publication = VerifyCurrentPredecessor(
       publication_reader_, apply_intent, predecessor_publication_generation);
@@ -600,7 +626,7 @@ ManagerApplyRuntimeConvergenceCoordinator::ConvergeOrRecover(
   auto runtime_plans =
       BuildCandidatePlan(predecessor_plans, candidate, artifact_source_,
                          operating_system_, launch_environment_contracts_);
-  const auto dependency_order = runtime_unit_steps::DependencyOrder<Error>(runtime_plans, kScope);
+  const auto dependency_order = runtime_unit_steps::DependencyOrder<Error>(runtime_plans);
 
   // The named Apply owner acquired and durably recorded the fence before
   // candidate convergence. Planned maintenance closes command admission but
@@ -610,12 +636,12 @@ ManagerApplyRuntimeConvergenceCoordinator::ConvergeOrRecover(
       apply_intent.apply_id, apply_intent.apply_generation);
   if (!status.has_value() || status->intent.intent != apply_intent ||
       !status->fence_acceptance.has_value()) {
-    Fail("runtime convergence requires the exact accepted Apply fence");
+    Fail("journal.status", core::ProblemKind::missing);
   }
   const auto after_fence_publication = VerifyCurrentPredecessor(
       publication_reader_, apply_intent, predecessor_publication_generation);
   if (after_fence_publication != initial_publication) {
-    Fail("predecessor publication changed before runtime convergence");
+    Fail("active_publication", core::ProblemKind::stale);
   }
 
   ManagerApplyRuntimeConvergenceIntentDTO convergence_intent{
@@ -663,7 +689,7 @@ ManagerApplyRuntimeConvergenceCoordinator::ConvergeOrRecover(
   expectations.reserve(convergence_intent.runtime_units.size());
   for (const auto &plan : convergence_intent.runtime_units) {
     declared_runtime_ids.push_back(plan.runtime_unit_id.value());
-    expectations.push_back(runtime_unit_steps::MakeExpectation<Error>(plan, kScope));
+    expectations.push_back(runtime_unit_steps::MakeExpectation<Error>(plan));
   }
   RuntimeObservationReducer reducer(clock_ns_, std::move(declared_runtime_ids));
   for (const auto index : dependency_order) {
@@ -677,11 +703,12 @@ ManagerApplyRuntimeConvergenceCoordinator::ConvergeOrRecover(
         plan,
     };
     if (!query.valid()) {
-      Fail("Manager produced an invalid runtime convergence query");
+      Fail("runtime_unit_query", core::ProblemKind::invalid_value);
     }
     ProcessPresenceObservation process =
-        runtime_unit_steps::ObserveProcess<Error>(process_port_, query, kScope);
-    runtime_unit_steps::IngestPresence<Error>(reducer, query, process, kScope);
+        runtime_unit_steps::ObserveProcess<Error>(
+            process_port_, query, "planned_maintenance_initialization_failed");
+    runtime_unit_steps::IngestPresence<Error>(reducer, query, process);
     if (prior_staged_ready.has_value()) {
       const auto &retained_rows =
           prior_staged_ready->staged_ready.runtime_units;
@@ -692,19 +719,15 @@ ManagerApplyRuntimeConvergenceCoordinator::ConvergeOrRecover(
           });
       if (retained == retained_rows.end() ||
           retained->runtime_unit_id != plan.runtime_unit_id) {
-        Fail("retained runtime readiness has no exact component epoch for " +
-             plan.runtime_unit_id.value());
+        Fail("runtime_staged_ready.runtime_unit_id",
+             core::ProblemKind::missing);
       }
       if (process.state() != ProcessPresenceState::kPresent) {
-        Fail("retained component epoch is not currently present for " +
-             plan.runtime_unit_id.value() +
-             " [retained_epoch=" + retained->runtime_epoch.value() + "]");
+        Fail("runtime_staged_ready.runtime_epoch", core::ProblemKind::stale);
       }
       if (!prior_proves_candidate_preparation(plan, process)) {
-        Fail("current component identity differs from retained Apply evidence "
-             "for " +
-             plan.runtime_unit_id.value() +
-             " [retained_epoch=" + retained->runtime_epoch.value() + "]");
+        Fail("runtime_staged_ready.product_identity",
+             core::ProblemKind::mismatch);
       }
     }
     if (plan.lifecycle_control ==
@@ -713,7 +736,8 @@ ManagerApplyRuntimeConvergenceCoordinator::ConvergeOrRecover(
       // Re-read the durable row's sealed requirement immediately before the
       // only managed lifecycle effect.  A journal replay cannot bypass this
       // admission by reusing an old process query.
-      runtime_unit_steps::RequireRuntimeContractAdmission<Error>(query.plan, kScope);
+      runtime_unit_steps::RequireRuntimeContractAdmission<Error>(
+          query.plan, "planned_maintenance_initialization_failed");
       // This Manager-owned generation check is deliberately outside the
       // effect-uncertain catch: a typed restart requirement is certain.
       pre_start_guard_();
@@ -725,24 +749,23 @@ ManagerApplyRuntimeConvergenceCoordinator::ConvergeOrRecover(
         // proves only process identity, not candidate readiness.
         const auto ensured = process_port_.EnsureRunning(query);
         runtime_unit_steps::IngestEnsuredPresence<Error>(reducer, query, process,
-                                                  ensured, kScope);
+                                                  ensured);
         process = ensured;
-      } catch (const manyforge::core::TypedError &error) {
+      } catch (const manyforge::core::TypedError &) {
         // A typed answer keeps its code and details (`effect` included) up
         // to the Apply record; the Apply still records the effect unknown.
-        throw manyforge::core::TypedError(
-            error.code(),
-            "managed runtime Ensure outcome is uncertain: " +
-                std::string(error.what()),
-            error.details(), error.producer());
+        throw;
       } catch (const std::exception &error) {
+        // The failure's own account is the cause, as its text was before.
         throw ManagerRuntimeProcessEffectUncertainError(
-            "managed runtime Ensure outcome is uncertain: " +
-                std::string(error.what()),
-            query);
+            "runtime_units.process", core::ProblemKind::integrity_failed,
+            query,
+            ManagerCauseOf(error, "planned_maintenance_initialization_failed",
+                           "component_manager"));
       } catch (...) {
         throw ManagerRuntimeProcessEffectUncertainError(
-            "managed runtime Ensure outcome is uncertain", query);
+            "runtime_units.process", core::ProblemKind::integrity_failed,
+            query);
       }
     }
     // OD-470 (bh) 115: the evidence is what the process proved at this
@@ -754,11 +777,10 @@ ManagerApplyRuntimeConvergenceCoordinator::ConvergeOrRecover(
       if (report.has_value()) {
         if (report->offered_runtime_contract_offer_digest() !=
             query.plan.runtime_contract_offer_digest.value()) {
-          Fail("progress report offered runtime contract differs from the "
-               "selected package offer");
+          Fail("runtime_units.source_report", core::ProblemKind::mismatch);
         }
         if (!reducer.IngestSourceReport(*report)) {
-          Fail("progress port returned rejected or foreign source evidence");
+          Fail("runtime_units.source_report", core::ProblemKind::invalid_value);
         }
       }
     }
@@ -770,19 +792,7 @@ ManagerApplyRuntimeConvergenceCoordinator::ConvergeOrRecover(
       [](const auto &observation) { return observation.converged(); });
   if (!all_converged) {
     if (prior_staged_ready.has_value()) {
-      std::string detail =
-          "current readiness is unavailable for the retained component "
-          "epochs";
-      for (const auto &observation : snapshot.observations()) {
-        if (!observation.converged()) {
-          detail += " [runtime_unit_id=" + observation.runtime_unit_id();
-          for (const auto &reason : observation.reason_codes()) {
-            detail += ", reason=" + reason;
-          }
-          detail += "]";
-        }
-      }
-      Fail(detail);
+      Fail("runtime_staged_ready", core::ProblemKind::stale);
     }
     return {
         durable_intent,
@@ -795,7 +805,7 @@ ManagerApplyRuntimeConvergenceCoordinator::ConvergeOrRecover(
   const auto final_publication = VerifyCurrentPredecessor(
       publication_reader_, apply_intent, predecessor_publication_generation);
   if (final_publication != initial_publication) {
-    Fail("predecessor publication changed before runtime staged-ready commit");
+    Fail("active_publication", core::ProblemKind::stale);
   }
 
   // The first durable staged-ready set is the runtime authority bound to this
@@ -822,7 +832,8 @@ ManagerApplyRuntimeConvergenceCoordinator::ConvergeOrRecover(
         });
     if (found == convergence_intent.runtime_units.end() ||
         found->runtime_unit_id.value() != observation.runtime_unit_id()) {
-      Fail("runtime reducer returned an undeclared observation");
+      Fail("runtime_units.runtime_unit_id",
+           core::ProblemKind::unknown_reference);
     }
     staged_rows.push_back(MakeStagedEvidence(*found, observation));
   }

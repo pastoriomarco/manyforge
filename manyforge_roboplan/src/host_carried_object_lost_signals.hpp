@@ -108,10 +108,8 @@ public:
         losses_.push_back(std::move(*loss));
       }
       refused = sink_ ? sink_(SignalId(component, target), level)
-                      : std::optional<core::ErrorDTO>(core::ErrorDTO{
-                            "io_signal_service_unavailable",
-                            "No composed I/O service holds the system signal",
-                            {}});
+                      : std::optional<core::ErrorDTO>(
+                            core::MakeError("io_signal_service_unavailable"));
     }
     core::NotifyExecutionEventChange();  // Rows for event streams.
     return refused;

@@ -96,7 +96,7 @@ CollisionComponentModelFrame make_component_model_frame(double x = 0.0) {
 
 TEST(CollisionWorldSnapshotBuilder, BuildsMinimalSnapshot) {
   auto result = fresh_builder().add_body(make_component_body("link1")).build();
-  ASSERT_TRUE(result.ok()) << result.error().message;
+  ASSERT_TRUE(result.ok()) << result.error().code;
   const auto snap = result.value();
   EXPECT_EQ(snap.publisher_id, "test_publisher");
   EXPECT_EQ(snap.revision.revision_id, 1u);
@@ -129,7 +129,7 @@ TEST(CollisionWorldSnapshotBuilder, CarriesSortedComponentModelFrames) {
                     .add_component_model_frame(std::move(a))
                     .add_body(make_component_body("link1"))
                     .build();
-  ASSERT_TRUE(result.ok()) << result.error().message;
+  ASSERT_TRUE(result.ok()) << result.error().code;
   ASSERT_EQ(result.value().component_model_frames.size(), 2u);
   EXPECT_EQ(result.value().component_model_frames[0].controllable_component_id.value(),
             "component_a");
@@ -147,7 +147,7 @@ TEST(CollisionWorldSnapshotBuilder, CountsByOwnerKind) {
                     .add_body(make_fixture("wall"))
                     .add_body(make_runtime_object("detected_person"))
                     .build();
-  ASSERT_TRUE(result.ok()) << result.error().message;
+  ASSERT_TRUE(result.ok()) << result.error().code;
   const auto& s = result.value();
   EXPECT_EQ(s.body_count, 6);
   EXPECT_EQ(s.geometry_count, 6);
@@ -162,7 +162,7 @@ TEST(CollisionWorldSnapshotBuilder, BodiesAreSortedByBodyId) {
                     .add_body(make_component_body("a_first"))
                     .add_body(make_component_body("m_middle"))
                     .build();
-  ASSERT_TRUE(result.ok()) << result.error().message;
+  ASSERT_TRUE(result.ok()) << result.error().code;
   const auto& bodies = result.value().bodies;
   ASSERT_EQ(bodies.size(), 3u);
   EXPECT_LT(bodies[0].body_id, bodies[1].body_id);
@@ -242,7 +242,7 @@ TEST(CollisionWorldSnapshotBuilder, RecomputesCallerProvidedBodyContentHash) {
 
   auto result = fresh_builder().add_body(std::move(body)).build();
 
-  ASSERT_TRUE(result.ok()) << result.error().message;
+  ASSERT_TRUE(result.ok()) << result.error().code;
   ASSERT_EQ(result.value().bodies.size(), 1u);
   EXPECT_EQ(result.value().bodies.front().body_content_hash, body_hash);
 }
@@ -488,7 +488,7 @@ TEST(CollisionWorldSnapshotBuilder, AcceptsMeshWithSourceHash) {
   body.geometries.front().box_dimensions_m.reset();
   body.geometries.front().source_hash = "mesh-hash";
   auto result = fresh_builder().add_body(std::move(body)).build();
-  ASSERT_TRUE(result.ok()) << result.error().message;
+  ASSERT_TRUE(result.ok()) << result.error().code;
   EXPECT_TRUE(result.value().contains_mesh_geometry);
 }
 
@@ -504,7 +504,7 @@ TEST(CollisionWorldSnapshotBuilder, RejectsMeshWithInvalidScale) {
 
 TEST(CollisionWorldSnapshotBuilder, AcceptsDetachedSceneResourceWithoutParent) {
   auto result = fresh_builder().add_body(make_scene_resource("load")).build();
-  ASSERT_TRUE(result.ok()) << result.error().message;
+  ASSERT_TRUE(result.ok()) << result.error().code;
   EXPECT_FALSE(result.value().bodies.front().parent_body_id.has_value());
 }
 

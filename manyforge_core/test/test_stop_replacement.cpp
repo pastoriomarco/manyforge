@@ -5,11 +5,15 @@
 #include <limits>
 #include <manyforge_core/motion_interrupt/stop_replacement.hpp>
 #include <manyforge_core/trajectory/trajectory_sampler.hpp>
+#include <manyforge_core/types/typed_error.hpp>
 #include <string>
 #include <vector>
 
 namespace manyforge::core {
 namespace {
+
+using StopFailed = link::ErrorDetailsStopFailureT;
+using RecommendedDisposition = decltype(StopFailed::recommended_disposition)::value_type;
 
 constexpr double kTolerance = 1e-9;
 
@@ -119,7 +123,7 @@ TEST(ControlledHardStopBrakeTest, StartsAtTheActualSpeedAndStaysWithinEveryJoint
     SCOPED_TRACE(factor);
     const auto input = BrakeInput(factor);
     const auto brake = plan_controlled_hard_stop_brake(input);
-    ASSERT_TRUE(brake.ok()) << brake.error().message;
+    ASSERT_TRUE(brake.ok()) << ErrorJson(brake.error());
     const auto& points = brake.value().trajectory.waypoints;
     ASSERT_GE(points.size(), 2U);
     // Common stop time from the slowest-braking joint: f |v| / d per joint is
@@ -221,9 +225,10 @@ TEST(ControlledHardStopBrakeTest, RejectsUnusableInputs) {
   missing.max_deceleration_rad_s2.erase("j2");
   const auto missing_result = plan_controlled_hard_stop_brake(missing);
   ASSERT_FALSE(missing_result.ok());
-  EXPECT_EQ(missing_result.error().details.at("reason"),
-            "controlled_hard_stop_brake_input_invalid");
-  EXPECT_EQ(missing_result.error().details.at("joint"), "j2");
+  EXPECT_TRUE(
+      HasReason(missing_result.error(), ErrorReason::controlled_hard_stop_brake_input_invalid));
+  ASSERT_NE(DetailsOf<StopFailed>(missing_result.error()), nullptr);
+  EXPECT_EQ(DetailsOf<StopFailed>(missing_result.error())->joint, "j2");
   auto period = BrakeInput(0.5);
   period.controller_period_s = 0.0;
   EXPECT_FALSE(plan_controlled_hard_stop_brake(period).ok());
@@ -246,7 +251,7 @@ TEST(StopReplacementJoinTest, KeepsPastPointsWithNegativeTimesThenTheContinuatio
     continuation.waypoints.push_back(Point(t, {0.5 + 0.5 * t}, {0.5}));
   }
   const auto joined = build_stop_replacement_join(active, 1.2, continuation, 1.0, 1.0);
-  ASSERT_TRUE(joined.ok()) << joined.error().message;
+  ASSERT_TRUE(joined.ok()) << ErrorJson(joined.error());
   const auto& points = joined.value().waypoints;
   ASSERT_EQ(points.size(), 5U);
   // Past points: never clamped, shifted by the elapsed time.
@@ -302,14 +307,13 @@ TEST(StopReplacementJoinTest, RefusesAnElapsedContinuationAndIncompleteInputs) {
   continuation.waypoints = {Point(0.0, {0.5}, {0.5}), Point(0.1, {0.55}, {0.0})};
   const auto elapsed = build_stop_replacement_join(active, 1.5, continuation, 1.0, 1.0);
   ASSERT_FALSE(elapsed.ok());
-  EXPECT_EQ(elapsed.error().details.at("reason"), "stop_join_continuation_elapsed");
+  EXPECT_TRUE(HasReason(elapsed.error(), ErrorReason::stop_join_continuation_elapsed));
 
   auto incomplete = active;
   incomplete.waypoints[1].accelerations_rad_s2.clear();
-  EXPECT_EQ(build_stop_replacement_join(incomplete, 1.0, continuation, 1.0, 1.0)
-                .error()
-                .details.at("reason"),
-            "stop_join_input_invalid");
+  EXPECT_TRUE(
+      HasReason(build_stop_replacement_join(incomplete, 1.0, continuation, 1.0, 1.0).error(),
+                ErrorReason::stop_join_input_invalid));
   auto other_joint = continuation;
   other_joint.joint_names = {"j9"};
   EXPECT_FALSE(build_stop_replacement_join(active, 1.0, other_joint, 1.0, 1.0).ok());
@@ -322,7 +326,7 @@ TEST(StopReplacementJoinTest, LeadInIsTheOriginalPathsOwnKnotsThenTheExactTripSt
   const double elapsed = 0.95;
   const auto continuation = Continuation(active, origin, factor, lead_in);
   const auto joined = build_stop_replacement_join(active, elapsed, continuation, origin, trip);
-  ASSERT_TRUE(joined.ok()) << joined.error().message;
+  ASSERT_TRUE(joined.ok()) << ErrorJson(joined.error());
   const auto& points = joined.value().waypoints;
   EXPECT_EQ(joined.value().joint_names, active.joint_names);
   // Knots 0, 0.3, 0.55, 0.9 (past, negative times) and 1.05 (lead-in), verbatim.
@@ -381,7 +385,7 @@ TEST(StopReplacementJoinTest, NoOriginalKnotInsideTheLeadInStillEndsOnTheExactTr
   const double elapsed = 1.5;
   const auto joined = build_stop_replacement_join(
       active, elapsed, Continuation(active, origin, factor, lead_in), origin, trip);
-  ASSERT_TRUE(joined.ok()) << joined.error().message;
+  ASSERT_TRUE(joined.ok()) << ErrorJson(joined.error());
   const auto& points = joined.value().waypoints;
   ASSERT_GT(points.size(), 7U);
   EXPECT_EQ(points[5].positions_rad, active.waypoints[5].positions_rad);  // knot 1.4, past
@@ -407,7 +411,7 @@ TEST(StopReplacementJoinTest, TripPointOnAKnotIsThatKnotOnce) {
     const double origin = 0.85;
     auto continuation = Continuation(active, origin, 1.0, trip - origin);
     const auto joined = build_stop_replacement_join(active, elapsed, continuation, origin, trip);
-    ASSERT_TRUE(joined.ok()) << joined.error().message;
+    ASSERT_TRUE(joined.ok()) << ErrorJson(joined.error());
     const auto& points = joined.value().waypoints;
     std::size_t near_trip = 0;
     for (const auto& point : points) {
@@ -433,15 +437,15 @@ TEST(StopReplacementJoinTest, RefusesATripPointOutsideTheActivePathOrWithoutARam
   const auto continuation = Continuation(active, 2.0, 1.0, 0.1);
   const auto past_end = build_stop_replacement_join(active, 2.05, continuation, 2.0, 2.3);
   ASSERT_FALSE(past_end.ok());
-  EXPECT_EQ(past_end.error().details.at("reason"), "stop_join_input_invalid");
+  EXPECT_TRUE(HasReason(past_end.error(), ErrorReason::stop_join_input_invalid));
   const auto before_origin = build_stop_replacement_join(active, 1.0, continuation, 2.0, 1.9);
   ASSERT_FALSE(before_origin.ok());
-  EXPECT_EQ(before_origin.error().details.at("reason"), "stop_join_input_invalid");
+  EXPECT_TRUE(HasReason(before_origin.error(), ErrorReason::stop_join_input_invalid));
   auto lead_in_only = Continuation(active, 1.0, 1.0, 0.2);
   lead_in_only.waypoints.resize(lead_in_only.waypoints.size() - 5U);  // ramp after the trip gone
   const auto no_ramp = build_stop_replacement_join(active, 1.05, lead_in_only, 1.0, 1.2);
   ASSERT_FALSE(no_ramp.ok());
-  EXPECT_EQ(no_ramp.error().details.at("reason"), "stop_join_continuation_elapsed");
+  EXPECT_TRUE(HasReason(no_ramp.error(), ErrorReason::stop_join_continuation_elapsed));
 }
 
 // --- Elapsed time and lead-in rule --------------------------------------------
@@ -468,8 +472,10 @@ TEST(StopJoinElapsedTest, RefusesAStartAtOrAfterTheLeadInEnd) {
   ASSERT_TRUE(inside.ok());
   const auto at_end = compute_stop_join_elapsed_s({1.0, 0.5, 0.03, 0.02, 1.025});
   ASSERT_FALSE(at_end.ok());
-  EXPECT_EQ(at_end.error().details.at("reason"), "stop_delta_budget_exceeded");
-  EXPECT_EQ(at_end.error().details.at("recommended_disposition"), "hard_stop");
+  EXPECT_TRUE(HasReason(at_end.error(), ErrorReason::stop_delta_budget_exceeded));
+  ASSERT_NE(DetailsOf<StopFailed>(at_end.error()), nullptr);
+  EXPECT_EQ(DetailsOf<StopFailed>(at_end.error())->recommended_disposition,
+            RecommendedDisposition::hard_stop);
   EXPECT_FALSE(compute_stop_join_elapsed_s({1.0, 0.5, -0.01, 0.02, std::nullopt}).ok());
   EXPECT_FALSE(compute_stop_join_elapsed_s({1.0, 0.5, 0.01, -0.02, std::nullopt}).ok());
   EXPECT_FALSE(compute_stop_join_elapsed_s({1.0, 1.5, 0.01, 0.02, std::nullopt}).ok());
@@ -546,7 +552,7 @@ TEST(StopReplacementStartTest, PreservesLegacyTimingAndRejectsInvalidOrExpiredSc
   // Legacy estimate is inside; advancing BOTH fields to the next tick is not.
   const auto expired = compute_stop_replacement_start({1.0, 0.5, 0.003, 0.02, 1.014}, sample, lane);
   ASSERT_FALSE(expired.ok());
-  EXPECT_EQ(expired.error().details.at("reason"), "stop_delta_budget_exceeded");
+  EXPECT_TRUE(HasReason(expired.error(), ErrorReason::stop_delta_budget_exceeded));
   for (int invalid = 0; invalid < 6; ++invalid) {
     auto bad_sample = sample;
     auto bad_lane = lane;
@@ -846,7 +852,7 @@ TEST(ScheduledFastSpringBackTest, RefusesAStartPastTheStopOrOutsideTheActivePath
                                    std::pair{2.3, 2.8}, std::pair{1.0, 1.0 + 1e-10}}) {
     const auto stop = build_scheduled_spring_back_fast(active, start, trip, end);
     ASSERT_FALSE(stop.ok()) << start << " " << end;
-    EXPECT_EQ(stop.error().details.at("reason"), "spring_back_fast_input_invalid");
+    EXPECT_TRUE(HasReason(stop.error(), ErrorReason::spring_back_fast_input_invalid));
   }
   EXPECT_FALSE(build_scheduled_spring_back_fast(active, 1.0, {0.4}, 1.5).ok());
 }

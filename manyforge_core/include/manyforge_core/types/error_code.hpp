@@ -1,21 +1,129 @@
 #pragma once
 
-#include <map>
-#include <string>
-#include <variant>
+// The one in-memory error of every owner (OD-516 (3.2), C5, C19): the
+// generated LinkError of manyforge_link_schema (data/error_details.yaml,
+// data/error_details.fbs.in) in its FlatBuffers object-API form. An error is
+// code + reason + typed details + typed cause (one level, C18, OD-511 (d)) +
+// external_text (text that entered from outside ManyForge only, OD-516 (3.1),
+// (3.5)) + producer. It carries no rendered text: readers render the catalog's
+// text for the code and reason at presentation (C19). Builders and helpers:
+// typed_error.hpp.
+#include <manyforge_link_schema/error_details_generated.h>
+
 #include <optional>
 #include <stdexcept>
+#include <string>
+#include <string_view>
+#include <type_traits>
+#include <utility>
 
 namespace manyforge::core {
 
-/// Error DTO
-struct ErrorDTO {
-    std::string code;
-    std::string message;
-    std::map<std::string, std::string> details;
+/// The error: `code`, `reason` (optional ErrorReason), `details` (the union
+/// arm the code's catalog row names; `none` for a code without members),
+/// `producer` (the owner that produced it; empty until the owner's boundary
+/// names it), `cause` (one level), `external_text`.
+using ErrorDTO = link::LinkErrorT;
+/// Why an error happened, within its code (OD-516 (3.3)): one append-only enum.
+using ErrorReason = link::ErrorReason;
+/// The union discriminant of `ErrorDTO::details` (the arm).
+using ErrorDetailsArm = link::ErrorDetails;
+/// A typed cause (C18): the peer's code, reason, producer, external text and
+/// the reference to the peer's whole record (OD-547 (3)); no details, no
+/// cause of its own.
+using ErrorCause = link::ErrorCauseT;
+/// The record that holds an error whole (OD-547 (1), (4)): its writer
+/// process's epoch and the writer's record sequence.
+using ErrorReference = link::ErrorReferenceT;
+/// Text that entered ManyForge from outside it, bounded and marked when cut.
+using ExternalText = link::ExternalTextT;
 
-    friend bool operator==(const ErrorDTO&, const ErrorDTO&) = default;
-};
+/// The details arm `code`'s catalog row names (OD-520: one concept shape, every
+/// member omittable), with no member set; the `none` arm for a code without
+/// members. One allocation (the arm), as the `none` arm needs.
+[[nodiscard]] link::ErrorDetailsUnion EmptyDetailsOf(std::string_view code);
+
+/// A code without a reason and with no member set (its arm, empty).
+[[nodiscard]] inline ErrorDTO MakeError(const std::string_view code) {
+    ErrorDTO error;
+    error.code = std::string(code);
+    error.details = EmptyDetailsOf(code);
+    return error;
+}
+
+/// A code with its reason and no member set.
+[[nodiscard]] inline ErrorDTO MakeError(const std::string_view code, const ErrorReason reason) {
+    auto error = MakeError(code);
+    error.reason = reason;
+    return error;
+}
+
+/// A code with its typed details arm (`link::ErrorDetails<Arm>T`); the union
+/// value follows from the arm's type.
+template <class Arm>
+    requires(link::ErrorDetailsUnionTraits<std::remove_cvref_t<Arm>>::enum_value !=
+             link::ErrorDetails::NONE)
+[[nodiscard]] ErrorDTO MakeError(const std::string_view code, Arm &&details) {
+    ErrorDTO error;
+    error.code = std::string(code);
+    error.details.Set(std::forward<Arm>(details));
+    return error;
+}
+
+/// A code with its reason and its typed details arm.
+template <class Arm>
+    requires(link::ErrorDetailsUnionTraits<std::remove_cvref_t<Arm>>::enum_value !=
+             link::ErrorDetails::NONE)
+[[nodiscard]] ErrorDTO MakeError(const std::string_view code, const ErrorReason reason,
+                                 Arm &&details) {
+    auto error = MakeError(code, std::forward<Arm>(details));
+    error.reason = reason;
+    return error;
+}
+
+/// The typed details of `error` when its arm is `Arm`, else nullptr.
+template <class Arm>
+[[nodiscard]] const Arm *DetailsOf(const ErrorDTO &error) noexcept {
+    return error.details.type == link::ErrorDetailsUnionTraits<Arm>::enum_value
+               ? static_cast<const Arm *>(error.details.value)
+               : nullptr;
+}
+template <class Arm>
+[[nodiscard]] Arm *DetailsOf(ErrorDTO &error) noexcept {
+    return error.details.type == link::ErrorDetailsUnionTraits<Arm>::enum_value
+               ? static_cast<Arm *>(error.details.value)
+               : nullptr;
+}
+
+/// True when `error` carries `reason`.
+[[nodiscard]] inline bool HasReason(const ErrorDTO &error, const ErrorReason reason) noexcept {
+    return error.reason.has_value() && *error.reason == reason;
+}
+
+/// Sets `effect: none` on `error`'s arm when the arm carries the member (a
+/// refusal proven to have had no effect); another arm is unchanged.
+inline void SetEffectNone(ErrorDTO &error) {
+    switch (error.details.type) {
+    case link::ErrorDetails::apply:
+        if (auto *details = DetailsOf<link::ErrorDetailsApplyT>(error))
+            details->effect = "none";
+        break;
+    case link::ErrorDetails::component_action:
+        if (auto *details = DetailsOf<link::ErrorDetailsComponentActionT>(error))
+            details->effect = "none";
+        break;
+    case link::ErrorDetails::invalid_request:
+        if (auto *details = DetailsOf<link::ErrorDetailsInvalidRequestT>(error))
+            details->effect = link::ErrorDetailsControllerCallEffect::none;
+        break;
+    case link::ErrorDetails::peer_transport:
+        if (auto *details = DetailsOf<link::ErrorDetailsPeerTransportT>(error))
+            details->effect = link::ErrorDetailsControllerCallEffect::none;
+        break;
+    default:
+        break;
+    }
+}
 
 /// Error code enum
 enum class ErrorCode {
@@ -40,6 +148,7 @@ enum class ErrorCode {
     kObjectNotFound,
     kSceneObjectStateConflict,
     kExecutionRejected,
+    kExecutionNotInFlight,
     kExecutionAborted,
     kExecutionTimeout,
     kStopFailed,
@@ -82,6 +191,7 @@ inline const char* to_string(ErrorCode code) {
         case kObjectNotFound: return "object_not_found";
         case kSceneObjectStateConflict: return "scene_object_state_conflict";
         case kExecutionRejected: return "execution_rejected";
+        case kExecutionNotInFlight: return "execution_not_in_flight";
         case kExecutionAborted: return "execution_aborted";
         case kExecutionTimeout: return "execution_timeout";
         case kStopFailed: return "stop_failed";
@@ -102,6 +212,24 @@ inline const char* to_string(ErrorCode code) {
             return "motion_interrupt_stop_state_invalid";
         default: return "unknown";
     }
+}
+
+/// The same builders from an ErrorCode.
+[[nodiscard]] inline ErrorDTO MakeError(const ErrorCode code) { return MakeError(to_string(code)); }
+[[nodiscard]] inline ErrorDTO MakeError(const ErrorCode code, const ErrorReason reason) {
+    return MakeError(to_string(code), reason);
+}
+template <class Arm>
+    requires(link::ErrorDetailsUnionTraits<std::remove_cvref_t<Arm>>::enum_value !=
+             link::ErrorDetails::NONE)
+[[nodiscard]] ErrorDTO MakeError(const ErrorCode code, Arm &&details) {
+    return MakeError(to_string(code), std::forward<Arm>(details));
+}
+template <class Arm>
+    requires(link::ErrorDetailsUnionTraits<std::remove_cvref_t<Arm>>::enum_value !=
+             link::ErrorDetails::NONE)
+[[nodiscard]] ErrorDTO MakeError(const ErrorCode code, const ErrorReason reason, Arm &&details) {
+    return MakeError(to_string(code), reason, std::forward<Arm>(details));
 }
 
 /// Result type for fallible operations
@@ -141,7 +269,7 @@ public:
     /// Create an error result from ErrorCode
     static Result Err(ErrorCode code) {
         Result r;
-        r.error_ = ErrorDTO{std::string(to_string(code)), "", {}};
+        r.error_ = MakeError(to_string(code));
         return r;
     }
 
@@ -223,7 +351,7 @@ public:
     static Result Err(ErrorCode code) {
         Result r;
         r.ok_ = false;
-        r.error_ = ErrorDTO{std::string(to_string(code)), "", {}};
+        r.error_ = MakeError(to_string(code));
         return r;
     }
 
@@ -283,6 +411,7 @@ inline const char* kErrorSceneObjectStateConflict =
 
 // Execution
 inline const char* kErrorExecutionRejected = "execution_rejected";
+inline const char* kErrorExecutionNotInFlight = "execution_not_in_flight";
 inline const char* kErrorExecutionAborted = "execution_aborted";
 inline const char* kErrorExecutionTimeout = "execution_timeout";
 inline const char* kErrorStopFailed = "stop_failed";

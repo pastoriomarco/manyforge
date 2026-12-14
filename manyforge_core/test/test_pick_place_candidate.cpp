@@ -161,8 +161,7 @@ class FakeMotionPreview final : public IAddressedMotionPreviewSession {
   Result<RuntimeParticipantBindingDTO> resolve_binding(
       const OperationIntentDTO& operation) const override {
     if (operation.participants.size() != 1U) {
-      return Result<RuntimeParticipantBindingDTO>::Err(
-          ErrorDTO{"invalid_request", "fixture requires one participant", {}});
+      return Result<RuntimeParticipantBindingDTO>::Err(MakeError("invalid_request"));
     }
     return Result<RuntimeParticipantBindingDTO>::Ok(
         std::holds_alternative<CapabilityCommandIntentDTO>(operation.participants.front().payload)
@@ -172,27 +171,23 @@ class FakeMotionPreview final : public IAddressedMotionPreviewSession {
 
   Result<ExecuteRequestDTO> prepare_motion(const OperationIntentDTO& operation) override {
     if (operation.participants.size() != 1U) {
-      return Result<ExecuteRequestDTO>::Err(
-          ErrorDTO{"invalid_request", "fixture requires one participant", {}});
+      return Result<ExecuteRequestDTO>::Err(MakeError("invalid_request"));
     }
     const auto* motion =
         std::get_if<MotionParticipantIntentDTO>(&operation.participants.front().payload);
     if (motion == nullptr) {
-      return Result<ExecuteRequestDTO>::Err(
-          ErrorDTO{"invalid_request", "fixture requires motion", {}});
+      return Result<ExecuteRequestDTO>::Err(MakeError("invalid_request"));
     }
     auto request =
         testing::make_test_execute_request({"joint1", "joint2"}, operation.program_run_id);
     const auto binding = motion_binding_ ? *motion_binding_ : arm_runtime_binding();
     if (!binding.motion_endpoint) {
-      return Result<ExecuteRequestDTO>::Err(
-          ErrorDTO{"invalid_request", "fixture motion endpoint capture is absent", {}});
+      return Result<ExecuteRequestDTO>::Err(MakeError("invalid_request"));
     }
     {
       const auto& endpoint = *binding.motion_endpoint;
       if (!tcp_selector_admits(motion->tcp_endpoint, endpoint, std::nullopt))
-        return Result<ExecuteRequestDTO>::Err(
-            ErrorDTO{"invalid_request", "fixture endpoint capture differs from motion", {}});
+        return Result<ExecuteRequestDTO>::Err(MakeError("invalid_request"));
       request.binding.tcp_frame = ResolvedComponentModelFrameDTO{
           binding.controllable_component_id, endpoint.frame.model_instance_id,
           endpoint.frame.reference.frame_id, endpoint.frame.compiled_frame_name,
@@ -213,8 +208,7 @@ class FakeMotionPreview final : public IAddressedMotionPreviewSession {
     } else if (const auto* path = std::get_if<CartesianPathDTO>(&motion->motion)) {
       request.motion = *path;
     } else {
-      return Result<ExecuteRequestDTO>::Err(
-          ErrorDTO{"invalid_request", "fixture motion is unsupported", {}});
+      return Result<ExecuteRequestDTO>::Err(MakeError("invalid_request"));
     }
     // The fixture admits a rule the way the kernel does: bodies become ids.
     for (const auto& rule : motion->collision_rules) {
@@ -266,10 +260,8 @@ class FakeMotionPreview final : public IAddressedMotionPreviewSession {
     if (!operation.expected_scene_revision.has_value() ||
         *operation.expected_scene_revision !=
             projection_inventory.projection_binding.projection_revision.scene_revision) {
-      return Result<MotionPreviewResultDTO>::Err(
-          ErrorDTO{"scene_changed_during_validation",
-                   "fixture preview intent does not name its exact projection",
-                   {{"reason", "motion_preview_scene_revision_mismatch"}}});
+      return Result<MotionPreviewResultDTO>::Err(MakeError(
+          "scene_changed_during_validation", ErrorReason::motion_preview_scene_revision_mismatch));
     }
     auto prepared = prepare_motion(operation);
     if (!prepared.ok()) {
@@ -282,8 +274,11 @@ class FakeMotionPreview final : public IAddressedMotionPreviewSession {
     expected_scene_revisions.push_back(*operation.expected_scene_revision);
     planning_attempt_indices.push_back(planning_attempt_index);
     if (fail_first_with_start_collision && requests.size() == 1U) {
-      return Result<MotionPreviewResultDTO>::Err(ErrorDTO{
-          "collision", "fixture start state is in collision", {{"failure_stage", "start_state"}}});
+      // The planner's start-state collision refusal (planning_failed, stage start_state).
+      link::ErrorDetailsPlanningFailureT details;
+      details.failure_stage = "start_state";
+      return Result<MotionPreviewResultDTO>::Err(
+          MakeError(kErrorPlanningFailed, std::move(details)));
     }
 
     std::vector<double> final_positions(start_state.positions_rad.size(),
@@ -404,8 +399,7 @@ class FakeSceneCandidatePreview final : public ISceneCandidatePreview, public IS
     const auto* attach = std::get_if<AttachCarriedObjectRequestDTO>(&request.request.operation);
     const auto* detach = std::get_if<DetachCarriedObjectRequestDTO>(&request.request.operation);
     if ((attach == nullptr) == (detach == nullptr) || !request.frame_resolution.has_value()) {
-      return Result<SceneCandidatePreviewDTO>::Err(
-          ErrorDTO{"invalid_request", "fixture candidate is incomplete", {}});
+      return Result<SceneCandidatePreviewDTO>::Err(MakeError("invalid_request"));
     }
 
     auto logical_scene = *predecessor_.logical_scene;
@@ -453,8 +447,7 @@ class FakeSceneCandidatePreview final : public ISceneCandidatePreview, public IS
                                        SceneUpdateStatusDTO::kGeometryChanged,
                                        ContentDigest(kDigest5)};
     if (!candidate.valid()) {
-      return Result<SceneCandidatePreviewDTO>::Err(
-          ErrorDTO{"invariant_violation", "fixture candidate is invalid", {}});
+      return Result<SceneCandidatePreviewDTO>::Err(MakeError("invariant_violation"));
     }
     return Result<SceneCandidatePreviewDTO>::Ok(std::move(candidate));
   }
@@ -496,7 +489,7 @@ class FakeSceneCandidatePreview final : public ISceneCandidatePreview, public IS
         predecessor_.logical_scene->objects.begin(), predecessor_.logical_scene->objects.end(),
         [&](const auto& object) { return object.scene_resource_id == id; });
     if (found == predecessor_.logical_scene->objects.end()) {
-      return Result<Pose3DTO>::Err(ErrorDTO{"object_not_found", "fixture object is absent", {}});
+      return Result<Pose3DTO>::Err(MakeError("object_not_found"));
     }
     if (const auto* fixed = std::get_if<CellFixedSceneObjectPlacementDTO>(&found->placement)) {
       return Result<Pose3DTO>::Ok(fixed->pose_in_cell);
@@ -529,8 +522,7 @@ class FakeSceneCandidateProjection final : public IPlannerSceneProjection {
                                                         ProjectionLeaseId lease_id) override {
     ++retain_call_count;
     if (revision != predecessor_.projection_binding.projection_revision) {
-      return Result<CollisionWorldLeaseInventory>::Err(
-          ErrorDTO{"stale_revision", "fixture projection is stale", {}});
+      return Result<CollisionWorldLeaseInventory>::Err(MakeError("stale_revision"));
     }
     auto retained = predecessor_;
     retained.projection_binding.projection_lease_id = std::move(lease_id);
@@ -573,8 +565,7 @@ class FakeSceneCandidateProjection final : public IPlannerSceneProjection {
       const SceneFrameResolutionQueryDTO& query) const override {
     ++current_frame_call_count;
     if (!query.valid()) {
-      return Result<SceneFrameResolutionReceiptDTO>::Err(
-          ErrorDTO{"invalid_request", "fixture frame query is invalid", {}});
+      return Result<SceneFrameResolutionReceiptDTO>::Err(MakeError("invalid_request"));
     }
     const auto& selector = std::get<TargetCarrierSceneFrameRefDTO>(query.selector);
     return Result<SceneFrameResolutionReceiptDTO>::Ok(SceneFrameResolutionReceiptDTO{
@@ -614,8 +605,7 @@ class FakeSceneCandidateProjection final : public IPlannerSceneProjection {
     last_predecessor_binding = predecessor_binding;
     last_candidate_lease_id = candidate_lease_id;
     if (!candidate.valid()) {
-      return Result<CollisionWorldLeaseInventory>::Err(
-          ErrorDTO{"invalid_request", "fixture candidate is invalid", {}});
+      return Result<CollisionWorldLeaseInventory>::Err(MakeError("invalid_request"));
     }
     auto projected = predecessor_;
     projected.projection_binding = {candidate.proposed_projection_revision,
@@ -750,7 +740,7 @@ TEST(PickCandidateGrid, PreservesDeterministicPickThenApproachOrdering) {
 
   auto grid = PickCandidateGrid::Create(box_object(), object_pose, value);
 
-  ASSERT_TRUE(grid.ok()) << grid.error().message;
+  ASSERT_TRUE(grid.ok()) << grid.error().code;
   ASSERT_EQ(grid.value().size(), 6U);
   auto first = grid.value().candidate(0U);
   auto second = grid.value().candidate(1U);
@@ -778,7 +768,7 @@ TEST(PickCandidateGrid, DefaultApproachEnvelopePreservesHistoricalFiveToTenCenti
 
   auto grid = PickCandidateGrid::Create(box_object(), Pose3DTO{}, value);
 
-  ASSERT_TRUE(grid.ok()) << grid.error().message;
+  ASSERT_TRUE(grid.ok()) << grid.error().code;
   ASSERT_EQ(grid.value().size(), 6U);
   auto first = grid.value().candidate(0U);
   auto last = grid.value().candidate(5U);
@@ -801,10 +791,10 @@ TEST(PickCandidateGrid, VerticalPickPreservesObjectHeadingAndIgnoresRpyGrid) {
 
   auto grid = PickCandidateGrid::Create(box_object(), object_pose, value);
 
-  ASSERT_TRUE(grid.ok()) << grid.error().message;
+  ASSERT_TRUE(grid.ok()) << grid.error().code;
   ASSERT_EQ(grid.value().size(), 1U);
   auto candidate = grid.value().candidate(0U);
-  ASSERT_TRUE(candidate.ok()) << candidate.error().message;
+  ASSERT_TRUE(candidate.ok()) << candidate.error().code;
   const auto& orientation = candidate.value().pick_pose.orientation;
   const auto rotate = [&](const std::array<double, 3U>& vector) {
     const double xx = orientation.x * orientation.x;
@@ -843,9 +833,9 @@ TEST(PickCandidateGrid, AppliesMinimumTcpHeightToEveryLinkedPose) {
 
   auto grid = PickCandidateGrid::Create(box_object(), Pose3DTO{{0.0, 0.0, 0.1}, {}}, value);
 
-  ASSERT_TRUE(grid.ok()) << grid.error().message;
+  ASSERT_TRUE(grid.ok()) << grid.error().code;
   auto candidate = grid.value().candidate(0U);
-  ASSERT_TRUE(candidate.ok()) << candidate.error().message;
+  ASSERT_TRUE(candidate.ok()) << candidate.error().code;
   EXPECT_TRUE(candidate.value().min_tcp_z_applied);
   EXPECT_DOUBLE_EQ(candidate.value().pick_pose.position_m.z_m, 0.8);
   EXPECT_DOUBLE_EQ(candidate.value().approach_pose.position_m.z_m, 0.85);
@@ -867,8 +857,8 @@ TEST(PickCandidateGrid, UsesTheDeclaredResolvedOrCandidateTcpOffsetBasis) {
   auto resolved_grid = PickCandidateGrid::Create(box_object(), Pose3DTO{}, resolved);
   auto candidate_grid = PickCandidateGrid::Create(box_object(), Pose3DTO{}, candidate_tcp);
 
-  ASSERT_TRUE(resolved_grid.ok()) << resolved_grid.error().message;
-  ASSERT_TRUE(candidate_grid.ok()) << candidate_grid.error().message;
+  ASSERT_TRUE(resolved_grid.ok()) << resolved_grid.error().code;
+  ASSERT_TRUE(candidate_grid.ok()) << candidate_grid.error().code;
   auto resolved_pose = resolved_grid.value().candidate(0U);
   auto candidate_pose = candidate_grid.value().candidate(0U);
   ASSERT_TRUE(resolved_pose.ok());
@@ -885,7 +875,7 @@ TEST(PickCandidateGrid, RejectsInvalidOrOversizedGridsBeforePlanning) {
   reversed.pick_offset_envelope.position_max_m = {0.0, 0.0, 0.0};
   auto invalid = PickCandidateGrid::Create(box_object(), Pose3DTO{}, reversed);
   ASSERT_FALSE(invalid.ok());
-  EXPECT_EQ(invalid.error().details.at("reason"), "pick_candidate_grid_axis_reversed");
+  EXPECT_TRUE(HasReason(invalid.error(), ErrorReason::pick_candidate_grid_axis_reversed));
 
   auto oversized = config();
   oversized.maximum_candidate_count = 100U;
@@ -894,7 +884,7 @@ TEST(PickCandidateGrid, RejectsInvalidOrOversizedGridsBeforePlanning) {
   oversized.approach_offset_envelope.position_max_m = {};
   auto rejected = PickCandidateGrid::Create(box_object(), Pose3DTO{}, oversized);
   ASSERT_FALSE(rejected.ok());
-  EXPECT_EQ(rejected.error().details.at("reason"), "pick_candidate_count_exceeded");
+  EXPECT_TRUE(HasReason(rejected.error(), ErrorReason::pick_candidate_count_exceeded));
 }
 
 TEST(AddressedPickCandidatePlanner,
@@ -908,11 +898,11 @@ TEST(AddressedPickCandidatePlanner,
   value.approach_offset_envelope.position_min_m = {0.0, 0.0, 0.05};
   value.approach_offset_envelope.position_max_m = {0.0, 0.0, 0.05};
   auto grid = PickCandidateGrid::Create(box_object(), Pose3DTO{}, value);
-  ASSERT_TRUE(grid.ok()) << grid.error().message;
+  ASSERT_TRUE(grid.ok()) << grid.error().code;
 
   auto result = planner.Search(pick_request(std::move(grid.value()), std::move(predecessor)));
 
-  ASSERT_TRUE(result.ok()) << result.error().message;
+  ASSERT_TRUE(result.ok()) << result.error().code;
   ASSERT_TRUE(result.value().selected.has_value());
   EXPECT_EQ(result.value().attempted_candidate_count, 1U);
   ASSERT_EQ(motion.requests.size(), 3U);
@@ -952,12 +942,12 @@ TEST(AddressedPickCandidatePlanner, StopsTheGridOnRoboPlanStartStateCollisionEvi
   value.approach_offset_envelope.position_min_m = {0.0, 0.0, 0.05};
   value.approach_offset_envelope.position_max_m = {0.0, 0.0, 0.05};
   auto grid = PickCandidateGrid::Create(box_object(), Pose3DTO{}, value);
-  ASSERT_TRUE(grid.ok()) << grid.error().message;
+  ASSERT_TRUE(grid.ok()) << grid.error().code;
   ASSERT_GT(grid.value().size(), 1U);
 
   auto result = planner.Search(pick_request(std::move(grid.value()), std::move(predecessor)));
 
-  ASSERT_TRUE(result.ok()) << result.error().message;
+  ASSERT_TRUE(result.ok()) << result.error().code;
   EXPECT_FALSE(result.value().selected.has_value());
   EXPECT_TRUE(result.value().stopped_on_invariant_failure);
   EXPECT_EQ(result.value().attempted_candidate_count, 1U);
@@ -977,7 +967,7 @@ TEST(AddressedPlacePlanner,
 
   auto result = planner.Plan(place_request(std::move(predecessor)));
 
-  ASSERT_TRUE(result.ok()) << result.error().message;
+  ASSERT_TRUE(result.ok()) << result.error().code;
   ASSERT_TRUE(result.value().selected.has_value());
   ASSERT_EQ(motion.requests.size(), 3U);
   EXPECT_EQ(motion.start_states[0].positions_rad, std::vector<double>({0.0, 0.0}));
@@ -1041,8 +1031,8 @@ TEST(AddressedPickPlacePlanningOwner,
   auto result = owner.PlanPick(request);
   auto repeated = owner.PlanPick(request);
 
-  ASSERT_TRUE(result.ok()) << result.error().message;
-  ASSERT_TRUE(repeated.ok()) << repeated.error().message;
+  ASSERT_TRUE(result.ok()) << result.error().code;
+  ASSERT_TRUE(repeated.ok()) << repeated.error().code;
   EXPECT_EQ(result.value().status, PickPlacePlanningStatusDTO::kPlanned);
   EXPECT_EQ(repeated.value().status, PickPlacePlanningStatusDTO::kPlanned);
   ASSERT_TRUE(result.value().plan.has_value());
@@ -1118,13 +1108,13 @@ TEST(AddressedPickPlacePlanningOwner, QualifiedSiblingTcpKeepsTheExplicitCarrier
     const auto result = owner.PlanPick(request);
     if (carrier_identity != 0) {
       ASSERT_FALSE(result.ok());
-      EXPECT_EQ(result.error().details.at("reason"), "pick_carrier_touch_roles_unresolved");
+      EXPECT_TRUE(HasReason(result.error(), ErrorReason::pick_carrier_touch_roles_unresolved));
       EXPECT_EQ(projection.retain_call_count, 1U);
       EXPECT_EQ(projection.release_call_count, 1U);
       EXPECT_FALSE(projection.retained_lease.has_value());
       EXPECT_EQ(scene.call_count, 0U);
     } else {
-      ASSERT_TRUE(result.ok()) << result.error().message;
+      ASSERT_TRUE(result.ok()) << result.error().code;
       EXPECT_EQ(result.value().status, PickPlacePlanningStatusDTO::kPlanned);
       ASSERT_TRUE(scene.last_request);
       const auto& attach =
@@ -1181,7 +1171,7 @@ TEST(AddressedPickPlacePlanningOwner, AcceptsNewerSameLineageProjectionBeyondCap
   ASSERT_TRUE(latched.ok());
   const auto result = owner.PlanPick(request, {}, latched.value());
 
-  ASSERT_TRUE(result.ok()) << result.error().message;
+  ASSERT_TRUE(result.ok()) << result.error().code;
   ASSERT_TRUE(result.value().plan.has_value());
   EXPECT_EQ(synchronizer.call_count, 1U);
   const auto& planned = *result.value().plan;
@@ -1223,7 +1213,7 @@ TEST(AddressedPickPlacePlanningOwner, PreservesPortableAndCandidateTcpOffsetRefe
       tool_operation("reference.tool", 0.0),
       motion_operation("reference.retreat", "retreat", CartesianPathDTO{})});
 
-  ASSERT_TRUE(result.ok()) << result.error().message;
+  ASSERT_TRUE(result.ok()) << result.error().code;
   EXPECT_EQ(motion.reference_resolution_count, 1U);
   ASSERT_TRUE(result.value().last_attempted_pick_candidate.has_value());
   const auto& candidate = *result.value().last_attempted_pick_candidate;
@@ -1247,7 +1237,7 @@ TEST(AddressedPickPlacePlanningOwner, PreservesPortableAndCandidateTcpOffsetRefe
       tool_operation("reference.inverse.tool", 0.0),
       motion_operation("reference.inverse.retreat", "retreat", CartesianPathDTO{})});
 
-  ASSERT_TRUE(inverse_result.ok()) << inverse_result.error().message;
+  ASSERT_TRUE(inverse_result.ok()) << inverse_result.error().code;
   EXPECT_EQ(motion.reference_resolution_count, 2U);
   ASSERT_TRUE(inverse_result.value().last_attempted_pick_candidate.has_value());
   const auto& inverse_candidate = *inverse_result.value().last_attempted_pick_candidate;
@@ -1307,13 +1297,13 @@ TEST(AddressedPickPlacePlanningOwner, OffsetReferenceEqualToAToolTcpEntryUsesThe
   synthesis.pick_offset_reference = ReferenceDTO(ProgramFrameReferenceDTO{
       ControllableComponentId("component:test"), FrameRoleId("frame-role:fingertip")});
   const auto candidate = owner.PlanPick(request("tool-entry-offset", synthesis));
-  ASSERT_TRUE(candidate.ok()) << candidate.error().message;
+  ASSERT_TRUE(candidate.ok()) << candidate.error().code;
   EXPECT_EQ(motion.reference_resolution_count, 0U);
 
   synthesis.pick_offset_reference = ReferenceDTO(ProgramFrameReferenceDTO{
       ControllableComponentId("component:test"), FrameRoleId("frame-role:base")});
   const auto other_entry = owner.PlanPick(request("other-entry-offset", synthesis));
-  ASSERT_TRUE(other_entry.ok()) << other_entry.error().message;
+  ASSERT_TRUE(other_entry.ok()) << other_entry.error().code;
   EXPECT_EQ(motion.reference_resolution_count, 1U);
 }
 
@@ -1344,7 +1334,7 @@ TEST(AddressedPickPlacePlanningOwner, AcceptsAnyFrameOffsetReferenceAndNamesAnUn
       ReferenceDTO(ProgramFrameReferenceDTO{ControllableComponentId("observer.component"),
                                             FrameRoleId("frame-role:tcp")});
   const auto accepted = owner.PlanPick(request("any-frame-offsets", synthesis));
-  ASSERT_TRUE(accepted.ok()) << accepted.error().message;
+  ASSERT_TRUE(accepted.ok()) << accepted.error().code;
   EXPECT_EQ(motion.reference_resolution_count, 1U);
 
   // A runtime object other than the selected one is refused by name.
@@ -1354,20 +1344,24 @@ TEST(AddressedPickPlacePlanningOwner, AcceptsAnyFrameOffsetReferenceAndNamesAnUn
   const auto unbound = owner.PlanPick(request("unbound-offset-object", synthesis));
   ASSERT_FALSE(unbound.ok());
   EXPECT_EQ(unbound.error().code, "missing_reference");
-  EXPECT_EQ(unbound.error().details.at("reason"), "pick_offset_runtime_object_unbound");
-  EXPECT_EQ(unbound.error().details.at("reference_type"), "runtime_object");
-  EXPECT_EQ(unbound.error().details.at("reference_id"), "other_object");
+  EXPECT_TRUE(HasReason(unbound.error(), ErrorReason::pick_offset_runtime_object_unbound));
+  const auto* unbound_reference = DetailsOf<link::ErrorDetailsStateMismatchT>(unbound.error());
+  ASSERT_NE(unbound_reference, nullptr);
+  EXPECT_EQ(unbound_reference->reference_type, "runtime_object");
+  EXPECT_EQ(unbound_reference->reference_id, "other_object");
   EXPECT_EQ(motion.reference_resolution_count, 1U);
 }
 
 TEST(AddressedPickPlacePlanningOwner, NamesAnUnresolvedCarrierFrameWithTheToolTargetRole) {
-  const auto expect_carrier_named = [](const ErrorDTO& error, const char* reason) {
+  const auto expect_carrier_named = [](const ErrorDTO& error, const ErrorReason reason) {
     EXPECT_EQ(error.code, "missing_reference");
-    EXPECT_EQ(error.details.at("reason"), reason);
-    EXPECT_EQ(error.details.at("reference_type"), "frame_role");
-    EXPECT_EQ(error.details.at("reference_id"), "frame-role:absent");
-    EXPECT_EQ(error.details.at("component_id"), "component:test");
-    EXPECT_EQ(error.details.at("command_target_id"), "target:test");
+    EXPECT_TRUE(HasReason(error, reason));
+    const auto* reference = DetailsOf<link::ErrorDetailsStateMismatchT>(error);
+    ASSERT_NE(reference, nullptr);
+    EXPECT_EQ(reference->reference_type, "frame_role");
+    EXPECT_EQ(reference->reference_id, "frame-role:absent");
+    EXPECT_EQ(reference->component_id, "component:test");
+    EXPECT_EQ(reference->command_target_id, "target:test");
   };
   {
     auto predecessor = predecessor_projection();
@@ -1386,7 +1380,7 @@ TEST(AddressedPickPlacePlanningOwner, NamesAnUnresolvedCarrierFrameWithTheToolTa
         tool_operation("absent-carrier-pick.tool", 0.0),
         motion_operation("absent-carrier-pick.retreat", "retreat", CartesianPathDTO{})});
     ASSERT_FALSE(pick.ok());
-    expect_carrier_named(pick.error(), "pick_carrier_frame_unresolved");
+    expect_carrier_named(pick.error(), ErrorReason::pick_carrier_frame_unresolved);
   }
   {
     auto predecessor = carried_predecessor_projection();
@@ -1406,7 +1400,7 @@ TEST(AddressedPickPlacePlanningOwner, NamesAnUnresolvedCarrierFrameWithTheToolTa
             "absent-carrier-place.retreat", "place.retreat",
             CartesianPathDTO{.waypoints = {Pose3DTO{{0.0, 0.0, 0.2}, {}}, Pose3DTO{{0.0, 0.0, 0.3}, {}}}})});
     ASSERT_FALSE(place.ok());
-    expect_carrier_named(place.error(), "place_carrier_frame_unresolved");
+    expect_carrier_named(place.error(), ErrorReason::place_carrier_frame_unresolved);
   }
 }
 
@@ -1449,13 +1443,13 @@ TEST(AddressedPickPlacePlanningOwner, TakesTouchBodiesOnlyFromDescendContactRule
 
   // A descend contact rule names the body that touches the picked object.
   const auto ruled = plan("ruled-pick", pick_contact_rules(), false);
-  ASSERT_TRUE(ruled.result.ok()) << ruled.result.error().message;
+  ASSERT_TRUE(ruled.result.ok()) << ruled.result.error().code;
   EXPECT_EQ(ruled.touch_body_roles, tool);
 
   // Without a descend contact rule the pick plans with no touch body, also
   // when the TCP has contact bodies.
   const auto unruled = plan("unruled-pick", {}, true);
-  ASSERT_TRUE(unruled.result.ok()) << unruled.result.error().message;
+  ASSERT_TRUE(unruled.result.ok()) << unruled.result.error().code;
   EXPECT_TRUE(unruled.touch_body_roles.empty());
 
   // A rule about another object names no touch body for this pick.
@@ -1466,14 +1460,14 @@ TEST(AddressedPickPlacePlanningOwner, TakesTouchBodiesOnlyFromDescendContactRule
                               CollisionBodyRoleId("collision-body-role:tool")}},
                          "other_object"),
       false);
-  ASSERT_TRUE(other_object.result.ok()) << other_object.result.error().message;
+  ASSERT_TRUE(other_object.result.ok()) << other_object.result.error().code;
   EXPECT_TRUE(other_object.touch_body_roles.empty());
 
   // A release rule on the descend is not a contact allowance.
   auto release = pick_contact_rules();
   release.front().value = CollisionReleaseRule{};
   const auto released = plan("release-pick", std::move(release), false);
-  ASSERT_TRUE(released.result.ok()) << released.result.error().message;
+  ASSERT_TRUE(released.result.ok()) << released.result.error().code;
   EXPECT_TRUE(released.touch_body_roles.empty());
 
   // A body the carrier binding does not hold is refused.
@@ -1483,7 +1477,7 @@ TEST(AddressedPickPlacePlanningOwner, TakesTouchBodiesOnlyFromDescendContactRule
           {ControllableComponentId("component:test"), CollisionBodyRoleId("body-role:absent")}}),
       false);
   ASSERT_FALSE(stale.result.ok());
-  EXPECT_EQ(stale.result.error().details.at("reason"), "pick_touch_body_binding_stale");
+  EXPECT_TRUE(HasReason(stale.result.error(), ErrorReason::pick_touch_body_binding_stale));
 }
 
 TEST(AddressedPickPlacePlanningOwner, FailedPlanningRetainsOneBoundedLinkedMotionDiagnostic) {
@@ -1507,7 +1501,7 @@ TEST(AddressedPickPlacePlanningOwner, FailedPlanningRetainsOneBoundedLinkedMotio
       tool_operation("failed.tool", 0.0),
       motion_operation("failed.retreat", "retreat", CartesianPathDTO{})});
 
-  ASSERT_TRUE(result.ok()) << result.error().message;
+  ASSERT_TRUE(result.ok()) << result.error().code;
   EXPECT_EQ(result.value().status, PickPlacePlanningStatusDTO::kNoFeasibleCandidate);
   EXPECT_FALSE(result.value().plan.has_value());
   ASSERT_TRUE(result.value().last_attempted_pick_candidate.has_value());
@@ -1548,7 +1542,7 @@ TEST(AddressedPickPlacePlanningOwner, RejectsInvalidOrCancelledPickBeforeRetaini
   oversized.sequence_id = std::string(kMaxPickPlaceSequenceIdBytes + 1U, 'x');
   auto oversized_result = owner.PlanPick(std::move(oversized));
   ASSERT_FALSE(oversized_result.ok());
-  EXPECT_EQ(oversized_result.error().details.at("reason"), "pick_place_public_intent_invalid");
+  EXPECT_TRUE(HasReason(oversized_result.error(), ErrorReason::pick_place_public_intent_invalid));
   EXPECT_EQ(motion.begin_count, 0U);
   EXPECT_EQ(projection.retain_call_count, 0U);
 
@@ -1556,7 +1550,7 @@ TEST(AddressedPickPlacePlanningOwner, RejectsInvalidOrCancelledPickBeforeRetaini
   cancellation.request_stop();
   auto cancelled = owner.PlanPick(make_intent(), cancellation.get_token());
   ASSERT_FALSE(cancelled.ok());
-  EXPECT_EQ(cancelled.error().details.at("reason"), "pick_planning_cancelled");
+  EXPECT_TRUE(HasReason(cancelled.error(), ErrorReason::pick_planning_cancelled));
   EXPECT_EQ(motion.begin_count, 0U);
   EXPECT_EQ(projection.retain_call_count, 0U);
 }
@@ -1581,7 +1575,7 @@ TEST(AddressedPickPlacePlanningOwner, ResolvesThePublicInversePlaceWithoutCommit
       std::move(approach), std::move(descend), tool_operation("public.place.tool", 0.04),
       std::move(retreat)});
 
-  ASSERT_TRUE(result.ok()) << result.error().message;
+  ASSERT_TRUE(result.ok()) << result.error().code;
   EXPECT_EQ(result.value().status, PickPlacePlanningStatusDTO::kPlanned);
   ASSERT_TRUE(result.value().plan.has_value());
   EXPECT_EQ(scene.commit_count, 0U);
@@ -1620,7 +1614,7 @@ TEST(AddressedPickPlacePlanningOwner, AcceptsNewerSameLineageProjectionBeyondCap
       std::move(approach), std::move(descend), tool_operation("floor.place.tool", 0.04),
       std::move(retreat)}, {}, latched.value());
 
-  ASSERT_TRUE(result.ok()) << result.error().message;
+  ASSERT_TRUE(result.ok()) << result.error().code;
   ASSERT_TRUE(result.value().plan.has_value());
   EXPECT_EQ(result.value().status, PickPlacePlanningStatusDTO::kPlanned);
   EXPECT_EQ(synchronizer.call_count, 1U);

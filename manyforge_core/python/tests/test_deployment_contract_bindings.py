@@ -1685,11 +1685,13 @@ def test_deployment_trust_phase_failures_map_to_value_error():
     incomplete = core.parse_strict_json_model_yaml(
         "api_version: manyforge.cell_graph.v2\n"
     )
+    # A typed problem since OD-518; the producers no longer raise the
+    # per-codec classes (they stay registered), so the refusal is ValueError.
     with pytest.raises(
-        core.CellGraphCodecError, match="missing required field"
+        ValueError, match=r'\{"path":"\$\.graph_revision","problem":"missing"\}'
     ) as decode_error:
         core.decode_cell_graph_candidate(incomplete)
-    assert type(decode_error.value) is core.CellGraphCodecError
+    assert type(decode_error.value) is ValueError
 
     dangling_runtime = core.decode_cell_graph_candidate(
         core.parse_strict_json_model_yaml(
@@ -1711,11 +1713,12 @@ component_attachments: []
 """
         )
     )
+    # The dangling dependency is a typed problem (C19), not free text.
     with pytest.raises(
-        core.CellGraphCodecError, match="dangling reference"
-    ) as validation_error:
+        ValueError,
+        match=r'\{"path":"runtime_units.dependency_runtime_unit_ids","problem":"invalid_value"\}',
+    ):
         core.validate_intrinsic_cell_graph_candidate(dangling_runtime)
-    assert type(validation_error.value) is core.CellGraphCodecError
 
 
 def test_closed_schema_trust_phases_and_registry_are_immutable():
@@ -1820,11 +1823,11 @@ target: 0.5
         ),
         (
             "manyforge.value_schema.runtime.ros2_control_execution.v1",
-            "sha256:8f039f42fbeca1c48efb9d8afd0465a999bea30dcd24de50f2376c5c492c2958",
+            "sha256:d71073e0bdcb1a772156f3904fe7ed83ddd11f178597f876461f242085f92d28",
         ),
         (
             "manyforge.value_schema.runtime.io_provider_execution.v1",
-            "sha256:829e709117459cc5378ec20ceda9e3ea7ac6d1e8dda1d1798f9a1373ef9acc39",
+            "sha256:3ba1ea1c7f54b833c784ab86d568847b4754f0fb3f1ba35a3766b6bb62b2efb0",
         ),
         (
             "manyforge.value_schema.runtime.pose_source.v2",
@@ -1872,8 +1875,6 @@ target: 0.5
 
 
 def test_closed_schema_failures_map_to_value_error():
-    assert issubclass(core.ClosedSchemaError, ValueError)
-
     descriptor_yaml = (
         CLOSED_SCHEMA_RESOURCES
         / "examples"
@@ -1882,8 +1883,11 @@ def test_closed_schema_failures_map_to_value_error():
     schema = core.compile_closed_schema_descriptor(
         core.parse_strict_json_model_yaml(descriptor_yaml)
     )
+    # A typed problem since OD-518; the producers no longer raise the
+    # per-codec classes (they stay registered), so the refusal is ValueError.
     with pytest.raises(
-        core.ClosedSchemaError, match="above maximum"
+        ValueError,
+        match=r'\{"path":"manyforge\.closed_schema\.example_command\.v1\.target","problem":"out_of_range"\}',
     ) as normalization_error:
         core.validate_and_normalize_unqualified_artifact_candidate(
             schema,
@@ -1895,7 +1899,7 @@ target: 2
 """
             ),
         )
-    assert type(normalization_error.value) is core.ClosedSchemaError
+    assert type(normalization_error.value) is ValueError
 
 
 def test_graph_revision_trust_surface_is_staged_narrow_and_immutable():
@@ -1908,7 +1912,9 @@ def test_graph_revision_trust_surface_is_staged_narrow_and_immutable():
     assert isinstance(ready, core.GraphIdentityReadyCellGraphCandidate)
     assert json.loads(ready.normalized_canonical_json)["graph_revision"] == ZERO_DIGEST
 
-    with pytest.raises(core.CellGraphCodecError, match="graph_revision"):
+    # A typed problem since OD-518; the producers no longer raise the
+    # per-codec classes (they stay registered), so the refusal is ValueError.
+    with pytest.raises(ValueError, match=r'\{"path":"\$\.graph_revision","problem":"stale"\}'):
         core.verify_graph_revision(ready)
 
     computed = core.compute_graph_revision(ready)

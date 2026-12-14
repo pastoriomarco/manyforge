@@ -608,6 +608,11 @@ export default function App() {
     headlessSnapshot?.programCycle, robotControl.state).moving;
   // New and Load wait while a component action runs (OD-194).
   const documentComponentActionActive = componentActionRunning(cellState.components);
+  // Kept per component list, so the memoized document commands keep their props.
+  const cellComponentIds = useMemo(
+    () => cellState.components?.map((component) => component.component_id) ?? null,
+    [cellState.components],
+  );
   const documentNewWaitReason = newMotionReason(
     headlessSnapshot?.programCycle, robotControl.state,
     headlessSnapshot?.heldRunDraftEditAllowed === true, documentComponentActionActive);
@@ -1362,6 +1367,33 @@ export default function App() {
     setRuntimePanelExpanded(expanded);
     if (expanded) setRuntimePanelAutomatic(false);
   }, []);
+  // One element per change of what it shows: the viewer below App is
+  // memoized on its props and this element is one of them.
+  const runtimeOverlay = useMemo(() => (
+    <WorkbenchNotificationStack
+      // Every row is visible whenever it holds active items.
+      // Runtime/history is the error row's expandable view:
+      // closing it collapses to the row and never hides an
+      // unresolved error, recovery condition or alarm.
+      errorRow={globalPanel === 'runtime' || errorItemCount > 0 ? (
+        <HeadlessRuntimeSurfaces
+          enabled={headlessEnabled || errorConditions.length > 0}
+          headlessStateSource={headlessStateSource}
+          conditions={errorConditions}
+          attentionRequest={runtimeAttentionRequest}
+          expanded={runtimePanelExpanded}
+          onExpandedChange={setRuntimePanelExpansion}
+          onClose={errorItemCount === 0 ? closeRuntimePanel : undefined}
+        />
+      ) : null}
+      warnings={warningNotices}
+      activity={activityNotices}
+    />
+  ), [
+    activityNotices, closeRuntimePanel, errorConditions, errorItemCount, globalPanel,
+    headlessEnabled, headlessStateSource, runtimeAttentionRequest, runtimePanelExpanded,
+    setRuntimePanelExpansion, warningNotices,
+  ]);
 
   const connectedProjection = headlessEnabled
     && headlessSnapshot !== null
@@ -1404,6 +1436,10 @@ export default function App() {
     ? `Review or discard the invalid Program field edit first. Component status: ${deploymentStatus.accessibleLabel}. ${deploymentStatus.detail}`
     : `${deploymentStatus.accessibleLabel}. ${deploymentStatus.detail}`;
   const componentsStatus = componentsTabStatus(cellState);
+  const discovery = health.status === 'ready' ? health.data.rosDiscovery : undefined;
+  const discoveryLabel = discovery?.scope === 'peers'
+    ? `Peers: ${discovery.peers.join(', ')} on ${discovery.interface}`
+    : discovery?.scope === 'manual' ? 'Manual env override' : 'This host only (loopback)';
   // New/Save/Save as/Load act on the whole Scenario in every workspace.
   const scenarioCommands = (
     <ScenarioDocumentCommands
@@ -1417,7 +1453,7 @@ export default function App() {
       motionActive={documentMotionActive}
       newWaitReason={documentNewWaitReason}
       componentActionActive={documentComponentActionActive}
-      cellComponents={cellState.components?.map((component) => component.component_id) ?? null}
+      cellComponents={cellComponentIds}
     />
   );
   // Discard/Revert/Apply act on the whole Scenario in every workspace too.
@@ -1442,6 +1478,12 @@ export default function App() {
         <div className="app-identity" aria-label="ManyForge Composer">
           <span className="brand-mark" aria-hidden="true">MF</span>
           <strong>ManyForge</strong>
+          {discovery !== undefined && (
+            <span className="ros-discovery-badge"
+              title={`${discoveryLabel} · ${discovery.rmw} · SHM ${discovery.shm}`}>
+              {discoveryLabel}
+            </span>
+          )}
         </div>
         <nav className="workspace-switcher" aria-label="ManyForge sections">
           <DocumentStateLetters states={programStates} owner="Program" side="left" />
@@ -1800,27 +1842,7 @@ export default function App() {
                 onViewerInspectorMaximize={maximizeViewerInspector}
                 onViewerInspectorPanelChange={setViewerInspectorPanel}
                 onOpenRuntimeHistory={openRuntimeDetails}
-                runtimeOverlay={(
-                  <WorkbenchNotificationStack
-                    // Every row is visible whenever it holds active items.
-                    // Runtime/history is the error row's expandable view:
-                    // closing it collapses to the row and never hides an
-                    // unresolved error, recovery condition or alarm.
-                    errorRow={globalPanel === 'runtime' || errorItemCount > 0 ? (
-                      <HeadlessRuntimeSurfaces
-                        enabled={headlessEnabled || errorConditions.length > 0}
-                        headlessStateSource={headlessStateSource}
-                        conditions={errorConditions}
-                        attentionRequest={runtimeAttentionRequest}
-                        expanded={runtimePanelExpanded}
-                        onExpandedChange={setRuntimePanelExpansion}
-                        onClose={errorItemCount === 0 ? closeRuntimePanel : undefined}
-                      />
-                    ) : null}
-                    warnings={warningNotices}
-                    activity={activityNotices}
-                  />
-                )}
+                runtimeOverlay={runtimeOverlay}
               />
             </div>
           </div>

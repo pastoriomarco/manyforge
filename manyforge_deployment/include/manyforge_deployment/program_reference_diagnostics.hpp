@@ -11,6 +11,21 @@
 
 namespace manyforge::deployment {
 
+/// The row's wire payload: its members, plus the typed cause's code and
+/// reason as `cause` when the row has one.
+inline CanonicalValue program_reference_payload_value(
+    const ProgramReferenceDiagnostic &diagnostic) {
+  using V = CanonicalValue;
+  if (!diagnostic.cause) return diagnostic.payload;
+  V::Object cause{{"code", V(diagnostic.cause->code)}};
+  if (diagnostic.cause->reason)
+    cause.emplace_back(
+        "reason", V(std::string(link::EnumNameErrorReason(*diagnostic.cause->reason))));
+  auto payload = diagnostic.payload.as_object();
+  payload.emplace_back("cause", V(std::move(cause)));
+  return V(std::move(payload));
+}
+
 inline CanonicalValue program_reference_diagnostic_value(
     const ProgramReferenceDiagnostic &diagnostic) {
   using V = CanonicalValue;
@@ -25,7 +40,7 @@ inline CanonicalValue program_reference_diagnostic_value(
           {"node_instance_id", optional_text(diagnostic.location.node_instance_id)},
           {"parameter", optional_text(diagnostic.location.parameter)},
       })},
-      {"payload", diagnostic.payload},
+      {"payload", program_reference_payload_value(diagnostic)},
   });
 }
 

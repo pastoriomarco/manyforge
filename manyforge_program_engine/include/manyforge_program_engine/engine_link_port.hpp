@@ -75,14 +75,18 @@ class EngineLinkPort final : public RequestSender, public LoopSource {
   void Handle(EventLoop &loop);
   /// A defect in the receiver's frames: this side's error frame
   /// (`code`, `message`), then the end.
-  void Violation(EventLoop &loop, std::string_view code, const std::string &message);
+  /// The peer broke the link (`code`, typed by `reason`; `breach`: the link
+  /// rule a frame broke, its problem): the error frame, then the end.
+  void Violation(EventLoop &loop, std::string_view code, std::optional<ErrorReason> reason,
+                 const LinkBreach *breach = nullptr);
+  void Violation(EventLoop &loop, const link::LinkErrorIn &error);
   /// Ends the link once and reports it (its cause and the error frame, the
   /// peer's or this side's, when there was one).
   void End(EventLoop &loop, engine_link::CloseCause cause, std::string error_frame);
   /// A send found the receiver not reading (or gone): the link ends at the
   /// next read (OnReadable sees the shut-down socket).
   void Fault(engine_link::CloseCause cause) noexcept;
-  [[nodiscard]] TypedError Refusal(std::string_view code, std::string_view message) const;
+  [[nodiscard]] TypedError Refusal(std::string_view code, std::optional<ErrorReason> reason) const;
   /// The encoded message, or the encoder's refusal.
   [[nodiscard]] std::variant<std::string_view, TypedError> Encode(const OutgoingRequest &request,
                                                                   std::uint64_t request_id,

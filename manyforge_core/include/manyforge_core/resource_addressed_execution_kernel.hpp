@@ -183,7 +183,7 @@ using RuntimeParticipantAdmissionResolver =
 /// This fact grants no Stop, recovery or physical-effect authority.
 struct OperationJournalWriteFaultDTO final {
   std::string write_kind;
-  /// Bounded code/message only; arbitrary backend details are not retained.
+  /// The write's typed error.
   ErrorDTO error;
   std::optional<OperationNumber> operation_id{};
   std::optional<OperationRevision> operation_revision{};
@@ -245,21 +245,18 @@ struct OperationTableRuntimeMonitorStopDTO final {
 /// entry carries its alarm facts only when every identity string is at most
 /// `kOperationTableMaximumIdentityBytes` and it has at most
 /// `kOperationTableMaximumParticipants` participants (else `complete` is
-/// false). The first participant's error message is cut at
-/// `kOperationTableMaximumMessageBytes` (the whole text stays in History).
+/// false). The first participant's error is shown by its code and reason
+/// (OD-511 (a)); the whole error stays in the participant's terminal error.
 inline constexpr std::size_t kOperationTableMaximumEntries = 32U;
 inline constexpr std::size_t kOperationTableMaximumIdentityBytes = 128U;
 inline constexpr std::size_t kOperationTableMaximumParticipants = 64U;
-inline constexpr std::size_t kOperationTableMaximumMessageBytes = 256U;
 /// The alarm subject's resource bound (`kMaximumOperatorAlarmSubjectResources`).
 inline constexpr std::size_t kOperationTableMaximumSubjectResources = 16U;
 
 /// The first participant's terminal error as an alarm shows it.
 struct OperationTableErrorDTO final {
   std::string code;
-  std::optional<std::string> reason;  // `details.reason`
-  std::string message;                // cut at kOperationTableMaximumMessageBytes
-  bool message_truncated{};
+  std::optional<ErrorReason> reason;
 };
 
 /// How a participant's terminal fact's error relates to its terminal error.
@@ -277,7 +274,7 @@ struct OperationTableParticipantDTO final {
   OperationStateKind state{};
   bool execution_scope{};
   bool terminal_error{};
-  std::optional<std::string> terminal_error_reason;  // `details.reason`
+  std::optional<ErrorReason> terminal_error_reason;
   std::optional<OperationTableTerminalFactDTO> terminal_fact;
 };
 
@@ -504,6 +501,16 @@ class ResourceAddressedExecutionKernel final : public IAddressedOperationOwner,
                                                private IStopStageAttemptCompletionReceiver,
                                                private IOperationControlEffectCompletionReceiver {
  public:
+  /// Zero-allocation cause kept by participants started by a `component_fault`
+  /// Stop (OD-379, OD-491). The full `ErrorDTO` is materialized off the Stop
+  /// hot path when settling/publishing `terminal_error`.
+  struct ComponentFaultCause final {
+    std::shared_ptr<const StopComponentTable> component_table{};
+    std::optional<std::size_t> component_index{};
+    BoundedStopText<128U> fallback_component_id{};
+    std::shared_ptr<const Fault> fault{};
+  };
+
   ResourceAddressedExecutionKernel(
       std::vector<RuntimeParticipantExecutionRegistration> registrations, IClock& clock,
       IOperationJournal& journal,
@@ -1091,9 +1098,9 @@ class ResourceAddressedExecutionKernel final : public IAddressedOperationOwner,
   /// keep ManyForge's records, the refusal `reason` of a manual move or of a
   /// Reset's move back; nothing otherwise (other interlocks leave both).
   [[nodiscard]] std::optional<ErrorDTO> disk_cannot_keep_records_refusal_locked(
-      std::string_view reason, std::string message) const;
+      ErrorReason reason) const;
   /// The Reset's move back: `disk_cannot_keep_records_refusal_locked` with
-  /// its reason and message.
+  /// its reason.
   [[nodiscard]] std::optional<ErrorDTO> program_reset_position_disk_refusal_locked() const;
   /// Union of the resources that the captured Program Binding binds to every
   /// effectful target of the selected captured Program nodes.
@@ -1479,16 +1486,64 @@ class ResourceAddressedExecutionKernel final : public IAddressedOperationOwner,
   [[nodiscard]] Result<CellAdmissionClaimDTO> acquire_cell_admission_claim(
       const CellAdmissionClaimIntentDTO& intent,
       const ProgramCycleStatusDTO* program_reset_status);
+  /// Kernel-owned preallocated scratch for one accepting Stop thread
+  /// (handoff + record copy), sized at Kernel construction and grown at Apply
+  /// so even a thread's first Stop allocates nothing.
+  struct StopScratchSlot final {
+    StopHandoff handoff{};
+    StopEventRecord record_copy{};
+  };
+
+  class StopScratchLease final {
+   public:
+    StopScratchLease(ResourceAddressedExecutionKernel& kernel, std::size_t index,
+                     StopScratchSlot* slot) noexcept
+        : kernel_(&kernel), index_(index), slot_(slot) {}
+    ~StopScratchLease() noexcept;
+    StopScratchLease(const StopScratchLease&) = delete;
+    StopScratchLease& operator=(const StopScratchLease&) = delete;
+    StopScratchLease(StopScratchLease&& other) noexcept
+        : kernel_(other.kernel_), index_(other.index_), slot_(other.slot_) {
+      other.kernel_ = nullptr;
+      other.slot_ = nullptr;
+    }
+    StopScratchLease& operator=(StopScratchLease&&) = delete;
+
+    [[nodiscard]] StopHandoff& handoff() noexcept { return slot_->handoff; }
+    [[nodiscard]] StopEventRecord& record_copy() noexcept { return slot_->record_copy; }
+
+   private:
+    ResourceAddressedExecutionKernel* kernel_{};
+    std::size_t index_{};
+    StopScratchSlot* slot_{};
+  };
+
+  /// Structural count of fixed host/Kernel thread roles that can accept a Stop
+  /// concurrently (C17):
+  ///  1. operator control lane (`execution_host_surface.cpp:383`, `mf_control_lane`)
+  ///  2. engine link lane (`execution_host_surface.cpp:443`, `mf_engine_link`)
+  ///  3. component runtime / latch (`execution_host_surface.cpp:406`, `ros_managed_runtime_host.cpp:7986`)
+  ///  4. reconcile / I/O-rule / takeover lane (`execution_host_surface.cpp:410`, `mf_recon_lane`)
+  ///  5. host shutdown signal (`ros_managed_runtime_host.cpp:9968`)
+  ///  6. Kernel Stop-control worker (`resource_addressed_execution_kernel.cpp:529`, `ProgressStop`)
+  /// Plus at most `prequalified_max_live_stop_participants_` distinct engine
+  /// event callback threads (`resource_addressed_execution_kernel.cpp:598`).
+  static constexpr std::size_t kFixedStopAcceptingRoles = 6U;
+
   /// Cell latch, state_mutex_ held. `arm` arms the latch
   /// condition; the arm clears when every component is healthy and idle.
-  /// Returns the typed `component_fault` cause when a component entered
-  /// `fault` in this update while an operation executes (OD-379).
-  [[nodiscard]] std::optional<ErrorDTO> observe_component_states_locked(
+  /// Returns the zero-allocation `component_fault` cause when a component
+  /// entered `fault` in this update while an operation executes (OD-379).
+  [[nodiscard]] std::optional<ComponentFaultCause> observe_component_states_locked(
       std::vector<ComponentState> states);
   /// OD-379: the cell's `component_fault` Stop (fault Stop profiles) through
-  /// `request_stop_locked`; the participants it starts keep `cause`. The
-  /// caller completes `handoff` after the unlock.
-  void request_component_fault_stop_locked(const ErrorDTO& cause, StopHandoff& handoff);
+  /// `request_stop_locked`; the participants it starts keep `cause` (refcount
+  /// increment, zero allocations). The caller completes `handoff` after unlock.
+  void request_component_fault_stop_locked(const ComponentFaultCause& cause,
+                                           StopHandoff& handoff) noexcept;
+  /// Builds the full `component_fault` `ErrorDTO` from a retained cause,
+  /// off the Stop acceptance hot path.
+  [[nodiscard]] static ErrorDTO component_fault_error(const ComponentFaultCause& cause);
   void refresh_cell_latch_locked(bool arm);
   /// Every component in the cell is healthy and idle (or latch-exempt).
   [[nodiscard]] bool cell_settled_locked() const;
@@ -1512,10 +1567,12 @@ class ResourceAddressedExecutionKernel final : public IAddressedOperationOwner,
   /// indexes, change signal, Stop listener, projection worker wake. Then
   /// clears the hand-off for reuse.
   void complete_stop_handoff(StopHandoff& handoff) noexcept;
-  /// The calling thread's hand-off and record copy, reserved to `N_max` and
-  /// the component table on the thread's first use (§7.2).
-  [[nodiscard]] StopHandoff& thread_stop_handoff();
-  [[nodiscard]] StopEventRecord& thread_stop_record_copy();
+  /// Acquires one pre-sized Stop scratch slot from the Kernel's pool
+  /// (lock-free, zero allocations on cold and warm threads).
+  [[nodiscard]] StopScratchLease acquire_stop_scratch() noexcept;
+  void release_stop_scratch(std::size_t index) noexcept;
+  void init_stop_scratch_pool(std::size_t lanes, std::size_t component_words);
+  void grow_stop_scratch_component_words_locked(std::size_t component_words);
   /// Bounded copy of one record (copy-assignment into equal sizes).
   void copy_stop_event_locked(std::uint32_t record_index, StopEventRecord& out) const noexcept;
   /// The reply of K15 from a record copy, after the unlock.
@@ -1553,7 +1610,11 @@ class ResourceAddressedExecutionKernel final : public IAddressedOperationOwner,
   /// Bit index of a component in `stop_component_table_`; absent when it is
   /// not in the applied cell. Binary search, no allocation.
   [[nodiscard]] std::optional<std::size_t> stop_component_index_locked(
-      const ControllableComponentId& component) const noexcept;
+      std::string_view component) const noexcept;
+  [[nodiscard]] std::optional<std::size_t> stop_component_index_locked(
+      const ControllableComponentId& component) const noexcept {
+    return stop_component_index_locked(component.value());
+  }
   /// Wake a stopping participant's Stop lane now (an event its Stop work
   /// waits for arrived): arms the lane's deadline at the current instant and
   /// returns the token the caller publishes after its unlock. Absent when the
@@ -1821,6 +1882,12 @@ class ResourceAddressedExecutionKernel final : public IAddressedOperationOwner,
   /// exact token after its unlock without reading Kernel state (§3.1 step 2).
   std::unique_ptr<std::atomic<std::uint32_t>[]> stop_lane_generations_;
   StopEventRing stop_events_;
+  /// Preallocated Stop hand-off + record-copy scratch slots, sized at Kernel
+  /// construction to `kFixedStopAcceptingRoles + prequalified_max_live_stop_participants_`
+  /// and grown at Apply so a thread's first Stop never allocates.
+  std::vector<StopScratchSlot> stop_scratch_pool_{};
+  std::unique_ptr<std::atomic<bool>[]> stop_scratch_in_use_{};
+  std::size_t stop_scratch_component_words_{0U};
   /// Operations touched by the Stop being accepted (G4 scratch, at most
   /// `N_max` started participants' operations), reserved at construction.
   std::vector<ActiveOperation*> stop_touched_operations_;

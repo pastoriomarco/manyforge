@@ -79,13 +79,11 @@ table OperationTableParticipant {
   terminal_fact:OperationTableTerminalFact (nullable);
 }
 /// The entry's first terminal error (EHR:1228-1235; OperationTableErrorDTO
-/// resource_addressed_execution_kernel.hpp:258-263): message cut by the
-/// producer at kOperationTableMaximumMessageBytes = 256 (:253).
+/// resource_addressed_execution_kernel.hpp:258-263): code and reason
+/// (the ErrorCodeReason form, OD-511 (a); OD-518 D-C4).
 table OperationTableError {
   code:string (required);
-  message:string (required);
-  message_truncated:bool;
-  reason:string (nullable);
+  reason:ErrorReason = null (omittable);
 }
 
 /// The alarm facts of a complete entry (EHR:1203-1245), written into the
@@ -178,7 +176,7 @@ table ExecutionEventState {
   carried_object_lost_signals:[CarriedObjectLostSignal] (required);
   cell_latch:CellLatch (required);
   component_states:[ComponentState] (required);
-  execution_blocks:[ExecutionError] (required);
+  execution_blocks:[LinkError] (required);
   execution_owner_ready:bool;
   interrupt_rule_catalog:InterruptRuleCatalog (nullable);
   interrupt_rule_state_baseline:InterruptRuleStateBaseline (nullable);
@@ -188,7 +186,7 @@ table ExecutionEventState {
   /// refused above by the client (gateway_events.cpp:210).
   planning_jobs:[PlanningJobStreamRow] (required, capacity: 8);
   program_run_hold:ProgramRunHold (nullable);
-  rule_holds:[ExecutionError] (required);
+  rule_holds:[LinkError] (required);
   runtime_faults:RuntimeFaults (required);
   signal_samples:[SignalSample] (required);
   /// OD-470 (bh) 115 (execution_host_surface.cpp:3323-3329).

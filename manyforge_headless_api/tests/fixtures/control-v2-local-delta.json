@@ -31,7 +31,8 @@
             "status": "manager_apply",
             "apply_id": 4,
             "apply_generation": 2
-          }
+          },
+          "components": null
         },
         "ended": []
       }

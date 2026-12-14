@@ -2,6 +2,7 @@
 
 #include <manyforge_core/ports/iexecution_port.hpp>
 #include <manyforge_core/types/coordinate_state.hpp>
+#include <manyforge_core/types/typed_error.hpp>
 #include <manyforge_roboplan/retained_observed_state_channel.hpp>
 #include <manyforge_roboplan/controller_launch_artifacts.hpp>
 #include <chrono>
@@ -56,8 +57,8 @@ inline core::Result<void> WaitForMockResetObservation(
   for (;;) {
     const auto generation = wake.generation();
     if (stop_token.stop_requested())
-      return core::Result<void>::Err({"program_reset_position_cancelled",
-          "Position reset was interrupted", {{"reason", "reset_position_cancelled"}}});
+      return core::Result<void>::Err(core::MakeError(
+          "program_reset_position_cancelled", core::ErrorReason::reset_position_cancelled));
     auto valid = validate_scope();
     if (!valid.ok()) return valid;
     auto observed = observe();
@@ -65,13 +66,12 @@ inline core::Result<void> WaitForMockResetObservation(
     // Receipt freshness cannot extend the operation's fault bound. Even a
     // source read/wake processed late must not turn an expired wait into Ok.
     if (stop_token.stop_requested())
-      return core::Result<void>::Err({"program_reset_position_cancelled",
-          "Position reset was interrupted", {{"reason", "reset_position_cancelled"}}});
+      return core::Result<void>::Err(core::MakeError(
+          "program_reset_position_cancelled", core::ErrorReason::reset_position_cancelled));
     const auto remaining = deadline - now();
     if (remaining <= std::chrono::steady_clock::duration::zero())
-      return core::Result<void>::Err({"program_reset_position_timeout",
-          "Position reset did not receive its required acknowledgment",
-          {{"reason", "reset_position_acknowledgment_timeout"}}});
+      return core::Result<void>::Err(core::MakeError(
+          "program_reset_position_timeout", core::ErrorReason::reset_position_acknowledgment_timeout));
     if (observed.value()) return core::Result<void>::Ok();
     static_cast<void>(wake.wait_after(generation,
         std::chrono::duration_cast<std::chrono::nanoseconds>(remaining)));

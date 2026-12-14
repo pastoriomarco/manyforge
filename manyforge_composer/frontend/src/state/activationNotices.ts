@@ -1,5 +1,6 @@
 import type { ManagerApplyStatus } from '../types/api';
-import { errorCatalogRow, errorPresentation } from './commandRefusal';
+import { errorCatalogRow } from './commandRefusal';
+import { codedErrorText, externalTextSuffix, typedErrorText } from './componentPresentation';
 import type { WorkbenchNotice } from './workbenchNotices';
 
 const SCENARIO_COMPOSITION_REFUSED = 'scenario_composition_refused';
@@ -71,10 +72,13 @@ export function activationFailureNotice(
   if (status.state === 'failed'
     && status.failureAcknowledgement === 'acknowledged') return null;
   const failure = status.failure;
-  if (status.state === 'failed' && failure?.causeCode === SCENARIO_COMPOSITION_REFUSED) {
+  // The deepest typed code wins: the cause when there is one, else the error itself.
+  const innermost = failure === null ? null : (failure.error.cause ?? failure.error);
+  if (status.state === 'failed' && failure !== null && innermost?.code === SCENARIO_COMPOSITION_REFUSED) {
     // The runtime refused composing the Scenario: nothing was applied and the
     // runtime keeps running. The producer's message names the cause to fix.
-    const component = failure.causeDetails.component_id;
+    const componentId = failure.error.details.component_id;
+    const component = typeof componentId === 'string' ? componentId : undefined;
     const guidance = errorCatalogRow(SCENARIO_COMPOSITION_REFUSED)?.[1] ?? '';
     const wayOut = hold === 'new_clears'
       ? 'Use New to clear the failed Apply, then correct the Scenario and Load again.'
@@ -84,21 +88,19 @@ export function activationFailureNotice(
       severity: 'error',
       domain: 'activation',
       title: 'Scenario refused',
-      message: `${failure.message}${component === undefined ? '' : ` (component ${component})`}. `
+      message: `${typedErrorText(failure.error)}${component === undefined ? '' : ` (component ${component})`}. `
         + `${guidance} ${wayOut} (${apply})`,
     };
   }
-  const cause = failure === null ? '' : (() => {
-    const shown = errorPresentation({
-      code: failure.causeCode, message: '', details: failure.causeDetails,
-      producer: failure.producer, origin: null,
-    });
-    const explanation = shown.detail === null ? shown.text : `${shown.text}: ${shown.detail}`;
-    return ` Cause: ${explanation} (${failure.causeCode}; ${failure.producer}).`;
+  const cause = failure === null || innermost === null ? '' : (() => {
+    const full = errorCatalogRow(innermost.code)?.[1] ?? '';
+    const explanation = `${codedErrorText(innermost)}${full === '' ? '' : `: ${full}`}`;
+    return ` Cause: ${explanation} (${innermost.code}; ${innermost.producer}).`;
   })();
   const detail = failure === null
     ? 'Manager reported a terminal failure without detail.'
-    : `${failure.message} Failed during ${failure.phase.replaceAll('_', ' ')} (${failure.code}); `
+    : `${codedErrorText(failure.error)}${externalTextSuffix(failure.error.external_text)} `
+      + `Failed during ${failure.phase.replaceAll('_', ' ')} (${failure.error.code}); `
       + (failure.effectDisposition === 'known'
         ? 'its effects are known.'
         : 'its effects are unknown.') + cause;

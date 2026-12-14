@@ -77,14 +77,14 @@ TEST(LogicalSceneProjection, ReconstructsUpsertAndExactNoOp) {
 
   const auto add = ApplyResolvedSceneTransaction(
       empty, Transaction(empty, added, ResolvedUpsertSceneObjectDTO{added.objects.front()}));
-  ASSERT_TRUE(add.ok()) << add.error().message;
+  ASSERT_TRUE(add.ok()) << add.error().code;
   EXPECT_EQ(add.value(), added);
 
   auto no_op = added;
   no_op.transaction_sequence = 2U;
   const auto repeated = ApplyResolvedSceneTransaction(
       added, Transaction(added, no_op, ResolvedUpsertSceneObjectDTO{added.objects.front()}));
-  ASSERT_TRUE(repeated.ok()) << repeated.error().message;
+  ASSERT_TRUE(repeated.ok()) << repeated.error().code;
   EXPECT_EQ(repeated.value(), no_op);
   EXPECT_EQ(repeated.value().revision, added.revision);
   EXPECT_EQ(repeated.value().topology_epoch, added.topology_epoch);
@@ -105,7 +105,7 @@ TEST(LogicalSceneProjection,
       empty,
       Transaction(empty, added,
                   ResolvedUpsertSceneObjectDTO{added.objects.front()}));
-  ASSERT_TRUE(advanced.ok()) << advanced.error().message;
+  ASSERT_TRUE(advanced.ok()) << advanced.error().code;
   EXPECT_EQ(advanced.value(), added);
 
   auto old_sequence = added;
@@ -135,7 +135,7 @@ TEST(LogicalSceneProjection, DistinguishesFreshnessFromTopology) {
   const auto refreshed = ApplyResolvedSceneTransaction(
       current,
       Transaction(current, freshness, ResolvedUpsertSceneObjectDTO{freshness.objects.front()}));
-  ASSERT_TRUE(refreshed.ok()) << refreshed.error().message;
+  ASSERT_TRUE(refreshed.ok()) << refreshed.error().code;
   EXPECT_EQ(refreshed.value(), freshness);
   EXPECT_EQ(refreshed.value().topology_epoch, current.topology_epoch);
 
@@ -148,7 +148,7 @@ TEST(LogicalSceneProjection, DistinguishesFreshnessFromTopology) {
   const auto projected_move = ApplyResolvedSceneTransaction(
       freshness,
       Transaction(freshness, moved, ResolvedUpsertSceneObjectDTO{moved.objects.front()}));
-  ASSERT_TRUE(projected_move.ok()) << projected_move.error().message;
+  ASSERT_TRUE(projected_move.ok()) << projected_move.error().code;
   EXPECT_EQ(projected_move.value(), moved);
 }
 
@@ -185,7 +185,7 @@ TEST(LogicalSceneProjection, ReconstructsAttachAndDetach) {
   const auto projected_attach = ApplyResolvedSceneTransaction(
       detached,
       Transaction(detached, attached, ResolvedAttachCarriedObjectDTO{carried_object, attachment}));
-  ASSERT_TRUE(projected_attach.ok()) << projected_attach.error().message;
+  ASSERT_TRUE(projected_attach.ok()) << projected_attach.error().code;
   EXPECT_EQ(projected_attach.value(), attached);
 
   auto final_object = DetachedObject();
@@ -203,7 +203,7 @@ TEST(LogicalSceneProjection, ReconstructsAttachAndDetach) {
                             ResolvedDetachCarriedObjectDTO{
                                 final_object, attachment.carried_object_attachment_id,
                                 attachment.carried_object_attachment_revision}));
-  ASSERT_TRUE(projected_detach.ok()) << projected_detach.error().message;
+  ASSERT_TRUE(projected_detach.ok()) << projected_detach.error().code;
   EXPECT_EQ(projected_detach.value(), final_scene);
 }
 
@@ -220,7 +220,7 @@ TEST(LogicalSceneProjection, TrustsTheOwnersProposedDigest) {
   transaction.proposed_projection_revision.scene_revision.content_hash =
       ContentDigest(std::string(kZeroDigest));
   const auto applied = ApplyResolvedSceneTransaction(empty, transaction);
-  ASSERT_TRUE(applied.ok()) << applied.error().message;
+  ASSERT_TRUE(applied.ok()) << applied.error().code;
   EXPECT_EQ(applied.value().revision,
             transaction.proposed_projection_revision.scene_revision);
   EXPECT_EQ(applied.value().revision.content_hash.value(), kZeroDigest);
@@ -245,7 +245,7 @@ TEST(LogicalSceneProjection, AppliesTheOwnersResolvedPolicy) {
       current, Transaction(current, candidate,
                            ResolvedCollisionPolicyDTO{candidate.configured_collision_policy,
                                                       candidate.configured_collision_policy}));
-  ASSERT_TRUE(applied.ok()) << applied.error().message;
+  ASSERT_TRUE(applied.ok()) << applied.error().code;
   EXPECT_EQ(applied.value(), candidate);
 }
 

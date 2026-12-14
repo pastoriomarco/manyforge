@@ -4,7 +4,6 @@
 #include <atomic>
 #include <cctype>
 #include <map>
-#include <stdexcept>
 
 #include <rclcpp/executors/single_threaded_executor.hpp>
 #include <rclcpp/rclcpp.hpp>
@@ -12,6 +11,23 @@
 #include <std_srvs/srv/set_bool.hpp>
 
 namespace manyforge::roboplan_backend::host_detail {
+namespace {
+
+/// `simulated_plc_exited` with the exited PLC's last output lines as outside
+/// text (C19). Text and cut mark come from one output snapshot, so a
+/// concurrent drain cannot change the bytes between them; the cut is marked
+/// when the retained output, the detail or this ceiling left output out.
+core::ErrorDTO SimulatedPlcExited(const ControllerLaunchProcess &process) {
+  auto failure = core::MakeError("simulated_plc_exited");
+  const auto snapshot = process.output_snapshot();
+  auto tail = LaunchOutputTailDetail(snapshot.tail);
+  tail.cut = tail.cut || snapshot.truncated;
+  if (!tail.text.empty() || tail.cut)
+    failure.external_text = std::make_unique<core::ExternalText>(CutOutputTail(tail));
+  return failure;
+}
+
+}  // namespace
 
 SimulatedPlcReadiness
 WaitForSimulatedPlcEndpoints(const std::shared_ptr<rclcpp::Context> &context,
@@ -96,26 +112,17 @@ ControllerLaunchSupervisor::Ensured StartSimulatedPlcCandidate(
       if (ensured) static_cast<void>(supervisor.discard_candidate(*ensured));
     }
   } unowned{supervisor, &ensured};
-  const auto refuse = [&](const std::string &reason) {
-    throw std::runtime_error("simulated_plc_not_ready: device=" +
-                             plan.device_id + reason +
-                             " config_dir=" + plan.config_dir.string());
-  };
   if (borrowed_drivers &&
       (ensured.decision != ControllerLaunchDecision::kKeep ||
        process != installed_process))
-    refuse(" installed process is no longer running; the retained device "
-           "cannot change its simulated PLC");
+    throw core::TypedError(core::MakeError(
+        "io_provider_lifecycle_unavailable", core::ErrorReason::driver_rebind_unavailable));
   const auto readiness = wait ? wait(process) : SimulatedPlcReadiness{};
-  if (const auto exited = process->exited()) {
-    refuse(" process exited: " + *exited);
+  if (process->exited()) {
+    throw core::TypedError(SimulatedPlcExited(*process));
   } else if (!readiness.ready()) {
-    std::string missing = " missing:";
-    for (const auto &service : readiness.missing_services)
-      missing += " service=" + service;
-    for (const auto &topic : readiness.missing_topic_samples)
-      missing += " topic=" + topic;
-    refuse(missing);
+    throw core::TypedError(core::MakeError(
+        "io_provider_lifecycle_unavailable", core::ErrorReason::driver_transport_unavailable));
   }
   if (!borrowed_drivers)
     for (const auto &driver : drivers)
@@ -130,13 +137,8 @@ SimulatedPlcFaultSource(std::shared_ptr<ControllerLaunchProcess> process) {
   auto source = ControllerLaunchSupervisor::fault_source(process);
   return [process = std::move(process), source = std::move(source)]()
              -> std::optional<core::ErrorDTO> {
-    auto reason = source();
-    if (!reason)
-      return std::nullopt;
-    core::ErrorDTO fault{"simulated_plc_exited", std::move(*reason), {}};
-    if (auto tail = process->output_tail_detail(); !tail.empty())
-      fault.details.emplace("output_tail", std::move(tail));
-    return fault;
+    if (!source()) return std::nullopt;
+    return SimulatedPlcExited(*process);
   };
 }
 

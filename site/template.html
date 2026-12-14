@@ -180,7 +180,7 @@ footer a { color: var(--on-slate) }
           <li><span><b>Run the example Scenario</b> on the Mock lane.</span></li>
           <li><span><b>Open localhost:9000</b>, press Execute, then Run. The Lite 6 picks the part and places it.</span></li>
         </ol>
-        <p class="platforms">Needs Docker and Python 3 on Linux (amd64 or arm64, Jetson AGX Thor and Orin included).</p>
+        <p class="platforms">Needs Docker and bash on Linux (amd64 or arm64, Jetson AGX Thor and Orin included; no host Python).</p>
       </div>
       <div class="term">
         <div class="term-head"><span>bash</span><button type="button" id="copy-qs">Copy</button></div>
@@ -188,9 +188,7 @@ footer a { color: var(--on-slate) }
 <span class="p">$ </span>mkdir -p ~/manyforge &amp;&amp; cd ~/manyforge
 <span class="p">$ </span>docker run --rm --entrypoint tar \
     ghcr.io/pastoriomarco/manyforge:{{VERSION}} \
-    -c -C /workspace VERSION manyforge scripts/compose-dev.sh scripts/lib \
-    manyforge_operator/run_session.py \
-    manyforge_headless_api/history_export.py | tar -x
+    -c -C /workspace VERSION manyforge scripts/compose-dev.sh | tar -x
 
 <span class="c"># start the Mock pick-and-place example</span>
 <span class="p">$ </span>./manyforge run --project examples/mock_lite6_pick_and_place.scenario</pre>

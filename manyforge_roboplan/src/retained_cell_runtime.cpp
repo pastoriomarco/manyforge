@@ -1,8 +1,10 @@
 #include <manyforge_roboplan/retained_cell_runtime.hpp>
 #include <manyforge_roboplan/retained_execution_host.hpp>
 #include <manyforge_roboplan/retained_observed_state_channel.hpp>
+#include <manyforge_core/types/typed_error.hpp>
 
 #include <algorithm>
+#include <string>
 #include <iterator>
 #include <stdexcept>
 #include <utility>
@@ -15,21 +17,27 @@ void ValidateRegistrations(
         &registrations,
     const core::RuntimeParticipantAdmissionResolver &resolver) {
   if (!registrations.empty() && !resolver) {
-    throw std::invalid_argument(
-        "native cell participants require an exact Kernel resolver");
+    throw core::ProblemError("registrations.resolver",
+                             core::ProblemKind::missing);
   }
   for (std::size_t index = 0U; index < registrations.size(); ++index) {
     const auto &registration = registrations[index];
-    if (registration.engine == nullptr ||
-        registration.binding.value().resources.empty()) {
-      throw std::invalid_argument(
-          "native cell registration has no engine or exact command resources");
+    if (registration.engine == nullptr) {
+      throw core::ProblemError(
+          "registrations[" + std::to_string(index) + "].engine",
+          core::ProblemKind::missing);
+    }
+    if (registration.binding.value().resources.empty()) {
+      throw core::ProblemError(
+          "registrations[" + std::to_string(index) + "].binding.resources",
+          core::ProblemKind::empty);
     }
     for (std::size_t previous = 0U; previous < index; ++previous) {
       if (registrations[previous].binding.value() ==
           registration.binding.value()) {
-        throw std::invalid_argument(
-            "native cell registration set repeats an exact binding");
+        throw core::ProblemError(
+            "registrations[" + std::to_string(index) + "].binding",
+            core::ProblemKind::duplicate);
       }
     }
   }
@@ -157,8 +165,8 @@ core::Result<void> RetainedCellRuntime::reconfigure_runtime_product(
   try {
     ValidateRegistrations(registrations, participant_resolver);
   } catch (const std::exception &exception) {
-    return core::Result<void>::Err(
-        {"native_cell_registration_invalid", exception.what(), {}});
+    return core::Result<void>::Err(core::CauseOf(
+        exception, "native_cell_registration_invalid", "kernel"));
   }
   auto result = addressed_kernel_->reconfigure_runtime_product(
       registrations, participant_resolver, std::move(commit_publication));
@@ -182,8 +190,8 @@ core::Result<void> RetainedCellRuntime::reconfigure_runtime_component_set(
   try {
     ValidateRegistrations(registrations, participant_resolver);
   } catch (const std::exception &exception) {
-    return core::Result<void>::Err(
-        {"native_cell_registration_invalid", exception.what(), {}});
+    return core::Result<void>::Err(core::CauseOf(
+        exception, "native_cell_registration_invalid", "kernel"));
   }
   auto result = addressed_kernel_->reconfigure_runtime_component_set(
       registrations, participant_resolver,

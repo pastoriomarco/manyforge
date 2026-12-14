@@ -1,6 +1,7 @@
 #include <gtest/gtest.h>
 
 #include <manyforge_core/resource_slot_table.hpp>
+#include <manyforge_core/types/typed_error.hpp>
 #include <optional>
 #include <stdexcept>
 #include <string_view>
@@ -103,7 +104,7 @@ TEST(ResourceSlotTableTest, TransfersCoordinatedDispatchedOwnersAtomicallyWithOn
   const auto transferred = table.transfer_dispatched_owners(
       before, {transfer_owner(first, next_first, {ResourceId("a")}),
                transfer_owner(second, next_second, {ResourceId("b")})});
-  ASSERT_TRUE(transferred.ok()) << transferred.error().message;
+  ASSERT_TRUE(transferred.ok()) << ErrorJson(transferred.error());
   const auto after = table.coherent_snapshot();
   EXPECT_EQ(transferred.value(), before.operation_resource_generation + 1U);
   EXPECT_EQ(after.operation_resource_generation, transferred.value());
@@ -172,7 +173,7 @@ TEST(ResourceSlotTableTest, TransferRejectsStaleOrAlteredCaptureWithoutMutation)
   const auto now = table.coherent_snapshot();
   const auto stale = table.transfer_dispatched_owners(captured, rows);
   ASSERT_FALSE(stale.ok());
-  EXPECT_EQ(stale.error().details.at("reason"), "operation_resource_generation_stale");
+  EXPECT_TRUE(HasReason(stale.error(), ErrorReason::operation_resource_generation_stale));
   EXPECT_EQ(table.coherent_snapshot(), now);
 }
 
@@ -368,7 +369,7 @@ TEST(ResourceSlotTableTest, RejectsOverlapWithoutPartialMutation) {
   const auto second = owner(2U, 12U);
   const auto rejected = table.reserve(second, {ResourceId("joint.2"), ResourceId("gripper.1")});
   ASSERT_FALSE(rejected.ok());
-  EXPECT_EQ(rejected.error().details.at("reason"), "resource_scope_busy");
+  EXPECT_TRUE(HasReason(rejected.error(), ErrorReason::resource_scope_busy));
 
   const auto snapshot = table.snapshot();
   const auto gripper = std::find_if(snapshot.begin(), snapshot.end(), [](const auto& slot) {
@@ -446,7 +447,7 @@ TEST(ResourceSlotTableTest, BatchReservationPublishesEveryParticipantWithOneGene
   const auto reserved =
       table.reserve_batch({reservation_owner(first, {ResourceId("robot.a.joint")}),
                            reservation_owner(second, {ResourceId("robot.b.joint")})});
-  ASSERT_TRUE(reserved.ok()) << reserved.error().message;
+  ASSERT_TRUE(reserved.ok()) << ErrorJson(reserved.error());
 
   const auto snapshot = table.coherent_snapshot();
   EXPECT_EQ(snapshot.operation_resource_generation, 1U);
@@ -467,14 +468,14 @@ TEST(ResourceSlotTableTest, BatchReservationRejectsAnyBusyOrInvalidRowWithoutMut
   const auto busy = table.reserve_batch({reservation_owner(first, {ResourceId("robot.a.joint")}),
                                          reservation_owner(second, {ResourceId("robot.b.joint")})});
   ASSERT_FALSE(busy.ok());
-  EXPECT_EQ(busy.error().details.at("reason"), "resource_scope_busy");
+  EXPECT_TRUE(HasReason(busy.error(), ErrorReason::resource_scope_busy));
   EXPECT_EQ(table.coherent_snapshot(), before);
 
   const auto noncanonical =
       table.reserve_batch({reservation_owner(second, {ResourceId("robot.a.joint")}),
                            reservation_owner(first, {ResourceId("robot.b.joint")})});
   ASSERT_FALSE(noncanonical.ok());
-  EXPECT_EQ(noncanonical.error().details.at("reason"), "resource_reservation_not_canonical");
+  EXPECT_TRUE(HasReason(noncanonical.error(), ErrorReason::resource_reservation_not_canonical));
   EXPECT_EQ(table.coherent_snapshot(), before);
 }
 
@@ -487,7 +488,7 @@ TEST(ResourceSlotTableTest, BatchReservationRejectsOverlapAndRevisionDisagreemen
       table.reserve_batch({reservation_owner(first, {ResourceId("robot.a.joint")}),
                            reservation_owner(second, {ResourceId("robot.a.joint")})});
   ASSERT_FALSE(overlap.ok());
-  EXPECT_EQ(overlap.error().details.at("reason"), "resource_reservation_scope_overlap");
+  EXPECT_TRUE(HasReason(overlap.error(), ErrorReason::resource_reservation_scope_overlap));
   EXPECT_EQ(table.coherent_snapshot().operation_resource_generation, 0U);
 
   second.operation_revision = OperationRevision(2U);
@@ -495,8 +496,7 @@ TEST(ResourceSlotTableTest, BatchReservationRejectsOverlapAndRevisionDisagreemen
       table.reserve_batch({reservation_owner(first, {ResourceId("robot.a.joint")}),
                            reservation_owner(second, {ResourceId("robot.b.joint")})});
   ASSERT_FALSE(inconsistent.ok());
-  EXPECT_EQ(inconsistent.error().details.at("reason"),
-            "resource_reservation_operation_revision_inconsistent");
+  EXPECT_TRUE(HasReason(inconsistent.error(), ErrorReason::resource_reservation_operation_revision_inconsistent));
   EXPECT_EQ(table.coherent_snapshot().operation_resource_generation, 0U);
 }
 
@@ -536,7 +536,7 @@ TEST(ResourceSlotTableTest, BatchReleasePrevalidatesWithoutPartialMutation) {
   stale.back().owner.operation_revision = OperationRevision(2U);
   const auto release = table.release_batch(stale);
   ASSERT_FALSE(release.ok());
-  EXPECT_EQ(release.error().details.at("reason"), "resource_owner_mismatch");
+  EXPECT_TRUE(HasReason(release.error(), ErrorReason::resource_owner_mismatch));
   EXPECT_EQ(table.coherent_snapshot(), before);
 }
 
@@ -807,7 +807,7 @@ TEST(ResourceSlotTableTest, RevisesExactOwnerWithoutChangingSlotState) {
   ASSERT_TRUE(table.reserve(initial, {ResourceId("arm.j1")}).ok());
 
   auto revised = table.revise_owner(initial, {ResourceId("arm.j1")}, OperationRevision(2U));
-  ASSERT_TRUE(revised.ok()) << revised.error().message;
+  ASSERT_TRUE(revised.ok()) << ErrorJson(revised.error());
   EXPECT_EQ(revised.value().operation_revision, OperationRevision(2U));
   const auto snapshot = table.snapshot();
   ASSERT_EQ(snapshot.size(), 1U);
@@ -818,7 +818,7 @@ TEST(ResourceSlotTableTest, RevisesExactOwnerWithoutChangingSlotState) {
   const auto stale =
       table.transition(initial, {ResourceId("arm.j1")}, ResourceSlotState::kDispatched);
   ASSERT_FALSE(stale.ok());
-  EXPECT_EQ(stale.error().details.at("reason"), "resource_owner_mismatch");
+  EXPECT_TRUE(HasReason(stale.error(), ErrorReason::resource_owner_mismatch));
   EXPECT_TRUE(
       table.transition(revised.value(), {ResourceId("arm.j1")}, ResourceSlotState::kDispatched)
           .ok());
@@ -833,7 +833,7 @@ TEST(ResourceSlotTableTest, BatchRevisionAdvancesEveryParticipantOwnerExactlyOnc
   const auto generation_before = table.coherent_snapshot().operation_resource_generation;
 
   const auto revised = table.revise_owner_batch(owners, OperationRevision(2U));
-  ASSERT_TRUE(revised.ok()) << revised.error().message;
+  ASSERT_TRUE(revised.ok()) << ErrorJson(revised.error());
   ASSERT_EQ(revised.value().size(), 2U);
   EXPECT_TRUE(std::all_of(revised.value().begin(), revised.value().end(), [](const auto& row) {
     return row.operation_revision == OperationRevision(2U);
@@ -857,7 +857,7 @@ TEST(ResourceSlotTableTest, ReconfiguresFreeInventoryWhilePreservingOneUnchanged
   const auto reconfigured = table.reconfigure_runtime_inventory(
       {ResourceId("joint.2"), ResourceId("added.free"), ResourceId("joint.1")},
       active_configurations(), active_configurations());
-  ASSERT_TRUE(reconfigured.ok()) << reconfigured.error().message;
+  ASSERT_TRUE(reconfigured.ok()) << ErrorJson(reconfigured.error());
 
   const auto snapshot = table.snapshot();
   ASSERT_EQ(snapshot.size(), 3U);
@@ -884,8 +884,7 @@ TEST(ResourceSlotTableTest, RejectsReconfigurationThatRemovesAnOccupiedResource)
   const auto rejected = table.reconfigure_runtime_inventory(
       {ResourceId("joint.1")}, active_configurations(), active_configurations());
   ASSERT_FALSE(rejected.ok());
-  EXPECT_EQ(rejected.error().details.at("reason"),
-            "runtime_resource_inventory_removes_occupied_resource");
+  EXPECT_TRUE(HasReason(rejected.error(), ErrorReason::runtime_resource_inventory_removes_occupied_resource));
   EXPECT_EQ(table.snapshot().size(), 2U);
 }
 
@@ -898,7 +897,7 @@ TEST(ResourceSlotTableTest, RejectsReconfigurationThatChangesAnOccupiedControlCo
       table.reconfigure_runtime_inventory(arm_resources(), active_configurations("active.replaced"),
                                           active_configurations("active.replaced"));
   ASSERT_FALSE(rejected.ok());
-  EXPECT_EQ(rejected.error().details.at("reason"), "runtime_active_control_configuration_changed");
+  EXPECT_TRUE(HasReason(rejected.error(), ErrorReason::runtime_active_control_configuration_changed));
   const auto admission = table.admission_snapshot(arm_resources());
   EXPECT_EQ(admission.operation_resource_generation, 1U);
   EXPECT_EQ(admission.active_control_configurations, active_configurations());
@@ -908,7 +907,7 @@ TEST(ResourceSlotTableTest, ReconfiguresAQuiescentRuntimeToNoCommandableResource
   ResourceSlotTable table(arm_resources(), active_configurations());
 
   const auto reconfigured = table.reconfigure_runtime_inventory({}, {}, {});
-  ASSERT_TRUE(reconfigured.ok()) << reconfigured.error().message;
+  ASSERT_TRUE(reconfigured.ok()) << ErrorJson(reconfigured.error());
   EXPECT_TRUE(table.snapshot().empty());
   const auto admission = table.admission_snapshot(arm_resources());
   EXPECT_EQ(admission.operation_resource_generation, 1U);
@@ -923,14 +922,14 @@ TEST(ResourceSlotTableTest, SeparatesApplyStagedAndRoutePublishedConfigurations)
 
   const auto staged = table.reconfigure_runtime_inventory(
       arm_resources(), active_configurations("active.staged"), {});
-  ASSERT_TRUE(staged.ok()) << staged.error().message;
+  ASSERT_TRUE(staged.ok()) << ErrorJson(staged.error());
   const auto admission = table.admission_snapshot(arm_resources());
   EXPECT_EQ(admission.active_control_configurations, active_configurations("active.staged"));
   EXPECT_TRUE(admission.route_published_active_control_configurations.empty());
 
   const auto published =
       table.replace_route_publication_inventory(active_configurations("active.cclc"));
-  ASSERT_TRUE(published.ok()) << published.error().message;
+  ASSERT_TRUE(published.ok()) << ErrorJson(published.error());
   const auto current = table.admission_snapshot(arm_resources());
   EXPECT_EQ(current.active_control_configurations, active_configurations("active.staged"));
   EXPECT_EQ(current.route_published_active_control_configurations,

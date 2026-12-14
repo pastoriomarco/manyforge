@@ -19,6 +19,7 @@
 #include <initializer_list>
 #include <map>
 #include <new>
+#include <memory>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -37,15 +38,24 @@ constexpr std::uint64_t kMaximumSafeInteger = 9007199254740991ULL;
 constexpr std::string_view kNodeEnvironmentProjectionIdentityDomain =
     "manyforge-node-environment-projection-semantic";
 
-[[noreturn]] void CoreFail(const std::string &code,
-                           const std::string &message) {
-  throw OperatorAlarmError(code, message);
+/// One projection refusal: the code it has always reported, the field path in
+/// the value and what was wrong with it.
+[[noreturn]] void ProblemFail(const std::string_view code, std::string path,
+                              const core::ProblemKind kind) {
+  throw OperatorAlarmError(
+      core::ProblemError(core::ProblemError::Problem(std::move(path), kind))
+          .AsError(code));
+}
+[[noreturn]] void ProblemFail(const std::string_view code,
+                              core::ValidationProblem problem) {
+  throw OperatorAlarmError(
+      core::ProblemError(std::move(problem)).AsError(code));
 }
 
-void Require(const bool condition, const std::string &code,
-             const std::string &message) {
+void Require(const bool condition, const std::string_view code,
+             const std::string_view path, const core::ProblemKind kind) {
   if (!condition) {
-    CoreFail(code, message);
+    ProblemFail(code, std::string(path), kind);
   }
 }
 
@@ -53,16 +63,16 @@ void Require(const bool condition, const std::string &code,
 const CanonicalValue &RequiredMember(const CanonicalValue &root,
                                      const std::string_view name) {
   const auto *value = root.find_object_member(name);
-  Require(value != nullptr, "headless_source_invalid",
-          "headless source is missing field " + std::string(name));
+  Require(value != nullptr, "headless_source_invalid", name,
+          core::ProblemKind::missing);
   return *value;
 }
 
 const CanonicalValue &RequiredSection(const CanonicalValue &runtime,
                                       const std::string_view name) {
   const auto &sections = RequiredMember(runtime, "sections");
-  Require(sections.is_object(), "headless_source_invalid",
-          "headless runtime sections must be an object");
+  Require(sections.is_object(), "headless_source_invalid", "sections",
+          core::ProblemKind::wrong_type);
   return RequiredMember(sections, name);
 }
 
@@ -70,22 +80,23 @@ std::string RequiredString(const CanonicalValue &root,
                            const std::string_view name) {
   const auto *value =
       std::get_if<std::string>(&RequiredMember(root, name).storage());
-  Require(value != nullptr && !value->empty(), "headless_source_invalid",
-          "headless source field " + std::string(name) +
-              " must be a non-empty string");
+  Require(value != nullptr, "headless_source_invalid", name,
+          core::ProblemKind::wrong_type);
+  Require(!value->empty(), "headless_source_invalid", name,
+          core::ProblemKind::empty);
   return *value;
 }
 
 bool RequiredBool(const CanonicalValue &root, const std::string_view name) {
   const auto *value = std::get_if<bool>(&RequiredMember(root, name).storage());
-  Require(value != nullptr, "headless_source_invalid",
-          "headless source field " + std::string(name) + " must be boolean");
+  Require(value != nullptr, "headless_source_invalid", name,
+          core::ProblemKind::wrong_type);
   return *value;
 }
 
 CanonicalValue Number(const std::uint64_t value, const std::string_view label) {
-  Require(value <= kMaximumSafeInteger, "headless_value_invalid",
-          std::string(label) + " exceeds the I-JSON safe integer range");
+  Require(value <= kMaximumSafeInteger, "headless_value_invalid", label,
+          core::ProblemKind::out_of_range);
   return CanonicalValue(static_cast<double>(value));
 }
 
@@ -94,13 +105,13 @@ std::uint64_t RequiredCounter(const CanonicalValue &root,
                               const std::uint64_t minimum) {
   const auto *value =
       std::get_if<double>(&RequiredMember(root, name).storage());
-  Require(value != nullptr && std::isfinite(*value) &&
-              *value >= static_cast<double>(minimum) &&
+  Require(value != nullptr, "headless_operation_event_invalid", name,
+          core::ProblemKind::wrong_type);
+  Require(std::isfinite(*value) && *value >= static_cast<double>(minimum) &&
               std::floor(*value) == *value &&
               *value <= static_cast<double>(kMaximumSafeInteger),
-          "headless_operation_event_invalid",
-          "operation event field " + std::string(name) +
-              " must be a safe unsigned integer");
+          "headless_operation_event_invalid", name,
+          core::ProblemKind::out_of_range);
   return static_cast<std::uint64_t>(*value);
 }
 
@@ -109,8 +120,8 @@ const CanonicalValue::Array &RequiredArray(const CanonicalValue &root,
                                            const std::string_view name) {
   const auto *value =
       std::get_if<CanonicalValue::Array>(&RequiredMember(root, name).storage());
-  Require(value != nullptr, "headless_operation_event_invalid",
-          "operation event field " + std::string(name) + " must be an array");
+  Require(value != nullptr, "headless_operation_event_invalid", name,
+          core::ProblemKind::wrong_type);
   return *value;
 }
 
@@ -178,12 +189,12 @@ deployment::VerifiedRetainedModelMap LoadActiveProgramModelMap(
     const deployment::FilesystemVerifiedRetainedModelMapSource &source) {
   Require(bundle.value().compiled_products.symbol_role_maps.size() == 1U,
           "program_applied_selection_invalid",
-          "active retained bundle must select one exact model map");
+          "compiled_products.symbol_role_maps", core::ProblemKind::cardinality);
   auto model_map = source.get_verified(deployment::RetainedModelMapQuery{
       bundle.retained_bundle_id(),
       bundle.value().compiled_products.symbol_role_maps.front().product_id});
   Require(model_map.has_value(), "program_applied_selection_invalid",
-          "active retained model map is absent or unverifiable");
+          "compiled_products.symbol_role_maps", core::ProblemKind::missing);
   return std::move(*model_map);
 }
 
@@ -204,21 +215,22 @@ const CanonicalValue &AppliedProgramProjection::ActiveAppliedRecord(
     const CanonicalValue &runtime_root) {
   const auto &manager_section = RequiredSection(runtime_root, "manager");
   Require(SectionFresh(manager_section), "program_applied_selection_unavailable",
-          "Applied Program requires a fresh Manager owner");
+          "sections.manager", core::ProblemKind::stale);
   const auto &manager_payload = RequiredMember(manager_section, "payload");
   Require(manager_payload.is_object(), "program_applied_selection_unavailable",
-          "Applied Program requires an active Manager selection");
+          "sections.manager.payload", core::ProblemKind::missing);
   const auto &active = RequiredMember(manager_payload, "active");
   Require(RequiredBool(manager_payload, "manager_ready") &&
               RequiredBool(RequiredMember(manager_payload, "runtime"),
                            "converged"),
           "program_applied_selection_not_active",
-          "Applied Program requires one converged active configuration");
+          "sections.manager.payload.runtime.converged",
+          core::ProblemKind::mismatch);
   const auto &transaction = RequiredMember(
       RequiredMember(active, "publication"), "transaction");
   Require(RequiredString(transaction, "kind") == "named_apply",
           "program_applied_selection_not_found",
-          "the active configuration was not installed from a Scenario");
+          "publication.transaction.kind", core::ProblemKind::mismatch);
   // The Manager's Apply number (contract 1.16.1).
   const auto apply_id = RequiredCounter(transaction, "apply_id", 1U);
   const auto apply_generation =
@@ -231,32 +243,32 @@ const CanonicalValue &AppliedProgramProjection::ActiveAppliedRecord(
         RequiredCounter(candidate, "apply_generation", 1U) ==
             apply_generation) {
       Require(record == nullptr, "program_applied_selection_invalid",
-              "Manager published duplicate active Apply records");
+              "apply.records", core::ProblemKind::duplicate);
       record = &candidate;
     }
   }
   Require(record != nullptr && RequiredString(*record, "terminal_state") ==
                                    "succeeded",
           "program_applied_selection_not_active",
-          "the active Apply has no successful terminal evidence");
+          "apply.records.terminal_state", core::ProblemKind::mismatch);
   // Only the active configuration's record carries its preparation receipt
   // (OD-281); the other records carry null.
   const auto &prepared = RequiredMember(*record, "prepared_activation");
   Require(prepared.is_object(), "program_applied_selection_invalid",
-          "the active Apply record carries no preparation receipt");
+          "prepared_activation", core::ProblemKind::missing);
   // Development cutover: an active Apply recorded before the removal of
   // launch-time parameter overrides is refused, never reinterpreted.
   Require(RequiredString(prepared, "schema_version") ==
               deployment::kPreparedActivationInputSchemaVersion,
           "program_applied_selection_invalid",
-          "the active Apply used an unsupported prepared activation version; "
-          "stop ManyForge and start it with fresh runtime state");
+          "prepared_activation.schema_version",
+          core::ProblemKind::version_unsupported);
   Require(RequiredString(prepared, "retained_bundle_id") ==
                   RequiredString(active, "retained_bundle_id") &&
               RequiredString(prepared, "graph_revision") ==
                   RequiredString(active, "graph_revision"),
-          "program_applied_selection_invalid",
-          "active Manager publication and prepared activation disagree");
+          "program_applied_selection_invalid", "prepared_activation",
+          core::ProblemKind::mismatch);
   return *record;
 }
 
@@ -271,7 +283,7 @@ ReadAppliedProgramOutcome(const CanonicalValue &prepared) {
   auto outcome =
       deployment::parse_prepared_activation_program_outcome(prepared);
   if (!outcome.ok())
-    CoreFail(outcome.error().code, outcome.error().message);
+    throw OperatorAlarmError(outcome.error());
   return std::move(outcome.value());
 }
 
@@ -281,9 +293,9 @@ const CanonicalValue &ReadPreparedOrigin(const CanonicalValue &prepared) {
   const auto &origin = RequiredMember(prepared, "origin");
   try {
     static_cast<void>(deployment::parse_prepared_activation_origin(origin));
-  } catch (const deployment::PreparedActivationInputError &error) {
-    CoreFail("program_applied_selection_invalid",
-             std::string("invalid prepared origin: ") + error.what());
+  } catch (const core::ProblemError &error) {
+    ProblemFail("program_applied_selection_invalid",
+                error.Within("prepared_activation.origin").problem());
   }
   return origin;
 }
@@ -310,9 +322,13 @@ CanonicalValue SimulationScene(const deployment::RetainedBundle &bundle) {
   using Array = core::JsonValueDTO::Array;
   const auto sources =
       deployment::ResolveRetainedPoseSources(bundle.value().cell_graph);
-  if (!sources.ok())
-    CoreFail("program_applied_selection_invalid",
-             "active pose-source configuration is invalid");
+  if (!sources.ok()) {
+    auto error = core::ProblemError(core::ProblemError::Problem(
+                                        "cell_graph", core::ProblemKind::invalid_value))
+                     .AsError("program_applied_selection_invalid");
+    core::SetCause(error, sources.error());
+    throw OperatorAlarmError(std::move(error));
+  }
   std::optional<std::string> cell_frame_id;
   std::map<std::string, std::string> entities;  // scene_resource_id -> entity
   const auto text = [](const Object &row, const char *key) {
@@ -327,9 +343,9 @@ CanonicalValue SimulationScene(const deployment::RetainedBundle &bundle) {
         continue;
       const auto frame = text(binding, "source_coordinate_frame_id");
       if (cell_frame_id && *cell_frame_id != frame)
-        CoreFail("simulation_cell_frame_ambiguous",
-                 "simulation object links use more than one cell frame (" +
-                     *cell_frame_id + ", " + frame + ")");
+        ProblemFail("simulation_cell_frame_ambiguous",
+                    "cell_graph.simulation_entities.source_coordinate_frame_id",
+                    core::ProblemKind::ambiguous_reference);
       cell_frame_id = frame;
       entities.emplace(text(binding, "object_id"), text(binding, "entity"));
     }
@@ -356,9 +372,13 @@ CanonicalValue SimulationScene(const deployment::RetainedBundle &bundle) {
 // `external_resource_alias`.
 CanonicalValue AssistantAiModels(const core::CellGraphDTO &graph) {
   const auto models = deployment::ResolveRetainedAiModels(graph);
-  if (!models.ok())
-    CoreFail("program_applied_selection_invalid",
-             "active AI model configuration is invalid");
+  if (!models.ok()) {
+    auto error = core::ProblemError(core::ProblemError::Problem(
+                                        "cell_graph", core::ProblemKind::invalid_value))
+                     .AsError("program_applied_selection_invalid");
+    core::SetCause(error, models.error());
+    throw OperatorAlarmError(std::move(error));
+  }
   CanonicalValue::Array rows;
   for (const auto &model : models.value())
     rows.emplace_back(CanonicalValue::Object{
@@ -392,22 +412,25 @@ CanonicalValue AppliedProgramProjection::Selection(
   // it is never replaced by another binding.
   const auto outcome = ReadAppliedProgramOutcome(prepared);
   if (outcome.non_executable.has_value()) {
-    CoreFail("program_applied_non_executable",
-             NonExecutableMessage(*outcome.non_executable));
+    ProblemFail("program_applied_non_executable",
+                "prepared_activation.program_outcome",
+                core::ProblemKind::not_allowed);
   }
   if (!outcome.program_binding_id.has_value()) {
-    CoreFail("program_not_selected", "No Program is selected; create a Program and Apply it before Execute.");
+    ProblemFail("program_not_selected",
+                "prepared_activation.program_binding_id",
+                core::ProblemKind::missing);
   }
   const auto &origin = ReadPreparedOrigin(prepared);
   Require(RequiredString(origin, "kind") == "scenario",
           "program_applied_selection_invalid",
-          "a bound Program requires an actual Scenario origin");
+          "prepared_activation.origin.kind", core::ProblemKind::mismatch);
   const auto active_bundle_id = RequiredString(active, "retained_bundle_id");
   const auto active_graph_revision = RequiredString(active, "graph_revision");
   const auto bundle = retained_bundle_source_.get_verified(
       core::RetainedBundleId(active_bundle_id));
   Require(bundle != nullptr, "program_applied_selection_invalid",
-          "active retained bundle is unavailable");
+          "retained_bundle_id", core::ProblemKind::missing);
   auto model_map = LoadActiveProgramModelMap(*bundle, retained_model_map_source_);
   const auto program_revision =
       core::ProgramRevision(RequiredString(prepared, "program_revision"));
@@ -418,16 +441,23 @@ CanonicalValue AppliedProgramProjection::Selection(
   try {
     const deployment::FilesystemVerifiedCatalogArtifactSource catalog(config_.artifact_root);
     binding = binding_repository_.get_verified(binding_id, *bundle, model_map, catalog);
-  } catch (const deployment::ProgramBindingError &) {
-    CoreFail("program_applied_selection_invalid", "active Program binding or catalog is unavailable");
+  } catch (const core::TypedError &) {
+    // The Binding reload's refusals (program_binding.cpp
+    // reload_verified_program_binding: TypedError or ProblemError), as the
+    // former ProgramBindingError was.
+    ProblemFail("program_applied_selection_invalid", "program_binding",
+                core::ProblemKind::integrity_failed);
+  } catch (const core::ProblemError &) {
+    ProblemFail("program_applied_selection_invalid", "program_binding",
+                core::ProblemKind::integrity_failed);
   }
   Require(program != nullptr, "program_applied_selection_invalid",
-          "active Program is unavailable");
+          "program_revision", core::ProblemKind::missing);
   Require(binding != nullptr, "program_applied_selection_invalid",
-          "active Program binding is unavailable");
+          "program_binding_id", core::ProblemKind::missing);
   Require(binding->value().program_revision == program_revision,
           "program_applied_selection_invalid",
-          "active Program and binding are divergent");
+          "program_binding.program_revision", core::ProblemKind::mismatch);
 
   // Keep one facts capture for the active Apply.
   const auto record_digest = RequiredString(record, "intent_digest");
@@ -456,10 +486,12 @@ CanonicalValue AppliedProgramProjection::Selection(
                     bundle->value().assistant->canonical_json)
                     .root()
                     .as_object();
-    } catch (const std::exception &error) {
-      CoreFail("program_applied_selection_invalid",
-               "active assistant projection is invalid: " +
-                   std::string(error.what()));
+    } catch (const core::ProblemError &error) {
+      ProblemFail("program_applied_selection_invalid",
+                  error.Within("assistant").problem());
+    } catch (const std::exception &) {
+      ProblemFail("program_applied_selection_invalid", "assistant",
+                  core::ProblemKind::syntax);
     }
     members.emplace_back("ai_models", std::move(ai_models));
     assistant_projection = CanonicalValue(std::move(members));
@@ -474,8 +506,8 @@ CanonicalValue AppliedProgramProjection::Selection(
                   active_bundle_id &&
               RequiredString(environment, "graph_revision") ==
                   active_graph_revision,
-          "program_applied_selection_invalid",
-          "active Program and node environment disagree");
+          "program_applied_selection_invalid", "node_environment",
+          core::ProblemKind::mismatch);
 
   static_cast<void>(RequiredSection(runtime_root, "logical_scene"));
   static_cast<void>(RequiredSection(runtime_root, "scene_runtime"));
@@ -546,12 +578,12 @@ CanonicalValue AppliedProgramProjection::Status(
     const auto bundle = retained_bundle_source_.get_verified(
         core::RetainedBundleId(RequiredString(prepared, "retained_bundle_id")));
     Require(bundle != nullptr, "program_applied_selection_invalid",
-            "active retained bundle is unavailable");
+            "retained_bundle_id", core::ProblemKind::missing);
     const auto authored = program_repository_.get_verified(
         core::ProgramRevision(RequiredString(prepared, "program_revision")),
         *bundle);
     Require(authored != nullptr, "program_applied_selection_invalid",
-            "active Program is unavailable");
+            "program_revision", core::ProblemKind::missing);
     program = authored->normalized_program_root();
     non_executable = content_identity::parse_canonical_json(
         deployment::EncodeProgramNonExecutableOutcome(*outcome.non_executable));
@@ -596,8 +628,8 @@ CanonicalValue AppliedProgramProjection::CommittedActivation(
       "publication_generation", 2U);
   const auto initialization = RequiredString(record, "scene_initialization");
   Require(initialization == "preserve" || initialization == "initialize",
-          "program_activation_invalid",
-          "Manager Scene initialization purpose is invalid");
+          "program_activation_invalid", "scene_initialization",
+          core::ProblemKind::unsupported);
   const auto &prepared = RequiredMember(record, "prepared_activation");
   const auto &origin = ReadPreparedOrigin(prepared);
   const auto record_digest = RequiredString(record, "intent_digest");
@@ -610,11 +642,11 @@ CanonicalValue AppliedProgramProjection::CommittedActivation(
     bundle = retained_bundle_source_.get_verified(
         core::RetainedBundleId(RequiredString(prepared, "retained_bundle_id")));
     Require(bundle != nullptr, "program_applied_selection_invalid",
-            "active retained bundle is unavailable");
+            "retained_bundle_id", core::ProblemKind::missing);
     authored = program_repository_.get_verified(
         core::ProgramRevision(RequiredString(prepared, "program_revision")), *bundle);
     Require(authored != nullptr, "program_applied_selection_invalid",
-            "active Program is unavailable");
+            "program_revision", core::ProblemKind::missing);
     program = authored->normalized_program_root();
   }
   CanonicalValue program_frame_facts(nullptr);
@@ -690,23 +722,21 @@ AppliedProgramProjection::VerifiedActiveBundle(
     try {
       selected = retained_bundle_source_.get_verified(
           manyforge::core::RetainedBundleId(std::string(retained_bundle_id)));
-    } catch (const std::exception &error) {
-      CoreFail(
-          std::string(invalid_code),
-          "the selected retained bundle failed independent verification: " +
-              std::string(error.what()));
+    } catch (const core::ProblemError &error) {
+      ProblemFail(invalid_code, error.Within("retained_bundle").problem());
+    } catch (const std::exception &) {
+      ProblemFail(invalid_code, "retained_bundle",
+                  core::ProblemKind::integrity_failed);
     }
     if (selected == nullptr) {
-      CoreFail(std::string(unavailable_code),
-               "the Manager-selected retained bundle is absent");
+      ProblemFail(unavailable_code, "retained_bundle_id",
+                  core::ProblemKind::missing);
     }
     Require(selected->value().cell_graph.cell_id.value() == config_.cell_id &&
                 selected->value().cell_graph.graph_revision.value() ==
                     graph_revision &&
                 selected->retained_bundle_id().value() == retained_bundle_id,
-            std::string(invalid_code),
-            "the independently verified bundle does not match the active cell "
-            "and graph selection");
+            invalid_code, "retained_bundle", core::ProblemKind::mismatch);
 
     // Retained bundles are immutable content-addressed products. Verify once
     // for each Manager-selected identity in this process, then reuse the
@@ -721,9 +751,7 @@ AppliedProgramProjection::VerifiedActiveBundle(
               graph_revision &&
           verified_active_bundle_->retained_bundle_id().value() ==
               retained_bundle_id,
-      std::string(invalid_code),
-      "the cached verified bundle does not match the active cell and "
-      "graph selection");
+      invalid_code, "retained_bundle", core::ProblemKind::mismatch);
   return verified_active_bundle_;
 }
 
@@ -732,11 +760,11 @@ CanonicalValue AppliedProgramProjection::NodeEnvironment(
   const auto &manager_section = RequiredSection(runtime_root, "manager");
   const auto &manager_payload = RequiredMember(manager_section, "payload");
   if (std::holds_alternative<std::nullptr_t>(manager_payload.storage())) {
-    CoreFail("node_environment_projection_unavailable",
-             "Manager has no current or last-valid active-bundle selection");
+    ProblemFail("node_environment_projection_unavailable",
+                "sections.manager.payload", core::ProblemKind::missing);
   }
   Require(manager_payload.is_object(), "node_environment_projection_invalid",
-          "Manager active-bundle selection is not an object");
+          "sections.manager.payload", core::ProblemKind::wrong_type);
   const auto &active = RequiredMember(manager_payload, "active");
   const auto retained_bundle_id = RequiredString(active, "retained_bundle_id");
   const auto graph_revision = RequiredString(active, "graph_revision");
@@ -745,7 +773,8 @@ CanonicalValue AppliedProgramProjection::NodeEnvironment(
   const auto manager_converged = RequiredBool(manager_runtime, "converged");
   Require(manager_ready == manager_converged,
           "node_environment_projection_invalid",
-          "Manager readiness and runtime convergence disagree");
+          "sections.manager.payload.runtime.converged",
+          core::ProblemKind::mismatch);
 
   const auto active_bundle = VerifiedActiveBundle(
       retained_bundle_id, graph_revision, "node_environment_projection_invalid",
@@ -756,7 +785,13 @@ CanonicalValue AppliedProgramProjection::NodeEnvironment(
     projection =
         node_environment_projection_.Project(*active_bundle, manager_converged);
   } catch (const NodeEnvironmentProjectionError &error) {
-    CoreFail("node_environment_projection_invalid", error.what());
+    auto failure =
+        core::ProblemError(error.problem())
+            .Within("node_environment")
+            .AsError("node_environment_projection_invalid");
+    if (!error.external_text().empty())
+      core::SetExternalText(failure, error.external_text());
+    throw OperatorAlarmError(std::move(failure));
   }
   const auto semantic_digest = content_identity::framed_sha256(
       kNodeEnvironmentProjectionIdentityDomain,
@@ -765,8 +800,8 @@ CanonicalValue AppliedProgramProjection::NodeEnvironment(
     node_environment_generation_ = 1U;
   } else if (semantic_digest != previous_node_environment_digest_) {
     Require(node_environment_generation_ < kMaximumSafeInteger,
-            "node_environment_projection_invalid",
-            "node environment projection generation is exhausted");
+            "node_environment_projection_invalid", "source_generation",
+            core::ProblemKind::out_of_range);
     ++node_environment_generation_;
   }
   previous_node_environment_digest_ = semantic_digest;
@@ -810,7 +845,7 @@ CanonicalValue AppliedProgramProjection::Program(const CanonicalValue &runtime_r
   const auto bundle = retained_bundle_source_.get_verified(
       core::RetainedBundleId(RequiredString(prepared, "retained_bundle_id")));
   Require(bundle != nullptr, "program_applied_selection_invalid",
-          "active retained bundle is unavailable");
+          "retained_bundle_id", core::ProblemKind::missing);
   std::shared_ptr<const deployment::ProgramBindingContract> program;
   try {
     program = program_repository_.get_verified(core::ProgramRevision(program_revision),
@@ -819,7 +854,7 @@ CanonicalValue AppliedProgramProjection::Program(const CanonicalValue &runtime_r
     program = nullptr;
   }
   Require(program != nullptr, "program_applied_selection_unavailable",
-          "the named Program revision is no longer retained");
+          "program_revision", core::ProblemKind::missing);
   return CanonicalValue(CanonicalValue::Object{
       {"program", program->normalized_program_root()},
       {"program_revision", CanonicalValue(program_revision)}});
@@ -832,7 +867,7 @@ CanonicalValue AppliedProgramProjection::Binding(const CanonicalValue &runtime_r
   const auto bundle = retained_bundle_source_.get_verified(
       core::RetainedBundleId(RequiredString(prepared, "retained_bundle_id")));
   Require(bundle != nullptr, "program_applied_selection_invalid",
-          "active retained bundle is unavailable");
+          "retained_bundle_id", core::ProblemKind::missing);
   std::shared_ptr<const deployment::ProgramBinding> binding;
   try {
     const auto model_map = LoadActiveProgramModelMap(*bundle, retained_model_map_source_);
@@ -843,7 +878,7 @@ CanonicalValue AppliedProgramProjection::Binding(const CanonicalValue &runtime_r
     binding = nullptr;
   }
   Require(binding != nullptr, "program_applied_selection_unavailable",
-          "the named Program binding is no longer retained");
+          "program_binding_id", core::ProblemKind::missing);
   return CanonicalValue(CanonicalValue::Object{
       {"program_binding", binding->normalized_root()},
       {"program_binding_id", CanonicalValue(program_binding_id)}});
@@ -853,23 +888,25 @@ CanonicalValue AppliedProgramProjection::ComponentFrameLookup(const CanonicalVal
                                                               const CanonicalValue &request) {
   constexpr auto invalid = "component_frame_lookup_invalid";
   Require(request.is_object() && request.as_object().size() == 4U, invalid,
-          "component frame lookup has an invalid closed shape");
+          "request", core::ProblemKind::cardinality);
   for (const auto field : {"schema_version", "retained_bundle_id", "graph_revision", "frame"})
-    Require(request.find_object_member(field) != nullptr, invalid, "component frame lookup field is missing");
+    Require(request.find_object_member(field) != nullptr, invalid, field,
+            core::ProblemKind::missing);
   const auto string_field = [&](const CanonicalValue &object, std::string_view field) {
     const auto *value = object.find_object_member(field);
     const auto *text = value == nullptr ? nullptr : std::get_if<std::string>(&value->storage());
-    Require(text != nullptr && !text->empty(), invalid, "component frame lookup field must be text");
+    Require(text != nullptr && !text->empty(), invalid, field,
+            core::ProblemKind::wrong_type);
     return *text;
   };
   Require(string_field(request, "schema_version") == "manyforge.component_frame_lookup.v1", invalid,
-          "component frame lookup version is unsupported");
+          "request.schema_version", core::ProblemKind::version_unsupported);
   const auto bundle_id = string_field(request, "retained_bundle_id");
   const auto graph_revision = string_field(request, "graph_revision");
   const auto &frame = *request.find_object_member("frame");
   Require(frame.is_object() && frame.as_object().size() == 2U &&
               frame.find_object_member("component_id") != nullptr && frame.find_object_member("frame_id") != nullptr,
-          invalid, "component frame reference has an invalid closed shape");
+          invalid, "request.frame", core::ProblemKind::cardinality);
   const auto component_id = string_field(frame, "component_id");
   const auto frame_id = string_field(frame, "frame_id");
   const auto valid_id = [](const std::string &id, bool component) {
@@ -883,18 +920,30 @@ CanonicalValue AppliedProgramProjection::ComponentFrameLookup(const CanonicalVal
            });
   };
   Require(valid_id(component_id, true) && valid_id(frame_id, false), invalid,
-          "component frame reference identity is invalid");
+          "request.frame", core::ProblemKind::invalid_identifier);
   const auto &record = ActiveAppliedRecord(runtime_root);
   const auto &prepared = RequiredMember(record, "prepared_activation");
   Require(RequiredString(prepared, "retained_bundle_id") == bundle_id &&
               RequiredString(prepared, "graph_revision") == graph_revision,
-          "component_frame_lookup_stale", "captured deployment is no longer active");
+          "component_frame_lookup_stale", "retained_bundle_id",
+          core::ProblemKind::stale);
   const auto bundle = retained_bundle_source_.get_verified(core::RetainedBundleId(bundle_id));
-  Require(bundle != nullptr, "program_applied_selection_invalid", "active retained bundle is unavailable");
+  Require(bundle != nullptr, "program_applied_selection_invalid",
+          "retained_bundle_id", core::ProblemKind::missing);
   const auto &components = bundle->value().cell_graph.controllable_components;
-  Require(std::any_of(components.begin(), components.end(), [&](const auto &component) {
-            return component.controllable_component_id.value() == component_id;
-          }), "component_reference_missing", "component is absent from the retained deployment");
+  const bool component_exists =
+      std::any_of(components.begin(), components.end(), [&](const auto &component) {
+        return component.controllable_component_id.value() == component_id;
+      });
+  if (!component_exists) {
+    link::ErrorDetailsComponentReferenceT details;
+    details.component_id = component_id;
+    details.problem =
+        std::make_unique<core::ValidationProblem>(core::ProblemError::Problem(
+            "request.frame.component_id", core::ProblemKind::missing));
+    throw OperatorAlarmError(
+        core::MakeError("component_reference_missing", std::move(details)));
+  }
   const auto model_map = LoadActiveProgramModelMap(*bundle, retained_model_map_source_);
   const deployment::CompositionComponentModelFrame *selected = nullptr;
   for (const auto &path : model_map.frame_paths()) {
@@ -902,10 +951,11 @@ CanonicalValue AppliedProgramProjection::ComponentFrameLookup(const CanonicalVal
     if (candidate == nullptr || candidate->controllable_component_id.value() != component_id ||
         candidate->frame_role_id.value() != frame_id) continue;
     Require(selected == nullptr || *selected == *candidate, "frame_missing",
-            "component frame is ambiguous in the retained model");
+            "request.frame", core::ProblemKind::ambiguous_reference);
     selected = candidate;
   }
-  Require(selected != nullptr, "frame_missing", "component frame is absent from the retained model");
+  Require(selected != nullptr, "frame_missing", "request.frame",
+          core::ProblemKind::missing);
   return CanonicalValue(CanonicalValue::Object{
       {"schema_version", CanonicalValue("manyforge.component_frame_lookup_result.v1")},
       {"retained_bundle_id", CanonicalValue(bundle_id)},
@@ -921,8 +971,8 @@ CanonicalValue AppliedProgramProjection::ActiveFrameFacts(const CanonicalValue &
   const auto &prepared = RequiredMember(record, "prepared_activation");
   Require(RequiredString(prepared, "retained_bundle_id") ==
               RequiredString(identities, "retained_bundle_id"),
-          "program_applied_selection_unavailable",
-          "the named retained bundle is not the active one");
+          "program_applied_selection_unavailable", "retained_bundle_id",
+          core::ProblemKind::mismatch);
   return FrameFacts(identities);
 }
 
@@ -933,12 +983,12 @@ CanonicalValue AppliedProgramProjection::FrameFacts(const CanonicalValue &identi
   const auto bundle =
       retained_bundle_source_.get_verified(core::RetainedBundleId(bundle_id));
   Require(bundle != nullptr, "program_applied_selection_unavailable",
-          "the named retained bundle is no longer retained");
+          "retained_bundle_id", core::ProblemKind::missing);
   const auto revision = RequiredString(identities, "program_revision");
   const auto program =
       program_repository_.get_verified(core::ProgramRevision(revision), *bundle);
   Require(program != nullptr, "program_applied_selection_unavailable",
-          "the named Program revision is no longer retained");
+          "program_revision", core::ProblemKind::missing);
   const auto model_map = LoadActiveProgramModelMap(*bundle, retained_model_map_source_);
   return deployment::CaptureProgramFrameFacts(
       program->value(), model_map, RequiredString(identities, "record_digest"),
@@ -950,19 +1000,19 @@ CanonicalValue ManagerStatusProjection(const CanonicalValue &runtime_root) {
   const auto &section = RequiredSection(runtime_root, "manager");
   const auto *payload = section.find_object_member("payload");
   if (payload == nullptr || !payload->is_object())
-    CoreFail("manager_source_unavailable",
-             "manager source has no current or last-valid payload");
+    ProblemFail("manager_source_unavailable", "sections.manager.payload",
+                core::ProblemKind::missing);
   const auto *version = payload->find_object_member("api_version");
   if (version == nullptr || !version->is_string() ||
       version->as_string() != "manyforge.manager_source.v2")
-    CoreFail("manager_source_invalid",
-             "Manager source payload version is unsupported");
+    ProblemFail("manager_source_invalid", "payload.api_version",
+                core::ProblemKind::version_unsupported);
   const auto *active = payload->find_object_member("active");
   const auto *empty =
       active != nullptr ? active->find_object_member("canonical_empty") : nullptr;
   if (empty == nullptr || !empty->is_bool())
-    CoreFail("manager_source_invalid",
-             "Manager source active.canonical_empty must be a boolean");
+    ProblemFail("manager_source_invalid", "payload.active.canonical_empty",
+                core::ProblemKind::wrong_type);
   const auto member = [&](const std::string_view name) {
     const auto *value = section.find_object_member(name);
     return value != nullptr ? *value : CanonicalValue(nullptr);
@@ -989,7 +1039,8 @@ CanonicalValue ManagerGraphProjection(const CanonicalValue &runtime_root) {
       *status.find_object_member("status")->find_object_member("active");
   const auto *graph = active.find_object_member("cell_graph");
   if (graph == nullptr || !graph->is_object())
-    CoreFail("manager_source_invalid", "Manager source has no active graph");
+    ProblemFail("manager_source_invalid", "payload.active.cell_graph",
+                core::ProblemKind::missing);
   const auto member = [&](const std::string_view name) {
     const auto *value = active.find_object_member(name);
     return value != nullptr ? *value : CanonicalValue(nullptr);
@@ -1176,6 +1227,10 @@ CanonicalValue L2RunStartValue(const std::string_view read, CanonicalValue value
   if (read == "applied_program") return L2Program(value);
   if (read == "manager_graph") return L2Graph(value);
   if (read == "manager_status") return L2Status(value);
+  // l2.fbs AppliedStatus has no `message` (OD-516 (3.7)): the reader renders
+  // `non_executable`, or the catalog's `program_not_selected`. The one-shot
+  // socket's answer keeps it for its REST readers.
+  if (read == "applied_status") return Without(value, {"message"});
   if (read == "node_environment") {
     // The engine's palette check (OD-470 (ay), l2.fbs NodeEnvironmentProjection)
     // reads the installed environment beside the active one.

@@ -1,6 +1,7 @@
 #include "execution_host_responses.hpp"
 #include <gtest/gtest.h>
 #include <manyforge_core/io_condition_evaluator.hpp>
+#include <manyforge_core/types/typed_error.hpp>
 
 namespace manyforge::roboplan_backend::host_detail {
 namespace {
@@ -295,7 +296,7 @@ TEST(GlobalRuleEventResponseTest,
       core::IoConditionOperandDTO{core::IoConditionValueDTO{false}});
   const auto checked = core::CheckIoCondition(
       std::move(signal), {8U, 8U, 8U, 8U, 128U, 1024U});
-  ASSERT_TRUE(checked.ok()) << checked.error().message;
+  ASSERT_TRUE(checked.ok()) << core::ErrorJson(checked.error());
   catalog->rules.front().condition =
       std::make_shared<const core::CheckedIoCondition>(checked.value());
   catalog->rules.front().required_signal_sources = {
@@ -350,15 +351,16 @@ TEST(GlobalRuleEventResponseTest, NotifyUnknownIncludesTypedReasonAndCatalogIden
   core::IoRuleStateBaselineDTO baseline{
       catalog->context,
       {{catalog->rules.front().policy_id, core::IoGlobalRuleState::kUnknown,
-        std::nullopt, core::ErrorDTO{"io_watch_bound_exceeded", "watch unavailable", {{"limit", "4"}}}}}};
+        std::nullopt,
+        core::MakeError("execution_rejected", core::ErrorReason::io_watch_bound_exceeded)}}};
   const auto fields = InterruptRuleEventMetadataFields(
       core::IoRuleStateProjectionDTO{core::IoRuleStateProjectionStatusDTO::kReady, baseline, catalog});
   const auto &row = Field(fields, "interrupt_rule_state_baseline")
                         .find_object_member("snapshot")->find_object_member("states")->as_array().front();
   EXPECT_EQ(row.find_object_member("state")->as_string(), "unknown");
   const auto &reason = *row.find_object_member("unavailable_reason");
-  EXPECT_EQ(reason.find_object_member("code")->as_string(), "io_watch_bound_exceeded");
-  EXPECT_EQ(reason.find_object_member("details")->find_object_member("limit")->as_string(), "4");
+  EXPECT_EQ(reason.find_object_member("code")->as_string(), "execution_rejected");
+  EXPECT_EQ(reason.find_object_member("reason")->as_string(), "io_watch_bound_exceeded");
 }
 
 // A member's state names its owner and role; an
@@ -369,7 +371,7 @@ TEST(ComponentStateResponseTest, CarriesOwnerRoleAndFaultConcerns) {
   member.owner_id = "lite6";
   member.role = "arm";
   member.lifecycle = core::ComponentLifecycle::kOffline;
-  member.reason = core::ComponentStateReason{"owner_unavailable", "through lite6: rebooting"};
+  member.reason = core::ComponentStateReason{"owner_unavailable"};
   const auto value = ComponentStateValue(member);
   EXPECT_EQ(value.find_object_member("owner_id")->as_string(), "lite6");
   EXPECT_EQ(value.find_object_member("role")->as_string(), "arm");
@@ -379,9 +381,16 @@ TEST(ComponentStateResponseTest, CarriesOwnerRoleAndFaultConcerns) {
   core::ComponentState owner;
   owner.component_id = "lite6";
   owner.lifecycle = core::ComponentLifecycle::kFault;
-  owner.fault = core::Fault{core::FaultCode::kVendorFault, "C33", true,
-                            core::FaultOperatorAction::kRecover, "C33", "I/O module",
-                            {"lite6_robot_controller_io"}, 0};
+  core::Fault fault;
+  fault.code = core::FaultCode::kVendorFault;
+  fault.clearable = true;
+  fault.operator_action = core::FaultOperatorAction::kRecover;
+  fault.vendor_code = "C33";
+  core::ExternalText vendor_text;
+  vendor_text.text = "I/O module";
+  fault.external_text = std::move(vendor_text);
+  fault.concerns = {"lite6_robot_controller_io"};
+  owner.fault = std::make_shared<const core::Fault>(fault);
   const auto owned = ComponentStateValue(owner);
   EXPECT_EQ(owned.find_object_member("owner_id"), nullptr);
   EXPECT_EQ(owned.find_object_member("role"), nullptr);
@@ -390,30 +399,47 @@ TEST(ComponentStateResponseTest, CarriesOwnerRoleAndFaultConcerns) {
   ASSERT_EQ(concerns->as_array().size(), 1U);
   EXPECT_EQ(concerns->as_array()[0].as_string(), "lite6_robot_controller_io");
 
-  owner.fault->concerns.clear();
+  fault.concerns.clear();
+  owner.fault = std::make_shared<const core::Fault>(std::move(fault));
   EXPECT_EQ(ComponentStateValue(owner).find_object_member("fault")->find_object_member("concerns"),
             nullptr);
   EXPECT_EQ(owned.find_object_member("fault")->find_object_member("details"), nullptr);
 }
 
 // A fault and a stop carry the UTC time of `since_ns` (the int64 encoding:
-// decimal text above 2^53 - 1); a launch fault carries its output tail.
-TEST(ComponentStateResponseTest, CarriesSinceUtcAndFaultDetails) {
+// decimal text above 2^53 - 1); a launch fault carries its output text.
+TEST(ComponentStateResponseTest, CarriesSinceUtcAndFaultExternalText) {
   core::ComponentState state;
   state.component_id = "lite6_robot";
   state.lifecycle = core::ComponentLifecycle::kFault;
-  state.fault = core::Fault{core::FaultCode::kProcessExited, "controller launch exited", true,
-                            core::FaultOperatorAction::kRecover, std::nullopt, std::nullopt,
-                            {}, 4};
-  state.fault->since_utc_ns = 1'795'122'990'477'663'500;
-  state.fault->details = {{"output_tail", "[ros2_control_node-2]: driver failed"}};
-  state.stop = core::ComponentStop{core::StopCode::kEstop, "E-stop", "C2", std::nullopt, 5};
+  core::Fault launch_fault;
+  launch_fault.code = core::FaultCode::kProcessExited;
+  launch_fault.clearable = true;
+  launch_fault.operator_action = core::FaultOperatorAction::kRecover;
+  launch_fault.since_ns = 4;
+  launch_fault.since_utc_ns = 1'795'122'990'477'663'500;
+  core::ExternalText output_tail;
+  output_tail.text = "[ros2_control_node-2]: driver failed";
+  launch_fault.external_text = std::move(output_tail);
+  // HOST D-H10: the exit's typed details ride on the fault's JSON form.
+  link::ErrorDetailsComponentFaultT exit;
+  exit.pid = 4242;
+  exit.core_dumped = true;
+  launch_fault.details.Set(std::move(exit));
+  state.fault = std::make_shared<const core::Fault>(std::move(launch_fault));
+  state.stop = core::ComponentStop{core::StopCode::kEstop, "C2", std::nullopt, 5, 0};
   state.stop->since_utc_ns = 7;
   const auto value = ComponentStateValue(state);
   const auto *fault = value.find_object_member("fault");
   EXPECT_EQ(fault->find_object_member("since_utc_ns")->as_string(), "1795122990477663500");
-  EXPECT_EQ(fault->find_object_member("details")->find_object_member("output_tail")->as_string(),
+  EXPECT_EQ(fault->find_object_member("external_text")->find_object_member("text")->as_string(),
             "[ros2_control_node-2]: driver failed");
+  const auto *details = fault->find_object_member("details");
+  ASSERT_NE(details, nullptr);
+  ASSERT_NE(details->find_object_member("pid"), nullptr);
+  EXPECT_EQ(details->find_object_member("pid")->as_number(), 4242.0);
+  ASSERT_NE(details->find_object_member("core_dumped"), nullptr);
+  EXPECT_TRUE(details->find_object_member("core_dumped")->as_bool());
   EXPECT_EQ(value.find_object_member("stop")->find_object_member("since_utc_ns")->as_number(), 7.0);
 }
 
@@ -422,16 +448,17 @@ TEST(ComponentStateResponseTest, CarriesTypedStopOnOwnerAndLatchCause) {
   owner.component_id = "lite6";
   owner.lifecycle = core::ComponentLifecycle::kPrepared;
   owner.activity = core::ComponentActivity::kIdle;
-  owner.stop = core::ComponentStop{core::StopCode::kEstop, "E-stop not cleared",
-                                    "C2", "Emergency stop", 42};
+  core::ExternalText stop_text;
+  stop_text.text = "Emergency stop";
+  owner.stop = core::ComponentStop{core::StopCode::kEstop, "C2", std::move(stop_text), 42, 0};
   const auto state = ComponentStateValue(owner);
   const auto *stop = state.find_object_member("stop");
   ASSERT_NE(stop, nullptr);
   ASSERT_NE(stop->find_object_member("code"), nullptr);
   EXPECT_EQ(stop->find_object_member("code")->as_string(), "estop");
-  EXPECT_EQ(stop->find_object_member("message")->as_string(), "E-stop not cleared");
+  EXPECT_EQ(stop->find_object_member("external_text")->find_object_member("text")->as_string(),
+            "Emergency stop");
   EXPECT_EQ(stop->find_object_member("vendor_code")->as_string(), "C2");
-  EXPECT_EQ(stop->find_object_member("vendor_text")->as_string(), "Emergency stop");
   EXPECT_NE(stop->find_object_member("since_ns"), nullptr);
   EXPECT_EQ(state.find_object_member("fault"), nullptr);
 
@@ -448,11 +475,11 @@ TEST(ComponentStateResponseTest, CarriesTypedStopOnOwnerAndLatchCause) {
   EXPECT_EQ(cause.find_object_member("fault"), nullptr);
 
   owner.stop->vendor_code.reset();
-  owner.stop->vendor_text.reset();
+  owner.stop->external_text.reset();
   const auto without_vendor = ComponentStateValue(owner);
   ASSERT_NE(without_vendor.find_object_member("stop"), nullptr);
   EXPECT_EQ(without_vendor.find_object_member("stop")->find_object_member("vendor_code"), nullptr);
-  EXPECT_EQ(without_vendor.find_object_member("stop")->find_object_member("vendor_text"), nullptr);
+  EXPECT_EQ(without_vendor.find_object_member("stop")->find_object_member("external_text"), nullptr);
   owner.stop.reset();
   EXPECT_EQ(ComponentStateValue(owner).find_object_member("stop"), nullptr);
 }

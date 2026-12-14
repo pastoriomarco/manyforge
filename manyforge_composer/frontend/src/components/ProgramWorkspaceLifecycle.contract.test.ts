@@ -50,7 +50,8 @@ function workspace(draftId: string, revision: number): ProgramWorkspaceResponse 
 function ended(kind: 'program_apply' | 'program_revert', stepSource: ApplyStepSource | null): ApplyCommandRow {
   return {
     kind, requestKey: 'a'.repeat(32), step: stepSource === null ? 'previewing' : 'applying',
-    stepSource, acceptedAtNs: '1', end: { outcome: 'succeeded', code: null, details: null, finishedAtNs: '2' },
+    stepSource, components: null, acceptedAtNs: '1',
+    end: { outcome: 'succeeded', error: null, finishedAtNs: '2' },
   };
 }
 

@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <manyforge_core/types/scene_pose_source_policy.hpp>
+#include <manyforge_core/types/typed_error.hpp>
 #include <manyforge_deployment/canonical_value.hpp>
 #include <set>
 #include <stdexcept>
@@ -18,14 +19,17 @@ namespace manyforge::deployment {
 /// deadbands. One row per `scene_resource_id`; sorted by
 /// (source_id, scene_resource_id). Defaults (zero deadband, zero offset,
 /// identity orientation) are absent in the canonical encoding.
-/// Throws std::invalid_argument (`scene_pose_source_duplicate_object` for a
-/// second row of the same object).
+/// Throws core::ProblemError at `scene_pose_sources[i]...` (a second row of
+/// the same object: `scene_pose_sources[i].scene_resource_id`, duplicate).
 inline std::vector<core::ScenePoseSourcePolicyDTO>
 DecodeScenePoseSources(const CanonicalValue &value) {
+  using core::ProblemError;
+  using core::ProblemKind;
+  const std::string label = "scene_pose_sources";
   const auto &rows = value.as_array();
   if (rows.size() > 128U)
-    throw std::invalid_argument("scene_pose_sources exceeds 128 bindings");
-  const auto closed = [](const CanonicalValue &object,
+    throw ProblemError(label, ProblemKind::too_large);
+  const auto closed = [](const CanonicalValue &object, const std::string &path,
                          std::initializer_list<std::string_view> required,
                          std::initializer_list<std::string_view> optional) {
     std::size_t present = 0U;
@@ -33,115 +37,116 @@ DecodeScenePoseSources(const CanonicalValue &value) {
       present += object.find_object_member(name) ? 1U : 0U;
     for (const auto name : required)
       if (!object.find_object_member(name))
-        throw std::invalid_argument("scene pose-source binding misses " +
-                                    std::string(name));
+        throw ProblemError(path + "." + std::string(name), ProblemKind::missing);
     if (object.as_object().size() != required.size() + present)
-      throw std::invalid_argument(
-          "scene pose-source binding has unknown fields");
+      throw ProblemError(path, ProblemKind::unknown_member);
   };
-  const auto text = [](const CanonicalValue &object, const char *name,
-                       std::size_t min, std::size_t max) -> std::string {
+  const auto text = [](const CanonicalValue &object, const std::string &path,
+                       const char *name, std::size_t min,
+                       std::size_t max) -> std::string {
     const auto *field = object.find_object_member(name);
     if (!field || !field->is_string() || field->as_string().size() < min ||
         field->as_string().size() > max)
-      throw std::invalid_argument(
-          std::string("invalid scene pose-source binding field ") + name);
+      throw ProblemError(path + "." + name, ProblemKind::invalid_value);
     return field->as_string();
   };
-  const auto number = [](const CanonicalValue &object, const char *name,
-                         double fallback) -> double {
+  const auto number = [](const CanonicalValue &object, const std::string &path,
+                         const char *name, double fallback) -> double {
     const auto *field = object.find_object_member(name);
     if (!field)
       return fallback;
     const auto *value = std::get_if<double>(&field->storage());
     if (!value || !std::isfinite(*value))
-      throw std::invalid_argument(
-          std::string("invalid scene pose-source number ") + name);
+      throw ProblemError(path + "." + name, ProblemKind::invalid_value);
     return *value;
   };
   const auto nonnegative = [&](const CanonicalValue &object,
+                               const std::string &path,
                                const char *name) -> double {
-    const auto result = number(object, name, 0.0);
+    const auto result = number(object, path, name, 0.0);
     if (result < 0.0)
-      throw std::invalid_argument(
-          std::string("scene pose-source field must be nonnegative: ") + name);
+      throw ProblemError(path + "." + name, ProblemKind::out_of_range);
     return result;
   };
-  const auto vector = [&](const CanonicalValue &object, const char *name,
-                          auto fallback) {
+  const auto vector = [&](const CanonicalValue &object, const std::string &path,
+                          const char *name, auto fallback) {
     const auto *field = object.find_object_member(name);
     if (!field)
       return fallback;
     if (!field->is_array() || field->as_array().size() != fallback.size())
-      throw std::invalid_argument(
-          std::string("invalid scene pose-source vector ") + name);
+      throw ProblemError(path + "." + name, ProblemKind::invalid_value);
     for (std::size_t i = 0; i != fallback.size(); ++i) {
       const auto *item = std::get_if<double>(&field->as_array()[i].storage());
       if (!item || !std::isfinite(*item))
-        throw std::invalid_argument(
-            std::string("invalid scene pose-source vector ") + name);
+        throw ProblemError(path + "." + name, ProblemKind::invalid_value);
       fallback[i] = *item;
     }
     return fallback;
   };
-  const auto key = [&](const CanonicalValue &value) -> core::ScenePoseSourceKeyDTO {
+  const auto key = [&](const CanonicalValue &value,
+                       const std::string &path) -> core::ScenePoseSourceKeyDTO {
     if (!value.is_object() || value.as_object().size() != 1U)
-      throw std::invalid_argument(
-          "scene pose-source source_key must have exactly one member");
+      throw ProblemError(path, ProblemKind::cardinality);
     if (const auto *entity = value.find_object_member("simulation_entity")) {
-      closed(*entity, {"entity", "source_header_frame_id"},
+      const auto at = path + ".simulation_entity";
+      closed(*entity, at, {"entity", "source_header_frame_id"},
              {"local_position_xyz", "local_orientation_xyzw"});
       return core::ScenePoseSimulationEntityKeyDTO{
-          text(*entity, "entity", 1U, 1024U),
-          text(*entity, "source_header_frame_id", 0U, 1024U),
-          vector(*entity, "local_position_xyz",
+          text(*entity, at, "entity", 1U, 1024U),
+          text(*entity, at, "source_header_frame_id", 0U, 1024U),
+          vector(*entity, at, "local_position_xyz",
                  std::array<double, 3>{0.0, 0.0, 0.0}),
-          vector(*entity, "local_orientation_xyzw",
+          vector(*entity, at, "local_orientation_xyzw",
                  std::array<double, 4>{0.0, 0.0, 0.0, 1.0})};
     }
     if (const auto *selector = value.find_object_member("detection3d")) {
-      closed(*selector,
+      const auto at = path + ".detection3d";
+      closed(*selector, at,
              {"class_id", "detection_id", "confidence_min",
               "max_position_variance_m2", "selection"},
              {});
       core::ScenePoseDetection3dKeyDTO result{
-          text(*selector, "class_id", 0U, 1024U),
-          text(*selector, "detection_id", 0U, 1024U),
-          number(*selector, "confidence_min", 0.0),
-          nonnegative(*selector, "max_position_variance_m2"),
-          text(*selector, "selection", 0U, 16U)};
+          text(*selector, at, "class_id", 0U, 1024U),
+          text(*selector, at, "detection_id", 0U, 1024U),
+          number(*selector, at, "confidence_min", 0.0),
+          nonnegative(*selector, at, "max_position_variance_m2"),
+          text(*selector, at, "selection", 0U, 16U)};
       if (result.selection != "" && result.selection != "first" &&
           result.selection != "best_score")
-        throw std::invalid_argument(
-            "unsupported scene pose-source detection3d selection");
+        throw ProblemError(at + ".selection", ProblemKind::unsupported);
       return result;
     }
-    throw std::invalid_argument("unsupported scene pose-source source_key");
+    throw ProblemError(path, ProblemKind::unsupported);
   };
   std::vector<core::ScenePoseSourcePolicyDTO> result;
-  for (const auto &row : rows) {
-    closed(row, {"scene_resource_id", "source_id", "source_key", "apply_policy"},
+  for (std::size_t index = 0; index != rows.size(); ++index) {
+    const auto &row = rows[index];
+    const auto at = label + "[" + std::to_string(index) + "]";
+    closed(row, at,
+           {"scene_resource_id", "source_id", "source_key", "apply_policy"},
            {"deadband_translation_m", "deadband_rotation_rad"});
     core::ScenePoseSourcePolicyDTO binding{
-        text(row, "source_id", 1U, 256U),
-        text(row, "scene_resource_id", 1U, 256U),
-        key(*row.find_object_member("source_key")),
-        text(row, "apply_policy", 1U, 256U),
-        nonnegative(row, "deadband_translation_m"),
-        nonnegative(row, "deadband_rotation_rad")};
+        text(row, at, "source_id", 1U, 256U),
+        text(row, at, "scene_resource_id", 1U, 256U),
+        key(*row.find_object_member("source_key"), at + ".source_key"),
+        text(row, at, "apply_policy", 1U, 256U),
+        nonnegative(row, at, "deadband_translation_m"),
+        nonnegative(row, at, "deadband_rotation_rad")};
     if (binding.apply_policy != "observe_only" &&
         binding.apply_policy != "before_planning" &&
         binding.apply_policy != "between_nodes" &&
         binding.apply_policy != "continuous" &&
         binding.apply_policy != "continuous_unattached" &&
         binding.apply_policy != "continuous_relative_to_attached")
-      throw std::invalid_argument("unsupported scene pose-source apply policy");
+      throw ProblemError(at + ".apply_policy", ProblemKind::unsupported);
     result.push_back(std::move(binding));
   }
   std::set<std::string_view> objects;
-  for (const auto &binding : result)
-    if (!objects.insert(binding.scene_resource_id).second)
-      throw std::invalid_argument("scene_pose_source_duplicate_object");
+  for (std::size_t index = 0; index != result.size(); ++index)
+    if (!objects.insert(result[index].scene_resource_id).second)
+      throw ProblemError(label + "[" + std::to_string(index) +
+                             "].scene_resource_id",
+                         ProblemKind::duplicate);
   std::sort(result.begin(), result.end(), [](const auto &a, const auto &b) {
     return std::tie(a.source_id, a.scene_resource_id) <
            std::tie(b.source_id, b.scene_resource_id);

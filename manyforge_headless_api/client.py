@@ -15,7 +15,7 @@ import httpx
 from websockets.sync.client import ClientConnection, connect as connect_websocket
 
 from .control_protocol import CONTROL_RECEIVED_MONOTONIC_NS_HEADER
-from .identity import format_request_key, http_request_key
+from .identity import HISTORY_EVENT_ID_PATTERN, format_request_key, http_request_key
 from .internal_http import INTERNAL_HTTP_CLIENT_LIMITS
 from .native import (
     MAX_ASSISTANT_MODE_CONTEXT_RESPONSE_BYTES,
@@ -95,6 +95,10 @@ class HeadlessClientError(RuntimeError):
         details: Mapping[str, Any] | None = None,
         response: Mapping[str, Any] | None = None,
         producer: str = "headless_api",
+        reason: str | None = None,
+        cause: Mapping[str, Any] | None = None,
+        external_text: Mapping[str, Any] | None = None,
+        reference: Mapping[str, Any] | None = None,
     ) -> None:
         super().__init__(message)
         self.code = code
@@ -103,6 +107,11 @@ class HeadlessClientError(RuntimeError):
         self.response = dict(response) if response is not None else None
         # The owner that produced the refusal, as the headless API reported it.
         self.producer = producer
+        # The typed error's other members (C18, C19), as the owner sent them.
+        self.reason = reason
+        self.cause = None if cause is None else deepcopy(dict(cause))
+        self.external_text = None if external_text is None else deepcopy(dict(external_text))
+        self.reference = None if reference is None else deepcopy(dict(reference))
 
 
 class HeadlessExecutionObservationStream:
@@ -289,6 +298,13 @@ class HeadlessHttpClient:
             details=normalized_details,
             response=value,
             producer=producer if isinstance(producer, str) and producer else "headless_api",
+            reason=carrier.get("reason") if isinstance(carrier.get("reason"), str) else None,
+            cause=carrier.get("cause") if isinstance(carrier.get("cause"), dict) else None,
+            external_text=(
+                carrier.get("external_text")
+                if isinstance(carrier.get("external_text"), dict) else None
+            ),
+            reference=carrier.get("reference") if isinstance(carrier.get("reference"), dict) else None,
         )
 
     @staticmethod
@@ -1430,6 +1446,11 @@ class HeadlessHttpClient:
         if not 1 <= sequence <= 9_007_199_254_740_991:
             raise ValueError("history sequence must be a positive safe integer")
         return self.request("GET", f"/api/execution/history/{sequence}")
+
+    def history_event(self, event_id: str) -> dict[str, Any]:
+        if re.fullmatch(HISTORY_EVENT_ID_PATTERN, event_id) is None:
+            raise ValueError("history event id must be event-<32 hex>")
+        return self.request("GET", f"/api/execution/history/events/{event_id}")
 
     def historian_health(self) -> dict[str, Any]:
         return self.request("GET", "/api/execution/history/health")

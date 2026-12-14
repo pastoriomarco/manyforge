@@ -184,8 +184,6 @@ TEST(BoundedStopControlExecutorTest, ConstructionPublishesReadinessAndEnforcesFi
   SteadyClock clock;
   RecordingReceiver receiver;
   EXPECT_THROW(BoundedStopControlExecutor(0U, clock, receiver), std::invalid_argument);
-  EXPECT_THROW(BoundedStopControlExecutor(kMaximumStopControlWorkSlots + 1U, clock, receiver),
-               std::invalid_argument);
 
   BoundedStopControlExecutor executor(2U, clock, receiver);
   EXPECT_EQ(executor.capacity(), 2U);
@@ -327,17 +325,45 @@ TEST(BoundedStopControlExecutorTest, DeadlineClaimCannotConsumeConcurrentCancelR
   }
 }
 
-TEST(BoundedStopControlExecutorTest, DedicatedFullStopSlotProgressesAtMaximumCorrelationCapacity) {
+TEST(BoundedStopControlExecutorTest, EveryConfiguredParticipantLanePublishesWithoutAllocation) {
+  GatedClock clock;
+  RecordingReceiver receiver;
+  constexpr std::size_t lanes = 80U;
+  constexpr TimePoint deadline = std::chrono::nanoseconds(10s).count();
+  BoundedStopControlExecutor executor(lanes, clock, receiver);
+  ASSERT_EQ(executor.capacity(), lanes);
+
+  tracked_allocations = 0U;
+  track_allocations = true;
+  for (std::size_t index = 0U; index < lanes; ++index) {
+    const StopControlWorkToken token{static_cast<std::uint32_t>(index), 1U};
+    executor.ArmDeadline(token, deadline);
+    executor.Publish(token);
+  }
+  track_allocations = false;
+
+  EXPECT_EQ(tracked_allocations, 0U);
+  ASSERT_TRUE(receiver.WaitForCount(lanes));
+  clock.time.store(deadline);
+  executor.CloseIngress();
+  ASSERT_TRUE(executor.DrainFor(1s));
+  ASSERT_TRUE(receiver.WaitForCount(2U * lanes));
+  for (std::size_t index = 0U; index < lanes; ++index) {
+    EXPECT_EQ(receiver.Count(StopControlWorkToken{static_cast<std::uint32_t>(index), 1U}), 2U);
+  }
+}
+
+TEST(BoundedStopControlExecutorTest, LastConfiguredParticipantLaneProgresses) {
   SteadyClock clock;
   RecordingReceiver receiver;
-  BoundedStopControlExecutor executor(kMaximumStopControlWorkSlots, clock, receiver);
-  const StopControlWorkToken full_stop{
-      static_cast<std::uint32_t>(kMaximumStopControlWorkSlots - 1U), 7U};
-  executor.Publish(full_stop);
+  constexpr std::uint32_t lanes = 65U;
+  BoundedStopControlExecutor executor(lanes, clock, receiver);
+  const StopControlWorkToken last_lane{lanes - 1U, 7U};
+  executor.Publish(last_lane);
   ASSERT_TRUE(receiver.WaitForCount(1U));
   executor.CloseIngress();
   ASSERT_TRUE(executor.DrainFor(1s));
-  EXPECT_EQ(receiver.Count(full_stop), 1U);
+  EXPECT_EQ(receiver.Count(last_lane), 1U);
 }
 
 TEST(BoundedStopControlExecutorTest,

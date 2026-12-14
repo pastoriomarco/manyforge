@@ -18,10 +18,10 @@
 #include <limits>
 #include <manyforge_core/component_stream_health.hpp>
 #include <manyforge_core/ports/iio_signal_ingress.hpp>
+#include <manyforge_core/types/typed_error.hpp>
 #include <memory>
 #include <mutex>
 #include <optional>
-#include <stdexcept>
 #include <utility>
 
 namespace manyforge::core {
@@ -57,8 +57,7 @@ class IoSourceIngressSender final {
         accepting_(!prepared_driver_generation),
         enabled_(!prepared_driver_generation),
         driver_generation_(prepared_driver_generation.value_or(0U)) {
-    if (!clock_)
-      throw std::invalid_argument("I/O ingress sender requires its shared clock");
+    if (!clock_) throw ProblemError("clock", ProblemKind::missing);
   }
 
   IoSourceIngressAcquisitionReceipt CaptureAcquisition(

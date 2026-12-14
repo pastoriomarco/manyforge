@@ -102,8 +102,9 @@ class CollisionWorldSnapshotBuilder {
   /// hashed, and ready to be wrapped in
   /// `std::make_shared<const CollisionWorldSnapshot>(...)`.
   ///
-  /// On failure: `Result::Err` with `ErrorCode::kInvariantViolation`
-  /// and an `ErrorDTO::detail` carrying a human-readable explanation.
+  /// On failure: `Result::Err` with `invariant_violation` and its typed
+  /// problem (the field path, with the body id where one is at hand); a
+  /// content-identity failure carries the identity error as its cause.
   /// The builder is left in an unspecified state; do not reuse it
   /// after a failed `build()`.
   [[nodiscard]] Result<CollisionWorldSnapshot> build();

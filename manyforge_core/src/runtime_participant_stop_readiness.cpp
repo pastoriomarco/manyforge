@@ -12,11 +12,8 @@ namespace manyforge::core {
 namespace {
 
 template <typename Value>
-[[nodiscard]] Result<Value> invalid(std::string reason) {
-  return Result<Value>::Err(
-      ErrorDTO{std::string(to_string(ErrorCode::kInvariantViolation)),
-               "runtime participant Stop readiness is not an exact reconciled product",
-               {{"reason", std::move(reason)}}});
+[[nodiscard]] Result<Value> invalid(ErrorReason reason) {
+  return Result<Value>::Err(MakeError(ErrorCode::kInvariantViolation, reason));
 }
 
 [[nodiscard]] std::vector<ResourceId> participant_resources(
@@ -138,22 +135,22 @@ Result<RuntimeParticipantStopReadiness> verify_runtime_participant_stop_readines
   const auto& plan = value.resolved_stop_base_plan;
   if (value.expected_controller_domain != expected_controller_domain.value()) {
     return invalid<RuntimeParticipantStopReadiness>(
-        "runtime_participant_stop_controller_domain_referent_mismatch");
+        ErrorReason::runtime_participant_stop_controller_domain_referent_mismatch);
   }
   if (value.controllable_component_id.empty() ||
       value.controllable_component_id != binding.controllable_component_id ||
       !value.component_lifecycle_generation.nonzero() ||
       value.component_lifecycle_generation.value() > kMaximumIJsonInteger) {
     return invalid<RuntimeParticipantStopReadiness>(
-        "runtime_participant_stop_component_generation_invalid");
+        ErrorReason::runtime_participant_stop_component_generation_invalid);
   }
   if (!binding.control_path.has_value()) {
     return invalid<RuntimeParticipantStopReadiness>(
-        "runtime_participant_stop_control_path_missing");
+        ErrorReason::runtime_participant_stop_control_path_missing);
   }
   if (!VerifyResolvedStopBasePlan(plan).ok()) {
     return invalid<RuntimeParticipantStopReadiness>(
-        "runtime_participant_stop_base_plan_unverified");
+        ErrorReason::runtime_participant_stop_base_plan_unverified);
   }
 
   const auto& path = *binding.control_path;
@@ -173,21 +170,21 @@ Result<RuntimeParticipantStopReadiness> verify_runtime_participant_stop_readines
       plan.stop_evidence_policy_id != path.stop_evidence_policy_id ||
       plan.stop_evidence_policy_revision != path.stop_evidence_policy_revision) {
     return invalid<RuntimeParticipantStopReadiness>(
-        "runtime_participant_stop_base_plan_join_invalid");
+        ErrorReason::runtime_participant_stop_base_plan_join_invalid);
   }
   if (!expected_controller_domain_matches(value.expected_controller_domain, binding, path, plan)) {
     return invalid<RuntimeParticipantStopReadiness>(
-        "runtime_participant_stop_controller_domain_join_invalid");
+        ErrorReason::runtime_participant_stop_controller_domain_join_invalid);
   }
 
   const auto resources = participant_resources(binding);
   if (resources.empty() || !nominal_scope_matches(plan, path, resources)) {
     return invalid<RuntimeParticipantStopReadiness>(
-        "runtime_participant_stop_nominal_scope_invalid");
+        ErrorReason::runtime_participant_stop_nominal_scope_invalid);
   }
   if (!nominal_runtime_target_matches(plan, binding, path)) {
     return invalid<RuntimeParticipantStopReadiness>(
-        "runtime_participant_stop_nominal_target_invalid");
+        ErrorReason::runtime_participant_stop_nominal_target_invalid);
   }
   return Result<RuntimeParticipantStopReadiness>::Ok(
       RuntimeParticipantStopReadiness(std::move(value)));
@@ -198,7 +195,7 @@ Result<RuntimeParticipantStopReadiness> rebind_runtime_participant_stop_readines
   constexpr std::uint64_t kMaximumIJsonInteger = 9'007'199'254'740'991ULL;
   if (!generation.nonzero() || generation.value() > kMaximumIJsonInteger) {
     return invalid<RuntimeParticipantStopReadiness>(
-        "runtime_participant_stop_component_generation_invalid");
+        ErrorReason::runtime_participant_stop_component_generation_invalid);
   }
   auto value = verified.value();
   value.component_lifecycle_generation = generation;
@@ -233,7 +230,7 @@ Result<RuntimeParticipantStopReadiness> rebind_runtime_participant_stop_readines
           new_binding.supporting_capability_provider_paths ||
       old_binding.runtime_unit_epochs != new_binding.runtime_unit_epochs) {
     return invalid<RuntimeParticipantStopReadiness>(
-        "runtime_participant_stop_product_rebind_changes_controller");
+        ErrorReason::runtime_participant_stop_product_rebind_changes_controller);
   }
   const auto predecessor_check = verify_runtime_participant_stop_readiness(
       verified.value(), predecessor, expected_domain);

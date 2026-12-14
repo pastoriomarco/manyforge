@@ -119,7 +119,7 @@ TEST_F(
   const auto applied = Applied();
   const auto context = CompileAppliedProgramBlackboardContext(
       applied, program, binding, *bundle);
-  ASSERT_TRUE(context.ok()) << context.error().message;
+  ASSERT_TRUE(context.ok()) << context.error().code;
   EXPECT_EQ(context.value().active_publication_generation,
             applied.publication_generation);
   EXPECT_EQ(context.value().program_binding.get(), &binding->value());
@@ -168,7 +168,7 @@ TEST_F(
                                    binding->program_binding_id()}};
   const auto loaded =
       LoadSelectedProgramProducts(selection, *bundle, *map, package, {});
-  ASSERT_TRUE(loaded.ok()) << loaded.error().message;
+  ASSERT_TRUE(loaded.ok()) << loaded.error().code;
   ASSERT_NE(loaded.value().program, nullptr);
   ASSERT_NE(loaded.value().binding, nullptr);
   EXPECT_EQ(loaded.value().binding->program_binding_id(), binding->program_binding_id());
@@ -176,21 +176,22 @@ TEST_F(
       selection, *bundle, static_cast<const d::VerifiedRetainedModelMap *>(nullptr),
       package, {});
   ASSERT_FALSE(no_map.ok());
-  EXPECT_EQ(no_map.error().details.at("reason"), "program_selected_products_unavailable");
+  EXPECT_TRUE(core::HasReason(
+      no_map.error(), core::ErrorReason::program_selected_products_unavailable));
   EXPECT_EQ(loaded.value().program->canonical_program_bytes(),
             program->canonical_program_bytes());
   EXPECT_EQ(loaded.value().binding->canonical_bytes(),
             binding->canonical_bytes());
   const auto unbound = LoadSelectedProgramProducts(std::nullopt, *bundle,
       static_cast<const d::VerifiedRetainedModelMap *>(nullptr), package, {});
-  ASSERT_TRUE(unbound.ok()) << unbound.error().message;
+  ASSERT_TRUE(unbound.ok()) << unbound.error().code;
   EXPECT_EQ(unbound.value().program, nullptr);
   EXPECT_EQ(unbound.value().binding, nullptr);
   const auto primary = root / "empty-program-root";
   ASSERT_TRUE(std::filesystem::create_directory(primary));
   const auto artifact =
       LoadSelectedProgramProducts(selection, *bundle, *map, primary, package);
-  ASSERT_TRUE(artifact.ok()) << artifact.error().message;
+  ASSERT_TRUE(artifact.ok()) << artifact.error().code;
   EXPECT_EQ(artifact.value().binding->canonical_bytes(),
             binding->canonical_bytes());
   EXPECT_FALSE(
@@ -199,7 +200,8 @@ TEST_F(
   foreign_revision->program_revision = c::ProgramRevision(kDigestA.value());
   const auto foreign = LoadSelectedProgramProducts(foreign_revision, *bundle, *map, package, {});
   ASSERT_FALSE(foreign.ok());
-  EXPECT_EQ(foreign.error().details.at("reason"), "program_selected_products_unavailable");
+  EXPECT_TRUE(core::HasReason(
+      foreign.error(), core::ErrorReason::program_selected_products_unavailable));
 }
 
 } // namespace

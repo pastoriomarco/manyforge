@@ -14,6 +14,7 @@
 #include <roboplan/core/types.hpp>
 #include <string>
 #include <vector>
+#include <manyforge_core/types/typed_error.hpp>
 
 using namespace manyforge::roboplan_backend;
 using namespace manyforge::core;
@@ -63,7 +64,17 @@ TEST(CartesianPathFidelityTest,
             (std::vector<std::size_t>{0, 2, 2, 4, 6}));
   const auto invalid = verify_cartesian_path_fidelity_controlled(
       requested, actual, 1e-6, 1e-6, {}, std::array<std::size_t, 2>{2, 1});
-  EXPECT_FALSE(invalid.ok());
+  ASSERT_FALSE(invalid.ok());
+  EXPECT_TRUE(HasReason(invalid.error(),
+                        ErrorReason::cartesian_waypoint_correspondence_invalid));
+  // The refusal carries its (empty) progress evidence, as the text form did.
+  const auto *invalid_details =
+      DetailsOf<manyforge::link::ErrorDetailsCartesianPathT>(invalid.error());
+  ASSERT_NE(invalid_details, nullptr);
+  ASSERT_TRUE(invalid_details->fraction_completed.has_value());
+  EXPECT_EQ(*invalid_details->fraction_completed, 0.0);
+  ASSERT_TRUE(invalid_details->first_failing_waypoint_index.has_value());
+  EXPECT_EQ(*invalid_details->first_failing_waypoint_index, 0U);
   auto detour = actual;
   detour[3](1, 3) = 0.1;
   const auto failed = verify_cartesian_path_fidelity_controlled(
@@ -86,7 +97,7 @@ TEST(CartesianPathFidelityTest,
   const auto result = verify_cartesian_path_fidelity_controlled(
       requested, requested, 1e-6, 1e-3, {},
       std::array<std::size_t, 4>{0, 1, 2, 3});
-  ASSERT_TRUE(result.ok()) << result.error().message;
+  ASSERT_TRUE(result.ok()) << ErrorJson(result.error());
   ASSERT_TRUE(result.value().complete);
   EXPECT_EQ(result.value().waypoint_actual_sample_indices,
             (std::vector<std::size_t>{0, 1, 2, 3}));
@@ -200,8 +211,7 @@ TEST(CartesianTrajectoryContractTest,
       trajectory_detail::validate_and_normalize_cartesian_trajectory_output(
           invalid_start, invalid_start.joint_names, control);
   ASSERT_TRUE(start_error.has_value());
-  EXPECT_EQ(start_error->details.at("reason"),
-            "cartesian_trajectory_sample_invalid");
+  EXPECT_TRUE(HasReason(*start_error, ErrorReason::cartesian_trajectory_sample_invalid));
   EXPECT_TRUE(std::isnan(invalid_start.velocities.front()[0]));
 
   auto invalid_end = make_trajectory();
@@ -211,8 +221,7 @@ TEST(CartesianTrajectoryContractTest,
       trajectory_detail::validate_and_normalize_cartesian_trajectory_output(
           invalid_end, invalid_end.joint_names, control);
   ASSERT_TRUE(end_error.has_value());
-  EXPECT_EQ(end_error->details.at("reason"),
-            "cartesian_trajectory_sample_invalid");
+  EXPECT_TRUE(HasReason(*end_error, ErrorReason::cartesian_trajectory_sample_invalid));
   EXPECT_TRUE(std::isinf(invalid_end.accelerations.back()[0]));
 }
 
@@ -270,8 +279,7 @@ TEST(CartesianTrajectoryContractTest,
   const auto error = trajectory_detail::validate_cartesian_trajectory_output(
       trajectory, trajectory.joint_names, control);
   ASSERT_TRUE(error.has_value());
-  EXPECT_EQ(error->details.at("reason"),
-            "cartesian_trajectory_sample_invalid");
+  EXPECT_TRUE(HasReason(*error, ErrorReason::cartesian_trajectory_sample_invalid));
   EXPECT_DOUBLE_EQ(trajectory.times.front(), -0.1);
   EXPECT_DOUBLE_EQ(trajectory.velocities.front()[0], 0.4);
   EXPECT_DOUBLE_EQ(trajectory.accelerations.back()[0], 0.1);
@@ -355,8 +363,7 @@ TEST(CartesianTrajectoryContractTest,
     const auto invalid = trajectory_detail::check_quintic_position_bounds(
         rest, rest, duration, -1.0, 1.0, 0.0, 1, control);
     ASSERT_FALSE(invalid.ok());
-    EXPECT_EQ(invalid.error().details.at("reason"),
-              "quintic_position_bounds_input_invalid");
+    EXPECT_TRUE(HasReason(invalid.error(), ErrorReason::quintic_position_bounds_input_invalid));
   }
   EXPECT_FALSE(trajectory_detail::check_quintic_position_bounds(
                    rest, rest, 1.0, 1.0, -1.0, 0.0, 1, control)
@@ -372,15 +379,14 @@ TEST(CartesianTrajectoryContractTest,
       rest, rest, std::numeric_limits<double>::max(), -1.0, 1.0,
       0.0, 1, control);
   ASSERT_FALSE(overflow.ok());
-  EXPECT_EQ(overflow.error().details.at("reason"),
-            "quintic_position_bounds_arithmetic_overflow");
+  EXPECT_TRUE(HasReason(overflow.error(), ErrorReason::quintic_position_bounds_arithmetic_overflow));
   const auto expanded_overflow =
       trajectory_detail::check_quintic_position_bounds(
           rest, rest, 1.0, -1.0, std::numeric_limits<double>::max(),
           std::numeric_limits<double>::max(), 1, control);
   ASSERT_FALSE(expanded_overflow.ok());
-  EXPECT_EQ(expanded_overflow.error().details.at("reason"),
-            "quintic_position_bounds_arithmetic_overflow");
+  EXPECT_TRUE(HasReason(expanded_overflow.error(),
+                        ErrorReason::quintic_position_bounds_arithmetic_overflow));
 }
 
 TEST(CartesianTrajectoryContractTest,
@@ -395,13 +401,12 @@ TEST(CartesianTrajectoryContractTest,
       rest, rest, 1.0, -1.0, 1.0, 0.0, 1,
       {[] { return true; }, [] { return false; }});
   ASSERT_FALSE(cancelled.ok());
-  EXPECT_EQ(cancelled.error().details.at("reason"),
-            "planning_cancelled_by_interrupt");
+  EXPECT_TRUE(HasReason(cancelled.error(), ErrorReason::planning_cancelled_by_interrupt));
   const auto expired = trajectory_detail::check_quintic_position_bounds(
       rest, rest, 1.0, -1.0, 1.0, 0.0, 1,
       {[] { return false; }, [] { return true; }});
   ASSERT_FALSE(expired.ok());
-  EXPECT_EQ(expired.error().details.at("reason"), "planning_timeout");
+  EXPECT_TRUE(HasReason(expired.error(), ErrorReason::planning_timeout));
 }
 
 TEST(CartesianTrajectoryContractTest,
@@ -433,7 +438,7 @@ TEST(CartesianTrajectoryContractTest,
           request, trajectory, model_velocity_limits, model_acceleration_limits,
           control);
 
-  ASSERT_TRUE(envelope.ok()) << envelope.error().message;
+  ASSERT_TRUE(envelope.ok()) << ErrorJson(envelope.error());
   ASSERT_TRUE(envelope.value().complete);
   EXPECT_NEAR(envelope.value().velocity_ratio, 1.875, 1e-10);
   EXPECT_NEAR(envelope.value().acceleration_ratio,
@@ -495,6 +500,51 @@ TEST(CartesianTrajectoryContractTest,
 }
 
 TEST(CartesianTrajectoryContractTest,
+     UnboundedMotionModelRefusalNamesItsGroup) {
+  // Prismatic travel too large for a finite conservative radius: the motion
+  // model cannot be bounded, and the refusal names the group it was asked for.
+  const std::string urdf = R"(
+<robot name="cartesian_unbounded_radius">
+  <link name="base"/>
+  <joint name="slide_1" type="prismatic">
+    <parent link="base"/><child link="link_1"/>
+    <axis xyz="1 0 0"/><limit lower="-1e308" upper="1e308" effort="1" velocity="1"/>
+  </joint>
+  <link name="link_1"/>
+  <joint name="slide_2" type="prismatic">
+    <parent link="link_1"/><child link="tip"/>
+    <axis xyz="1 0 0"/><limit lower="-1e308" upper="1e308" effort="1" velocity="1"/>
+  </joint>
+  <link name="tip"/>
+</robot>)";
+  const std::string srdf = R"(
+<robot name="cartesian_unbounded_radius">
+  <group name="arm">
+    <joint name="slide_1"/>
+    <joint name="slide_2"/>
+  </group>
+</robot>)";
+  auto scene = std::make_shared<roboplan::Scene>(
+      "cartesian_unbounded_radius",
+      roboplan::loadUrdfSceneDescriptionFromXml(urdf));
+  const auto imported = scene->importSrdf(srdf);
+  ASSERT_TRUE(imported.has_value()) << imported.error();
+  const auto group = scene->getJointGroupInfo("arm");
+  ASSERT_TRUE(group.has_value()) << group.error();
+  const auto bounds =
+      trajectory_detail::resolve_cartesian_kinematic_motion_bounds(
+          scene, "arm", group->joint_names);
+  ASSERT_FALSE(bounds.ok());
+  EXPECT_TRUE(HasReason(
+      bounds.error(),
+      ErrorReason::cartesian_trajectory_interpolant_joint_mapping_invalid));
+  const auto *details =
+      DetailsOf<manyforge::link::ErrorDetailsCartesianPathT>(bounds.error());
+  ASSERT_NE(details, nullptr);
+  EXPECT_EQ(details->group_id, "arm");
+}
+
+TEST(CartesianTrajectoryContractTest,
      FrameDynamicsIncludesMultipleMimicDerivativesExactly) {
   const std::string urdf = R"(
 <robot name="cartesian_mimic_chain">
@@ -535,7 +585,7 @@ TEST(CartesianTrajectoryContractTest,
   const auto bounds =
       trajectory_detail::resolve_cartesian_kinematic_motion_bounds(
           scene, "arm", group->joint_names);
-  ASSERT_TRUE(bounds.ok()) << bounds.error().message;
+  ASSERT_TRUE(bounds.ok()) << ErrorJson(bounds.error());
   EXPECT_DOUBLE_EQ(
       static_cast<double>(bounds.value().prismatic_amplification[0]), 9.0);
 
@@ -566,7 +616,7 @@ TEST(CartesianTrajectoryContractTest,
       trajectory_detail::measure_cartesian_frame_dynamics_envelope(
           request, path, scene, trajectory, control);
 
-  ASSERT_TRUE(envelope.ok()) << envelope.error().message;
+  ASSERT_TRUE(envelope.ok()) << ErrorJson(envelope.error());
   ASSERT_TRUE(envelope.value().complete);
   // A rest-to-rest unit quintic peaks at 1.875 * delta / duration.
   // This serial chain moves (1 + 2 + 6) times the source coordinate.
@@ -796,7 +846,7 @@ TEST(CartesianTrajectoryDynamicsTest,
     const auto envelope =
         trajectory_detail::measure_cartesian_frame_dynamics_envelope(
             request, path, scene, trajectory, control);
-    ASSERT_TRUE(envelope.ok()) << envelope.error().message;
+    ASSERT_TRUE(envelope.ok()) << ErrorJson(envelope.error());
     ASSERT_TRUE(envelope.value().complete);
     const double certified = envelope.value().linear_speed_ratio * limit;
     SCOPED_TRACE("curve " + std::to_string(curve));
@@ -815,23 +865,25 @@ TEST(CartesianBackendErrorMappingTest,
   const auto stalled = map_cartesian_backend_failure(
       "Cartesian differential IK stalled near a singularity", 0.375, 2U);
   EXPECT_EQ(stalled.code, kErrorCartesianIncomplete);
-  EXPECT_EQ(stalled.details.at("reason"), "cartesian_tracking_stalled");
-  EXPECT_DOUBLE_EQ(std::stod(stalled.details.at("fraction_completed")),
-                   0.375);
-  EXPECT_EQ(stalled.details.at("first_failing_waypoint_index"), "2");
-  EXPECT_EQ(stalled.details.at("failure_stage"), "cartesian_tracking");
+  EXPECT_TRUE(HasReason(stalled, ErrorReason::cartesian_tracking_stalled));
+  const auto *stalled_details = DetailsOf<manyforge::link::ErrorDetailsCartesianPathT>(stalled);
+  ASSERT_NE(stalled_details, nullptr);
+  ASSERT_TRUE(stalled_details->fraction_completed.has_value());
+  EXPECT_DOUBLE_EQ(*stalled_details->fraction_completed, 0.375);
+  ASSERT_TRUE(stalled_details->first_failing_waypoint_index.has_value());
+  EXPECT_EQ(*stalled_details->first_failing_waypoint_index, 2U);
+  EXPECT_EQ(stalled_details->failure_stage, "cartesian_tracking");
 
   const auto tolerance = map_cartesian_backend_failure(
       "Reached maximum number of control steps", 0.75, 3U);
   EXPECT_EQ(tolerance.code, kErrorCartesianIncomplete);
-  EXPECT_EQ(tolerance.details.at("reason"),
-            "cartesian_path_tolerance_exceeded");
+  EXPECT_TRUE(HasReason(tolerance, ErrorReason::cartesian_path_tolerance_exceeded));
 
   const auto retime = map_cartesian_backend_failure(
       "TOPP-RA time parameterization failed", 1.0, std::nullopt);
   EXPECT_EQ(retime.code, kErrorPlanningFailed);
-  EXPECT_EQ(retime.details.at("reason"),
-            "cartesian_time_parameterization_failed");
-  EXPECT_EQ(retime.details.at("failure_stage"),
-            "cartesian_time_parameterization");
+  EXPECT_TRUE(HasReason(retime, ErrorReason::cartesian_time_parameterization_failed));
+  const auto *retime_details = DetailsOf<manyforge::link::ErrorDetailsPlanningFailureT>(retime);
+  ASSERT_NE(retime_details, nullptr);
+  EXPECT_EQ(retime_details->failure_stage, "cartesian_time_parameterization");
 }

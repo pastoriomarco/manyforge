@@ -59,9 +59,10 @@ public:
                                                  const std::array<double, 3> &center_of_mass_m,
                                                  std::chrono::nanoseconds timeout,
                                                  std::stop_token cancellation) const override;
-  [[nodiscard]] XArmServiceCallResult SetDigitalOutput(XArmIoBank bank, int ionum, bool value,
-                                                       std::chrono::nanoseconds timeout,
-                                                       std::stop_token cancellation) const override;
+  [[nodiscard]] std::optional<std::int64_t>
+  SendDigitalOutput(XArmIoBank bank, int ionum, bool value,
+                    std::function<void(std::int32_t vendor_return)> answered) const override;
+  void ForgetDigitalOutput(XArmIoBank bank, std::int64_t request) const override;
   [[nodiscard]] XArmServiceCallResult SystemControl(int value, std::chrono::nanoseconds timeout,
                                                     std::stop_token cancellation) const override;
 

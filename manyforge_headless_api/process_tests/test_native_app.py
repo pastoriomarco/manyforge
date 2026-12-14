@@ -14,6 +14,8 @@ import time
 from fastapi.testclient import TestClient
 import pytest
 
+from manyforge_headless_api.process_tests.manager_shutdown import wait_manager_exit
+
 from manyforge_headless_api.app import create_app
 from manyforge_headless_api.native import HeadlessApiConfig, NativeHeadlessCore
 
@@ -179,19 +181,25 @@ def _start_manager(root: Path) -> subprocess.Popen[bytes]:
         if all(path.exists() for path in required):
             return process
         time.sleep(0.01)
-    process.terminate()
-    process.wait(timeout=5)
-    raise RuntimeError("Manager did not open its command and status sockets")
+    failure = RuntimeError("Manager did not open its command and status sockets")
+    try:
+        _stop_manager(process)
+    except subprocess.TimeoutExpired as exc:
+        raise failure from exc
+    raise failure
 
 
 def _stop_manager(process: subprocess.Popen[bytes]) -> None:
+    already_failing = sys.exception() is not None
     if process.poll() is None:
         process.terminate()
         try:
-            process.wait(timeout=5)
+            wait_manager_exit(process)
         except subprocess.TimeoutExpired:
             process.kill()
             process.wait(timeout=5)
+            if not already_failing:
+                raise
 
 
 def _wait_runtime(client: TestClient, *, complete: bool) -> dict:

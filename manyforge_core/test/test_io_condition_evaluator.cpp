@@ -1,4 +1,5 @@
 #include <gtest/gtest.h>
+#include <manyforge_core/types/typed_error.hpp>
 
 #include <array>
 #include <cmath>
@@ -208,10 +209,10 @@ TEST(IoConditionEvaluatorTest, MissingInvalidTypedValuesAndWorkspaceReturnErrorN
   ASSERT_TRUE(checked.ok());
   const auto absent = evaluate(checked.value());
   ASSERT_FALSE(absent.ok());
-  EXPECT_EQ(absent.error().details.at("reason"), "io_condition_input_count_mismatch");
+  EXPECT_TRUE(HasReason(absent.error(), ErrorReason::io_condition_input_count_mismatch));
   const auto wrong_type = evaluate(checked.value(), {4.0});
   ASSERT_FALSE(wrong_type.ok());
-  EXPECT_EQ(wrong_type.error().details.at("reason"), "io_condition_input_type_mismatch");
+  EXPECT_TRUE(HasReason(wrong_type.error(), ErrorReason::io_condition_input_type_mismatch));
   const std::vector<IoConditionValueDTO> values{std::int64_t(4)};
   EXPECT_FALSE(EvaluateIoCondition(checked.value(), values, {}).ok());
   EXPECT_TRUE(evaluate(checked.value(), values).value());
@@ -230,7 +231,7 @@ TEST(IoConditionEvaluatorTest, NonfiniteLiteralsAndKnownValuesRefuseBeforeBoolea
     ASSERT_TRUE(checked.ok());
     const auto result = evaluate(checked.value(), {invalid});
     ASSERT_FALSE(result.ok());
-    EXPECT_EQ(result.error().details.at("reason"), "io_condition_value_nonfinite");
+    EXPECT_TRUE(HasReason(result.error(), ErrorReason::io_condition_value_nonfinite));
   }
 }
 
@@ -305,7 +306,7 @@ TEST(IoConditionEvaluatorTest, BorrowedTypedInputsReuseSnapshotAndRejectUnknownB
   inputs[0] = nullptr;
   const auto unknown = EvaluateIoCondition(checked.value(), inputs, workspace);
   ASSERT_FALSE(unknown.ok());
-  EXPECT_EQ(unknown.error().details.at("reason"), "io_condition_input_unknown");
+  EXPECT_TRUE(HasReason(unknown.error(), ErrorReason::io_condition_input_unknown));
 }
 
 }  // namespace

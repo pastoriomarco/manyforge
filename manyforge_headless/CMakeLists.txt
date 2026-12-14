@@ -256,7 +256,14 @@ target_link_libraries(manyforge_gateway PUBLIC
   manyforge::engine_link
   Threads::Threads
   # The event follower's JSON view of the typed MFEV frames (schema_json).
-  PRIVATE manyforge::link_schema_canonical)
+  PRIVATE manyforge::link_schema_canonical
+  # GatewayError carries the one typed error (core::ErrorDTO, OD-516 (3.2));
+  # its object-API type stays out of the public header (forward declared).
+  manyforge_core)
+# The object-API readers' folder before the plain readers engine_link brings
+# (the same order as manyforge_headless_py).
+target_include_directories(manyforge_gateway BEFORE PRIVATE
+  $<TARGET_PROPERTY:manyforge_link_schema_object_api,INTERFACE_INCLUDE_DIRECTORIES>)
 set_target_properties(manyforge_gateway PROPERTIES POSITION_INDEPENDENT_CODE ON)
 if(MANYFORGE_HEADLESS_BUILD_PYTHON)
   target_sources(manyforge_headless_py PRIVATE
@@ -386,8 +393,10 @@ if(BUILD_TESTING)
   add_executable(test_manager_command_clients
     test/test_manager_command_clients.cpp)
   target_link_libraries(test_manager_command_clients PRIVATE
+    manyforge::link_schema_object_api
     manyforge::private_stream
     manyforge_gateway
+    manyforge_core
     GTest::gtest_main)
   gtest_discover_tests(test_manager_command_clients
     PROPERTIES TIMEOUT ${MANYFORGE_HEADLESS_GTEST_TIMEOUT_SECONDS})
@@ -398,13 +407,31 @@ if(BUILD_TESTING)
     manyforge::private_stream
     manyforge_headless_owner_publication
     GTest::gtest_main)
+  # The frame fixture its lean-refusal test shares with the Headless API's
+  # recorder test.
+  target_compile_definitions(test_manager_status_stream PRIVATE
+    MANYFORGE_HEADLESS_API_TESTS_DIR="${CMAKE_CURRENT_SOURCE_DIR}/../manyforge_headless_api/tests")
   gtest_discover_tests(test_manager_status_stream
+    PROPERTIES TIMEOUT ${MANYFORGE_HEADLESS_GTEST_TIMEOUT_SECONDS})
+
+  # Allocation counts of the status stream's writer and of a scene change's
+  # publication (OD-400 amendment): replaces the global operator new, so it
+  # is its own binary.
+  add_executable(test_manager_status_stream_allocations
+    test/test_manager_status_stream_allocations.cpp)
+  target_link_libraries(test_manager_status_stream_allocations PRIVATE
+    manyforge::private_stream
+    manyforge_headless_owner_publication
+    GTest::gtest_main)
+  gtest_discover_tests(test_manager_status_stream_allocations
     PROPERTIES TIMEOUT ${MANYFORGE_HEADLESS_GTEST_TIMEOUT_SECONDS})
 
   foreach(_gateway_test test_gateway_core test_gateway_events test_program_link
       test_program_engine_sockets test_engine_link_codec test_engine_link)
     add_executable(${_gateway_test} test/${_gateway_test}.cpp)
+    # First: core's headers need the object-API readers ahead of the plain ones.
     target_link_libraries(${_gateway_test} PRIVATE
+      manyforge::link_schema_object_api
       manyforge_gateway
       GTest::gtest_main)
     gtest_discover_tests(${_gateway_test}
@@ -430,14 +457,14 @@ if(BUILD_TESTING)
   target_include_directories(test_gateway_events_host PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}/../manyforge_roboplan/src")
   target_link_libraries(test_gateway_events_host PRIVATE
-    manyforge_gateway manyforge_core GTest::gtest_main)
+    manyforge::link_schema_object_api manyforge_gateway manyforge_core GTest::gtest_main)
   gtest_discover_tests(test_gateway_events_host
     PROPERTIES TIMEOUT ${MANYFORGE_HEADLESS_GTEST_TIMEOUT_SECONDS})
   # OD-418 (3): the Manager's silent-engine gate; its refusal is a typed
   # LinkError (the object API, manager_link_error_internal.hpp).
   add_executable(test_engine_silence test/test_engine_silence.cpp)
   target_link_libraries(test_engine_silence PRIVATE
-    manyforge::link_schema_object_api GTest::gtest_main)
+    manyforge::link_schema_object_api manyforge_core GTest::gtest_main)
   gtest_discover_tests(test_engine_silence
     PROPERTIES TIMEOUT ${MANYFORGE_HEADLESS_GTEST_TIMEOUT_SECONDS})
 
@@ -455,7 +482,7 @@ if(BUILD_TESTING)
   add_executable(test_manager_link_refusal test/test_manager_link_refusal.cpp)
   target_include_directories(test_manager_link_refusal PRIVATE src)
   target_link_libraries(test_manager_link_refusal PRIVATE
-    manyforge::engine_link manyforge::event_historian GTest::gtest_main)
+    manyforge::link_schema_object_api manyforge::engine_link manyforge::event_historian GTest::gtest_main)
   gtest_discover_tests(test_manager_link_refusal
     PROPERTIES TIMEOUT ${MANYFORGE_HEADLESS_GTEST_TIMEOUT_SECONDS})
 
@@ -477,6 +504,9 @@ if(BUILD_TESTING)
     gtest_discover_tests(${_run_path_test}
       PROPERTIES TIMEOUT ${MANYFORGE_HEADLESS_GTEST_TIMEOUT_SECONDS})
   endforeach()
+  # The L2 reads through the link's strict reader (document_converter).
+  target_link_libraries(test_manager_status_projection PRIVATE
+    manyforge::link_schema_canonical)
 
   # History in the Manager and Headless's link to it (S1.10b).
   foreach(_history_test test_history_link test_history_records)
@@ -576,6 +606,7 @@ if(BUILD_TESTING)
     test/test_manager_local_exchange.cpp)
   target_link_libraries(test_manager_local_exchange PRIVATE
     manyforge::private_stream
+    manyforge_core
     GTest::gtest_main)
   gtest_discover_tests(test_manager_local_exchange
     PROPERTIES TIMEOUT ${MANYFORGE_HEADLESS_GTEST_TIMEOUT_SECONDS})
@@ -1284,7 +1315,7 @@ if(MANYFORGE_HEADLESS_BUILD_PYTHON AND BUILD_TESTING)
   target_compile_definitions(test_model_receiver_answers PRIVATE
     MANYFORGE_HEADLESS_PY_DIR="$<TARGET_FILE_DIR:manyforge_headless_py>")
   target_link_libraries(test_model_receiver_answers PRIVATE
-    manyforge_gateway manyforge_event_historian pybind11::embed GTest::gtest)
+    manyforge::link_schema_object_api manyforge_gateway manyforge_event_historian pybind11::embed GTest::gtest)
   add_dependencies(test_model_receiver_answers manyforge_headless_py)
   gtest_discover_tests(test_model_receiver_answers
     PROPERTIES TIMEOUT ${MANYFORGE_HEADLESS_GTEST_TIMEOUT_SECONDS})

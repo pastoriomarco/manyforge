@@ -3,6 +3,7 @@
 #include <manyforge_deployment/artifact_codec.hpp>
 #include <manyforge_deployment/runtime_contract_registry.hpp>
 #include <manyforge_core/types/application_identity.hpp>
+#include <manyforge_core/types/typed_error.hpp>
 #include <manyforge_private_stream/packet_framing.hpp>
 #include <fcntl.h>
 #include <poll.h>
@@ -183,7 +184,8 @@ std::size_t AtomicResponseCapacity(const int client) {
                    sizeof(requested)) != 0 ||
       ::getsockopt(client, SOL_SOCKET, SO_SNDBUF, &configured,
                    &configured_size) != 0) {
-    FailErrno("configure execution command response buffer");
+    throw core::ProblemError("execution_command.client_send_buffer", core::ProblemKind::unsupported,
+                             std::system_error(errno, std::generic_category()).what());
   }
   // Linux refuses a unix datagram longer than the send buffer minus 32 bytes.
   return std::min(kMaximumResponseBytes,
@@ -271,7 +273,8 @@ ExistingRegularFile(std::filesystem::path path, std::string_view label,
       continue;
     }
     if (count <= 0) {
-      FailErrno("mint execution-host epoch");
+      throw core::ProblemError("managed_runtime_epoch", core::ProblemKind::unsupported,
+                               std::system_error(errno, std::generic_category()).what());
     }
     offset += static_cast<std::size_t>(count);
   }
@@ -560,29 +563,40 @@ ReceiveManagedRuntimePacket(const int fd) {
   return std::string(buffer.data(), static_cast<std::size_t>(size));
 }
 
+/// The Manager scene exchange's typed problem: the schema path of what was
+/// refused and its kind; OS text, where the operating system named the
+/// failure, is the problem's outside text.
+[[noreturn]] void RefuseSceneExchange(const std::string &path, const core::ProblemKind kind,
+                                      std::string external_text = {}) {
+  throw core::ProblemError(path, kind, std::move(external_text));
+}
+
 [[nodiscard]] CanonicalValue
 ExchangeManagerCommand(const std::filesystem::path &manager_run_root,
                        CanonicalValue command,
                        const std::stop_token stop_token) {
-  Require(!stop_token.stop_requested(), "Manager scene request cancelled");
+  constexpr std::string_view kRequestPath = "manager_scene.request";
+  constexpr std::string_view kResponsePath = "manager_scene.response";
+  if (stop_token.stop_requested())
+    RefuseSceneExchange(std::string(kRequestPath), core::ProblemKind::stale);
   const auto bytes = content_identity::canonical_json(command);
-  Require(!bytes.empty() && bytes.size() <= kMaximumPacketBytes,
-          "Manager scene request is empty or oversized");
+  if (bytes.empty() || bytes.size() > kMaximumPacketBytes)
+    RefuseSceneExchange(std::string(kRequestPath), core::ProblemKind::too_large);
   const auto socket_path =
       manager_run_root / std::string(kManagerSocketFileName);
   const auto spelling = socket_path.string();
-  Require(spelling.size() < sizeof(sockaddr_un::sun_path),
-          "Manager command socket path is too long");
+  if (spelling.size() >= sizeof(sockaddr_un::sun_path))
+    RefuseSceneExchange(std::string(kRequestPath), core::ProblemKind::too_large);
   struct stat socket_status {};
-  Require(::lstat(socket_path.c_str(), &socket_status) == 0 &&
-              S_ISSOCK(socket_status.st_mode) &&
-              !S_ISLNK(socket_status.st_mode),
-          "Manager command path is not a local socket");
+  if (::lstat(socket_path.c_str(), &socket_status) != 0 ||
+      !S_ISSOCK(socket_status.st_mode) || S_ISLNK(socket_status.st_mode))
+    RefuseSceneExchange(std::string(kRequestPath), core::ProblemKind::unsupported);
 
   FileDescriptor descriptor(
       ::socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC | SOCK_NONBLOCK, 0));
   if (!descriptor) {
-    FailErrno("create Manager scene client socket");
+    RefuseSceneExchange(std::string(kRequestPath), core::ProblemKind::unsupported,
+                        std::system_error(errno, std::generic_category()).what());
   }
   // Wake an outstanding socket wait when the hosting execution surface drains.
   // The callback is destroyed before the descriptor, so it cannot affect a
@@ -597,71 +611,77 @@ ExchangeManagerCommand(const std::filesystem::path &manager_run_root,
                    &receive_buffer_bytes, sizeof(receive_buffer_bytes)) != 0 ||
       ::setsockopt(descriptor.get(), SOL_SOCKET, SO_SNDBUF, &send_buffer_bytes,
                    sizeof(send_buffer_bytes)) != 0) {
-    FailErrno("configure Manager scene client socket buffers");
+    RefuseSceneExchange(std::string(kRequestPath), core::ProblemKind::unsupported,
+                        std::system_error(errno, std::generic_category()).what());
   }
   sockaddr_un address{};
   address.sun_family = AF_UNIX;
   std::memcpy(address.sun_path, spelling.c_str(), spelling.size() + 1U);
   if (::connect(descriptor.get(), reinterpret_cast<sockaddr *>(&address),
                 sizeof(address)) != 0) {
-    Require(errno == EINPROGRESS || errno == EAGAIN,
-            std::string("connect to Manager command socket failed: ") +
-                std::system_error(errno, std::generic_category()).what());
+    if (errno != EINPROGRESS && errno != EAGAIN)
+      RefuseSceneExchange(std::string(kRequestPath), core::ProblemKind::unsupported,
+                          std::system_error(errno, std::generic_category()).what());
     pollfd connected{descriptor.get(), POLLOUT, 0};
-    Require(!stop_token.stop_requested(), "Manager scene request cancelled");
+    if (stop_token.stop_requested())
+      RefuseSceneExchange(std::string(kRequestPath), core::ProblemKind::stale);
     int ready = -1;
     do {
       ready = ::poll(&connected, 1, kManagerConnectDeadlineMilliseconds);
     } while (ready < 0 && errno == EINTR);
-    Require(ready > 0 && (connected.revents & POLLOUT) != 0,
-            "Manager command socket connection timed out");
+    if (ready <= 0 || (connected.revents & POLLOUT) == 0)
+      RefuseSceneExchange(std::string(kRequestPath), core::ProblemKind::unsupported);
     int socket_error = 0;
     socklen_t error_size = sizeof(socket_error);
-    Require(::getsockopt(descriptor.get(), SOL_SOCKET, SO_ERROR, &socket_error,
-                         &error_size) == 0 &&
-                error_size == sizeof(socket_error) && socket_error == 0,
-            "Manager command socket connection was rejected");
+    if (::getsockopt(descriptor.get(), SOL_SOCKET, SO_ERROR, &socket_error,
+                     &error_size) != 0 ||
+        error_size != sizeof(socket_error) || socket_error != 0)
+      RefuseSceneExchange(std::string(kRequestPath), core::ProblemKind::unsupported);
   }
 
   // OD-298 (a): no time limit once connected. Each wait ends on its event,
   // on the Manager closing the connection (POLLHUP) or on the stop token,
   // whose callback shuts the socket down (also POLLHUP).
   pollfd outbound{descriptor.get(), POLLOUT, 0};
-  Require(!stop_token.stop_requested(), "Manager scene request cancelled");
+  if (stop_token.stop_requested())
+    RefuseSceneExchange(std::string(kRequestPath), core::ProblemKind::stale);
   int ready = -1;
   do {
     ready = ::poll(&outbound, 1, -1);
   } while (ready < 0 && errno == EINTR);
-  Require(!stop_token.stop_requested(), "Manager scene request cancelled");
-  Require(ready > 0 && (outbound.revents & POLLOUT) != 0,
-          "Manager closed the connection before the scene request was sent");
+  if (stop_token.stop_requested())
+    RefuseSceneExchange(std::string(kRequestPath), core::ProblemKind::stale);
+  if (ready <= 0 || (outbound.revents & POLLOUT) == 0)
+    RefuseSceneExchange(std::string(kRequestPath), core::ProblemKind::unsupported);
   ssize_t sent = -1;
   do {
     sent = ::send(descriptor.get(), bytes.data(), bytes.size(), MSG_NOSIGNAL);
   } while (sent < 0 && errno == EINTR);
-  Require(sent == static_cast<ssize_t>(bytes.size()),
-          "Manager scene request was not sent atomically");
+  if (sent != static_cast<ssize_t>(bytes.size()))
+    RefuseSceneExchange(std::string(kRequestPath), core::ProblemKind::incomplete);
 
   pollfd inbound{descriptor.get(), POLLIN, 0};
-  Require(!stop_token.stop_requested(), "Manager scene request cancelled");
+  if (stop_token.stop_requested())
+    RefuseSceneExchange(std::string(kRequestPath), core::ProblemKind::stale);
   do {
     ready = ::poll(&inbound, 1, -1);
   } while (ready < 0 && errno == EINTR);
-  Require(!stop_token.stop_requested(), "Manager scene request cancelled");
-  Require(ready > 0 && (inbound.revents & POLLIN) != 0,
-          "Manager closed the connection before answering the scene request");
+  if (stop_token.stop_requested())
+    RefuseSceneExchange(std::string(kRequestPath), core::ProblemKind::stale);
+  if (ready <= 0 || (inbound.revents & POLLIN) == 0)
+    RefuseSceneExchange(std::string(kResponsePath), core::ProblemKind::unsupported);
   // The reply's marked packets (packet_framing.hpp, OD-470 (bl) 139).
   std::string response_bytes;
   bool over = false;
   const auto read = private_stream::ReadMessage(descriptor.get(), -1, response_bytes,
                                                 kMaximumManagerResponseBytes, over, std::nullopt);
-  Require(read == private_stream::PacketRead::kLast && !over && !response_bytes.empty(),
-          "Manager scene response is empty, malformed or oversized");
+  if (read != private_stream::PacketRead::kLast || over || response_bytes.empty())
+    RefuseSceneExchange(std::string(kResponsePath), core::ProblemKind::not_canonical);
   const auto parsed = deployment::parse_strict_json_model_yaml(response_bytes);
-  Require(content_identity::canonical_json(parsed.root()) == response_bytes &&
-              parsed.root().is_object() &&
-              Text(parsed.root(), "api_version") == kManagerResponseApiVersion,
-          "Manager scene response is not the canonical supported contract");
+  if (content_identity::canonical_json(parsed.root()) != response_bytes ||
+      !parsed.root().is_object() ||
+      Text(parsed.root(), "api_version") != kManagerResponseApiVersion)
+    RefuseSceneExchange(std::string(kResponsePath), core::ProblemKind::not_canonical);
   static_cast<void>(Boolean(parsed.root(), "ok"));
   return parsed.root();
 }

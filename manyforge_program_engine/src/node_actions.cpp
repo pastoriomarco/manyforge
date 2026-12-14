@@ -38,12 +38,38 @@ constexpr std::string_view kQuerySchema = "manyforge.target_observation_query.v3
   return static_cast<Nanoseconds>(ns);
 }
 
-/// The binding's refusal (a ProductionPortError of the runner).
-[[nodiscard]] NodeFailure Unbound(const std::string_view message) {
-  return Failure(codes::kOwnerRequestFailed, message);
+/// The binding's refusal (a ProductionPortError of the runner): the Program
+/// input at `path` is refused with `problem`; `reason` when the refusal is
+/// not the general binding one.
+[[nodiscard]] NodeFailure Unbound(const std::string_view path, const ProblemKind problem,
+                                  const ErrorReason reason = ErrorReason::binding_invalid) {
+  link::ValidationProblemIn finding;
+  finding.path = path;
+  finding.problem = problem;
+  link::ErrorDetailsOwnerStateIn details;
+  details.problem = &finding;
+  return TypedError::Encode(codes::kOwnerRequestFailed, reason, details);
 }
 
 [[nodiscard]] LeafStep Fail(NodeFailure failure) { return LeafStep::Failed(std::move(failure)); }
+
+/// A stopped request's failure when a Program or collision Stop (or the
+/// result) names its typed cause: that cause itself, its own code kept
+/// (0.4.1 InterruptedReason); the engine's failure (no producer). Cold.
+[[nodiscard]] NodeFailure StopCauseFailure(const link::LinkError &cause) {
+  NodeFailure failure = TypedError::CopyOf(cause);
+  failure.ClearProducer();
+  return failure;
+}
+
+/// A stopped request without a projected interrupted operation: its own
+/// terminal error when it names one (its code kept, 0.4.1), else
+/// `node_request_interrupted`. The engine's failure (no producer). Cold.
+[[nodiscard]] NodeFailure UnprojectedInterruptFailure(const link::LinkError *terminal) {
+  if (terminal == nullptr || View(terminal->code()).empty())
+    return Failure(codes::kNodeRequestInterrupted, ErrorReason::request_interrupted);
+  return StopCauseFailure(*terminal);
+}
 
 /// The member `name` of an object value (nullptr when `value` is no object):
 /// Program values only (the store's keys).
@@ -147,7 +173,7 @@ template <class AuthoredPose>
 [[nodiscard]] std::variant<intent::CoordinatePosition, NodeFailure> GripperPosition(
     const GripperBinding &gripper, const std::optional<params::CoordinatePositionParameter> &position) {
   if (!position.has_value())
-    return Unbound("position must be an object");
+    return Unbound("position", ProblemKind::wrong_type);
   if (const auto *angular = std::get_if<params::AngularPosition>(&position->value))
     return intent::CoordinatePosition(intent::AngularPosition{angular->value_rad});
   if (const auto *linear = std::get_if<params::LinearPosition>(&position->value))
@@ -155,11 +181,8 @@ template <class AuthoredPose>
   const std::string_view name =
       link::EnumNameGripperNamedPreset(std::get<params::CoordinatePositionParameterNamedPreset>(position->value).name);
   const auto found = gripper.named_positions.find(name);
-  if (found == gripper.named_positions.end()) {
-    const auto refused = gripper.named_refusals.find(name);
-    return Unbound(refused != gripper.named_refusals.end() ? std::string_view(refused->second)
-                                                           : "gripper named preset must be the open or closed alias");
-  }
+  if (found == gripper.named_positions.end())
+    return Failure(codes::kOwnerRequestFailed, ErrorReason::gripper_preset_invalid);
   return found->second;
 }
 
@@ -259,7 +282,7 @@ template <class AuthoredPose>
                                                                        const std::string_view field) {
   const std::string at(field);
   if (frame == nullptr || !frame->is_object())
-    return Unbound(at + " must be a mapping");
+    return Unbound(at, ProblemKind::wrong_type);
   const auto names = [](const CanonicalValue &value) {
     std::vector<std::string_view> found;
     for (const auto &[name, member] : value.as_object()) {
@@ -287,14 +310,14 @@ template <class AuthoredPose>
   if (kind == "target_frame" && has_exactly(*frame, {"kind", "frame"})) {
     const CanonicalValue &reference = *frame->find_object_member("frame");
     if (!reference.is_object())
-      return Unbound(at + ".frame must be a mapping");
+      return Unbound(at + ".frame", ProblemKind::wrong_type);
     if (!has_exactly(reference, {"component_id", "frame_id"}))
-      return Unbound(at + " has a malformed frame");
+      return Unbound(at, ProblemKind::mismatch);
     typed.value = params::ComponentFrameReference{
         {TextOf(reference.find_object_member("component_id")), TextOf(reference.find_object_member("frame_id"))}};
     return typed;
   }
-  return Unbound(at + " has an unsupported frame form");
+  return Unbound(at, ProblemKind::unsupported);
 }
 
 
@@ -324,47 +347,70 @@ template <class AuthoredPose>
   return true;
 }
 
+/// A comparison the key's type or the operand cannot make: the node
+/// parameter that named it and the finding there (OD-516 (3.1)).
+struct ComparisonProblem {
+  std::string_view parameter;
+  ProblemKind problem;
+};
+
+/// `program_node_failed` `reason` with the problem at the node's parameter
+/// `parameter`; `key` when the failure names the Program key it read.
+[[nodiscard]] NodeFailure ProgramNodeFailure(const std::string_view node_id, const ErrorReason reason,
+                                             const std::string_view parameter, const ProblemKind problem,
+                                             const std::optional<std::string_view> &key = std::nullopt) {
+  const std::string path = "node[" + std::string(node_id) + "].parameters." + std::string(parameter);
+  link::ValidationProblemIn finding;
+  finding.path = path;
+  finding.problem = problem;
+  link::ErrorDetailsProgramNodeIn details;
+  if (key.has_value())
+    details.key = *key;
+  details.problem = &finding;
+  return TypedError::Encode(codes::kProgramNodeFailed, reason, details);
+}
+
 /// OD-493: the reader admits only the six operators, so 0.4.1's refusal
 /// "operator '<op>' is unsupported" cannot arrive. `entry_keys`: the wait
 /// compares an active-TCP (`tcp_entry`) key too, with == and != only
 /// (OD-499 (62) B3, OD-422 (2): evaluated on the pushed F7 mirror).
-[[nodiscard]] std::variant<bool, std::string> Compare(const std::string_view type,
-                                                      const CanonicalValue &actual,
-                                                      const link::ComparisonOperator op,
-                                                      const CanonicalValue &expected,
-                                                      const std::optional<double> tolerance,
-                                                      const bool entry_keys = false) {
+[[nodiscard]] std::variant<bool, ComparisonProblem> Compare(const std::string_view type,
+                                                           const CanonicalValue &actual,
+                                                           const link::ComparisonOperator op,
+                                                           const CanonicalValue &expected,
+                                                           const std::optional<double> tolerance,
+                                                           const bool entry_keys = false) {
   using Op = link::ComparisonOperator;
   const bool numeric = type == "int64" || type == "float64";
   const bool equality = op == Op::eq || op == Op::ne;
   if (entry_keys && type == "tcp_entry") {
     if (!equality)
-      return std::string(type) + " keys support only == and !=";
+      return ComparisonProblem{"operator", ProblemKind::not_allowed};
     if (tolerance.has_value())
-      return std::string("tolerance applies only to == and != on numeric keys");
+      return ComparisonProblem{"tolerance", ProblemKind::not_allowed};
     if (!actual.is_object() || !expected.is_object())
-      return "compared values are not both " + std::string(type);
+      return ComparisonProblem{"value", ProblemKind::wrong_type};
     return SameValue(actual, expected) == (op == Op::eq);
   }
   if (type != "bool" && type != "float64" && type != "int64" && type != "string")
-    return std::string(type) + " keys cannot be compared; use Check pose distance for poses";
+    return ComparisonProblem{"value", ProblemKind::not_allowed};
   if (!numeric && !equality)
-    return std::string(type) + " keys support only == and !=";
+    return ComparisonProblem{"operator", ProblemKind::not_allowed};
   if (tolerance.has_value() && (!numeric || !equality))
-    return std::string("tolerance applies only to == and != on numeric keys");
+    return ComparisonProblem{"tolerance", ProblemKind::not_allowed};
   if (!numeric) {
     const bool same = type == "bool" ? actual.is_bool() && expected.is_bool()
                                      : actual.is_string() && expected.is_string();
     if (!same)
-      return "compared values are not both " + std::string(type);
+      return ComparisonProblem{"value", ProblemKind::wrong_type};
     return (actual == expected) == (op == Op::eq);
   }
   if (!actual.is_number() || !expected.is_number())
-    return std::string("compared values are not both finite numbers");
+    return ComparisonProblem{"value", ProblemKind::not_finite};
   const double a = actual.as_number();
   const double b = expected.as_number();
   if (type == "int64" && (!IsExactInteger(actual) || !IsExactInteger(expected)))
-    return std::string("compared values are not both int64");
+    return ComparisonProblem{"value", ProblemKind::wrong_type};
   if (equality) {
     const bool equal = tolerance.has_value() ? std::fabs(a - b) <= *tolerance : a == b;
     return equal == (op == Op::eq);
@@ -422,7 +468,7 @@ class CheckConditionAction final : public ActionBase {
   LeafStep Begin(LeafContext &) override {
     if (Params<params::LogicCheckConditionParameters>().condition.value_or(false))
       return LeafStep::Succeeded();
-    return Fail(PlainFailure("condition is not true"));
+    return Fail(PlainFailure(ErrorReason::condition_false));
   }
   LeafStep OnResult(LeafContext &) override { return Waiting(); }
 };
@@ -460,13 +506,15 @@ class CheckValueAction final : public ActionBase {
     const auto inputs = ComparisonOf(Params<params::LogicCheckValueParameters>(), store());
     const CanonicalValue *actual = Read("key");
     if (actual == nullptr)
-      return Fail(PlainFailure("comparison_failed: blackboard key has no value"));
+      return Fail(ProgramNodeFailure(node_id(), ErrorReason::comparison_failed, "key", ProblemKind::missing,
+                                     inputs.key));
     const auto matched = Compare(inputs.type, *actual, inputs.op, inputs.value, inputs.tolerance);
-    if (const auto *problem = std::get_if<std::string>(&matched))
-      return Fail(PlainFailure("comparison_failed: " + *problem));
+    if (const auto *problem = std::get_if<ComparisonProblem>(&matched))
+      return Fail(ProgramNodeFailure(node_id(), ErrorReason::comparison_failed, problem->parameter,
+                                     problem->problem, inputs.key));
     if (std::get<bool>(matched))
       return LeafStep::Succeeded();
-    return Fail(PlainFailure("value does not match"));
+    return Fail(PlainFailure(ErrorReason::value_mismatch));
   }
   LeafStep OnResult(LeafContext &) override { return Waiting(); }
 };
@@ -512,8 +560,9 @@ class WaitForValueAction final : public ActionBase {
     const auto &p = Params<params::LogicWaitForValueParameters>();
     comparison_ = ComparisonOf(p, store());
     const auto supported = Supported();
-    if (const auto *problem = std::get_if<std::string>(&supported))
-      return Fail(PlainFailure("comparison_failed: " + *problem));
+    if (const auto *problem = std::get_if<ComparisonProblem>(&supported))
+      return Fail(ProgramNodeFailure(node_id(), ErrorReason::comparison_failed, problem->parameter,
+                                     problem->problem, comparison_.key));
     if (p.timeout_s.has_value())
       timeout_ = Seconds(*p.timeout_s);
     pause_ = p.timeout_while_held != link::WhileHeldTime::count;
@@ -526,14 +575,12 @@ class WaitForValueAction final : public ActionBase {
   /// value at the resume (a level wait: met now completes it).
   bool PausesWithHalt() const override { return true; }
 
-  /// v2_pure.py's feedback: `wait_timed_out: '<key>' did not match within
-  /// <timeout_s:g> s`.
+  /// v2_pure.py's feedback: the key did not match within `timeout_s`.
   [[nodiscard]] NodeFailure TimedOut() const {
-    std::array<char, 32> seconds{};
-    const double limit = Params<params::LogicWaitForValueParameters>().timeout_s.value_or(0.0);
-    static_cast<void>(std::snprintf(seconds.data(), seconds.size(), "%g", limit));
-    return PlainFailure("wait_timed_out: '" + comparison_.key + "' did not match within " +
-                        std::string(seconds.data()) + " s");
+    link::ErrorDetailsProgramNodeIn details;
+    details.key = comparison_.key;
+    details.timeout_s = Params<params::LogicWaitForValueParameters>().timeout_s.value_or(0.0);
+    return TypedError::Encode(codes::kProgramNodeFailed, ErrorReason::wait_timed_out, details);
   }
   LeafStep ResumeAfterHalt(LeafContext &context) override {
     DropWatchReports();  // 0.4.1 DropHaltReports
@@ -595,7 +642,7 @@ class WaitForValueAction final : public ActionBase {
     const ComparisonInputs comparison = comparison_;
     auto watch = store().Watch(
         comparison_.key,
-        [comparison, waits = services().waits, attempt = attempt_](
+        [comparison, node = std::string(node_id()), waits = services().waits, attempt = attempt_](
             const ValueObservation &seen) -> std::variant<bool, NodeFailure> {
           if (waits != nullptr && !seen.failure.has_value()) {  // the read, for display
             Object observed{{"kind", Str("key")}, {"key", Str(comparison.key)}};
@@ -609,8 +656,9 @@ class WaitForValueAction final : public ActionBase {
             return false;  // A key without a value keeps the wait waiting.
           const auto matched = Compare(comparison.type, *seen.value, comparison.op,
                                        comparison.value, comparison.tolerance, true);
-          if (const auto *problem = std::get_if<std::string>(&matched))
-            return PlainFailure("comparison_failed: " + *problem);
+          if (const auto *problem = std::get_if<ComparisonProblem>(&matched))
+            return ProgramNodeFailure(node, ErrorReason::comparison_failed, problem->parameter,
+                                      problem->problem, comparison.key);
           return std::get<bool>(matched);
         });
     if (auto *failure = std::get_if<ReadFailure>(&watch))
@@ -640,7 +688,7 @@ class WaitForValueAction final : public ActionBase {
       return Fail(TimedOut());
     // A watch's result carries no operation and no terminal error (l1_values
     // WatchValueResult): 0.4.1's InterruptedReason gave this.
-    return LeafStep::Interrupted(Failure(codes::kNodeRequestInterrupted, "the wait was released"));
+    return LeafStep::Interrupted(Failure(codes::kNodeRequestInterrupted, ErrorReason::wait_released));
   }
 
   LeafStep OnRequestFact(LeafContext &context, const link::L1Fact fact, const FactSlot) override {
@@ -686,7 +734,7 @@ class WaitForValueAction final : public ActionBase {
   LeafStep Unchanged() const override { return Watching(); }
 
  private:
-  [[nodiscard]] std::variant<bool, std::string> Supported() const {
+  [[nodiscard]] std::variant<bool, ComparisonProblem> Supported() const {
     const CanonicalValue probe = comparison_.value;
     return Compare(comparison_.type, probe, comparison_.op, comparison_.value, comparison_.tolerance, true);
   }
@@ -723,7 +771,7 @@ class GeometryAction final : public ActionBase {
       const CanonicalValue *a = Read("pose_key_a");
       const CanonicalValue *b = Read("pose_key_b");
       if (a == nullptr || b == nullptr || !a->is_object())
-        return Fail(PlainFailure("pose_comparison_failed: pose snapshot is absent"));
+        return Fail(PlainFailure(ErrorReason::pose_snapshot_absent));
       first_ = a;
       second_ = b;
       const CanonicalValue *frame = a->find_object_member("frame_ref");
@@ -732,8 +780,8 @@ class GeometryAction final : public ActionBase {
       if (own != nullptr && *own == target)
         return DecideDistance(nullptr);
       auto wire = TypedPose(*b);
-      if (auto *problem = std::get_if<std::string>(&wire))
-        return Fail(PlainFailure(std::string(Feedback()) + ": " + *problem));
+      if (std::holds_alternative<std::string>(wire))
+        return Fail(PlainFailure(Feedback()));
       auto source = FrameRefOf(own, "pose.frame_ref");
       if (auto *failure = std::get_if<NodeFailure>(&source))
         return Fail(std::move(*failure));
@@ -752,7 +800,7 @@ class GeometryAction final : public ActionBase {
     if (kind() == link::NodeParameters::geometry_check_pose_bounds) {
       const auto &p = Params<params::GeometryCheckPoseBoundsParameters>();
       if (!p.pose.has_value() || !p.frame_ref.has_value())
-        return Fail(PlainFailure("pose_bounds_failed: pose or frame_ref is absent"));
+        return Fail(PlainFailure(ErrorReason::pose_bounds_input_absent));
       if (p.pose->frame_ref == *p.frame_ref)
         return DecideBounds(p.pose->position_m);
       return Express(context, TypedPose(*p.pose), p.pose->frame_ref, *p.frame_ref);
@@ -761,7 +809,7 @@ class GeometryAction final : public ActionBase {
     // the pose's frame (an identity pose of offset_frame expressed there).
     const auto &p = Params<params::GeometryOffsetPoseParameters>();
     if (!p.pose.has_value())
-      return Fail(PlainFailure("pose_offset_failed: pose is absent"));
+      return Fail(PlainFailure(ErrorReason::pose_offset_input_absent));
     if (!p.offset_frame.has_value())
       return DecideOffset(context, nullptr);
     params::StoredPose identity;
@@ -770,8 +818,8 @@ class GeometryAction final : public ActionBase {
     identity.orientation.xyzw = params::InlineVector<double, 4>{0.0, 0.0, 0.0, 1.0};
     if (*p.offset_frame == p.pose->frame_ref) {
       auto parts = StoredPoseParts(identity);
-      if (auto *problem = std::get_if<std::string>(&parts))
-        return Fail(PlainFailure("pose_offset_failed: " + *problem));
+      if (std::holds_alternative<std::string>(parts))
+        return Fail(PlainFailure(ErrorReason::pose_offset_failed));
       return DecideOffset(context, &std::get<PoseParts>(parts).orientation);
     }
     return Express(context, TypedPose(identity), *p.offset_frame, p.pose->frame_ref);
@@ -798,11 +846,11 @@ class GeometryAction final : public ActionBase {
     if (refused() != nullptr)
       return Fail(RefusalOf(latches_.request_refusal));
     if (!answered_)
-      return Fail(Failure(codes::kFrameTransformFailed, "the frame transform answer is malformed"));
+      return Fail(Failure(codes::kFrameTransformFailed, ErrorReason::answer_malformed));
     auto unit = NormalizeQuaternion(orientation_);
     if (std::holds_alternative<std::string>(unit) || !std::isfinite(position_[0]) ||
         !std::isfinite(position_[1]) || !std::isfinite(position_[2]))
-      return Fail(Failure(codes::kFrameTransformFailed, "the frame transform answer is malformed"));
+      return Fail(Failure(codes::kFrameTransformFailed, ErrorReason::answer_malformed));
     // The expressed pose, read as 0.4.1 read its stored form (position_m,
     // xyzw of the normalized quaternion).
     const auto &q = std::get<Quaternion>(unit);
@@ -812,8 +860,8 @@ class GeometryAction final : public ActionBase {
     if (kind() == link::NodeParameters::geometry_check_pose_bounds)
       return DecideBounds(position);
     auto parts = StoredPoseParts(position, orientation);
-    if (auto *problem = std::get_if<std::string>(&parts))
-      return Fail(PlainFailure(std::string(Feedback()) + ": " + *problem));
+    if (std::holds_alternative<std::string>(parts))
+      return Fail(PlainFailure(Feedback()));
     if (kind() == link::NodeParameters::geometry_check_pose_distance)
       return DecideDistance(&std::get<PoseParts>(parts));
     return DecideOffset(context, &std::get<PoseParts>(parts).orientation);
@@ -823,8 +871,8 @@ class GeometryAction final : public ActionBase {
   /// `pose` (in `own`) expressed in `frame`: one transform.
   LeafStep Express(LeafContext &context, std::variant<intent::Pose, std::string> wire,
                    const params::PoseFrameRef &own, const params::PoseFrameRef &frame) {
-    if (auto *problem = std::get_if<std::string>(&wire))
-      return Fail(PlainFailure(std::string(Feedback()) + ": " + *problem));
+    if (std::holds_alternative<std::string>(wire))
+      return Fail(PlainFailure(Feedback()));
     auto source = binding().Frame(own, "pose.frame_ref");
     if (auto *failure = std::get_if<NodeFailure>(&source))
       return Fail(std::move(*failure));
@@ -866,12 +914,12 @@ class GeometryAction final : public ActionBase {
     return step;
   }
 
-  [[nodiscard]] std::string_view Feedback() const {
+  [[nodiscard]] ErrorReason Feedback() const {
     if (kind() == link::NodeParameters::geometry_check_pose_distance)
-      return "pose_comparison_failed";
+      return ErrorReason::pose_comparison_failed;
     if (kind() == link::NodeParameters::geometry_check_pose_bounds)
-      return "pose_bounds_failed";
-    return "pose_offset_failed";
+      return ErrorReason::pose_bounds_failed;
+    return ErrorReason::pose_offset_failed;
   }
 
   /// `geometry.check_pose_distance`: key a against key b, or against b
@@ -882,38 +930,37 @@ class GeometryAction final : public ActionBase {
       distance = DistanceBetween(*first_, *second_);
     } else {
       auto first = StoredPoseParts(*first_);
-      if (auto *problem = std::get_if<std::string>(&first))
-        distance = std::move(*problem);
-      else
-        distance = DistanceBetween(std::get<PoseParts>(first), *expressed);
+      if (std::holds_alternative<std::string>(first))
+        return Fail(PlainFailure(ErrorReason::pose_comparison_failed));
+      distance = DistanceBetween(std::get<PoseParts>(first), *expressed);
     }
-    if (auto *problem = std::get_if<std::string>(&distance))
-      return Fail(PlainFailure("pose_comparison_failed: " + *problem));
+    if (std::holds_alternative<std::string>(distance))
+      return Fail(PlainFailure(ErrorReason::pose_comparison_failed));
     const auto &p = Params<params::GeometryCheckPoseDistanceParameters>();
     const auto &d = std::get<PoseDistance>(distance);
     if (d.translation_m <= p.translation_threshold_m.value_or(-1.0) &&
         d.rotation_rad <= p.rotation_threshold_rad.value_or(-1.0))
       return LeafStep::Succeeded();
-    return Fail(PlainFailure("poses are farther apart than the thresholds"));
+    return Fail(PlainFailure(ErrorReason::poses_apart));
   }
 
   /// `geometry.check_pose_bounds` on the pose's position in `frame_ref`.
   LeafStep DecideBounds(const params::InlineVector<double, 3> &position) {
     const auto &p = Params<params::GeometryCheckPoseBoundsParameters>();
     auto inside = WithinBounds(position, p.min_position_m, p.max_position_m, p.inclusive.value_or(true));
-    if (auto *problem = std::get_if<std::string>(&inside))
-      return Fail(PlainFailure("pose_bounds_failed: " + *problem));
+    if (std::holds_alternative<std::string>(inside))
+      return Fail(PlainFailure(ErrorReason::pose_bounds_failed));
     if (std::get<bool>(inside))
       return LeafStep::Succeeded();
-    return Fail(PlainFailure("pose is outside the bounds"));
+    return Fail(PlainFailure(ErrorReason::pose_outside_bounds));
   }
 
   /// `geometry.offset_pose`: along the pose's axes, or along `axes`.
   LeafStep DecideOffset(LeafContext &context, const Quaternion *axes) {
     const auto &p = Params<params::GeometryOffsetPoseParameters>();
     auto result = OffsetPose(*p.pose, p.offset, axes);
-    if (auto *problem = std::get_if<std::string>(&result))
-      return Fail(PlainFailure("pose_offset_failed: " + *problem));
+    if (std::holds_alternative<std::string>(result))
+      return Fail(PlainFailure(ErrorReason::pose_offset_failed));
     return Finish(context, LeafStep::Succeeded(),
                   {KeyWrite{p.output_key.value_or(std::string()),
                             StoredPoseJson(std::get<params::StoredPose>(result))}});
@@ -936,12 +983,15 @@ class GeometryAction final : public ActionBase {
 /// failure, producer `owner`; 0.4.1 TerminalFailure of the write result).
 /// Failure path only (Act).
 [[nodiscard]] NodeFailure OutputWriteFailure(const link::IoOutputWriteResult *result, const std::string_view command) {
-  if (result == nullptr)
-    return Failure(codes::kOwnerRequestFailed, std::string(command) + " reply omitted its result object");
-  const link::IoOutputWriteError *error = result->error();
+  if (result == nullptr) {
+    link::ErrorDetailsOwnerStateIn details;
+    details.command = command;
+    return TypedError::Encode(codes::kOwnerRequestFailed, ErrorReason::reply_result_missing, details);
+  }
+  const link::LinkError *error = result->error();
   if (error == nullptr || View(error->code()).empty())
-    return TypedError::Plain(codes::kOwnerRequestFailed, "the request failed", "owner");
-  return TypedError::Plain(View(error->code()), View(error->message()), "owner");
+    return Failure(codes::kOwnerRequestFailed, ErrorReason::output_write_failed);
+  return TypedError::CopyOf(*error);
 }
 
 /// `io.set_output` (production_ports.py `_set_io_output`; kernel_client.py
@@ -957,7 +1007,7 @@ class SetOutputAction final : public ActionBase {
       return Fail(std::move(*refused));
     // OD-493: the reader admits only a boolean; an absent value is left.
     if (!p.value.has_value())
-      return Fail(Unbound("set_output value must be boolean"));
+      return Fail(Unbound("value", ProblemKind::wrong_type));
     const std::string signal_id = p.signal->component_id + "/" + p.signal->signal_name;
     link::ValueIn value;
     value.kind = link::ValueKind::Bool;
@@ -1004,7 +1054,7 @@ class SetOutputsAction final : public ActionBase {
   LeafStep Begin(LeafContext &context) override {
     const auto &p = Params<params::IoSetOutputsParameters>();
     if (!p.outputs.has_value() || p.outputs->empty())
-      return Fail(Unbound("set_outputs names no output"));
+      return Fail(Unbound("outputs", ProblemKind::empty));
     const auto &rows = *p.outputs;
     // OD-493: each row's value is a boolean (0.4.1's "set_outputs values
     // must be boolean" cannot arrive).
@@ -1018,9 +1068,9 @@ class SetOutputsAction final : public ActionBase {
       if (component.empty())
         component = row.signal.component_id;
       else if (row.signal.component_id != component)
-        return Fail(Failure(codes::kIoOutputsSeveralDevices, "set_outputs names outputs of more than one device"));
+        return Fail(Failure(codes::kIoOutputsSeveralDevices));
       if (std::find(ids.begin(), ids.end(), id) != ids.end())
-        return Fail(Failure(codes::kIoOutputNamedTwice, "set_outputs names an output twice"));
+        return Fail(Failure(codes::kIoOutputNamedTwice));
       ids.push_back(std::move(id));
     }
     std::vector<link::ValueIn> values(rows.size());
@@ -1118,18 +1168,20 @@ class ReadInputAction final : public ActionBase {
     if (refused() != nullptr)
       return Fail(RefusalOf(latches_.request_refusal));
     if (!echoes_)
-      return Fail(Unbound("native I/O observation crossed the captured query"));
+      return Fail(Unbound("signal", ProblemKind::mismatch, ErrorReason::observation_crossed_query));
     if (quality_ != link::IoSignalQuality::fresh || !read_.has_value())
       return Fail(Unavailable());
     if (const auto *get = std::get_if<params::IoGetInputParameters>(&inputs_.parameters))
       return Finish(context, LeafStep::Succeeded(), {KeyWrite{get->output_key.value_or(std::string()), Bool(*read_)}});
     const auto expected = Params<params::IoCheckInputParameters>().expected_value;
     if (!expected.has_value())
-      return Fail(Unbound("check_input expected_value must be boolean"));
+      return Fail(Unbound("expected_value", ProblemKind::wrong_type));
     if (*read_ == *expected)
       return LeafStep::Succeeded();
-    return Fail(Failure(codes::kIoInputNotMatched, std::string("input is ") + (*read_ ? "true" : "false") +
-                                                      ", expected " + (*expected ? "true" : "false")));
+    link::ErrorDetailsIoSignalIn details;
+    details.read = *read_;
+    details.expected = *expected;
+    return Fail(TypedError::Encode(codes::kIoInputNotMatched, details));
   }
 
  private:
@@ -1146,14 +1198,11 @@ class ReadInputAction final : public ActionBase {
     link::SignalReferenceIn reference;
     reference.component_id = signal->component_id;
     reference.signal_name = signal->signal_name;
-    link::HistErrorDetailsIoInputUnavailableIn details;
-    details.reason = codes::kIoInputUnavailable;
+    link::ErrorDetailsIoSignalIn details;
+    details.quality = link::EnumNameIoSignalQuality(quality_);
     details.reference_type = "signal";
     details.reference = &reference;
-    return TypedError::Encode(codes::kIoInputUnavailable,
-                              "input is '" + std::string(link::EnumNameIoSignalQuality(quality_)) +
-                                  "'; only a fresh value can be read",
-                              details);
+    return TypedError::Encode(codes::kIoInputUnavailable, details);
   }
 
   bool echoes_{false};
@@ -1235,7 +1284,7 @@ class WaitForInputAction final : public ActionBase {
       ReleaseView release;
       Release(release, false);
       AfterResult(context, release.request);
-      return Fail(Failure(codes::kIoWaitTimeout, "the input read completed after timeout_s"));
+      return Fail(Failure(codes::kIoWaitTimeout, ErrorReason::read_after_timeout));
     }
     matched_ = true;
     if (ending() || timed_out_)
@@ -1248,31 +1297,24 @@ class WaitForInputAction final : public ActionBase {
 
   LeafStep OnResult(LeafContext &) override {
     if (refused() != nullptr) {
-      // A refused registration keeps the host's code and details
-      // (`a_host_refused_registration_sends_no_scope_release`). The
-      // registered watch's refusal fails the wait with its reason
-      // (`actual_stale_generation_refusal_fails_the_wait_with_its_reason`:
-      // `stale_generation` with reason `io_watch_generation_stale`, refused
-      // after the registration); the host's code stays as its cause.
-      NodeFailure failure = RefusalOf(latches_.request_refusal);
-      if (accepted() && failure.code() != codes::kMockSimulationRefused) {
-        const Object details = PresentedDetails(failure);
-        const CanonicalValue *reason = Find(details, "reason");
-        if (reason != nullptr && reason->is_string() && !reason->as_string().empty() &&
-            reason->as_string() != failure.code())
-          return Fail(Recoded(failure, reason->as_string(), {{"cause_code", Str(failure.code())}}));
-      }
-      return Fail(std::move(failure));
+      // OD-531 / OD-517 E-1: the node fails with its own code `io_wait_refused`
+      // and carries the host's whole refusal as its typed cause. The Mock
+      // simulation's refusal stays whole, as for every other node kind
+      // (its own cause kept; 0.4.2 exempted it).
+      NodeFailure host_refusal = RefusalOf(latches_.request_refusal);
+      if (host_refusal.code() == codes::kMockSimulationRefused)
+        return Fail(std::move(host_refusal));
+      return Fail(Failure("io_wait_refused", std::nullopt, {.cause = &host_refusal.error()}));
     }
     if (timed_out_)
-      return Fail(Failure(codes::kIoWaitTimeout, "the input did not match within timeout_s"));
+      return Fail(Failure(codes::kIoWaitTimeout, ErrorReason::not_matched_in_time));
     if (matched_)
       return LeafStep::Succeeded();
     // A watch's result carries no operation and no terminal error (l1_values
-    // RegisterIoWatchResult): 0.4.1's InterruptedReason gave this.
+    // RegisterIoWatchResult): the release gave this.
     if (ending())
-      return LeafStep::Interrupted(Failure(codes::kNodeRequestInterrupted, "the watch was released"));
-    return Fail(Failure(codes::kIoWatchReleased, "the watch was released"));
+      return LeafStep::Interrupted(Failure(codes::kNodeRequestInterrupted, ErrorReason::watch_released));
+    return Fail(Failure(codes::kIoWatchReleased));
   }
 
   LeafStep OnOther(LeafContext &context, const RunEvent &event) override {
@@ -1282,7 +1324,7 @@ class WaitForInputAction final : public ActionBase {
       ReleaseView release;
       Release(release, false);
       if (!SendOnElement(context, release.request))
-        return Fail(Failure(codes::kIoWaitTimeout, "the input did not match within timeout_s"));
+        return Fail(Failure(codes::kIoWaitTimeout, ErrorReason::not_matched_in_time));
     }
     return Waiting();
   }
@@ -1482,9 +1524,9 @@ class GripperStatusAction final : public ActionBase {
     const auto expected = GripperState(Params<params::GripperCheckStatusParameters>().expected_state);
     if (state_.has_value() && state_ == expected)
       return LeafStep::Succeeded();
-    return Fail(Failure(codes::kGripperStatusNotMatched,
-                        "the gripper is " +
-                            std::string(state_.has_value() ? link::EnumNameGripperCommandState(*state_) : "")));
+    link::ErrorDetailsComponentActionIn details;
+    details.state = state_.has_value() ? link::EnumNameGripperCommandState(*state_) : std::string_view();
+    return Fail(TypedError::Encode(codes::kGripperStatusNotMatched, details));
   }
 
  private:
@@ -1644,9 +1686,9 @@ class GripperWaitAction final : public ActionBase {
       case Verdict::kMatched:
         return LeafStep::Succeeded();
       case Verdict::kCommandFailed:
-        return Fail(Failure(codes::kGripperStatusNotMatched, "the gripper command failed"));
+        return Fail(Failure(codes::kGripperStatusNotMatched, ErrorReason::command_failed));
       case Verdict::kStale:
-        return Fail(Failure(codes::kGripperWaitStale, "The captured command or source was replaced."));
+        return Fail(Failure(codes::kGripperWaitStale));
       case Verdict::kTimedOut:
       case Verdict::kNone:
         break;
@@ -1670,7 +1712,7 @@ class GripperWaitAction final : public ActionBase {
     return LeafStep::Running(wait);
   }
   [[nodiscard]] static LeafStep TimedOut() {
-    return Fail(Failure(codes::kGripperWaitTimeout, "the gripper did not reach the state within timeout_s"));
+    return Fail(Failure(codes::kGripperWaitTimeout));
   }
 
   /// The room reserved at Begin for each text member (an identity's bound,
@@ -1777,7 +1819,7 @@ class FramePoseAction final : public ActionBase {
       return std::all_of(values.begin(), values.end(), [](const double v) { return std::isfinite(v); });
     };
     if (!answered_ || !finite(position_) || !finite(xyzw_))
-      return Fail(Failure(codes::kOwnerResultInvalid, "the frame pose answer is malformed"));
+      return Fail(Failure(codes::kOwnerResultInvalid, ErrorReason::frame_pose_answer_malformed));
     // The runner's shape: cell frame, position list, xyzw (not normalized).
     CanonicalValue pose = Obj(
         {{"frame_ref", Obj({{"kind", Str("cell_frame")}})},
@@ -1919,15 +1961,14 @@ class SceneAction final : public ActionBase {
     if (const auto *query = std::get_if<params::SceneGetObjectPoseParameters>(&inputs_.parameters))
       return BeginPoseQuery(context, *query, projection);
     if (projection == nullptr)
-      return Fail(Failure(codes::kSceneProgramRequestFailed, "the scene revision has not been pushed yet"));
+      return Fail(Failure(codes::kSceneProgramRequestFailed, ErrorReason::scene_revision_not_pushed));
     const CapturedIdentity &captured = binding().IntentIdentity();
     const auto crossed = [](const std::string &expected, const flatbuffers::String *actual) {
       return !expected.empty() && View(actual) != expected;
     };
     if (crossed(captured.expected_retained_bundle_id, projection->retained_bundle_id()) ||
         crossed(captured.expected_graph_revision, projection->graph_revision())) {
-      return Fail(Failure(codes::kSceneProgramRequestFailed,
-                          "logical-scene owner and captured Program deployment disagree"));
+      return Fail(Failure(codes::kSceneProgramRequestFailed, ErrorReason::deployment_mismatch));
     }
     mode_ = Mode::kCommit;
     const auto mark = shared_.arena.Here();
@@ -1998,10 +2039,8 @@ class SceneAction final : public ActionBase {
       if (HeldBeforeAdmission(View(error->code())))
         return LeafStep::NotStarted(RefusalOf(latches_.request_refusal));
       if (mode_ == Mode::kCommit)
-        return Fail(CommitUnknown(View(error->code())));
+        return Fail(CommitUnknown(*error));
       NodeFailure failure = RefusalOf(latches_.request_refusal);
-      if (mode_ == Mode::kPoseViaFrames && failure.code().empty())
-        return Fail(Recoded(failure, codes::kFrameTransformFailed, Object{}));
       return Fail(std::move(failure));
     }
     if (mode_ == Mode::kCommit && failed_commit_) {
@@ -2009,12 +2048,12 @@ class SceneAction final : public ActionBase {
       const link::SceneSceneCommitResult &commit = *FailedCommitOf(*frame);
       if (HeldBeforeAdmission(View(commit.error()->code())))
         return LeafStep::NotStarted(TypedError::Of(frame->message(), *commit.error()));
-      return Fail(CommitFailure(frame->message(), commit));
+      return Fail(CommitFailure(*commit.error(), commit));
     }
     if (mode_ == Mode::kCommit)
       return LeafStep::Succeeded();
     if (const std::string_view code = PoseFailureCode(); !code.empty())
-      return Fail(Failure(code, PoseFailureMessage()));
+      return Fail(Failure(code, PoseFailureReason()));
     const Quaternion q = *UnitOrientation();
     CanonicalValue expressed = Obj(
         {{"frame_ref", mode_ == Mode::kPoseViaFrames ? PoseFrameRefJson(*pose_frame_) : Obj({{"kind", Str("cell_frame")}})},
@@ -2109,7 +2148,7 @@ class SceneAction final : public ActionBase {
       return step;
     }
     if (projection == nullptr)
-      return Fail(Failure(codes::kSceneProgramRequestFailed, "the scene revision has not been pushed yet"));
+      return Fail(Failure(codes::kSceneProgramRequestFailed, ErrorReason::scene_revision_not_pushed));
     mode_ = Mode::kPoseQuery;
     // production_ports.py:6648-6651 & manager_daemon.cpp:1713-1721:
     // `scene_pose_query` takes exactly `expected_projection_revision` and
@@ -2203,13 +2242,14 @@ class SceneAction final : public ActionBase {
         ++matches;
       }
     if (matches != 1U)
-      return Fail(Unbound("scene resource has no unique carried-object attachment"));
+      return Fail(Unbound("scene_resource_id", ProblemKind::cardinality, ErrorReason::carried_attachment_invalid));
     if (View(match->controllable_component_id()) != target.component_id ||
         View(match->command_target_id()) != target.command_target_id)
-      return Fail(Unbound("carried-object attachment belongs to another target"));
+      return Fail(Unbound("target", ProblemKind::mismatch, ErrorReason::carried_attachment_invalid));
     if (View(match->carried_object_attachment_id()).empty() ||
         View(match->carried_object_attachment_revision()).empty())
-      return Fail(Unbound("carried-object attachment has no identity"));
+      return Fail(
+          Unbound("carried_object_attachment_id", ProblemKind::empty, ErrorReason::carried_attachment_invalid));
     link::DetachCarriedObjectAtCurrentPoseOperationIn operation;
     operation.carried_object_attachment_id = View(match->carried_object_attachment_id());
     operation.expected_carried_object_attachment_revision = View(match->carried_object_attachment_revision());
@@ -2229,7 +2269,7 @@ class SceneAction final : public ActionBase {
       return Fail(std::move(*failure));
     const auto &target = std::get<TargetBinding>(target_found);
     if (attach.carrier_frame.has_value() == attach.carrier_frame_ref.has_value())
-      return Fail(Unbound("requires exactly one carrier frame selector"));
+      return Fail(Unbound("carrier_frame", ProblemKind::cardinality));
     // (0.4.1's "invalid carrier frame selector" cannot arrive: the reader
     // admits only `{kind: active_tcp}`, OD-493.)
     params::FrameReference active;
@@ -2239,7 +2279,7 @@ class SceneAction final : public ActionBase {
       const link::ActiveTcpValue *tcp = kept != nullptr ? kept->as<link::ActiveTcpValue>() : nullptr;
       const link::TcpEntryReference *entry = tcp != nullptr ? tcp->entry() : nullptr;
       if (entry == nullptr)
-        return Fail(Unbound("the robot has no active TCP to hold the object"));
+        return Fail(Unbound("carrier_frame", ProblemKind::missing, ErrorReason::active_tcp_unavailable));
       active.component_id = View(entry->frame()->component_id());
       active.frame_id = View(entry->frame()->frame_id());
       frame = &active;
@@ -2359,23 +2399,21 @@ class SceneAction final : public ActionBase {
   /// `not_attempted` or `rejected_rollback_proven`, OD-499 (47)) keeps the
   /// owner's typed error. An uncertain projection leaves the outcome
   /// unknown (CommitUnknown). Act only (cold).
-  [[nodiscard]] static NodeFailure CommitFailure(const std::string_view message,
-                                                 const link::SceneSceneCommitResult &commit) {
+  [[nodiscard]] static NodeFailure CommitFailure(const link::LinkError &error,
+                                                const link::SceneSceneCommitResult &commit) {
     if (NoEffect(commit.projection_status()))
-      return TypedError::Of(message, *commit.error());
-    return CommitUnknown(View(commit.error()->code()));
+      return TypedError::CopyOf(error);
+    return CommitUnknown(error);
   }
   /// An unconfirmed commit (an uncertain projection, or a refusal: the
   /// Manager answered without the scene owner's outcome): its outcome is
-  /// unknown, `scene_program_request_failed` with the code as its `reason`,
-  /// as a lost reply. OD-495 (2): the shape has no cause member.
-  [[nodiscard]] static NodeFailure CommitUnknown(const std::string_view reason) {
-    const std::string code(reason);
-    link::HistErrorDetailsSceneProgramRequestFailedIn details;
-    details.outcome = link::HistErrorDetailsSceneProgramRequestFailedOutcome::unknown;
-    details.reason = code;
-    return TypedError::Encode(codes::kSceneProgramRequestFailed,
-                              "Scene transaction delivery/outcome is unconfirmed: " + code, details);
+  /// unknown, `scene_program_request_failed` with the owner's error as its
+  /// typed cause, as a lost reply.
+  [[nodiscard]] static NodeFailure CommitUnknown(const link::LinkError &error) {
+    link::ErrorDetailsSceneObjectIn details;
+    details.outcome = link::ErrorDetailsApplyOutcome::unknown;
+    return TypedError::Encode(codes::kSceneProgramRequestFailed, ErrorReason::outcome_unconfirmed, details,
+                              {.cause = &error});
   }
 
   /// The pose answer's unit orientation; nullopt when it is malformed (a
@@ -2393,14 +2431,14 @@ class SceneAction final : public ActionBase {
       return {};
     return mode_ == Mode::kPoseViaFrames ? codes::kFrameTransformFailed : codes::kSceneProgramRequestFailed;
   }
-  [[nodiscard]] std::string_view PoseFailureMessage() const {
+  [[nodiscard]] ErrorReason PoseFailureReason() const {
     if (mode_ == Mode::kPoseViaFrames)
-      return "the frame transform answer is malformed";
+      return ErrorReason::answer_malformed;
     if (answer_ == Answer::kNoPose)
-      return "the scene object has no pose";
+      return ErrorReason::scene_pose_absent;
     if (answer_ == Answer::kOtherResource)
-      return "scene pose reply named another resource";
-    return "the scene object pose is malformed";
+      return ErrorReason::scene_other_resource_named;
+    return ErrorReason::scene_pose_malformed;
   }
 
   Mode mode_{Mode::kCommit};
@@ -2433,7 +2471,7 @@ constexpr std::array<link::MotionRetryCause, 2> kRetryCauses{link::MotionRetryCa
 [[nodiscard]] std::variant<intent::MotionSpec, NodeFailure> MotionSpec(
     const params::MotionMoveToJointTargetParameters &p) {
   if (!p.goal.has_value())
-    return Unbound("goal must be a list");
+    return Unbound("goal", ProblemKind::missing);
   // OD-493: the reader admits only entries with a joint name and a number.
   intent::JointGoal joint;
   for (const auto &goal : *p.goal) {
@@ -2447,12 +2485,12 @@ constexpr std::array<link::MotionRetryCause, 2> kRetryCauses{link::MotionRetryCa
 [[nodiscard]] std::variant<intent::MotionSpec, NodeFailure> MotionSpec(
     const params::MotionFollowCartesianPathParameters &p) {
   if (!p.path.has_value())
-    return Unbound("path must be a list");
+    return Unbound("path", ProblemKind::missing);
   intent::CartesianPath motion;
   for (const auto &waypoint : *p.path) {
     auto pose = TypedPose(waypoint);
-    if (auto *problem = std::get_if<std::string>(&pose))
-      return Unbound("path: " + *problem);
+    if (std::holds_alternative<std::string>(pose))
+      return Unbound("path", ProblemKind::invalid_value);
     motion.waypoints.push_back(std::get<intent::Pose>(pose));
     motion.blend_radii_m.push_back(waypoint.blend_radius_m.has_value() ? *waypoint.blend_radius_m
                                                                        : p.blend_radius_m.value_or(0.0));
@@ -2472,15 +2510,15 @@ constexpr std::array<link::MotionRetryCause, 2> kRetryCauses{link::MotionRetryCa
 template <class P>
 [[nodiscard]] std::variant<intent::MotionSpec, NodeFailure> MotionSpec(const P &p) {
   if (!p.goal.has_value())
-    return Unbound("goal: stored pose is not a mapping");  // StoredPoseParts of an absent goal
+    return Unbound("goal", ProblemKind::wrong_type);
   auto pose = TypedPose(*p.goal);
-  if (auto *problem = std::get_if<std::string>(&pose))
-    return Unbound("goal: " + *problem);
+  if (std::holds_alternative<std::string>(pose))
+    return Unbound("goal", ProblemKind::invalid_value);
   intent::PoseGoal motion;
   motion.goal = std::get<intent::Pose>(pose);
   // A null `motion_type` was no `joint` (the runner read its text).
   if (!p.motion_type.has_value())
-    return Unbound("pose motion_type is unsupported");
+    return Unbound("motion_type", ProblemKind::unsupported);
   if (*p.motion_type == link::MoveMotionType::linear) {
     motion.motion_type = link::PoseMotionType::linear;
     motion.max_translation_step_m = p.max_translation_step_m;
@@ -2517,9 +2555,9 @@ template <class P>
   const auto check = [](const std::string_view path, const std::string_view component, const std::string_view member,
                         const std::string_view value) -> std::optional<NodeFailure> {
     if (!SelectorIdentifier(component, false))
-      return Unbound(std::string(path) + ".component_id: must be a Deployment component ID");
+      return Unbound(std::string(path) + ".component_id", ProblemKind::invalid_identifier);
     if (!SelectorIdentifier(value, true))
-      return Unbound(std::string(path) + "." + std::string(member) + ": must be a catalog feature ID");
+      return Unbound(std::string(path) + "." + std::string(member), ProblemKind::invalid_identifier);
     return std::nullopt;
   };
   const auto target = [&](const params::TargetReference &row) {
@@ -2548,11 +2586,11 @@ template <class P>
       return std::move(*failure);
   if (!selector.has_value() || std::holds_alternative<params::CurrentTcp>(selector->value)) {
     if (active_tcp == nullptr || !active_tcp->is_object())
-      return Unbound("the active TCP has no value");
+      return Unbound("tcp_endpoint", ProblemKind::missing, ErrorReason::active_tcp_unavailable);
     const CanonicalValue *target = active_tcp->find_object_member("target");
     const CanonicalValue *frame = active_tcp->find_object_member("frame");
     if (target == nullptr || frame == nullptr || active_tcp->as_object().size() != 2U)
-      return Unbound("active TCP has invalid entry shape");
+      return Unbound("tcp_endpoint", ProblemKind::mismatch, ErrorReason::active_tcp_unavailable);
     return intent::TcpSelector(intent::TcpEntrySelector{TargetOf(target), FrameOf(frame)});
   }
   if (const auto *of_target = std::get_if<params::DefaultTcpOfTarget>(&selector->value))
@@ -2769,7 +2807,7 @@ class MotionAction final : public ActionBase {
       if (IsInterruptMotion(kind())) {
         if (CloseEligible())
           SendCloseAfter(context, nullptr);
-        return Outcome(context, Fail(TerminalFailure(static_cast<const link::ExecutionError *>(nullptr), codes::kOperationFailed)), "failed");
+        return Outcome(context, Fail(TerminalFailure(nullptr, codes::kOperationFailed)), "failed");
       }
       return DecideFailure(context, nullptr);
     }
@@ -2781,18 +2819,17 @@ class MotionAction final : public ActionBase {
     // `operation.preemption.by` carries.
     switch (PathOf(value)) {
       case ResultPath::kHeld:
-        return LeafStep::NotStarted(TypedError::Encode(codes::kProgramNodeStopFenceActive, "held before admission",
-                                                       link::HistErrorDetailsProgramNodeStopFenceActiveIn{}));
+        return LeafStep::NotStarted(
+            TypedError::Make(codes::kProgramNodeStopFenceActive, ErrorReason::held_before_admission));
       case ResultPath::kStoppedByEarlierFailure: {
         link::NodeAddressIn caused;
-        link::HistErrorDetailsStoppedByEarlierFailureIn details;
+        link::ErrorDetailsExecutionAbortIn details;
         if (const link::NodeAddress *by = value.caused_by(); by != nullptr) {
           caused.node_attempt_id = by->node_attempt_id();
           caused.node_instance_id = View(by->node_instance_id());
           details.caused_by = &caused;
         }
-        return LeafStep::StoppedByEarlierFailure(
-            TypedError::Encode(codes::kStoppedByEarlierFailure, "stopped because an earlier node failed", details));
+        return LeafStep::StoppedByEarlierFailure(TypedError::Encode(codes::kStoppedByEarlierFailure, details));
       }
       case ResultPath::kInterruptRule:
         return InterruptResult(context, value.outcome(), EndedBy(value));
@@ -2818,30 +2855,24 @@ class MotionAction final : public ActionBase {
           by.node_attempt_id = winner->node_attempt_id();
         }
         if (value.outcome() == link::MotionOutcome::preempted) {
-          link::HistErrorDetailsMotionPreemptedIn details;
+          link::ErrorDetailsPreemptionIn details;
           details.by = winner != nullptr ? &by : nullptr;
-          return Outcome(context, Fail(TypedError::Encode(codes::kMotionPreempted, "the motion was preempted", details)),
-                         outcome);
+          return Outcome(context, Fail(TypedError::Encode(codes::kMotionPreempted, details)), outcome);
         }
         if (value.outcome() == link::MotionOutcome::superseded) {
-          link::HistErrorDetailsMotionSupersededIn details;
+          link::ErrorDetailsPreemptionIn details;
           details.by = winner != nullptr ? &by : nullptr;
-          return Outcome(context,
-                         Fail(TypedError::Encode(codes::kMotionSuperseded, "the motion was superseded", details)),
-                         outcome);
+          return Outcome(context, Fail(TypedError::Encode(codes::kMotionSuperseded, details)), outcome);
         }
         // refused_by_priority: the winner as the refusal's `winner_*` members
         // (OnRefusal), decimal ids as the Kernel writes them.
-        const std::string operation_id = winner != nullptr ? std::to_string(winner->operation_id()) : std::string();
-        const std::string attempt_id = winner != nullptr ? std::to_string(winner->node_attempt_id()) : std::string();
-        link::HistErrorDetailsRefusedByPriorityIn details;
-        details.winner_operation_id = operation_id;
+        link::ErrorDetailsKernelRefusalIn details;
+        if (winner != nullptr) {
+          details.winner_operation_id = winner->operation_id();
+          details.winner_node_attempt_id = winner->node_attempt_id();
+        }
         details.winner_node_instance_id = by.node_instance_id;
-        details.winner_node_attempt_id = attempt_id;
-        return Outcome(
-            context,
-            Fail(TypedError::Encode(codes::kRefusedByPriority, "the motion was refused_by_priority", details)),
-            outcome);
+        return Outcome(context, Fail(TypedError::Encode(codes::kRefusedByPriority, details)), outcome);
       }
       case ResultPath::kInterruptOther:
         return InterruptResult(context, value.outcome(), EndedBy(value));
@@ -2986,7 +3017,7 @@ class MotionAction final : public ActionBase {
   /// The terminal error's code of `value` (TerminalFailure's), else `fallback`.
   [[nodiscard]] static std::string_view TerminalCode(const link::SubmitResult *value,
                                                      const std::string_view fallback) noexcept {
-    const link::ExecutionError *error = value != nullptr ? value->terminal_error() : nullptr;
+    const link::LinkError *error = value != nullptr ? value->terminal_error() : nullptr;
     return error != nullptr && !View(error->code()).empty() ? View(error->code()) : fallback;
   }
 
@@ -3069,10 +3100,8 @@ class MotionAction final : public ActionBase {
     if (auto *refused = std::get_if<TypedError>(&reset)) {
       // v2_owner.py: the rejected outcome write is the owner's output
       // rejection (`a_rejected_outcome_write_fails_the_node`); the store's
-      // code (blackboard_write_failed, its only refusal) is its cause.
-      link::HistErrorDetailsOwnerOutputRejectedIn details;
-      details.cause_code = link::HistErrorDetailsOwnerOutputRejectedCauseCode::blackboard_write_failed;
-      return TypedError::Encode(codes::kOwnerOutputRejected, refused->message(), details);
+      // refusal (blackboard_write_failed, its only one) is its cause (C18).
+      return TypedError::Make(codes::kOwnerOutputRejected, std::nullopt, {.cause = &refused->error()});
     }
     return std::nullopt;
   }
@@ -3132,20 +3161,17 @@ class MotionAction final : public ActionBase {
       // `a_newcomer_refused_by_priority_names_the_winner`).
       if (PreemptedSuccess())
         return Outcome(context, LeafStep::Succeeded(), "refused_by_priority");
-      const auto *winner = error.details_as_refused_by_priority();
-      link::HistErrorDetailsRefusedByPriorityIn details;
+      const auto *winner = error.details_as_kernel_refusal();
+      link::ErrorDetailsKernelRefusalIn details;
+      const auto text = [](const flatbuffers::String *value) {
+        return value != nullptr ? std::optional<std::string_view>(value->string_view()) : std::nullopt;
+      };
       if (winner != nullptr) {
-        details.winner_operation_id = View(winner->winner_operation_id());
-        details.winner_node_instance_id = View(winner->winner_node_instance_id());
-        details.winner_node_attempt_id = View(winner->winner_node_attempt_id());
+        details.winner_operation_id = winner->winner_operation_id();
+        details.winner_node_instance_id = text(winner->winner_node_instance_id());
+        details.winner_node_attempt_id = winner->winner_node_attempt_id();
       }
-      const std::string_view node =
-          details.winner_node_instance_id.empty() ? std::string_view("unknown") : details.winner_node_instance_id;
-      return Outcome(context,
-                     Fail(TypedError::Encode(codes::kRefusedByPriority,
-                                             "refused by the higher-priority motion of node " + std::string(node),
-                                             details)),
-                     "refused_by_priority");
+      return Outcome(context, Fail(TypedError::Encode(codes::kRefusedByPriority, details)), "refused_by_priority");
     }
     if (code == codes::kRuleHolds || code == "cartesian_path_moving_takeover_refused" ||
         code == codes::kEngineLinkCapacityExceeded || code == "io_device_stalled" ||
@@ -3157,7 +3183,7 @@ class MotionAction final : public ActionBase {
     // `operation_admission_outcome_unknown`, the error's text its message).
     if (code == "execution_owner_unavailable" || code == "execution_command_transport_failure" ||
         code == "execution_command_response_invalid")
-      return Outcome(context, Fail(Failure(codes::kOperationAdmissionOutcomeUnknown, View(error.message()))),
+      return Outcome(context, Fail(Failure(codes::kOperationAdmissionOutcomeUnknown, std::nullopt, {.cause = &error})),
                      "failed");
     // Other admission refusals (kernel_client.py 652
     // KernelOperationAdmissionRejectedError, re-raised by production_ports.py
@@ -3165,7 +3191,8 @@ class MotionAction final : public ActionBase {
     // details unchanged (v2_owner.py 1729-1730 `_record_owner_error`,
     // 299-306; failure_details.py 144 `exception_failure_details`); the
     // host's code is not a member.
-    return Outcome(context, Fail(Recoded(RefusalOf(latches_.request_refusal), codes::kOwnerRequestFailed, {})),
+    return Outcome(context,
+                   Fail(Recoded(RefusalOf(latches_.request_refusal), codes::kOwnerRequestFailed, ErrorReason::owner_refused)),
                    "failed");
   }
 
@@ -3195,7 +3222,7 @@ class MotionAction final : public ActionBase {
         const bool operator_hold =
             current != nullptr && current->recovery_class() == link::RecoveryClass::ordinary_operator_stop;
         const bool program_stop = !ending() && !operator_hold;
-        LeafStep final_step = LeafStep::Interrupted(InterruptedReason(&value, "the motion was stopped"));
+        LeafStep final_step = LeafStep::Interrupted(InterruptedReason(&value));
         if (close && (ending() || (program_stop && !capture_.holds_failure))) {
           CloseRequest request;
           BuildClose(request, &value);
@@ -3211,7 +3238,7 @@ class MotionAction final : public ActionBase {
     }
     if (ending() && IsInterruptMotion(kind()) && Assessment() != nullptr && CloseEligible())
       SendCloseAfter(context, &value);
-    return LeafStep::Interrupted(InterruptedReason(&value, "the motion was stopped"));
+    return LeafStep::Interrupted(InterruptedReason(&value));
   }
 
   /// FinishInterruption's first question: the stopped operation is still
@@ -3290,7 +3317,7 @@ class MotionAction final : public ActionBase {
       // `interrupted` without an `ended_by`. It is the rule's failed
       // containment (interrupt_outcome.py: `motion_interrupt_stop_failed`),
       // never an operator hold.
-      const link::ExecutionError *error = value.terminal_error();
+      const link::LinkError *error = value.terminal_error();
       if (outcome == link::MotionOutcome::interrupted && !ended_by.has_value() && error != nullptr &&
           View(error->code()) == codes::kMotionInterruptBackendStopFailed)
         return ResultPath::kInterruptStopFailed;
@@ -3606,16 +3633,11 @@ class MotionAction final : public ActionBase {
   }
 
   /// The automatic retry's attention check answered: the fresh submit, or
-  /// the Kernel's refusal as the node's failure (`motion_attention_blocked`
-  /// when it names no code).
+  /// the Kernel's refusal as the node's failure.
   LeafStep AfterAttention(LeafContext &context) {
     step_ = Step::kSubmitted;
-    if (refused() != nullptr) {
-      NodeFailure failure = RefusalOf(latches_.request_refusal);
-      if (failure.code().empty())
-        failure = Recoded(failure, "motion_attention_blocked", {});
-      return Outcome(context, Fail(std::move(failure)), "failed");
-    }
+    if (refused() != nullptr)
+      return Outcome(context, Fail(RefusalOf(latches_.request_refusal)), "failed");
     ForgetRequest();
     // v2_owner.py:2623-2624 (`_begin_attempt(restart_series=False)` -> `super()._update()`):
     // re-resolve blackboard value_sources (e.g. `trial.goal` updated by a sibling)
@@ -3765,7 +3787,7 @@ class MotionAction final : public ActionBase {
       SendCloseAfter(context, value);
     return Outcome(context, Fail(TerminalFailure(TerminalError(value), codes::kOperationFailed)), "failed");
   }
-  [[nodiscard]] static const link::ExecutionError *TerminalError(const link::SubmitResult *value) noexcept {
+  [[nodiscard]] static const link::LinkError *TerminalError(const link::SubmitResult *value) noexcept {
     return value != nullptr ? value->terminal_error() : nullptr;
   }
 
@@ -3796,8 +3818,11 @@ class MotionAction final : public ActionBase {
     enum class Kind : std::uint8_t { kNone, kMapped, kFailed };
     Kind kind{Kind::kNone};
     bool trip{false};
-    std::string code;
-    std::string message;
+    /// kFailed: the failure's code (a static text), its reason, and the
+    /// rule row's own error {code, reason} as cause (read at once).
+    std::string_view code{};
+    std::optional<ErrorReason> reason{};
+    const link::ErrorCodeReason *cause{nullptr};
   };
 
   /// The operation read carrying per-participant `stop` and `io_rule_outcomes`:
@@ -3926,8 +3951,9 @@ class MotionAction final : public ActionBase {
   /// interrupt_outcome.py `map_interrupt_result` (428-575). Act only (cold:
   /// it allocates its stop table).
   [[nodiscard]] InterruptJudgment JudgeInterruptOperation(const link::OperationState &operation) const {
-    const auto fail = [](const std::string_view code, std::string message) {
-      return InterruptJudgment{InterruptJudgment::Kind::kFailed, false, std::string(code), std::move(message)};
+    const auto fail = [](const std::string_view code, const std::optional<ErrorReason> reason = std::nullopt,
+                         const link::ErrorCodeReason *cause = nullptr) {
+      return InterruptJudgment{InterruptJudgment::Kind::kFailed, false, code, reason, cause};
     };
     // _rule_rows (386-405) + _ended_before_completion (417-425): the
     // participants' typed rule rows (shared.fbs IoRuleOutcome, OD-498 (a)
@@ -3954,10 +3980,9 @@ class MotionAction final : public ActionBase {
       }
     if (ended_before_completion &&
         (rows == 0U || (rows == 1U && !row->terminal_cause().has_value() && !row->stop_result().has_value())))
-      return InterruptJudgment{InterruptJudgment::Kind::kNone, false, {}, {}};
+      return InterruptJudgment{InterruptJudgment::Kind::kNone, false};
     if (rows != 1U)
-      return fail(codes::kMotionInterruptResultMissing,
-                  "the operation reports no single result for the node's interrupt rule");
+      return fail(codes::kMotionInterruptResultMissing, std::nullopt);
 
     using Cause = link::IoRuleOutcomeTerminalCause;
     using StopResult = link::StopEventResult;
@@ -3966,17 +3991,17 @@ class MotionAction final : public ActionBase {
     // A row's Stop result is one of the ended ones (interrupt_outcome.py).
     if (stop_result.has_value() && *stop_result != StopResult::stopped &&
         *stop_result != StopResult::stopped_escalated && *stop_result != StopResult::some_failed)
-      return fail(codes::kMotionInterruptResultInvalid, "the interrupt result is malformed");
+      return fail(codes::kMotionInterruptResultInvalid);
     const auto is_cause = [&](const Cause value) { return cause.has_value() && *cause == value; };
     const auto is_stop = [&](const StopResult value) { return stop_result.has_value() && *stop_result == value; };
 
     const auto stops = ParticipantStopsOf(operation);
     if (!stops.has_value())
-      return fail(codes::kMotionInterruptResultInvalid, "the participant Stop state is malformed");
+      return fail(codes::kMotionInterruptResultInvalid);
     if (is_cause(Cause::stopped) || std::any_of(stops->begin(), stops->end(), [](const auto &entry) {
           return entry.second.stop->attribution_class() == link::StopAttributionClass::operator_;
         }))
-      return InterruptJudgment{InterruptJudgment::Kind::kNone, false, {}, {}};
+      return InterruptJudgment{InterruptJudgment::Kind::kNone, false};
 
     const link::IoRuleOutcomeEvidence &evidence = *row->evidence();
     const bool has_trip = evidence.trip() != nullptr;
@@ -4002,27 +4027,26 @@ class MotionAction final : public ActionBase {
     // Nominal entry-stage containment (interrupt_outcome.py:511-514).
     if (is_cause(Cause::signal_trip) && has_trip && is_stop(StopResult::stopped)) {
       if (!interrupt_stages())
-        return fail(codes::kInterruptFault, "the Stop that contained the trip was not an interrupt Stop");
-      return InterruptJudgment{InterruptJudgment::Kind::kMapped, true, {}, {}};
+        return fail(codes::kInterruptFault);
+      return InterruptJudgment{InterruptJudgment::Kind::kMapped, true};
     }
     // Source loss (interrupt_outcome.py:515-523).
     if (has_losses)
-      return fail(codes::kInterruptSourceUnavailable, "interrupt guard source was lost");
+      return fail(codes::kInterruptSourceUnavailable);
     // signal_trip without trip evidence or without stopped_escalated (524-529).
     if (is_cause(Cause::signal_trip) && (!has_trip || !is_stop(StopResult::stopped_escalated)))
-      return fail(codes::kMotionInterruptResultInvalid, "a signal trip needs its trip evidence and a contained Stop");
+      return fail(codes::kMotionInterruptResultInvalid);
     // Natural completion without trip (530-531).
     if (is_cause(Cause::no_signal_trip))
-      return InterruptJudgment{InterruptJudgment::Kind::kMapped, false, {}, {}};
+      return InterruptJudgment{InterruptJudgment::Kind::kMapped, false};
     // Escalated trip containment judgment against success_through_stage_id (532-562).
     if ((is_cause(Cause::signal_trip) || is_cause(Cause::failed)) && has_trip && is_stop(StopResult::stopped_escalated) &&
         !has_eval_error) {
       if (!interrupt_stages())
-        return fail(codes::kInterruptFault, "the Stop that contained the trip was not an interrupt Stop");
+        return fail(codes::kInterruptFault);
       const auto threshold = StageParameter(true);
       if (!threshold.has_value() || threshold->empty())
-        return fail(codes::kMotionInterruptStopFailed,
-                    "contained only by a stage after the rule's success threshold");
+        return fail(codes::kMotionInterruptStopFailed, ErrorReason::stopped_after_threshold);
       const std::string_view entry_param = StageParameter(false).value_or(std::string_view());
       bool all_within = true;
       for (const auto &[key, entry] : *stops) {
@@ -4030,25 +4054,24 @@ class MotionAction final : public ActionBase {
         const flatbuffers::String *stage = entry.stop->containing_stage_id();
         const std::vector<std::string> *chain = binding().StopChain(*entry.participant);
         if (chain == nullptr || stage == nullptr)
-          return fail(codes::kMotionInterruptContainingStageUnproven,
-                      "the stage that contained the Stop is not proven within success_through_stage_id");
+          return fail(codes::kMotionInterruptContainingStageUnproven);
         const auto within = WithinOneStage(entry_param, *threshold, *chain, View(stage));
         if (!within.has_value())
-          return fail(codes::kMotionInterruptContainingStageUnproven,
-                      "the stage that contained the Stop is not proven within success_through_stage_id");
+          return fail(codes::kMotionInterruptContainingStageUnproven);
         all_within = all_within && *within;
       }
       if (all_within)
-        return InterruptJudgment{InterruptJudgment::Kind::kMapped, true, {}, {}};
-      return fail(codes::kMotionInterruptStopFailed,
-                  "contained only by a stage after the rule's success threshold");
+        return InterruptJudgment{InterruptJudgment::Kind::kMapped, true};
+      return fail(codes::kMotionInterruptStopFailed, ErrorReason::stopped_after_threshold);
     }
     // Remaining failure / missing terminal cause (563-575).
     if (!cause.has_value())
-      return fail(codes::kMotionInterruptResultMissing, "the interrupt result has no terminal cause");
-    const std::string_view code = row->error() != nullptr ? View(row->error()->code()) : std::string_view();
-    return fail(code.empty() ? codes::kMotionInterruptStopFailed : code,
-                "the interrupt did not end in an allowed contained trip");
+      return fail(codes::kMotionInterruptResultMissing, std::nullopt);
+    // Not an allowed contained trip: the rule's own error is the cause (E-1).
+    const link::ErrorCodeReason *row_error = row->error();
+    if (row_error != nullptr && View(row_error->code()).empty())
+      row_error = nullptr;
+    return fail(codes::kMotionInterruptStopFailed, ErrorReason::not_allowed_trip, row_error);
   }
 
   /// interrupt_outcome.py: per-participant stage-containment judgment when the
@@ -4081,20 +4104,29 @@ class MotionAction final : public ActionBase {
         assessment != nullptr && !CloseEligible() &&
         assessment->status() == link::RecoveryAssessmentStatus::reset_required) {
       return Outcome(context,
-                     Fail(Failure(codes::kMotionInterruptOperationRetained,
-                                  "the interrupt motion's operation is retained for intervention")),
+                     Fail(Failure(codes::kMotionInterruptOperationRetained, ErrorReason::retained_for_intervention)),
                      "failed");
     }
     const bool completed = outcome == link::MotionOutcome::succeeded;
     if (HasInterruptRuleData(interrupt_op)) {
       const InterruptJudgment judgment = JudgeInterruptOperation(*interrupt_op);
       if (judgment.kind == InterruptJudgment::Kind::kNone)
-        return LeafStep::Interrupted(InterruptedReason(&value, "the motion was stopped"));
+        return LeafStep::Interrupted(InterruptedReason(&value));
       if (judgment.kind == InterruptJudgment::Kind::kFailed) {
         // A completed operation is retired by the Kernel itself (OD-450).
         if (!completed && CloseEligible())
           SendCloseAfter(context, &value);
-        return Outcome(context, Fail(Failure(judgment.code, judgment.message)), "failed");
+        // The rule row's error {code, reason} as cause (a cause has no
+        // details, OD-547 (3)).
+        link::ErrorCauseIn row_cause;
+        ErrorParts parts;
+        if (judgment.cause != nullptr) {
+          row_cause.code = View(judgment.cause->code());
+          if (const auto reason = judgment.cause->reason(); reason.has_value())
+            row_cause.reason = *reason;
+          parts.cause = &row_cause;
+        }
+        return Outcome(context, Fail(Failure(judgment.code, judgment.reason, parts)), "failed");
       }
       // Mapped signal_trip or no_signal_trip.
       if (!completed && MappedSuccess(judgment.trip) && CloseEligible())
@@ -4160,11 +4192,11 @@ class MotionAction final : public ActionBase {
       // interrupt_outcome.py: a trip not contained as authored is the
       // interrupt Stop's failure; the Kernel's code is its cause (its
       // message and details kept; the engine's own failure).
-      const NodeFailure cause = TerminalFailure(value.terminal_error(), codes::kMotionInterruptStopFailed);
-      NodeFailure failure =
-          Recoded(cause, codes::kMotionInterruptStopFailed, {{"cause_code", Str(cause.code())}});
-      failure.ClearProducer();
-      return Outcome(context, Fail(std::move(failure)), "failed");
+      const link::LinkError *terminal = value.terminal_error();
+      return Outcome(context,
+                     Fail(Failure(codes::kMotionInterruptStopFailed, ErrorReason::terminal_failed,
+                                  terminal != nullptr ? ErrorParts{.cause = terminal} : ErrorParts{})),
+                     "failed");
     }
     const bool known_end = ended_by == link::MotionEndedBy::condition || ended_by == link::MotionEndedBy::end_reached;
     if (outcome != link::MotionOutcome::succeeded && !known_end)
@@ -4173,8 +4205,7 @@ class MotionAction final : public ActionBase {
     // result is missing (interrupt_outcome.py), never a success by default.
     if (!known_end)
       return Outcome(context,
-                     Fail(Failure(codes::kMotionInterruptResultMissing,
-                                  "the interrupt motion completed without its rule result")),
+                     Fail(Failure(codes::kMotionInterruptResultMissing)),
                      "failed");
     return FinishInterruptMapped(context, ended_by == link::MotionEndedBy::condition, closed);
   }
@@ -4183,8 +4214,7 @@ class MotionAction final : public ActionBase {
     const bool success = MappedSuccess(trip);
     if (success && !closed)
       return Outcome(context,
-                     Fail(Failure(codes::kMotionInterruptOperationRetained,
-                                  "the stopped operation could not be closed (Reset releases it)")),
+                     Fail(Failure(codes::kMotionInterruptOperationRetained, ErrorReason::stopped_not_closed)),
                      "failed");
     std::vector<KeyWrite> writes;
     // The host's TCP pose is forward kinematics in the motion's base frame
@@ -4208,47 +4238,39 @@ class MotionAction final : public ActionBase {
     }
     LeafStep step = success ? LeafStep::Succeeded()
                             : Fail(Failure(trip ? codes::kMotionSignalTripMappedFailure
-                                                : codes::kMotionNoSignalTripMappedFailure,
-                                           trip ? "the signal tripped" : "the motion ended without the signal"));
+                                                : codes::kMotionNoSignalTripMappedFailure));
     return Outcome(context, std::move(step), trip ? "signal_trip" : "no_signal_trip", std::move(writes));
   }
 
   /// A stopped motion's reason (0.4.1 InterruptedReason): the operation
   /// projected as the runner observed a stopped operation
   /// (OperationSnapshotFromFacts with the request's acted F4 row):
-  /// `operation_<state>`, or the typed cause of a Program or collision Stop
-  /// with its details, plus the Stop's `stop_event_id` and an operator
-  /// Stop's authored failure policy; a result with no such operation keeps
-  /// its own terminal error when it names one, else `node_request_interrupted`.
+  /// `operation_<state>` with the Stop's `stop_event_id` and an operator
+  /// Stop's authored failure policy (arm operation_stop), or the typed cause
+  /// of a Program or collision Stop itself, its own code kept
+  /// (StopCauseFailure); a result with no such operation: its own terminal
+  /// error, else `node_request_interrupted` (UnprojectedInterruptFailure).
   /// The engine's own failure (no producer). Act only (cold).
-  [[nodiscard]] NodeFailure InterruptedReason(const link::SubmitResult *value, const std::string_view message) const {
+  [[nodiscard]] NodeFailure InterruptedReason(const link::SubmitResult *value) const {
     if (value == nullptr)
-      return Failure(codes::kNodeRequestInterrupted, message);
+      return Failure(codes::kNodeRequestInterrupted, ErrorReason::request_interrupted);
     if (const auto snapshot = OperationSnapshotFromFacts(0U, RequestFacts{AssessmentFact(), value});
         snapshot.has_value() && snapshot->state == OperationState::kInterrupted) {
-      Object extra;
+      if (snapshot->cause != nullptr)
+        return StopCauseFailure(*snapshot->cause);
+      const std::string_view code = snapshot->reason_code;
+      if (engine_link::ArmOf(code) != link::ErrorDetails::operation_stop)
+        return TypedError::Make(code);
+      link::ErrorDetailsOperationStopIn stop;
       if (snapshot->stop_event_id.has_value() && *snapshot->stop_event_id > 0)
-        extra.emplace_back("stop_event_id", IntegerValue(*snapshot->stop_event_id));
+        stop.stop_event_id = static_cast<std::uint64_t>(*snapshot->stop_event_id);
       if (snapshot->pause_for_operator_stop) {
-        extra.emplace_back("authored_failure_policy", Str("pause_for_operator"));
-        extra.emplace_back("authored_failure_policy_parameter", Str(kOperatorStopPolicy));
+        stop.authored_failure_policy = "pause_for_operator";
+        stop.authored_failure_policy_parameter = kOperatorStopPolicy;
       }
-      const NodeFailure cause = snapshot->cause != nullptr ? TypedError::OfExecutionError(*snapshot->cause)
-                                : snapshot->result_cause != nullptr
-                                    ? TerminalFailure(snapshot->result_cause, snapshot->reason_code)
-                                    : Failure(snapshot->reason_code, snapshot->message);
-      if (extra.empty() && snapshot->cause == nullptr && snapshot->result_cause == nullptr)
-        return cause;
-      NodeFailure failure = Recoded(cause, snapshot->reason_code, extra);
-      failure.ClearProducer();
-      return failure;
+      return TypedError::Encode(code, stop);
     }
-    if (const link::ExecutionError *error = value->terminal_error(); error != nullptr && !View(error->code()).empty()) {
-      NodeFailure failure = TerminalFailure(error, codes::kNodeRequestInterrupted);
-      failure.ClearProducer();
-      return failure;
-    }
-    return Failure(codes::kNodeRequestInterrupted, message);
+    return UnprojectedInterruptFailure(value->terminal_error());
   }
 
   /// The result with `node_outcome.<id>` and the other keys, in one step.
@@ -4368,75 +4390,51 @@ class SetTcpAction final : public ActionBase {
     if (!failed_)
       return Effect(PendingEffectKind::kResultReady, PendingOutcome::kSucceeded);
     PendingEffect effect = Effect(PendingEffectKind::kFailurePending, PendingOutcome::kFailed);
-    const link::ExecutionError *body = FailedBody();
+    const link::LinkError *body = FailedBody();
     effect.code = body != nullptr && !View(body->code()).empty() ? View(body->code()) : codes::kOperationFailed;
     return effect;
   }
 
  private:
   /// The failed result's kept error (null: none).
-  [[nodiscard]] const link::ExecutionError *FailedBody() const { return latches_.result_error.get(); }
+  [[nodiscard]] const link::LinkError *FailedBody() const { return latches_.result_error.get(); }
 
   bool failed_{false};
 };
 
 
-/// 0.4.1 `InterruptedReason` (node_action_base.cpp HEAD:112-136) of a
-/// gripper command, typed: the snapshot of its latest F4 row before the
-/// result and, for a servo submit, its result, when that snapshot is
-/// interrupted (its reason, the cause's details, the Stop event and the
-/// operator's pause); else the submit's `terminal_error`; else `message`
-/// under `node_request_interrupted`. The engine's own failure (no producer,
-/// as 0.4.1's `Failure`). Act only (cold).
+/// A stopped gripper command's reason (0.4.1 `InterruptedReason`): the
+/// operation projected as the runner observed a stopped operation
+/// (OperationSnapshotFromFacts with the latest F4 row and the submit's
+/// result). A Program or collision Stop's typed cause is the failure
+/// itself, its own code kept (StopCauseFailure); the state's own reason is
+/// `operation_<state>` with the Stop's `stop_event_id` and authored failure
+/// policy (arm operation_stop). A result with no such operation: its own
+/// terminal error, else `node_request_interrupted`
+/// (UnprojectedInterruptFailure). The engine's own failure (no producer).
+/// Act only (cold).
 [[nodiscard]] NodeFailure CommandInterruptedReason(const link::OperationAssessmentValue *assessment,
-                                                   const link::SubmitResult *submit, const std::string_view message) {
+                                                   const link::SubmitResult *submit) {
   RequestFacts facts;
   facts.assessment = assessment;
   facts.result = submit;
   if (const auto snapshot = OperationSnapshotFromFacts(0U, facts);
       snapshot.has_value() && snapshot->state == OperationState::kInterrupted) {
-    const std::optional<std::int64_t> stop_event =
-        snapshot->stop_event_id.has_value() && *snapshot->stop_event_id > 0 ? snapshot->stop_event_id : std::nullopt;
-    if (snapshot->cause == nullptr && snapshot->result_cause == nullptr) {
-      // The state's own reason (operation_stopped, _interrupted,
-      // _cancelled_pre_dispatch): each code's shape holds the three members.
-      const auto encode = [&](auto shape) {
-        if (snapshot->pause_for_operator_stop) {
-          shape.authored_failure_policy = link::HistErrorDetailsOperationStoppedAuthoredFailurePolicy::pause_for_operator;
-          shape.authored_failure_policy_parameter =
-              link::HistErrorDetailsOperationStoppedAuthoredFailurePolicyParameter::operator_stop_policy;
-        }
-        shape.stop_event_id = stop_event;
-        return TypedError::Encode(snapshot->reason_code, snapshot->message, shape);
-      };
-      if (snapshot->reason_code == "operation_stopped")
-        return encode(link::HistErrorDetailsOperationStoppedIn{});
-      if (snapshot->reason_code == "operation_cancelled_pre_dispatch")
-        return encode(link::HistErrorDetailsOperationCancelledPreDispatchIn{});
-      return encode(link::HistErrorDetailsOperationInterruptedIn{});
-    }
-    // A Program or collision Stop: the cause's code, message and details,
-    // the Stop event and the operator's pause added (one JSON edge, cold).
-    NodeFailure cause = snapshot->cause != nullptr ? TypedError::OfExecutionError(*snapshot->cause)
-                                                   : TerminalFailure(snapshot->result_cause, snapshot->reason_code);
-    Object extra;
-    if (stop_event.has_value())
-      extra.emplace_back("stop_event_id", IntegerValue(*stop_event));
+    if (snapshot->cause != nullptr)
+      return StopCauseFailure(*snapshot->cause);
+    const std::string_view code = snapshot->reason_code;
+    if (engine_link::ArmOf(code) != link::ErrorDetails::operation_stop)
+      return TypedError::Make(code);
+    link::ErrorDetailsOperationStopIn stop;
+    if (snapshot->stop_event_id.has_value() && *snapshot->stop_event_id > 0)
+      stop.stop_event_id = static_cast<std::uint64_t>(*snapshot->stop_event_id);
     if (snapshot->pause_for_operator_stop) {
-      extra.emplace_back("authored_failure_policy", Str("pause_for_operator"));
-      extra.emplace_back("authored_failure_policy_parameter", Str(kOperatorStopPolicy));
+      stop.authored_failure_policy = "pause_for_operator";
+      stop.authored_failure_policy_parameter = kOperatorStopPolicy;
     }
-    NodeFailure reason = extra.empty() ? std::move(cause) : Recoded(cause, snapshot->reason_code, extra);
-    reason.ClearProducer();
-    return reason;
+    return TypedError::Encode(code, stop);
   }
-  if (const link::ExecutionError *error = submit != nullptr ? submit->terminal_error() : nullptr;
-      error != nullptr && !View(error->code()).empty()) {
-    NodeFailure reason = TerminalFailure(error, codes::kNodeRequestInterrupted);
-    reason.ClearProducer();
-    return reason;
-  }
-  return Failure(codes::kNodeRequestInterrupted, message);
+  return UnprojectedInterruptFailure(submit != nullptr ? submit->terminal_error() : nullptr);
 }
 
 /// `gripper.command_position`: a servo gripper is a small robot (`submit`
@@ -4536,8 +4534,8 @@ class GripperCommandAction final : public ActionBase {
         carry_.dwell_elapsed.reset();
       else if (dwell_.has_value() && valves_written_)
         RememberDwell(context);
-      return LeafStep::Interrupted(CommandInterruptedReason(latches_.judged->f4[0].get(), latches_.request->submit_result.get(),
-                                                            "the gripper command was stopped"));
+      return LeafStep::Interrupted(
+          CommandInterruptedReason(latches_.judged->f4[0].get(), latches_.request->submit_result.get()));
     }
     carry_.dwell_elapsed.reset();  // The command ended: no dwell is owed.
     // OD-450 (1): servo and pneumatic commands succeed on the command's
@@ -4546,7 +4544,7 @@ class GripperCommandAction final : public ActionBase {
       return LeafStep::Succeeded();
     // The result's terminal error (0.4.1 TerminalFailure: `terminal_error`,
     // else `error`); a withdrawn result has none.
-    const link::ExecutionError *error = latches_.result_error.get();
+    const link::LinkError *error = latches_.result_error.get();
     if (const link::SubmitResult *submit = latches_.request->submit_result.get())
       error = submit->terminal_error() != nullptr ? submit->terminal_error() : submit->error();
     return Fail(TerminalFailure(error, codes::kOperationFailed));
@@ -4562,27 +4560,22 @@ class GripperCommandAction final : public ActionBase {
                      const params::GripperCommandPositionParameters &parameters) {
     const auto open = gripper.named_positions.find("open");
     const auto closed = gripper.named_positions.find("closed");
-    if (open == gripper.named_positions.end() || closed == gripper.named_positions.end()) {
-      // `pneumatic_plan` resolves the open alias, then the closed one.
-      const auto refused = gripper.named_refusals.find(open == gripper.named_positions.end() ? "open" : "closed");
-      return Fail(Unbound(refused != gripper.named_refusals.end()
-                              ? std::string_view(refused->second)
-                              : std::string_view("the pneumatic gripper has no open and closed positions")));
-    }
+    if (open == gripper.named_positions.end() || closed == gripper.named_positions.end())
+      return Fail(Failure(codes::kOwnerRequestFailed, ErrorReason::gripper_preset_invalid));
     auto resolved = GripperPosition(gripper, parameters.position);
     if (auto *failure = std::get_if<NodeFailure>(&resolved))
       return Fail(std::move(*failure));
     const intent::CoordinatePosition &position = std::get<intent::CoordinatePosition>(resolved);
     if (position.index() != open->second.index() || closed->second.index() != open->second.index())
-      return Fail(Unbound("pneumatic position does not match the gripper coordinate kind"));
+      return Fail(Unbound("position", ProblemKind::mismatch));
     const double wanted = PositionValue(position);
     if (wanted < gripper.min_position || wanted > gripper.max_position)
-      return Fail(Unbound("pneumatic position is outside the gripper limits"));
+      return Fail(Unbound("position", ProblemKind::out_of_range));
     const bool close =
         !(std::fabs(wanted - PositionValue(open->second)) < std::fabs(wanted - PositionValue(closed->second)));
     const double authored = parameters.command_duration_s.value_or(gripper.default_dwell_s);
     if (authored < 0.0)
-      return Fail(Unbound("pneumatic Program dwell cannot be negative"));
+      return Fail(Unbound("command_duration_s", ProblemKind::out_of_range));
     dwell_ = Seconds(authored);
     dwell_count_ = parameters.dwell_while_held == link::WhileHeldTime::count;
     // O17: after a Stop the dwell resumes with its remaining Program time;
@@ -4900,7 +4893,7 @@ class ControlAction final : public ActionBase {
           return LeafStep::Succeeded();
         // OD-495 (2) list: a Stop result `unknown` carries the Kernel's
         // `error`; it is not part of this failure (no member for it).
-        return Fail(Failure(codes::kStopNotContained, "the Stop was not contained"));
+        return Fail(Failure(codes::kStopNotContained));
       case link::NodeParameters::kernel_reset_operation: {
         // The host answers at the control's end (production_ports.py
         // 4446-4473): `succeeded` once retired, else its typed failure
@@ -4989,10 +4982,9 @@ class ControlAction final : public ActionBase {
   [[nodiscard]] static LeafStep StepOf(const ScopeVerdict verdict) {
     switch (verdict) {
       case ScopeVerdict::kNoHoldRevision:
-        return Fail(Failure(codes::kOwnerRequestFailed,
-                            "stop_program_selection acceptance omitted its hold_revision"));
+        return Fail(Failure(codes::kOwnerRequestFailed, ErrorReason::stop_selection_hold_revision_missing));
       case ScopeVerdict::kFaulted:
-        return Fail(Failure(codes::kMotionGroupStopFailed, "a stopped node's Stop ended uncontained"));
+        return Fail(Failure(codes::kMotionGroupStopFailed));
       case ScopeVerdict::kSucceeded:
       case ScopeVerdict::kWaiting:
         break;
@@ -5004,26 +4996,18 @@ class ControlAction final : public ActionBase {
   /// {accepted, resulting_assessment}} (kernel_client.py `recover`).
   [[nodiscard]] LeafStep RecoveryStep() const {
     if (!recovery_shaped_)
-      return Fail(Unbound("headless recovery action has no exact owner result"));
+      return Fail(Failure(codes::kOwnerRequestFailed, ErrorReason::recovery_result_missing));
     if (succeeded_)
       return LeafStep::Succeeded();
-    // BEHAVIOUR ROW 3: 0.4.1's details were the whole reply ({result:
-    // {...}}); recovery_rejected has no shape, so each reply member is kept
-    // as text in the fallback arm (OD-491: nothing dropped). Cold path.
+    // BEHAVIOUR ROW 3 (C8): the owner's refusal in the reply (its
+    // `result.error`) is the cause, whole; the reply's assessment stays in
+    // the run's F4 rows and History. Cold path.
     const auto frame = latches_.result_failure.frame();
-    const Object reply = JsonObjectOf(frame->l1_result()->value_as_robot_apply_operation_recovery(),
-                                      "ApplyOperationRecoveryReply");
-    std::vector<std::string> texts;
-    for (const auto &[name, value] : reply) {
-      texts.push_back(name);
-      texts.push_back(value.is_string() ? value.as_string() : content_identity::canonical_json(value));
-    }
-    std::vector<link::ExecutionErrorDetailEntryIn> members;
-    members.reserve(texts.size() / 2U);
-    for (std::size_t i = 0U; i + 1U < texts.size(); i += 2U)
-      members.push_back(link::ExecutionErrorDetailEntryIn{texts[i], texts[i + 1U]});
-    return Fail(TypedError::Plain(codes::kRecoveryRejected, "the recovery action was not accepted", {},
-                                  link::Seq<link::ExecutionErrorDetailEntryIn>{members.data(), members.size()}));
+    const auto *reply = frame->l1_result()->value_as_robot_apply_operation_recovery();
+    const link::LinkError *refusal =
+        reply != nullptr && reply->result() != nullptr ? reply->result()->error() : nullptr;
+    return Fail(Failure(codes::kRecoveryRejected, std::nullopt,
+                        refusal != nullptr ? ErrorParts{.cause = refusal} : ErrorParts{}));
   }
 
   [[nodiscard]] const link::RunScopeValue *LatestScope(const LeafContext &context) const {
@@ -5154,7 +5138,7 @@ class OperatorChoiceAction final : public ActionBase {
     if (refused() != nullptr)
       return Fail(RefusalOf(latches_.request_refusal));
     if (ending())
-      return LeafStep::Interrupted(Failure(codes::kNodeRequestInterrupted, "the question was withdrawn"));
+      return LeafStep::Interrupted(Failure(codes::kNodeRequestInterrupted, ErrorReason::question_withdrawn));
     return Decide(context);
   }
 
@@ -5228,9 +5212,11 @@ class OperatorChoiceAction final : public ActionBase {
       return Asking();
     const auto &parameters = Params<params::OperatorRequestChoiceParameters>();
     const params::OperatorChoiceOption &option = (*parameters.options)[*answer_];
+    link::ErrorDetailsProgramNodeIn details;
+    details.option_id = option.option_id;
     LeafStep step = option.result == link::NodeResultChoice::success
                         ? LeafStep::Succeeded()
-                        : Fail(Failure(codes::kOperatorChoiceFailed, "The operator chose " + option.label));
+                        : Fail(TypedError::Encode(codes::kOperatorChoiceFailed, details));
     if (!parameters.output_key.has_value() || parameters.output_key->empty())
       return step;
     return Finish(context, std::move(step), {KeyWrite{*parameters.output_key, Str(option.option_id)}});
@@ -5248,14 +5234,14 @@ class OperatorChoiceAction final : public ActionBase {
 // Planner, simulator, model (O).
 // ---------------------------------------------------------------------------
 
-/// A finite authored triple (`FiniteVector<3>`'s problems, its texts).
-[[nodiscard]] std::optional<std::string> TripleProblem(const params::InlineVector<double, 3> &values,
-                                                       const std::string &field) {
+/// A finite authored triple (`FiniteVector<3>`'s problems): its length, else
+/// a non-finite number.
+[[nodiscard]] std::optional<ProblemKind> TripleProblem(const params::InlineVector<double, 3> &values) {
   if (values.size() != 3U)
-    return field + " must contain exactly 3 values";
+    return ProblemKind::cardinality;
   for (const double value : values)
     if (!std::isfinite(value))
-      return field + " must contain only finite numbers";
+      return ProblemKind::not_finite;
   return std::nullopt;
 }
 
@@ -5305,7 +5291,7 @@ class PlanningAction final : public ActionBase {
     const Verdict verdict = verdict_;
     verdict_ = Verdict::kNone;
     if (verdict == Verdict::kJobChanged)
-      return Fail(Unbound("pick/place planning job changed its public identity"));
+      return Fail(Failure(codes::kOwnerRequestFailed, ErrorReason::planning_identity_changed));
     link::ReleasePlanningJobCommandIn release;
     release.job_id = sequence_id_;
     OutgoingRequest after;
@@ -5314,23 +5300,20 @@ class PlanningAction final : public ActionBase {
     switch (verdict) {
       case Verdict::kCancelled:
         if (ending())
-          return LeafStep::Interrupted(Failure(codes::kNodeRequestInterrupted, "the planning job was cancelled"));
+          return LeafStep::Interrupted(Failure(codes::kNodeRequestInterrupted, ErrorReason::planning_cancelled));
         // Cancelled by another hand: the node plans again (v2_owner.py:2255-2259).
         ForgetRequest();
         return Plan(context);
       case Verdict::kFailedWithoutCode:
-        return Fail(Unbound("pick/place planning failure has no typed code"));
+        return Fail(Failure(codes::kOwnerRequestFailed, ErrorReason::planning_failure_untyped));
       case Verdict::kFailed: {
-        // OD-495 (2): the job's ExecutionError (producer, details) is kept as
-        // its code and message only, as 0.4.1.
-        const link::ExecutionError &error = *LatchedJob()->error();
-        const std::string_view message = View(error.message());
-        return Fail(Failure(View(error.code()), message.empty() ? View(error.code()) : message));
+        // OD-495 (2): the job's typed error whole (its producer kept).
+        return Fail(TypedError::CopyOf(*LatchedJob()->error()));
       }
       case Verdict::kResponseChanged:
-        return Fail(Unbound("pick/place planning response changed its public identity"));
+        return Fail(Failure(codes::kOwnerRequestFailed, ErrorReason::planning_identity_changed));
       case Verdict::kNoFeasible:
-        return NoFeasible(*LatchedJob()->planning_result());
+        return NoFeasible();
       case Verdict::kPlanned:
         return Done(context, *LatchedJob()->planning_result()->plan());
       case Verdict::kNone:
@@ -5338,7 +5321,7 @@ class PlanningAction final : public ActionBase {
       case Verdict::kNotDone:
         break;
     }
-    return Fail(Unbound("pick/place planning job changed its public identity"));
+    return Fail(Failure(codes::kOwnerRequestFailed, ErrorReason::planning_identity_changed));
   }
 
  private:
@@ -5477,7 +5460,7 @@ class PlanningAction final : public ActionBase {
   /// references resolved, the base tool orientation defaulted.
   [[nodiscard]] std::optional<NodeFailure> Synthesis(const params::PlanningPlanPickSequenceParameters &p) {
     if (!p.synthesis.has_value())
-      return Unbound("synthesis must be an object");
+      return Unbound("synthesis", ProblemKind::wrong_type);
     const params::PickSynthesisParameter &synthesis = *p.synthesis;
     for (const auto &[name, envelope] :
          {std::pair<std::string_view, const params::PickOffsetEnvelope *>{"pick_offset_envelope",
@@ -5493,8 +5476,8 @@ class PlanningAction final : public ActionBase {
                                                                                  &envelope->orientation_rpy_min_deg},
             std::pair<std::string_view, const params::InlineVector<double, 3> *>{"orientation_rpy_max_deg",
                                                                                  &envelope->orientation_rpy_max_deg}})
-        if (auto problem = TripleProblem(*values, "synthesis." + std::string(name) + "." + std::string(key)))
-          return Unbound(*problem);
+        if (auto problem = TripleProblem(*values))
+          return Unbound("synthesis." + std::string(name) + "." + std::string(key), *problem);
     std::set<std::string_view> objects;
     for (const auto &[name, authored, resolved] :
          {std::tuple<std::string_view, const std::optional<params::MotionReferenceParameter> *,
@@ -5512,14 +5495,14 @@ class PlanningAction final : public ActionBase {
         objects.insert(object->runtime_object_id);
     }
     if (objects.size() > 1U)
-      return Unbound("pick offset references name more than one runtime object");
+      return Unbound("synthesis.pick_offset_reference", ProblemKind::mismatch);
     if (!objects.empty())
       runtime_object_ = std::string(*objects.begin());
     const params::InlineVector<double, 3> &rpy = synthesis.base_tool_orientation_rpy_deg.value_or(
         params::PickSynthesisParameter::kBaseToolOrientationRpyDegDefault);
     if (synthesis.base_tool_orientation_rpy_deg.has_value())
-      if (auto problem = TripleProblem(rpy, "base_tool_orientation_rpy_deg"))
-        return Unbound(*problem);
+      if (auto problem = TripleProblem(rpy))
+        return Unbound("base_tool_orientation_rpy_deg", *problem);
     std::copy(rpy.begin(), rpy.end(), base_tool_rpy_.begin());
     synthesis_ = &synthesis;
     return std::nullopt;
@@ -5596,14 +5579,14 @@ class PlanningAction final : public ActionBase {
     if (auto *failure = std::get_if<NodeFailure>(&arm))
       return std::move(*failure);
     if (!std::get<TargetBinding>(arm).capabilities.contains("execution.trajectory.execute"))
-      return Unbound("target lacks 'execution.trajectory.execute'");
+      return Unbound("target", ProblemKind::missing);
     auto tool = binding().Target(p.tool_target);
     if (auto *failure = std::get_if<NodeFailure>(&tool))
       return std::move(*failure);
     if (!std::get<TargetBinding>(tool).capabilities.contains("tool.gripper.command"))
-      return Unbound("tool_target lacks 'tool.gripper.command'");
+      return Unbound("tool_target", ProblemKind::missing);
     if (!p.selected_object_id.has_value() || p.selected_object_id->empty())
-      return Unbound("selected_object_id must be text");
+      return Unbound("selected_object_id", ProblemKind::wrong_type);
     selected_ = *p.selected_object_id;
     kind_ = kPick<P> ? link::PickPlaceKind::pick : link::PickPlaceKind::place;
     sequence_id_ = NodeKey(KeyPhase::kPickPlaceSequence);
@@ -5619,17 +5602,17 @@ class PlanningAction final : public ActionBase {
         return failure;
     } else {
       if (!binding().IsBaseFrame(p.place_pose.has_value() ? p.place_pose->frame_ref : std::nullopt, p.base_frame))
-        return Unbound("place_pose.frame_ref is not the selected target base frame");
+        return Unbound("place_pose.frame_ref", ProblemKind::mismatch);
       if (!p.place_pose.has_value())
-        return Unbound("place_pose: stored pose is not a mapping");
+        return Unbound("place_pose", ProblemKind::wrong_type);
       auto typed = TypedPose(*p.place_pose);
-      if (auto *problem = std::get_if<std::string>(&typed))
-        return Unbound("place_pose: " + *problem);
+      if (std::holds_alternative<std::string>(typed))
+        return Unbound("place_pose", ProblemKind::invalid_value);
       const intent::Pose &place_pose = std::get<intent::Pose>(typed);
       const params::InlineVector<double, 3> offset =
           p.approach_offset_m.value_or(params::InlineVector<double, 3>{0.0, 0.0, 0.05});
-      if (auto problem = TripleProblem(offset, "approach_offset_m"))
-        return Unbound(*problem);
+      if (auto problem = TripleProblem(offset))
+        return Unbound("approach_offset_m", *problem);
       const intent::PositionM &at = place_pose.position_m;
       const intent::Pose approach_pose{place_pose.orientation,
                                        {at.x_m + offset[0], at.y_m + offset[1], at.z_m + offset[2]}};
@@ -5687,50 +5670,14 @@ class PlanningAction final : public ActionBase {
 
   /// `no_feasible_candidate` (a pick carries its authored
   /// `no_feasible_plan_policy` for the failure pause, OD-411 R4).
-  [[nodiscard]] LeafStep NoFeasible(const link::PickPlacePlanningResult &planning) const {
-    link::HistErrorDetailsNoFeasibleCandidateIn details;
+  [[nodiscard]] LeafStep NoFeasible() const {
+    link::ErrorDetailsOperationStopIn details;
     details.sequence_id = sequence_id_;
     if (kind_ == link::PickPlaceKind::pick) {
       details.authored_failure_policy = link::EnumNameConditionFailurePolicy(policy_);
-      details.authored_failure_policy_parameter =
-          link::HistErrorDetailsNoFeasibleCandidateAuthoredFailurePolicyParameter::no_feasible_plan_policy;
+      details.authored_failure_policy_parameter = "no_feasible_plan_policy";
     }
-    return Fail(
-        TypedError::Encode(codes::kNoFeasibleCandidate, NoFeasibleMessage(*planning.reports()), details));
-  }
-
-  /// `_no_feasible_candidate_message`.
-  [[nodiscard]] static std::string NoFeasibleMessage(
-      const flatbuffers::Vector<flatbuffers::Offset<link::PickCandidateReport>> &reports) {
-    const std::string prefix = "No feasible pick/place candidate was found";
-    for (auto r = reports.size(); r > 0U; --r) {
-      const auto &stages = *reports.Get(r - 1U)->stages();
-      for (auto s = stages.size(); s > 0U; --s) {
-        const link::PickCandidateStageReport *stage = stages.Get(s - 1U);
-        const link::ExecutionError *error = stage->succeeded() ? nullptr : stage->error();
-        if (error == nullptr)
-          continue;
-        std::string diagnostic(View(error->message()));
-        if (diagnostic.empty()) {
-          // The details' `reason` (any code's shape; failure path only).
-          const Object json = JsonObjectOf(error, "ExecutionError");
-          const CanonicalValue *details = Find(json, "details");
-          diagnostic = TextOf(details != nullptr && details->is_object() ? details->find_object_member("reason")
-                                                                         : nullptr);
-        }
-        if (diagnostic.empty())
-          diagnostic = View(error->code());
-        if (diagnostic.empty())
-          continue;
-        const std::string_view name = link::EnumNamePickCandidateStage(stage->stage());
-        std::string message =
-            prefix + "; last rejection" + (name.empty() ? std::string() : " at " + std::string(name)) + ": " + diagnostic;
-        if (message.size() > 4096U)
-          message.resize(4096U);
-        return message;
-      }
-    }
-    return prefix;
+    return Fail(TypedError::Encode(codes::kNoFeasibleCandidate, details));
   }
 
   /// Planned: `_portable_pick_place_planning_output` at `output_key`.
@@ -5758,13 +5705,13 @@ class PlanningAction final : public ActionBase {
     };
     const link::PoseGoal *approach = plan.approach_motion_as_pose_goal();
     if (approach == nullptr)
-      return Unbound("pick/place approach is not a pose goal");
+      return Failure(codes::kOwnerRequestFailed, ErrorReason::planning_result_invalid);
     const link::CartesianPath *descend = plan.descend_motion_as_cartesian_path();
     const link::CartesianPath *retreat = plan.retreat_motion_as_cartesian_path();
     if (descend == nullptr || retreat == nullptr)
-      return Unbound("pick/place descend and retreat are not Cartesian paths");
+      return Failure(codes::kOwnerRequestFailed, ErrorReason::planning_result_invalid);
     if (descend->waypoints()->size() < 2U || retreat->waypoints()->size() < 2U)
-      return Unbound("pick/place plan poses are malformed");
+      return Failure(codes::kOwnerRequestFailed, ErrorReason::planning_result_invalid);
     const auto path = [&](const link::CartesianPath &motion) {
       CanonicalValue::Array poses;
       poses.reserve(motion.waypoints()->size());
@@ -5864,7 +5811,7 @@ class SimulationAction final : public ActionBase {
       case link::NodeParameters::simulation_set_state: {
         const auto &state = Params<params::SimulationSetStateParameters>().state;
         if (!state.has_value())
-          return Fail(Unbound("simulation.set_state requires play or pause"));
+          return Fail(Unbound("state", ProblemKind::missing));
         link::SimulationSetStateMembersIn members;
         members.state = *state;
         return Request(context, link::L1Request::simulator_simulation_set_state, &members);
@@ -5872,7 +5819,7 @@ class SimulationAction final : public ActionBase {
       case link::NodeParameters::simulation_step: {
         const auto &steps = Params<params::SimulationStepParameters>().steps;
         if (!steps.has_value())
-          return Fail(Unbound("simulation.step requires one exact integer"));
+          return Fail(Unbound("steps", ProblemKind::missing));
         link::SimulationStepMembersIn members;
         members.steps = *steps;
         return Request(context, link::L1Request::simulator_simulation_step, &members);
@@ -5882,7 +5829,7 @@ class SimulationAction final : public ActionBase {
       default:
         break;
     }
-    return Fail(Unbound("unsupported simulator Program node: " + std::string(node_id())));
+    return Fail(Failure(codes::kOwnerRequestFailed, ErrorReason::simulator_node_unsupported));
   }
 
   /// Each phase's result judged in place (no allocation): the scalars and
@@ -5918,22 +5865,20 @@ class SimulationAction final : public ActionBase {
         break;
       case Phase::kActiveTcp:
         if (refused() != nullptr) {
-          // The refusal under `active_tcp_reset_failed`: its message and
-          // details, no producer (as 0.4.1's engine failure).
-          NodeFailure failure = Recoded(RefusalOf(latches_.request_refusal), codes::kActiveTcpResetFailed, {});
-          failure.ClearProducer();
-          return Fail(std::move(failure));
+          // The refusal under `active_tcp_reset_failed`: the host's error
+          // whole as the cause (C18, E-1), the engine's own code.
+          return Fail(Recoded(RefusalOf(latches_.request_refusal), codes::kActiveTcpResetFailed));
         }
         return Latch(context);
       case Phase::kOwnerRead:
         if (const link::LinkError *refusal = refused())
-          return LatchRefused("Manager identity read", *refusal);
+          return LatchRefused(true, *refusal);
         if (verdict == Verdict::kDisagree)
-          return LatchFailed("scene-runtime owner and captured Program deployment disagree");
+          return LatchFailed("deployment", ProblemKind::mismatch);
         return LatchBetweenNodes(context);
       case Phase::kLatch:
         if (const link::LinkError *refusal = refused())
-          return LatchRefused("between-nodes latch", *refusal);
+          return LatchRefused(false, *refusal);
         return OnLatch(verdict);
     }
     if (const link::LinkError *refusal = refused()) {
@@ -6023,9 +5968,9 @@ class SimulationAction final : public ActionBase {
   /// `interrupted`: the host's terminal error when it names a code (as the
   /// engine's own failure: no producer), else the cancelled request.
   [[nodiscard]] NodeFailure InterruptedFailure() const {
-    const link::ExecutionError *error = latches_.result_error.get();
+    const link::LinkError *error = latches_.result_error.get();
     if (error == nullptr || View(error->code()).empty())
-      return Failure(codes::kNodeRequestInterrupted, "the simulator request was cancelled");
+      return Failure(codes::kNodeRequestInterrupted, ErrorReason::simulator_request_cancelled);
     NodeFailure failure = TerminalFailure(error, codes::kNodeRequestInterrupted);
     failure.ClearProducer();
     return failure;
@@ -6036,42 +5981,40 @@ class SimulationAction final : public ActionBase {
   [[nodiscard]] LeafStep EntityPose(LeafContext &context) {
     const auto &p = Params<params::SimulationSetEntityPoseParameters>();
     if (!p.pose.has_value() || !p.scene_resource_id.has_value())
-      return Fail(Unbound("simulation.set_entity_pose has an invalid parameter set"));
+      return Fail(Unbound("parameters", ProblemKind::missing));
     const SimulationRunContext *bound = services().simulation;
     if (bound == nullptr)
-      return Fail(Unbound("Program-run simulation context is not bound"));
+      return Fail(Failure(codes::kOwnerRequestFailed, ErrorReason::simulation_context_unbound));
     const std::string &resource = *p.scene_resource_id;
     if (!SimulationIdentifierText(std::string_view(resource)))
-      return Fail(Unbound("scene_resource_id must be bounded non-empty identifier text"));
+      return Fail(Unbound("scene_resource_id", ProblemKind::invalid_identifier));
     if (!bound->declared_scene_resources.contains(resource))
-      return Fail(Unbound("scene_resource_id is not declared by the Program"));
+      return Fail(Unbound("scene_resource_id", ProblemKind::unknown_reference));
     const params::StoredPose &pose = *p.pose;
     std::string_view frame_id;
     if (std::holds_alternative<params::CellFrameReference>(pose.frame_ref.value)) {
       if (!bound->cell_frame_id.has_value())
-        return Fail(Failure(codes::kSimulationCellFrameUnavailable,
-                            "the active Deployment links no simulation entity, so the simulator cell frame is unknown"));
-      frame_id = *bound->cell_frame_id;
+        return Fail(Failure(codes::kSimulationCellFrameUnavailable));
     } else if (const auto *target = std::get_if<params::ComponentFrameReference>(&pose.frame_ref.value)) {
       const std::string &component = target->frame.component_id;
       const std::string &frame_name = target->frame.frame_id;
       if (!SimulationIdentifierText(std::string_view(component)))
-        return Fail(Unbound("frame component_id must be bounded non-empty identifier text"));
+        return Fail(Unbound("frame.component_id", ProblemKind::invalid_identifier));
       if (!SimulationIdentifierText(std::string_view(frame_name)))
-        return Fail(Unbound("frame frame_id must be bounded non-empty identifier text"));
+        return Fail(Unbound("frame.frame_id", ProblemKind::invalid_identifier));
       const auto found = bound->target_frames.find({component, frame_name});
       if (found == bound->target_frames.end())
-        return Fail(Unbound("Program Binding has no exact frame " + component + "/" + frame_name));
+        return Fail(Unbound("frame", ProblemKind::unknown_reference));
       frame_id = found->second;
     } else {
       const std::string &id = std::get<params::SceneResourceReference>(pose.frame_ref.value).scene_resource_id;
       if (!SimulationIdentifierText(std::string_view(id)))
-        return Fail(Unbound("pose frame scene_resource_id must be bounded non-empty identifier text"));
+        return Fail(Unbound("pose.frame_ref.scene_resource_id", ProblemKind::invalid_identifier));
       if (!bound->declared_scene_resources.contains(id))
-        return Fail(Unbound("pose frame does not name a declared scene resource"));
+        return Fail(Unbound("pose.frame_ref", ProblemKind::unknown_reference));
       const auto found = bound->scene_entities.find(id);
       if (found == bound->scene_entities.end())
-        return Fail(Unbound("scene resource '" + id + "' has no simulator entity mapping"));
+        return Fail(Failure(codes::kOwnerRequestFailed, ErrorReason::simulator_entity_unmapped));
       frame_id = found->second;
     }
     link::SimulatorPoseIn simulator_pose;
@@ -6083,10 +6026,10 @@ class SimulationAction final : public ActionBase {
       simulator_pose.orientation_rpy_deg =
           link::Seq<double>{pose.orientation.rpy_deg->begin(), pose.orientation.rpy_deg->size()};
     else
-      return Fail(Unbound("simulation.set_entity_pose pose orientation is absent"));
+      return Fail(Unbound("pose", ProblemKind::missing));
     const auto entity = bound->scene_entities.find(resource);
     if (entity == bound->scene_entities.end())
-      return Fail(Unbound("scene resource '" + resource + "' has no simulator entity mapping"));
+      return Fail(Failure(codes::kOwnerRequestFailed, ErrorReason::simulator_entity_unmapped));
     link::SimulationSetEntityPoseMembersIn members;
     members.entity = entity->second;
     members.pose = &simulator_pose;
@@ -6173,11 +6116,11 @@ class SimulationAction final : public ActionBase {
   [[nodiscard]] static LeafStep OnLatch(const Verdict verdict) {
     switch (verdict) {
       case Verdict::kOtherRuntime:
-        return LatchFailed("between-nodes latch response selected another runtime");
+        return LatchFailed("runtime_identity", ProblemKind::mismatch);
       case Verdict::kOtherDeployment:
-        return LatchFailed("between-nodes latch started from another captured deployment");
+        return LatchFailed("deployment", ProblemKind::mismatch);
       case Verdict::kOtherLineage:
-        return LatchFailed("between-nodes latch response changed Scene lineage");
+        return LatchFailed("scene_revision", ProblemKind::mismatch);
       case Verdict::kOk:
       case Verdict::kInterrupted:
       case Verdict::kFailed:
@@ -6187,27 +6130,27 @@ class SimulationAction final : public ActionBase {
     return LeafStep::Succeeded();
   }
 
-  /// production_ports.py `latch_between_nodes`'s failure.
-  [[nodiscard]] static LeafStep LatchFailed(const std::string &message, const std::string_view reason) {
-    // describe_owner_failure: the reason once in the message.
-    std::string described = message;
-    if (!reason.empty() && message.find(reason) == std::string::npos)
-      described += " (" + std::string(reason.substr(0U, 256U)) + ")";
-    link::HistErrorDetailsPoseSourceApplyFailedIn details;
-    details.reason = reason;
-    return Fail(TypedError::Encode(codes::kPoseSourceApplyFailed, described, details));
+  /// production_ports.py `latch_between_nodes`'s failure: the answer does not
+  /// fit the captured deployment, `problem` at `path`.
+  [[nodiscard]] static LeafStep LatchFailed(const std::string_view path, const ProblemKind problem) {
+    const std::string at(path);
+    link::ValidationProblemIn finding;
+    finding.path = at;
+    finding.problem = problem;
+    link::ErrorDetailsApplyIn details;
+    details.phase = link::ErrorDetailsApplyPhase::latch;
+    details.problem = &finding;
+    return Fail(TypedError::Encode(codes::kPoseSourceApplyFailed, ErrorReason::scene_runtime_latch_failed, details));
   }
-  [[nodiscard]] static LeafStep LatchFailed(const std::string &message) {
-    return LatchFailed("between-nodes pose-source apply failed: " + message, "scene_runtime_latch_failed");
+  /// The Manager's typed refusal on the `phase`'s request, its error whole as
+  /// the cause (C18).
+  [[nodiscard]] static LeafStep LatchRefused(const bool identity_read, const link::LinkError &error) {
+    link::ErrorDetailsApplyIn details;
+    details.phase =
+        identity_read ? link::ErrorDetailsApplyPhase::identity_read : link::ErrorDetailsApplyPhase::latch;
+    return Fail(TypedError::Encode(codes::kPoseSourceApplyFailed, ErrorReason::latch_refused, details,
+                                   {.cause = &error}));
   }
-  /// OD-495 (2): the Manager's typed refusal is kept as its code and message
-  /// in the text, its code as `reason` (as 0.4.1).
-  [[nodiscard]] static LeafStep LatchRefused(const std::string_view phase, const link::LinkError &error) {
-    const std::string_view code = View(error.code());
-    return LatchFailed(std::string(phase) + " was refused (" + std::string(code) + "): " + std::string(View(error.message())),
-                       code);
-  }
-
   Phase phase_{Phase::kRequest};
   RuntimeIdentity identity_;
   /// The result's judgement, not acted on yet.
@@ -6262,10 +6205,17 @@ class ModelAction final : public ActionBase {
     if (verdict == Verdict::kSucceeded)
       return LeafStep::Succeeded();
     const Answer answer = AnswerOf(*latches_.result_failure.frame());
-    if (verdict == Verdict::kInterrupted)
-      return LeafStep::Interrupted(Failure(answer.reason_code.empty() ? codes::kModelRequestCancelled
-                                                                      : answer.reason_code,
-                                           answer.message));
+    if (verdict == Verdict::kInterrupted) {
+      // The model provider's own text is the outside text (OD-516 (3.5));
+      // the peer's `reason_code` is the code it named, else this node's own.
+      const std::string_view outside =
+          answer.external_text != nullptr ? View(answer.external_text->text()) : std::string_view();
+      if (answer.reason_code.empty())
+        return LeafStep::Interrupted(TypedError::Make(codes::kModelRequestCancelled,
+                                                      ErrorReason::assistant_task_cancelled,
+                                                      {.external_text = outside}));
+      return LeafStep::Interrupted(TypedError::Make(answer.reason_code, std::nullopt, {.external_text = outside}));
+    }
     // The output, a Program value (the result table's one JSON edge).
     const Object value = JsonObjectOf(answer.table, answer.table_name);
     const CanonicalValue *output = Find(value, "output");
@@ -6286,26 +6236,24 @@ class ModelAction final : public ActionBase {
   enum class Verdict : std::uint8_t { kSucceeded, kInterrupted, kOutput };
 
   /// What the node reads of its kind's result table (the three share their
-  /// members: output, outcome, reason_code, message).
+  /// members: output, outcome, reason_code, external_text).
   struct Answer {
     const void *table{nullptr};
     std::string_view table_name;
     bool interrupted{false};
     bool output{false};
     std::string_view reason_code;
-    std::string_view message;
+    const link::ExternalText *external_text{nullptr};
   };
   template <class Result>
   [[nodiscard]] static Answer AnswerOf(const Result *result, const std::string_view table_name) noexcept {
-    if (result == nullptr)
-      return {};
     const auto outcome = result->outcome();
     return {result,
             table_name,
             outcome.has_value() && outcome.value() == link::ModelOutcome::interrupted,
             result->output() != nullptr,
             View(result->reason_code()),
-            View(result->message())};
+            result->external_text()};
   }
   [[nodiscard]] static Answer AnswerOf(const LinkFrame &frame) noexcept {
     const link::L3ResultFrame *result = frame.l3_result();
@@ -6452,7 +6400,7 @@ template <class P>
     return std::move(*failure);
   const TargetBinding target = std::get<TargetBinding>(target_found);
   if (target.capabilities.count("execution.trajectory.execute") == 0U)
-    return Unbound("target lacks 'execution.trajectory.execute'");
+    return Unbound("target", ProblemKind::missing);
   if (auto refused = binding.RequireCapturedFrame(p.base_frame, "base_frame"))
     return std::move(*refused);
   auto tcp = TcpSelector(p.tcp_endpoint, active_tcp);
@@ -6463,7 +6411,7 @@ template <class P>
   link::MotionTargetMode mode = link::MotionTargetMode::absolute;
   if constexpr (requires { p.target_mode; }) {
     if (!p.target_mode.has_value())
-      return Unbound("motion target_mode is unsupported");
+      return Unbound("target_mode", ProblemKind::unsupported);
     mode = *p.target_mode;
   }
   const std::optional<params::MotionReferenceParameter> none;
@@ -6541,7 +6489,7 @@ template <class P>
       if (p.path.has_value())
         for (const auto &waypoint : *p.path)
           if (!same_frame(waypoint.frame_ref))
-            return Unbound("waypoints must all use one frame");
+            return Unbound("path", ProblemKind::mismatch);
     } else if constexpr (std::is_same_v<P, params::MotionMoveToPoseParameters>) {
       if (p.goal.has_value())
         static_cast<void>(same_frame(p.goal->frame_ref));
@@ -6551,7 +6499,7 @@ template <class P>
     }
     if (first.has_value() && first->has_value()) {
       if (mode != link::MotionTargetMode::absolute)
-        return Unbound("the goal frame must be the base frame for a relative goal");
+        return Unbound("goal.frame_ref", ProblemKind::mismatch);
       auto resolved = binding.Frame(**first, "goal.frame_ref");
       if (auto *failure = std::get_if<NodeFailure>(&resolved))
         return std::move(*failure);
@@ -6582,7 +6530,7 @@ std::variant<MotionPayloadParts, NodeFailure> MotionPayload(const CapturedBindin
           auto target = binding.Target(std::nullopt);
           if (auto *failure = std::get_if<NodeFailure>(&target))
             return std::move(*failure);
-          return Unbound("target lacks 'execution.trajectory.execute'");
+          return Unbound("target", ProblemKind::missing);
         }
       },
       inputs.parameters);
@@ -6637,14 +6585,13 @@ NodeActionFactory::NodeActionFactory(NodeActionServices services, RunnerKeyMinte
   std::size_t nodes = 0U;
   AssignBranches(root, 0U, branches, shared_->branch_of, nodes);
   shared_->latches.resize(branches);
-  const std::size_t refusal = latch_bounds::RefusalFrameBytes(services.capacities);
-  const std::size_t frame_result = latch_bounds::FrameResultBytes(services.capacities);
+  const std::size_t refusal = latch_bounds::RefusalFrameBytes();
+  const std::size_t frame_result = latch_bounds::FrameResultBytes();
   for (LeafLatches &latches : shared_->latches) {
     latches.request_refusal.Reserve(refusal);
     latches.cancel_refusal.Reserve(refusal);
     latches.frame_result.Reserve(frame_result, latch_bounds::kErrorOffsets);
-    latches.result_error.Reserve(link::catalog::kExecutionErrorMaxWireBytes + link::Encoder::kFinishOverhead,
-                                 latch_bounds::kErrorOffsets);
+    latches.result_error.Reserve(latch_bounds::ResultErrorBytes(), latch_bounds::kErrorOffsets);
     latches.result_failure.Reserve(latch_bounds::kTerminalErrorBytes);
   }
   // OD-513 (14): a branch that reaches a motion or gripper kind has its
@@ -6677,11 +6624,14 @@ std::variant<std::unique_ptr<LeafAction>, NodeFailure> NodeActionFactory::NewAtt
   if (row == nullptr || capture->second.inputs.node_id() != leaf.node_id) {
     link::HistNullableStringIdentityIn instance;
     instance.value = leaf.node_instance_id;
-    link::HistErrorDetailsProgramCaptureResolutionFailedIn details;
+    const std::string path = leaf.node_instance_id + ".kind";
+    link::ValidationProblemIn finding;
+    finding.path = path;
+    finding.problem = ProblemKind::unsupported;
+    link::ErrorDetailsProgramNodeIn details;
     details.node_instance_id = &instance;
-    details.problem = "node_kind_unsupported";
-    return TypedError::Encode(codes::kProgramCaptureResolutionFailed, "the engine has no action for this captured node",
-                              details);
+    details.problem = &finding;
+    return TypedError::Encode(codes::kProgramCaptureResolutionFailed, ErrorReason::node_kind_unsupported, details);
   }
   NodeCarry &carry = shared_->carry[leaf.node_instance_id];
   const auto branch = shared_->branch_of.find(leaf.node_instance_id);

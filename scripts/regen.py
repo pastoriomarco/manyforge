@@ -309,12 +309,30 @@ def step_history_schema(ctx: Context) -> None:
            *(["--check"] if not ctx.update else []), ctx=ctx)
 
 
+def step_error_catalog(ctx: Context) -> None:
+    # OD-561: the one error catalog (code, reason and event rows) renders the
+    # C++, Python, TypeScript and HTTP-status constants; --check fails when stale.
+    python("manyforge_core/tools/generate_error_catalog.py",
+           *(["--check"] if not ctx.update else []), ctx=ctx)
+
+
+# The frontend's generated link TypeScript (generate_link_schema.py --ts-out;
+# the workbench build writes it).
+LINK_TS_DIR = "manyforge_composer/frontend/src/generated/fbs"
+
+
 def step_link_generators(ctx: Context) -> None:
-    # OD-470 (bb): the encoders, catalogs, test-view descriptors and the
-    # Python/TypeScript bindings are generated at build time, never checked in;
-    # CI runs the generators (in memory) on the current schemas.
+    # OD-470 (bb): the encoders, catalogs, test-view descriptors, the
+    # Python/TypeScript bindings and the frontend's TypeScript are generated
+    # at build time, never checked in; CI runs the generators (in memory) on
+    # the current schemas. Where a build wrote the frontend's TypeScript (and
+    # the pinned flatc is here), --check compares it and --update rewrites it.
     python("manyforge_link_schema/tools/generate_link_schema.py", "--check", ctx=ctx)
     python("manyforge_link_schema/tools/generate_link_bindings.py", "--check", ctx=ctx)
+    flatc = Path(os.environ.get("MANYFORGE_FLATC", FLATC))
+    if (ROOT / LINK_TS_DIR).is_dir() and flatc.is_file():
+        python("manyforge_link_schema/tools/generate_link_schema.py", "--ts-out", ROOT / LINK_TS_DIR,
+               "--flatc", flatc, *([] if ctx.update else ["--check"]), ctx=ctx)
 
 
 # The link schemas' evolution check (C7): each interface root must conform
@@ -491,6 +509,11 @@ STEPS = (
          ("manyforge_link_schema/schema/manager_history_closed.fbs",
           "manyforge_link_schema/schema/operation_journal.fbs",
           "manyforge_link_schema/schema/error_details.fbs")),
+    Step("error-catalog", step_error_catalog,
+         ("manyforge_core/include/manyforge_core/types/error_catalog.generated.hpp",
+          "manyforge_headless_api/error_codes.py",
+          "manyforge_headless_api/error_http_status.py",
+          "manyforge_composer/frontend/src/api/errorCatalog.generated.ts")),
     Step("link-generators", step_link_generators, (), generated=False),
     Step("link-schema-conform", step_link_schema_conform, (), generated=False, native=True),
     Step("program-binding-transport", step_program_binding_transport,

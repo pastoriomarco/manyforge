@@ -142,11 +142,12 @@ using EngineRun = ::manyforge::program_engine::Run;
                                               {"node_instance_id", Text(node)}})}})}});
 }
 
-[[nodiscard]] Object Failed(const std::string &code = "planning_failed",
-                            const std::string &message = "no feasible path", Object details = {}) {
-  return {{"outcome", Text("failed")},
-          {"terminal_error",
-           Obj({{"code", Text(code)}, {"message", Text(message)}, {"details", Obj(std::move(details))}})}};
+[[nodiscard]] Object Failed(const std::string &code = "planning_failed", const std::string &outside = {},
+                            Object details = {}) {
+  Object error{{"code", Text(code)}, {"details", Obj(std::move(details))}};
+  if (!outside.empty())
+    error.emplace_back("external_text", Obj({{"text", Text(outside)}, {"cut", Flag(false)}}));
+  return {{"outcome", Text("failed")}, {"terminal_error", Obj(std::move(error))}};
 }
 
 /// `result` with its operation in `operation_state`, its residency and its
@@ -175,8 +176,9 @@ using EngineRun = ::manyforge::program_engine::Run;
   return {state, {{"terminal_fact", Obj({{"kind", Text(kind)}, {"effect", Text(effect)}})}}};
 }
 
-[[nodiscard]] HeldEvent RefusedWith(const RequestRef ref, std::string code, std::string message, Object details = {}) {
-  return RefusalFrame(ref.link, ref.request_id, std::move(code), std::move(details), std::move(message), "kernel");
+[[nodiscard]] HeldEvent RefusedWith(const RequestRef ref, std::string code, std::string outside,
+                                    Object details = {}) {
+  return RefusalFrame(ref.link, ref.request_id, std::move(code), std::move(details), std::nullopt, "kernel", outside);
 }
 
 /// The operation's closes after its result: a failed one closed
@@ -636,10 +638,10 @@ TEST(MotionAutomaticRetryReference, ANewcomerRefusedByPriorityEndsAtOnceWithItsC
   EXPECT_EQ(failed.failure()->code(), "refused_by_priority");
   // The winner is named, read from the result's `operation.preemption.by`
   // (OD-498 (a)), as the typed details' `winner_*` members
-  // (error_details.fbs HistErrorDetailsRefusedByPriority).
+  // (error_details.yaml `refused_by_priority`).
   const Object details = PresentedDetails(*failed.failure());
   EXPECT_EQ(Member(details, "winner_node_instance_id"), Text("winner"));
-  EXPECT_EQ(Member(details, "winner_operation_id"), Text("1"));
+  EXPECT_EQ(Member(details, "winner_operation_id"), IntegerValue(1));
   EXPECT_EQ(move.context.sent.size(), 1U);
   EXPECT_EQ(OutcomeOf(*move.rig.store), "refused_by_priority");
 }
@@ -706,7 +708,7 @@ TEST(MotionAutomaticRetryReference, PreemptedSupersededAndRefusedByPriorityDescr
     const Object details = PresentedDetails(*ended.step.failure());
     if (outcome == "refused_by_priority") {
       EXPECT_EQ(Member(details, "winner_node_instance_id"), Text("winner"));
-      EXPECT_EQ(Member(details, "winner_operation_id"), Text("9"));
+      EXPECT_EQ(Member(details, "winner_operation_id"), IntegerValue(9));
     } else {
       ASSERT_TRUE(Member(details, "by").is_object()) << outcome;
       EXPECT_EQ(Member(Member(details, "by").as_object(), "node_instance_id"), Text("winner")) << outcome;
@@ -890,10 +892,10 @@ TEST(MotionAutomaticRetryReference, AReadFailureBeforeAnyDecisionReportsTheOpera
   const LeafStep failed = JudgeAct(*move.action,
       move.context, CompleteResultOf(move.context, LastSent(move.context),
                              Failed("motion_replacement_recognition_lead_expired",
-                                    "replacement recognition lead expired", {{"reason", Text("lead_expired")}})));
+                                    "replacement recognition lead expired")));
   ASSERT_TRUE(failed.failed());
   EXPECT_EQ(failed.failure()->code(), "motion_replacement_recognition_lead_expired");
-  EXPECT_EQ(Member(PresentedDetails(*failed.failure()), "reason"), Text("lead_expired"));
+  EXPECT_EQ(failed.failure()->external_text()->text()->string_view(), "replacement recognition lead expired");
   EXPECT_EQ(move.context.sent.size(), 1U);
 }
 
@@ -1096,8 +1098,7 @@ TEST(MotionAutomaticRetryReference, InterruptAdapterHoldsAStopBeforeItsRuleWasAr
       CompleteResultOf(move.context, LastSent(move.context),
                {{"outcome", Text("interrupted")},
                 {"terminal_error", Obj({{"code", Text("operation_cancelled_pre_dispatch")},
-                                        {"message", Text("cancelled before dispatch")},
-                                        {"details", Obj({})}})}}));
+                                                                                {"details", Obj({})}})}}));
   ASSERT_TRUE(step.interrupted());  // held as any Stop, with the Stop's own reason
   EXPECT_EQ(step.failure()->code(), "operation_cancelled_pre_dispatch");
   EXPECT_EQ(Acknowledged(move.rig), 0U);
@@ -1169,7 +1170,8 @@ TEST(MotionAutomaticRetryReference, InterruptAdapterFailsASourceLossWithoutAutom
       move.context, CompleteResultOf(move.context, ref, Failed("interrupt_source_unavailable", "the guard source station.io was lost")));
   ASSERT_TRUE(failed.failed());
   EXPECT_EQ(failed.failure()->code(), "interrupt_source_unavailable");
-  EXPECT_NE(failed.failure()->message().find("station.io"), std::string::npos);
+  ASSERT_NE(failed.failure()->external_text(), nullptr);
+  EXPECT_NE(failed.failure()->external_text()->text()->string_view().find("station.io"), std::string_view::npos);
   EXPECT_EQ(OutcomeOf(*move.rig.store), "failed");
   EXPECT_EQ(move.context.sent.size(), 1U);
 }
@@ -1188,7 +1190,12 @@ TEST(MotionAutomaticRetryReference, ProbeSearchRefusedByItsUnavailableContactCap
       move.context, RefusedWith(LastSent(move.context), "unsupported_capability",
                                 "execution.interrupt.contact_rule has no provider in the Applied cell"));
   ASSERT_TRUE(failed.failed());
-  EXPECT_NE(failed.failure()->message().find("execution.interrupt.contact_rule"), std::string::npos);
+  // C18 (OD-517 E-1): the host's refusal is the typed cause; its words are
+  // the cause's outside text.
+  ASSERT_NE(failed.failure()->cause(), nullptr);
+  ASSERT_NE(failed.failure()->cause()->external_text(), nullptr);
+  EXPECT_NE(failed.failure()->cause()->external_text()->text()->string_view().find("execution.interrupt.contact_rule"),
+            std::string_view::npos);
   EXPECT_EQ(OutcomeOf(*move.rig.store), "failed");
   EXPECT_EQ(move.context.sent.size(), 1U);
   EXPECT_EQ(Acknowledged(move.rig), 0U);
@@ -1206,7 +1213,8 @@ TEST(MotionAutomaticRetryReference, AMotionRefusedByAHoldingRuleFailsAtOnce) {
                                 "Rule curtain holds its scope (its condition holds)", {{"rule_id", Text("curtain")}}));
   ASSERT_TRUE(failed.failed());
   EXPECT_EQ(failed.failure()->code(), "rule_holds");
-  EXPECT_NE(failed.failure()->message().find("curtain"), std::string::npos);
+  ASSERT_NE(failed.failure()->external_text(), nullptr);
+  EXPECT_NE(failed.failure()->external_text()->text()->string_view().find("curtain"), std::string_view::npos);
   EXPECT_EQ(move.context.sent.size(), 1U);  // no wait and no automatic retry
 }
 
@@ -1243,8 +1251,7 @@ TEST(MotionAutomaticRetryReference, AHeldFailureOfARetiredOperationHoldsWithoutA
                                      const std::string &kind = "cancelled_before_dispatch") {
   return WithParticipants({{"outcome", Text("interrupted")},
                            {"terminal_error", Obj({{"code", Text("operation_stopped")},
-                                                   {"message", Text("native operation was interrupted")},
-                                                   {"details", Obj({})}})}},
+                                                                                                      {"details", Obj({})}})}},
                           "stopped", false, {ParticipantFact("stopped", kind, effect)});
 }
 
@@ -1302,10 +1309,14 @@ TEST(MotionAutomaticRetryReference, AMovedNewcomerWhoseRestIsRefusedOnResumeFail
   ASSERT_TRUE(again->Enter(context).running());
   const LeafStep failed = JudgeAct(*again,
       context, RefusedWith(LastSent(context), "operation_recovery_invalid",
-                           "Cartesian continuation lacks exact original-path progress",
-                           {{"reason", Text("cartesian_resume_progress_unavailable")}}));
+                           "Cartesian continuation lacks exact original-path progress"));
   ASSERT_TRUE(failed.failed());
-  EXPECT_NE(failed.failure()->message().find("original-path progress"), std::string::npos);
+  // C18 (OD-517 E-1): the host's refusal is the typed cause; its words are
+  // the cause's outside text.
+  ASSERT_NE(failed.failure()->cause(), nullptr);
+  ASSERT_NE(failed.failure()->cause()->external_text(), nullptr);
+  EXPECT_NE(failed.failure()->cause()->external_text()->text()->string_view().find("original-path progress"),
+            std::string_view::npos);
 }
 
 // KEEP-AS-REFERENCE test_motion_automatic_retry.py::test_a_stopped_newcomer_whose_node_is_not_held_still_fails

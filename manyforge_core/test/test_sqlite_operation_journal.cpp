@@ -414,6 +414,62 @@ TEST(SqliteOperationJournalTest, CorruptV9CutoverLeavesIdentityAndEvidenceUntouc
   }
 }
 
+// OD-518 U: a 0.4.2 journal (v24) is migrated once on first open; each stored
+// error keeps its code and reason token, its text becomes marked outside text,
+// and a rule outcome's error keeps {code, reason} only.
+TEST(SqliteOperationJournalTest, JournalFrom042IsMigratedOnceWithItsTextAsExternalText) {
+  ScopedTemporaryDirectory temporary;
+  const auto database = temporary.path() / "from-042.sqlite3";
+  const CellId cell("cell.test");
+  {
+    SqliteOperationJournal journal(database, cell, 8U);
+    ASSERT_TRUE(journal.BeginStart(kJournalStartId, 1, 8U).ok());
+    auto state = OperationState(11U, OperationStateKind::kExecuting, 2);
+    const auto command = CommandIntent("request.legacy");
+    ASSERT_TRUE(Accept(journal, command, Acceptance(command, state), state).ok());
+  }
+  const std::string stored =
+      R"({"operation_state":{"participants":[{"io_rule_outcomes":[{"error":{"code":"io_rule_failed",)"
+      R"("details":{"reason":"operation_journal_failure"},"message":"rule text"}}],"terminal_error":)"
+      R"({"code":"command_failed","details":{"phase":"delivery","reason":"operation_journal_failure"},)"
+      R"("message":"exact failure"}}]}})";
+  sqlite3* legacy = nullptr;
+  ASSERT_EQ(sqlite3_open(database.c_str(), &legacy), SQLITE_OK);
+  const auto downgrade =
+      "PRAGMA user_version=24; UPDATE journal_metadata SET schema_version=24,"
+      "schema_id='manyforge.internal.execution.operation-journal.v24';"
+      "UPDATE journal_records SET payload_json='" + stored +
+      "' WHERE sequence=(SELECT max(sequence) FROM journal_records);";
+  ASSERT_EQ(sqlite3_exec(legacy, downgrade.c_str(), nullptr, nullptr, nullptr), SQLITE_OK);
+  sqlite3_close(legacy);
+
+  SqliteOperationJournal journal(database, cell, 8U);
+  const auto events = journal.ReadOperationalEvents(0U, 8U);
+  ASSERT_TRUE(events.ok()) << ErrorJson(events.error());
+  const auto payload =
+      manyforge::content_identity::parse_canonical_json(events.value().events.back().payload_json);
+  const auto& participant =
+      payload.find_object_member("operation_state")->find_object_member("participants")->as_array().front();
+  const auto error = ErrorFromCanonicalValue(*participant.find_object_member("terminal_error"));
+  EXPECT_EQ(error.code, "command_failed");
+  EXPECT_TRUE(HasReason(error, ErrorReason::operation_journal_failure));
+  ASSERT_NE(error.external_text, nullptr);
+  EXPECT_EQ(error.external_text->text, R"(exact failure {"phase":"delivery"})");
+  EXPECT_FALSE(error.external_text->cut);
+  const auto& outcome = participant.find_object_member("io_rule_outcomes")->as_array().front();
+  EXPECT_EQ(manyforge::content_identity::canonical_json(*outcome.find_object_member("error")),
+            R"({"code":"io_rule_failed","reason":"operation_journal_failure"})");
+
+  sqlite3* reopened = nullptr;
+  ASSERT_EQ(sqlite3_open(database.c_str(), &reopened), SQLITE_OK);
+  sqlite3_stmt* version = nullptr;
+  ASSERT_EQ(sqlite3_prepare_v2(reopened, "PRAGMA user_version", -1, &version, nullptr), SQLITE_OK);
+  ASSERT_EQ(sqlite3_step(version), SQLITE_ROW);
+  EXPECT_EQ(sqlite3_column_int(version, 0), kOperationJournalSchemaVersion);
+  sqlite3_finalize(version);
+  sqlite3_close(reopened);
+}
+
 TEST(SqliteOperationJournalTest, CorruptV11CaptureOrderCannotCommitTheSchemaUpgrade) {
   for (const auto order : {0, 100}) {
     ScopedTemporaryDirectory temporary;
@@ -481,7 +537,7 @@ TEST(SqliteOperationJournalTest,
       "subordinate_motion_prepared", incorrect).ok());
   const auto recorded =
       Observe(journal, state, nullptr, "subordinate_motion_prepared", diagnostics);
-  ASSERT_TRUE(recorded.ok()) << recorded.error().message;
+  ASSERT_TRUE(recorded.ok()) << ErrorJson(recorded.error());
 
   auto observed = state;
   observed.operation_revision = OperationRevision(2U);
@@ -493,7 +549,7 @@ TEST(SqliteOperationJournalTest,
       Observe(journal, observed, nullptr, "subordinate_state_observed").ok());
 
   const auto page = journal.ReadOperationalEvents(0U, kMaximumOperationJournalEventPage);
-  ASSERT_TRUE(page.ok()) << page.error().message;
+  ASSERT_TRUE(page.ok()) << ErrorJson(page.error());
   ASSERT_EQ(page.value().events.size(), 2U);
   EXPECT_EQ(page.value().events.front().record_kind, "operation_prepared");
   const auto& payload = page.value().events.front().payload_json;
@@ -516,7 +572,7 @@ TEST(SqliteOperationJournalTest,
     SqliteOperationJournal recovered(directory.path() / "operation.sqlite3", CellId("cell.test"));
     return recovered.ReadOperationalEvents(0U, kMaximumOperationJournalEventPage);
   }();
-  ASSERT_TRUE(reopened.ok()) << reopened.error().message;
+  ASSERT_TRUE(reopened.ok()) << ErrorJson(reopened.error());
   ASSERT_EQ(reopened.value().events.size(), 2U);
   EXPECT_EQ(reopened.value().events.front().record_kind, "operation_prepared");
   EXPECT_NE(reopened.value().events.front().payload_json.find("\"prepared_motion_diagnostics\":[{"),
@@ -555,7 +611,7 @@ TEST(SqliteOperationJournalTest, AcceptedMotionRecordsAbsoluteGoalFrameAndRobotQ
   ASSERT_TRUE(
       Accept(journal, intent, Acceptance(intent, state), state).ok());
   const auto events = journal.ReadOperationalEvents(0U, 1U);
-  ASSERT_TRUE(events.ok()) << events.error().message;
+  ASSERT_TRUE(events.ok()) << ErrorJson(events.error());
   ASSERT_EQ(events.value().events.size(), 1U);
   const auto& payload = events.value().events.front().payload_json;
   EXPECT_NE(payload.find("\"target_mode\":\"absolute\""), std::string::npos);
@@ -694,7 +750,7 @@ TEST(SqliteOperationJournalTest, TypedControlScaleAndStopRecordsRoundTripAsTermi
     auto stop_event = AcceptedStopEvent(1U, state.updated_at_ns);
     stop_event.covered.front().operation_id = state.operation_id;
     const auto stop_row = StopAccepted(journal, stop_event);
-    EXPECT_TRUE(stop_row.ok()) << stop_row.error().message;
+    EXPECT_TRUE(stop_row.ok()) << ErrorJson(stop_row.error());
 
     state.state = OperationStateKind::kStopped;
     state.participants.front().state = OperationStateKind::kStopped;
@@ -754,15 +810,15 @@ TEST(SqliteOperationJournalTest,
   ASSERT_FALSE(refused.ok());
 
   const auto recorded = StopAccepted(journal, AcceptedStopEvent(1U, 10));
-  ASSERT_TRUE(recorded.ok()) << recorded.error().message;
+  ASSERT_TRUE(recorded.ok()) << ErrorJson(recorded.error());
   const auto command = CommandIntent("request.command.after-stop-failure");
   const auto state =
       OperationState(16U, OperationStateKind::kExecuting, 20);
   const auto ordinary =
       Accept(journal, command, Acceptance(command, state), state);
-  ASSERT_TRUE(ordinary.ok()) << ordinary.error().message;
+  ASSERT_TRUE(ordinary.ok()) << ErrorJson(ordinary.error());
   const auto page = journal.ReadOperationalEvents(0U);
-  ASSERT_TRUE(page.ok()) << page.error().message;
+  ASSERT_TRUE(page.ok()) << ErrorJson(page.error());
   EXPECT_EQ(page.value().events.size(), 2U);
   journal.Close();
   const auto closed = StopAccepted(journal, AcceptedStopEvent(2U, 30));
@@ -788,7 +844,7 @@ TEST(SqliteOperationJournalTest, CleanupFaultAndStopProjectionKeepCausalRevision
       fault.operation_revision = OperationRevision(fault_is_newer ? 3U : 2U);
       fault.state = OperationStateKind::kInterventionRequired;
       fault.participants.front().state = OperationStateKind::kInterventionRequired;
-      fault.participants.front().terminal_error = ErrorDTO{"cleanup_failed", "cleanup failed", {}};
+      fault.participants.front().terminal_error = MakeError("cleanup_failed");
       if (fault_is_newer) {
         fault.stop_event_id = stopped.stop_event_id;
       } else {
@@ -907,13 +963,13 @@ TEST(SqliteOperationJournalTest, StopEventRecordsWhileAnEventReaderHoldsItsSnaps
   };
 
   const auto page = journal.ReadOperationalEvents(0U, 8U);
-  ASSERT_TRUE(page.ok()) << page.error().message;
+  ASSERT_TRUE(page.ok()) << ErrorJson(page.error());
   ASSERT_TRUE(recorded_during_read.has_value());
-  EXPECT_TRUE(recorded_during_read->ok()) << recorded_during_read->error().message;
+  EXPECT_TRUE(recorded_during_read->ok()) << ErrorJson(recorded_during_read->error());
   EXPECT_EQ(page.value().events.size(), 1U);
   record_during_read = nullptr;
   const auto after = journal.ReadOperationalEvents(0U, 8U);
-  ASSERT_TRUE(after.ok()) << after.error().message;
+  ASSERT_TRUE(after.ok()) << ErrorJson(after.error());
   ASSERT_EQ(after.value().events.size(), 2U);
   EXPECT_EQ(after.value().events.back().record_kind, "stop_event_accepted");
 
@@ -944,7 +1000,7 @@ TEST(SqliteOperationJournalTest, BoundedEventPagesRetainStableWallTime) {
   ASSERT_TRUE(Observe(journal, state, nullptr, "subordinate_completed").ok());
 
   const auto first = journal.ReadOperationalEvents(0U, 1U);
-  ASSERT_TRUE(first.ok()) << first.error().message;
+  ASSERT_TRUE(first.ok()) << ErrorJson(first.error());
   ASSERT_EQ(first.value().events.size(), 1U);
   EXPECT_TRUE(first.value().has_more);
   EXPECT_EQ(first.value().events.front().record_kind, "operation_accepted");
@@ -952,7 +1008,7 @@ TEST(SqliteOperationJournalTest, BoundedEventPagesRetainStableWallTime) {
   EXPECT_EQ(first.value().next_after_sequence, first.value().events.front().sequence);
 
   const auto second = journal.ReadOperationalEvents(first.value().next_after_sequence, 1U);
-  ASSERT_TRUE(second.ok()) << second.error().message;
+  ASSERT_TRUE(second.ok()) << ErrorJson(second.error());
   ASSERT_EQ(second.value().events.size(), 1U);
   EXPECT_FALSE(second.value().has_more);
   EXPECT_EQ(second.value().events.front().record_kind, "state_observed");
@@ -960,7 +1016,7 @@ TEST(SqliteOperationJournalTest, BoundedEventPagesRetainStableWallTime) {
   EXPECT_FALSE(second.value().events.front().payload_digest.empty());
 
   const auto replay = journal.ReadOperationalEvents(0U, 2U);
-  ASSERT_TRUE(replay.ok()) << replay.error().message;
+  ASSERT_TRUE(replay.ok()) << ErrorJson(replay.error());
   ASSERT_EQ(replay.value().events.size(), 2U);
   EXPECT_EQ(replay.value().events.front().occurred_at_wall,
             first.value().events.front().occurred_at_wall);
@@ -995,7 +1051,7 @@ TEST(SqliteOperationJournalTest, InjectedWallTimeReceivesTheActionTime) {
   ASSERT_TRUE(result.failures.empty());
   EXPECT_EQ(asked, (std::vector<std::int64_t>{10, 25, 25}));
   const auto page = journal.ReadOperationalEvents(0U);
-  ASSERT_TRUE(page.ok()) << page.error().message;
+  ASSERT_TRUE(page.ok()) << ErrorJson(page.error());
   ASSERT_EQ(page.value().events.size(), 3U);
   EXPECT_EQ(page.value().events[0].occurred_at_wall, "2026-08-07T10:00:00.000000010Z");
   EXPECT_EQ(page.value().events[1].occurred_at_wall, "2026-08-07T10:00:00.000000025Z");
@@ -1020,7 +1076,7 @@ TEST(SqliteOperationJournalTest, WallTimeIsDerivedFromTheActionTime) {
                       StateRecord(later, nullptr, "subordinate_state_observed")});
   ASSERT_TRUE(result.failures.empty());
   const auto page = journal.ReadOperationalEvents(0U);
-  ASSERT_TRUE(page.ok()) << page.error().message;
+  ASSERT_TRUE(page.ok()) << ErrorJson(page.error());
   ASSERT_EQ(page.value().events.size(), 3U);
   const auto& accepted = page.value().events[0].occurred_at_wall;
   const auto& stop = page.value().events[1].occurred_at_wall;
@@ -1051,7 +1107,7 @@ TEST(SqliteOperationJournalTest, FilesystemIdentityFailsClosedAndRequestCountDoe
       OperationState(29U, OperationStateKind::kExecuting, 11);
   const auto second =
       Accept(journal, second_intent, Acceptance(second_intent, second_state), second_state);
-  ASSERT_TRUE(second.ok()) << second.error().message;
+  ASSERT_TRUE(second.ok()) << ErrorJson(second.error());
   journal.Close();
 
   const auto symlink = temporary.path() / "linked-journal.sqlite3";
@@ -1077,7 +1133,7 @@ TEST(SqliteOperationJournalTest,
       const auto intent =
           CommandIntent("request.bounded-lifetime." + std::to_string(cycle));
       const auto accepted = Accept(journal, intent, Acceptance(intent, state), state);
-      ASSERT_TRUE(accepted.ok()) << "cycle " << cycle << ": " << accepted.error().message;
+      ASSERT_TRUE(accepted.ok()) << "cycle " << cycle << ": " << ErrorJson(accepted.error());
 
       for (std::uint64_t update = 1U; update <= 4U; ++update) {
         const OperationControlRequestDTO request{
@@ -1099,7 +1155,7 @@ TEST(SqliteOperationJournalTest,
             state.updated_at_ns};
         const auto controlled = Control(journal, request, control, state);
         ASSERT_TRUE(controlled.ok())
-            << "cycle " << cycle << ", update " << update << ": " << controlled.error().message;
+            << "cycle " << cycle << ", update " << update << ": " << ErrorJson(controlled.error());
       }
 
       state.state = OperationStateKind::kCompleted;
@@ -1108,7 +1164,7 @@ TEST(SqliteOperationJournalTest,
       ++state.updated_at_ns;
       const auto completed =
           Observe(journal, state, nullptr, "subordinate_completed");
-      ASSERT_TRUE(completed.ok()) << "cycle " << cycle << ": " << completed.error().message;
+      ASSERT_TRUE(completed.ok()) << "cycle " << cycle << ": " << ErrorJson(completed.error());
     }
   }
   // Each acceptance removed the finished operations beyond the bound of two.
@@ -1160,7 +1216,7 @@ TEST(SqliteOperationJournalTest, ActiveOperationControlUpdatesConsumeOneDurableA
   const auto second_intent = CommandIntent("request.concurrent.second");
   const auto second_accepted =
       Accept(journal, second_intent, Acceptance(second_intent, second), second);
-  ASSERT_TRUE(second_accepted.ok()) << second_accepted.error().message;
+  ASSERT_TRUE(second_accepted.ok()) << ErrorJson(second_accepted.error());
 
   first.state = OperationStateKind::kCompleted;
   first.participants.front().state = OperationStateKind::kCompleted;
@@ -1209,7 +1265,7 @@ TEST(SqliteOperationJournalTest, CapturedScopeAndFailureAreRecorded) {
     state.updated_at_ns = 12;
     state.state = OperationStateKind::kFailed;
     state.participants.front().state = OperationStateKind::kFailed;
-    state.participants.front().terminal_error = ErrorDTO{"planning_failed", "transient", {}};
+    state.participants.front().terminal_error = MakeError("planning_failed");
     ASSERT_TRUE(Observe(journal, state, nullptr, "planning-failure").ok());
     const auto events = journal.ReadOperationalEvents(0U);
     ASSERT_TRUE(events.ok());
@@ -1237,7 +1293,7 @@ TEST(SqliteOperationJournalTest, ExactParticipantFactsSurviveCaptureWithoutColum
     failed.state = OperationStateKind::kFailed;
     failed.participants.front().state = OperationStateKind::kFailed;
     failed.journal_capture_order = 2U;
-    const ErrorDTO cause{"command_failed", "exact failure", {{"phase", "delivery"}}};
+    const ErrorDTO cause = MakeError("command_failed");
     failed.participants.front().terminal_error = cause;
     if (effect)
       failed.participants.front().terminal_fact =
@@ -1261,7 +1317,7 @@ TEST(SqliteOperationJournalTest, ExactParticipantFactsSurviveCaptureWithoutColum
         auto mismatch = failed;
         mismatch.journal_capture_order = 3U;
         mismatch.participants.front().terminal_error =
-            ErrorDTO{"resource_slot_state_invalid", "selected resource transition failed", {}};
+            MakeError("resource_slot_state_invalid");
         ASSERT_TRUE(Observe(journal, mismatch, nullptr, "mismatched_fact").ok());
         failed = mismatch;
         mismatch.journal_capture_order = 4U;
@@ -1378,7 +1434,7 @@ TEST(SqliteOperationJournalTest, ActiveTcpChangeIsAnOperationalRow) {
   ActiveTcpChangeDTO change{ControllableComponentId("robot"), std::nullopt, tool,
                             ActiveTcpChangeSource::kRobotControl, true, 2U, 3U, 7};
   const auto recorded = WriteOne(journal, change);
-  ASSERT_TRUE(recorded.ok()) << recorded.error().message;
+  ASSERT_TRUE(recorded.ok()) << ErrorJson(recorded.error());
   auto invalid = change;
   invalid.registration_generation = 0U;
   const auto refused = WriteOne(journal, invalid);
@@ -1415,7 +1471,7 @@ TEST(SqliteOperationJournalTest, NotifyUnknownRetainsTypedUnavailableReason) {
   SqliteOperationJournal journal(directory.path() / "notify.sqlite3", CellId("cell.test"), 8U);
   ASSERT_TRUE(journal.BeginStart(kJournalStartId, 0, 8U).ok());
   auto change = GlobalRuleChange(IoGlobalRuleState::kUnknown);
-  change.rule.unavailable_reason = ErrorDTO{"io_watch_bound_exceeded", "watch unavailable", {{"limit", "4"}}};
+  change.rule.unavailable_reason = MakeError("execution_rejected", ErrorReason::io_watch_bound_exceeded);
   ASSERT_TRUE(RuleChanged(journal, change).ok());
   const auto events = journal.ReadOperationalEvents(0U);
   ASSERT_TRUE(events.ok());
@@ -1424,8 +1480,9 @@ TEST(SqliteOperationJournalTest, NotifyUnknownRetainsTypedUnavailableReason) {
   EXPECT_EQ(payload.find_object_member("state")->as_string(), "unknown");
   EXPECT_TRUE(payload.find_object_member("triggering_acquisition")->is_null());
   const auto &reason = *payload.find_object_member("unavailable_reason");
-  EXPECT_EQ(reason.find_object_member("code")->as_string(), "io_watch_bound_exceeded");
-  EXPECT_EQ(reason.find_object_member("details")->find_object_member("limit")->as_string(), "4");
+  // CHANGED-BY OD-518: the stored error is typed (code + reason); the free `limit` detail is gone.
+  EXPECT_EQ(reason.find_object_member("code")->as_string(), "execution_rejected");
+  EXPECT_EQ(reason.find_object_member("reason")->as_string(), "io_watch_bound_exceeded");
   change.rule.unavailable_reason.reset();
   EXPECT_FALSE(RuleChanged(journal, change).ok());
 }
@@ -1502,8 +1559,7 @@ TEST(SqliteOperationJournalTest, PreemptedWithoutStopRetainsFactAndSelectedCause
   const auto database = temporary.path() / "preempted-fact.sqlite3";
   auto state = OperationState(36U, OperationStateKind::kInterventionRequired, 10);
   state.journal_capture_order = 1U;
-  const ErrorDTO selected{
-      "success", "unexpected subordinate terminal", {{"reason", "subordinate_terminal_error"}}};
+  const ErrorDTO selected = MakeError("success", ErrorReason::subordinate_terminal_error);
   const ParticipantExecutionFact reported{ParticipantExecutionFactKind::kPreemptedByAddressedStop,
                                           ParticipantEffectKnowledge::kEffectSettled, std::nullopt};
   state.participants.front().terminal_error = selected;
@@ -1561,7 +1617,7 @@ TEST(SqliteOperationJournalTest, ControlAckKeepsHistoricalRuleOrigin) {
         state.operation_id, before, OperationControlKind::kAcknowledgeCompleted,
         state.operation_revision, state.updated_at_ns};
     const auto stored = Control(journal, request, accepted, state);
-    ASSERT_TRUE(stored.ok()) << stored.error().message;
+    ASSERT_TRUE(stored.ok()) << ErrorJson(stored.error());
     const auto events = journal.ReadOperationalEvents(0U, 8U);
     ASSERT_TRUE(events.ok());
     ASSERT_EQ(events.value().events.size(), 2U);
@@ -1642,7 +1698,7 @@ TEST(SqliteOperationJournalTest, RuleEvidenceSurvivesRealJournalCoalescing) {
   const auto stored = DecodeIoRuleOutcomes(
       manyforge::content_identity::canonical_json(
           manyforge::content_identity::parse_canonical_json(*rows.front().front())));
-  ASSERT_TRUE(stored.ok()) << stored.error().message;
+  ASSERT_TRUE(stored.ok()) << ErrorJson(stored.error());
   EXPECT_EQ(stored.value(), state.participants.front().io_rule_outcomes);
   EXPECT_EQ(raw.Rows("SELECT COUNT(*) FROM journal_records WHERE operation_id=40 "
                      "AND record_kind='state_observed'")
@@ -1661,9 +1717,10 @@ TEST(SqliteOperationJournalTest, TakeoverDecisionSurvivesCoalescingWithExactCaus
     const auto database = directory.path() / "takeover-history.sqlite3";
     auto state = OperationState(41U, OperationStateKind::kExecuting, 10);
     state.journal_capture_order = 1U;
-    const ErrorDTO cause{"takeover_capture_failed",
-                         "exact smooth refusal",
-                         {{"expected_revision", "7"}, {"observed_revision", "8"}}};
+    manyforge::link::ErrorDetailsStateMismatchT revisions;
+    revisions.expected_generation = 7U;
+    revisions.current_generation = 8U;
+    const ErrorDTO cause = MakeError("stale_generation", std::move(revisions));
     {
       SqliteOperationJournal journal(database, CellId("cell.test"), 8U);
       ASSERT_TRUE(journal.BeginStart(kJournalStartId, 1, 8U).ok());
@@ -1709,11 +1766,12 @@ TEST(SqliteOperationJournalTest, TakeoverDecisionSurvivesCoalescingWithExactCaus
       EXPECT_EQ(decision->find_object_member("cause")->is_null(),
                 path == MotionTakeoverPathDTO::kMovingReplacement);
       if (path != MotionTakeoverPathDTO::kMovingReplacement) {
+        // CHANGED-BY OD-518 (typed members): the cause's typed member, not a string-map entry.
         EXPECT_EQ(decision->find_object_member("cause")
                       ->find_object_member("details")
-                      ->find_object_member("observed_revision")
-                      ->as_string(),
-                  "8");
+                      ->find_object_member("current_generation")
+                      ->as_number(),
+                  8.0);
         EXPECT_EQ(decision->find_object_member("stop_event_id")->as_number(), 1002.0);
       } else {
         EXPECT_TRUE(decision->find_object_member("stop_event_id")->is_null());
@@ -1737,7 +1795,7 @@ TEST(SqliteOperationJournalTest, InvalidTakeoverMetadataDoesNotAppendARecord) {
   for (const auto invalidity : {0, 1, 2, 3, 4}) {
     state.motion_takeover = MotionTakeoverDecisionDTO{OperationNumber(1003U),
                                                       MotionTakeoverPathDTO::kSpringBackHold,
-                                                      ErrorDTO{"smooth_failed", "exact reason", {}},
+                                                      MakeError("smooth_failed"),
                                                       30,
                                                       20,
                                                       500'000'000,
@@ -1790,7 +1848,7 @@ TEST(SqliteOperationJournalTest, AcceptedMotionRecordsItsRequiredOwnerQualifiedT
         Accept(journal, intent, Acceptance(intent, state), state).ok());
   }
   const auto events = journal.ReadOperationalEvents(0U, 8U);
-  ASSERT_TRUE(events.ok()) << events.error().message;
+  ASSERT_TRUE(events.ok()) << ErrorJson(events.error());
   ASSERT_EQ(events.value().events.size(), 3U);
   const auto& own = events.value().events[0].payload_json;
   EXPECT_NE(own.find("\"tcp_endpoint\":{\"kind\":\"current\"}"), std::string::npos);
@@ -1834,12 +1892,12 @@ TEST(SqliteOperationJournalTest, StopEventRowsCarryTheStopEventPayload) {
   const auto accepted = AcceptedStopEvent(1U, 100);
   const auto completed = CompletedStopEvent(accepted, 250);
   const auto accepted_row = StopAccepted(journal, accepted);
-  ASSERT_TRUE(accepted_row.ok()) << accepted_row.error().message;
+  ASSERT_TRUE(accepted_row.ok()) << ErrorJson(accepted_row.error());
   const auto completed_row = StopCompleted(journal, completed);
-  ASSERT_TRUE(completed_row.ok()) << completed_row.error().message;
+  ASSERT_TRUE(completed_row.ok()) << ErrorJson(completed_row.error());
 
   const auto page = journal.ReadOperationalEvents(0U);
-  ASSERT_TRUE(page.ok()) << page.error().message;
+  ASSERT_TRUE(page.ok()) << ErrorJson(page.error());
   ASSERT_EQ(page.value().events.size(), 2U);
   const auto& acceptance = page.value().events.front();
   const auto& completion = page.value().events.back();
@@ -1964,10 +2022,10 @@ TEST(SqliteOperationJournalTest, OperationStopEventAndParticipantStopSurviveTheS
   stop.escalated = false;
   state.participants.front().stop = stop;
   const auto recorded = Observe(journal, state, nullptr, "subordinate_stopped");
-  ASSERT_TRUE(recorded.ok()) << recorded.error().message;
+  ASSERT_TRUE(recorded.ok()) << ErrorJson(recorded.error());
 
   const auto page = journal.ReadOperationalEvents(0U);
-  ASSERT_TRUE(page.ok()) << page.error().message;
+  ASSERT_TRUE(page.ok()) << ErrorJson(page.error());
   ASSERT_EQ(page.value().events.size(), 2U);
   const auto payload =
       manyforge::content_identity::parse_canonical_json(page.value().events.back().payload_json);
@@ -1988,7 +2046,7 @@ TEST(SqliteOperationJournalTest, OperationStopEventAndParticipantStopSurviveTheS
   EXPECT_FALSE(observed->find_object_member("escalated")->as_bool());
 
   const auto repeated = Observe(journal, state, nullptr, "subordinate_stopped");
-  EXPECT_TRUE(repeated.ok()) << repeated.error().message;
+  EXPECT_TRUE(repeated.ok()) << ErrorJson(repeated.error());
 }
 
 /// The participant Stop observation of event 7's first attempt in `phase`.
@@ -2036,10 +2094,10 @@ TEST(SqliteOperationJournalTest, StopStateRowsAreRecordedWithTheirReasons) {
                                                          : OperationStateKind::kStopping;
       state.participants.front().stop = EventSevenStop(phase);
       const auto recorded = Observe(journal, state, nullptr, reason);
-      ASSERT_TRUE(recorded.ok()) << recorded.error().message;
+      ASSERT_TRUE(recorded.ok()) << ErrorJson(recorded.error());
 
       const auto page = journal.ReadOperationalEvents(0U);
-      ASSERT_TRUE(page.ok()) << page.error().message;
+      ASSERT_TRUE(page.ok()) << ErrorJson(page.error());
       const auto& row = page.value().events.back();
       EXPECT_EQ(row.record_kind, "state_observed");
       const auto payload = manyforge::content_identity::parse_canonical_json(row.payload_json);
@@ -2101,9 +2159,9 @@ TEST(SqliteOperationJournalTest, LateStopAcceptedRowDoesNotRegressANewerSnapshot
     stopping.journal_capture_order = 3U;
     stopping.updated_at_ns = 20;
     const auto late = Observe(journal, stopping, nullptr, "stop_accepted");
-    ASSERT_TRUE(late.ok()) << late.error().message;
+    ASSERT_TRUE(late.ok()) << ErrorJson(late.error());
     const auto page = journal.ReadOperationalEvents(0U);
-    ASSERT_TRUE(page.ok()) << page.error().message;
+    ASSERT_TRUE(page.ok()) << ErrorJson(page.error());
     // The late row is the newest row; the snapshot keeps the newer capture.
     EXPECT_NE(page.value().events.back().payload_json.find("\"transition_reason\":\"stop_accepted\""),
               std::string::npos);
@@ -2132,7 +2190,7 @@ TEST(SqliteOperationJournalTest, EveryRowCarriesTheParticipantStopMember) {
   state.updated_at_ns = 11;
   ASSERT_TRUE(Observe(journal, state, nullptr, "subordinate_completed").ok());
   const auto page = journal.ReadOperationalEvents(0U);
-  ASSERT_TRUE(page.ok()) << page.error().message;
+  ASSERT_TRUE(page.ok()) << ErrorJson(page.error());
   ASSERT_EQ(page.value().events.size(), 2U);
   for (const auto& row : page.value().events) {
     SCOPED_TRACE(row.record_kind);
@@ -2273,7 +2331,7 @@ TEST(SqliteOperationJournalTest, AFailingRecordLosesOnlyItself) {
   EXPECT_EQ(result.failures.front().index, 1U);
   EXPECT_EQ(result.failures.front().error.code, "operation_journal_corrupt");
   const auto page = journal.ReadOperationalEvents(0U);
-  ASSERT_TRUE(page.ok()) << page.error().message;
+  ASSERT_TRUE(page.ok()) << ErrorJson(page.error());
   ASSERT_EQ(page.value().events.size(), 2U);
   EXPECT_EQ(page.value().events[0].operation_id, OperationNumber(60U));
   EXPECT_EQ(page.value().events[1].operation_id, OperationNumber(61U));
@@ -2342,7 +2400,7 @@ TEST(SqliteOperationJournalTest, PageReaderSeesStrictlyIncreasingSequencesInQueu
   std::uint64_t after = 0U;
   for (bool more = true; more;) {
     const auto page = journal.ReadOperationalEvents(after);
-    ASSERT_TRUE(page.ok()) << page.error().message;
+    ASSERT_TRUE(page.ok()) << ErrorJson(page.error());
     for (const auto& event : page.value().events) {
       EXPECT_GT(event.sequence, after);
       after = event.sequence;

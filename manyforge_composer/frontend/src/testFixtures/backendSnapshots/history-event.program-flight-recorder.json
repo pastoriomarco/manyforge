@@ -1,6 +1,6 @@
 {
   "component": "manyforge.program_runner",
-  "event_id": "event-f80510e15f1062c13e157cd2ac0d8c95",
+  "event_id": "event-a68561c12a14b739282d67854019f7bf",
   "event_type": "program_flight_recorder",
   "occurred_at_ns": "105900000000",
   "occurred_at_wall": "2026-11-18T11:08:25.900000+00:00",
@@ -117,8 +117,8 @@
         "error": {
           "code": "program_node_failed",
           "details": {},
-          "message": "condition is not true",
-          "producer": ""
+          "producer": "",
+          "reason": "condition_false"
         },
         "finished_at_ns": "100700000000",
         "finished_at_wall": "2026-11-18T11:08:20.700000+00:00",
@@ -156,7 +156,6 @@
         "error": {
           "code": "program_node_interrupted",
           "details": {},
-          "message": "the running attempt was stopped",
           "producer": ""
         },
         "finished_at_ns": "105900000000",
@@ -172,6 +171,7 @@
       }
     ],
     "clock_owner": "program_runner:3f9a0000000000a1",
+    "code": "program_run_flight_recorder_saved",
     "counts": {
       "parts": 1,
       "totals": {
@@ -185,7 +185,6 @@
         "to_wall": "2026-11-18T11:08:25.900000+00:00"
       }
     },
-    "message": "Program run 7 · flight recorder at Stop · 9 attempts · Stop 12 · instant nodes 1 succeeded",
     "overwritten": 0,
     "program_run_id": 7,
     "schema_version": "manyforge.program_flight_recorder.v1",

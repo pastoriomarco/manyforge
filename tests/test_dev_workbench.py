@@ -1126,6 +1126,7 @@ def test_vite_starts_after_composer_answers_and_its_exit_ends_the_session(
 
     monkeypatch.setattr(workbench, "start", start)
     monkeypatch.setattr(workbench, "_report_ready", report)
+    workbench.runtime_root.mkdir(parents=True)
 
     with pytest.raises(dev_workbench.WorkbenchError, match="Vite HMR exited with status 1"):
         workbench.serve()
@@ -1152,10 +1153,15 @@ def test_serve_waits_on_the_manager_and_reports_its_exit(tmp_path: Path, monkeyp
             close=lambda: None)))
 
     def start() -> None:
+        discovery_path = Path(workbench.ros_discovery_environment["MANYFORGE_ROS_DISCOVERY_STATUS"])
+        assert json.loads(discovery_path.read_text())["mode"] == "site-default"
         workbench.manager = _FakeManager(observed, status=72, timeouts=1)
 
     monkeypatch.setattr(workbench, "start", start)
     monkeypatch.setattr(workbench, "_report_ready", lambda: observed.append("report"))
+    workbench.runtime_root.mkdir(parents=True)
+    for key in dev_workbench.ros_discovery.MANUAL_VARIABLES:
+        monkeypatch.delenv(key, raising=False)
 
     with pytest.raises(dev_workbench.WorkbenchError, match="status 72"):
         workbench.serve()
@@ -1574,9 +1580,8 @@ def test_frontend_build_is_skipped_while_dist_matches_the_source(
     monkeypatch.setattr(dev_workbench, "_frontend_source_hash", lambda: source[0])
     builds: list[tuple[str, ...]] = []
 
-    def npm(command: Any, *, cwd: Path) -> None:
+    def npm(command: Any) -> None:
         # Vite empties dist before it writes the new build.
-        assert cwd == dev_workbench.FRONTEND_ROOT
         builds.append(tuple(command))
         if dist.exists():
             for child in dist.iterdir():
@@ -1587,7 +1592,7 @@ def test_frontend_build_is_skipped_while_dist_matches_the_source(
     monkeypatch.setattr(dev_workbench, "_run", npm)
 
     dev_workbench._ensure_frontend_build()
-    assert builds == [("npm", "run", "build")]
+    assert builds == [("bash", str(dev_workbench.FRONTEND_CHECK), "--typecheck", "--bundle")]
     assert marker.read_text().strip() == "a" * 64
     dev_workbench._ensure_frontend_build()
     assert len(builds) == 1

@@ -2,8 +2,8 @@
 
 // The stored-values register (R14; OD-118, OD-151, OD-208; MR-101, MR-104):
 // the persistent keys' values of each Scenario project folder, kept in one
-// small versioned file for the installation, format v5 unchanged
-// (`manyforge.persistent_key_register.v5`, file `persistent-keys.v5.json`).
+// small versioned file for the installation, format v6 (typed edits, OD-517 E-3)
+// (`manyforge.persistent_key_register.v6`, file `persistent-keys.v6.json`; 0.4.2's v5 migrated once).
 //
 // Runner map: manyforge_program_runner/persistent_keys.py (every function:
 // `PersistentKeyRegister`, `declaration_fingerprint`, `_audit`, `_load`,
@@ -54,19 +54,24 @@
 
 namespace manyforge::program_engine {
 
-inline constexpr int kRegisterFormatVersion = 5;
+inline constexpr int kRegisterFormatVersion = 6;
 inline constexpr std::string_view kRegisterSchema =
-    "manyforge.persistent_key_register.v5";
-/// Only this file is opened or created; files of an earlier format are
-/// never opened, moved, rewritten or deleted (MR-104).
-inline constexpr std::string_view kRegisterFileName = "persistent-keys.v5.json";
+    "manyforge.persistent_key_register.v6";
+/// Only this file is created; files of an earlier format are never moved,
+/// rewritten or deleted (MR-104). The one earlier format still read is
+/// 0.4.2's (v5): migrated once, when no v6 file exists yet (OD-517 E-3).
+inline constexpr std::string_view kRegisterFileName = "persistent-keys.v6.json";
+/// 0.4.2's register (OD-517 E-3): its edits' free-text `detail` becomes
+/// their `stored_detail` (an external text), their `error` null; the v6 file
+/// says it was migrated (its version).
+inline constexpr std::string_view kMigratedRegisterSchema = "manyforge.persistent_key_register.v5";
+inline constexpr std::string_view kMigratedRegisterFileName = "persistent-keys.v5.json";
 /// The capacity bounds keep today's values (OD-415 NM-4).
 inline constexpr std::size_t kMaximumRegisterRows = 4096U;
 inline constexpr std::size_t kMaximumRegisterValueBytes = 65536U;
 inline constexpr std::size_t kMaximumRegisterEdits = 256U;
 inline constexpr std::size_t kMaximumRegisterIdBytes = 256U;
 inline constexpr std::size_t kMaximumRegisterProjectPathBytes = 4096U;
-inline constexpr std::size_t kMaximumRegisterDetailBytes = 512U;
 /// The whole file: every row at its value bound, every edit at its bounds.
 inline constexpr std::size_t kMaximumRegisterFileBytes = 512U * 1024U * 1024U;
 
@@ -92,7 +97,9 @@ struct PersistentNotice {
   std::string project_path;
   std::optional<std::string> key;
   std::string reason;
-  std::optional<std::string> detail;
+  /// Why the value was refused (C18: the drop's typed error); none for a
+  /// reconciliation's drop.
+  std::optional<TypedError> error;
   friend bool operator==(const PersistentNotice &, const PersistentNotice &) =
       default;
 };
@@ -131,8 +138,8 @@ struct StoredValue {
 
 class PersistentRegister {
  public:
-  /// Reads `<directory>/persistent-keys.v5.json` once and starts the
-  /// register's writer. No file: the register starts empty, and one log line
+  /// Reads `<directory>/persistent-keys.v6.json` once and starts the
+  /// register's writer. No file: 0.4.2's v5 file is migrated (E-3), else the register starts empty, and one log line
   /// names any older-format file left beside it. Refused with
   /// `persistent_key_register_version_unsupported` for another schema
   /// version (the file is left untouched), and with
@@ -165,7 +172,7 @@ class PersistentRegister {
   /// Forgets a stored value the committed Program refuses; the notice is
   /// kept for the starting run's audit (TakeNotices).
   void Drop(std::string_view project_path, std::string_view key,
-            std::string_view reason, std::optional<std::string> detail,
+            std::string_view reason, const TypedError &error,
             const RegisterEditIdentity &edit);
   /// The bounds of a value before it is published or committed.
   [[nodiscard]] std::optional<TypedError> CheckStorable(
@@ -231,6 +238,8 @@ class PersistentRegister {
   PersistentRegister(std::filesystem::path path, std::string application_start_id,
                      LogSink &log);
   [[nodiscard]] std::optional<TypedError> Load();
+  /// Load read 0.4.2's register (OD-517 E-3): Open writes it as v6.
+  bool migrated_{false};
   void LogOlderFiles();
   /// The rows already changed in memory: the audits, sequence and
   /// activation follow, and the change goes to the writer.
@@ -242,8 +251,9 @@ class PersistentRegister {
                                      std::string_view project_path,
                                      const std::optional<std::string> &key,
                                      const std::optional<std::string> &reason,
-                                     const std::optional<std::string> &detail,
-                                     std::uint64_t sequence) const;
+                                     const TypedError *error,
+                                     std::uint64_t sequence,
+                                     const CanonicalValue *previous_value = nullptr) const;
   void Write(std::stop_token stop);
   /// The writer's one file replacement; the failure text, empty on success.
   [[nodiscard]] std::string WriteState(const State &state) const;

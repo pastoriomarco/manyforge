@@ -1,4 +1,5 @@
 #include <gtest/gtest.h>
+#include <manyforge_core/types/typed_error.hpp>
 
 #include <manyforge_core/prepared_motion_evidence_codec.hpp>
 
@@ -47,17 +48,17 @@ namespace {
 
 TEST(PreparedMotionEvidenceCodecTest, EncodesAcceptedPlanningAndValidationEvidence) {
   const auto planning = EncodePreparedMotionPlanningEvidence(Planning());
-  ASSERT_TRUE(planning.ok()) << planning.error().message;
+  ASSERT_TRUE(planning.ok()) << ErrorJson(planning.error());
   EXPECT_TRUE(Contains(planning.value(), "\"planning_attempt_index\":2"));
   EXPECT_TRUE(Contains(planning.value(), "\"provider_manifest_id\":\"planner.manifest\""));
   EXPECT_EQ(EncodePreparedMotionPlanningEvidence(Planning()).value(), planning.value());
 
   auto failed = Planning();
-  failed.planning_result = PlanResultDTO{std::nullopt, ErrorDTO{"planning_failed", "failed", {}}, {}};
+  failed.planning_result = PlanResultDTO{std::nullopt, MakeError("planning_failed"), {}};
   EXPECT_FALSE(EncodePreparedMotionPlanningEvidence(failed).ok());
 
   const auto validation = EncodePreparedMotionValidationEvidence(Validation());
-  ASSERT_TRUE(validation.ok()) << validation.error().message;
+  ASSERT_TRUE(validation.ok()) << ErrorJson(validation.error());
   EXPECT_TRUE(Contains(validation.value(), "\"peak_abs_joint_velocity_rad_s\":[0.5]"));
   EXPECT_TRUE(Contains(validation.value(), "\"peak_abs_joint_acceleration_rad_s2\":[0]"));
   EXPECT_TRUE(Contains(validation.value(), "\"peak_tcp_linear_speed_mps\":0.02"));
@@ -71,7 +72,7 @@ TEST(PreparedMotionEvidenceCodecTest,
   metrics.cartesian_fidelity_metrics = CartesianFidelityMetricsDTO{
       0.005, 0.05, 0.001, 0.01, 0.0005, 0.002, 0.0015, 0.012};
   const auto encoded = EncodePreparedMotionValidationEvidence(cartesian);
-  ASSERT_TRUE(encoded.ok()) << encoded.error().message;
+  ASSERT_TRUE(encoded.ok()) << ErrorJson(encoded.error());
   EXPECT_TRUE(Contains(encoded.value(), "\"cartesian_fidelity_metrics\":{"));
 
   const auto legacy = EncodePreparedMotionValidationEvidence(Validation());
@@ -98,7 +99,7 @@ TEST(PreparedMotionEvidenceCodecTest, RejectsFailureEvidence) {
       "logical.revision";
   const auto refused = EncodePreparedMotionValidationEvidence(invalid_world_digest);
   ASSERT_FALSE(refused.ok());
-  EXPECT_EQ(refused.error().details.at("reason"), "collision_world_content_hash_invalid");
+  EXPECT_TRUE(HasReason(refused.error(), ErrorReason::collision_world_content_hash_invalid));
 }
 
 TEST(PreparedMotionEvidenceCodecTest, EncodesOneNestedMovingPairAndRejectsMalformedMetrics) {
@@ -107,7 +108,7 @@ TEST(PreparedMotionEvidenceCodecTest, EncodesOneNestedMovingPairAndRejectsMalfor
       TrajectoryValidationMetricsDTO{0.25, {0.3}, {0.0}, 0.02},
       TrajectoryValidationMetricsDTO{0.75, {0.5}, {0.0}, 0.01}};
   const auto encoded = EncodePreparedMotionValidationEvidence(evidence);
-  ASSERT_TRUE(encoded.ok()) << encoded.error().details.at("reason");
+  ASSERT_TRUE(encoded.ok()) << ErrorJson(encoded.error());
   EXPECT_TRUE(Contains(encoded.value(), "\"moving_replacement\":{\"changed_future\":{"));
   EXPECT_TRUE(Contains(encoded.value(), "\"unchanged_prefix\":{"));
   const auto valid = evidence;
@@ -123,7 +124,7 @@ TEST(PreparedMotionEvidenceCodecTest, EncodesOneNestedMovingPairAndRejectsMalfor
     (prefix ? pair.unchanged_prefix : pair.changed_future).cartesian_fidelity_metrics = fidelity;
     const auto refused = EncodePreparedMotionValidationEvidence(invalid);
     ASSERT_FALSE(refused.ok());
-    EXPECT_EQ(refused.error().details.at("reason"), "moving_replacement_piece_fidelity_forbidden");
+    EXPECT_TRUE(HasReason(refused.error(), ErrorReason::moving_replacement_piece_fidelity_forbidden));
   }
   const auto ordinary = EncodePreparedMotionValidationEvidence(Validation());
   ASSERT_TRUE(ordinary.ok());

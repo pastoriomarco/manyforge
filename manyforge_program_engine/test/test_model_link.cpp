@@ -14,7 +14,6 @@
 #include <manyforge_private_stream/engine_link.hpp>
 
 #include <optional>
-#include <stdexcept>
 #include <variant>
 
 namespace {
@@ -65,7 +64,12 @@ TEST(ModelLink, OnlyAProgramWithAModelNodeConnects) {
   RecordingLog log;
   EventLoop loop(clock, log);
   int connects = 0;
-  ModelLinkPort port([&connects]() -> int { ++connects; return -1; }, "00000000000000c3", loop);
+  ModelLinkPort port(
+      [&connects]() -> std::variant<int, TypedError> {
+        ++connects;
+        return -1;
+      },
+      "00000000000000c3", loop);
   EXPECT_FALSE(port.ConnectFor(Applied("motion.move_to_pose")).has_value());
   EXPECT_EQ(connects, 0);
   EXPECT_FALSE(port.connected());
@@ -77,18 +81,23 @@ TEST(ModelLink, AnUnreachableReceiverRefusesThatRunStartTypedWithoutRetrying) {
   EventLoop loop(clock, log);
   int connects = 0;
   ModelLinkPort port(
-      [&connects]() -> int {
+      [&connects]() -> std::variant<int, TypedError> {
         ++connects;
-        throw std::runtime_error("no such socket");
+        ErrorParts parts;
+        parts.producer = "program_runner";
+        return TypedError::Make("model_receiver_connection_lost", ErrorReason::link_not_made, parts);
       },
       "00000000000000c3", loop);
   const auto refused = port.ConnectFor(Applied("assistant.query_model"));
   ASSERT_TRUE(refused.has_value());
   EXPECT_EQ(refused->code(), "model_receiver_unavailable");
-  // Its own details shape names the socket (error_details.fbs).
-  ASSERT_EQ(refused->details_type(), manyforge::link::HistErrorDetails::model_receiver_unavailable);
-  EXPECT_EQ(refused->error().details_as_model_receiver_unavailable()->socket()->string_view(),
+  // Its own details shape names the socket (error_details.fbs), and the
+  // gateway's refusal is its cause (C18).
+  ASSERT_EQ(refused->details_type(), manyforge::link::ErrorDetails::peer_transport);
+  EXPECT_EQ(refused->error().details_as_peer_transport()->socket()->string_view(),
             manyforge::engine_link::kModelReceiverSocketName);
+  ASSERT_NE(refused->cause(), nullptr);
+  EXPECT_EQ(refused->cause()->code()->string_view(), "model_receiver_connection_lost");
   EXPECT_EQ(connects, 1);
   // A request with no link is refused as a lost connection, nothing sent.
   const auto sent = port.Send(OutgoingRequest{}, std::nullopt, nullptr);
@@ -104,7 +113,12 @@ TEST(ModelLink, TheFirstModelRunStartConnectsOnceAndTheLinkIsKept) {
   int pair[2];
   ASSERT_EQ(::socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, pair), 0);
   int connects = 0;
-  ModelLinkPort port([&]() -> int { ++connects; return pair[0]; }, "00000000000000c3", loop);
+  ModelLinkPort port(
+      [&]() -> std::variant<int, TypedError> {
+        ++connects;
+        return pair[0];
+      },
+      "00000000000000c3", loop);
   EXPECT_FALSE(port.ConnectFor(Applied("assistant.build_scene_selection")).has_value());
   EXPECT_FALSE(port.ConnectFor(Applied("assistant.query_model")).has_value());
   EXPECT_EQ(connects, 1);

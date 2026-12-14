@@ -89,18 +89,25 @@ struct Kind {
   return nullptr;
 }
 
-[[nodiscard]] HeldEvent RefusedWith(const RequestRef ref, std::string code, std::string message,
-                                    CanonicalValue::Object details) {
-  return RefusalFrame(ref.link, ref.request_id, std::move(code), std::move(details), std::move(message));
+/// The host's refusal of a script's START: `code`, the start's own error as
+/// its typed cause (execution_host_engine_elements.cpp `StartMock`).
+[[nodiscard]] HeldEvent RefusedWith(const RequestRef ref, std::string code, std::string cause_code) {
+  return FrameOf(ref.link, {{"type", Text("result")},
+                            {"request_id", IntegerValue(static_cast<std::int64_t>(ref.request_id))},
+                            {"ok", CanonicalValue(false)},
+                            {"error", Obj({{"code", Text(std::move(code))},
+                                           {"details", Obj({})},
+                                           {"producer", Text("kernel")},
+                                           {"cause", Obj({{"code", Text(std::move(cause_code))},
+                                                          {"producer", Text("kernel")}})}})}});
 }
 
 /// The refusal of request `request_id` after its element's START: the START
 /// (`StartAnswer`'s member) rides once on the result frame beside the error,
 /// whatever the code (BATCH-050-ROWS-2 B1, OD-499 (59); l1.fbs L1ResultFrame).
 [[nodiscard]] HeldEvent RefusalAfterStart(const LinkId link, const std::uint64_t request_id, std::string code,
-                                          const CanonicalValue &start, CanonicalValue::Object details = {}) {
-  CanonicalValue::Object error{{"code", Text(std::move(code))}, {"message", Text("refused")},
-                               {"details", Obj(std::move(details))}, {"producer", Text("kernel")}};
+                                          const CanonicalValue &start) {
+  CanonicalValue::Object error{{"code", Text(std::move(code))}, {"details", Obj({})}, {"producer", Text("kernel")}};
   return FrameOf(link, {{"type", Text("result")},
                         {"request_id", IntegerValue(static_cast<std::int64_t>(request_id))},
                         {"ok", CanonicalValue(false)},
@@ -205,7 +212,7 @@ TEST(MockSimulationReference, ReEntryTakesANewIndex) {
 
 // KEEP-AS-REFERENCE test_mock_simulation_runner.py::test_a_closed_refusal_fails_the_node_without_acting
 // (the three kinds): the element's `mock_simulation_refused` is the node's
-// failure, with the start's reason; nothing else is sent.
+// failure, the start's own code as its typed cause; nothing else is sent.
 TEST(MockSimulationReference, AClosedRefusalFailsTheNodeWithoutActing) {
   for (const Kind &kind : Kinds()) {
     Rig rig({OutcomeKey()});
@@ -213,14 +220,12 @@ TEST(MockSimulationReference, AClosedRefusalFailsTheNodeWithoutActing) {
     auto action = rig.Make(kind.node_id, kind.parameters);
     auto context = rig.Context();
     ASSERT_TRUE(action->Enter(context).running());
-    const LeafStep failed = JudgeAct(*action,
-        context, RefusedWith(context.LastRef(), "mock_simulation_refused",
-                             "mock_simulation_stale: Node Mock simulation start conflicts with its current attempt",
-                             {{"reason", Text("mock_simulation_stale")}}));
+    const LeafStep failed = JudgeAct(
+        *action, context, RefusedWith(context.LastRef(), "mock_simulation_refused", "mock_simulation_stale"));
     ASSERT_TRUE(failed.failed()) << kind.node_id;
     EXPECT_EQ(failed.failure()->code(), "mock_simulation_refused") << kind.node_id;
-    EXPECT_EQ(Member(PresentedDetails(*failed.failure()), "reason"), Text("mock_simulation_stale"));
-    EXPECT_NE(failed.failure()->message().find("mock_simulation_stale"), std::string::npos);
+    ASSERT_NE(failed.failure()->cause(), nullptr) << kind.node_id;
+    EXPECT_EQ(failed.failure()->cause()->code()->string_view(), "mock_simulation_stale") << kind.node_id;
     EXPECT_EQ(context.sent.size(), 1U) << kind.node_id;
   }
 }
@@ -241,7 +246,7 @@ TEST(MockSimulationReference, AnInterruptMotionHasNoAutomaticRetryAndNoDoubleSen
   const LeafStep failed = JudgeAct(*action,
       context, CompleteResultOf(context, context.LastRef(), {{"outcome", Text("failed")},
                                             {"terminal_error", Obj({{"code", Text("planning_failed")},
-                                                                    {"message", Text("no plan")}, {"details", Obj({})}})}}));
+                                                                    {"details", Obj({})}})}}));
   EXPECT_TRUE(failed.failed());
   ASSERT_EQ(context.sent.size(), 1U);  // one Start, one script
   EXPECT_NE(ScriptOf(context.Last()), nullptr);
@@ -489,15 +494,16 @@ TEST(MockSimulationReference, ARefusalsStartIsNotTheNodesFailureDetail) {
   auto context = rig.Context();
   ASSERT_TRUE(action->Enter(context).running());
   const RequestRef ref = context.LastRef();
-  const LeafStep failed = JudgeAct(
-      *action, context,
+  const LeafStep failed = JudgeAct(*action, context,
       RefusalAfterStart(ref.link, ref.request_id, "engine_request_not_available",
-                        Member(StartAnswer(), "mock_simulation"),
-                        {{"reason", Text("engine_request_not_available")}}));
+                        Member(StartAnswer(), "mock_simulation")));
   ASSERT_TRUE(failed.failed());
-  for (const auto &[name, value] : PresentedDetails(*failed.failure()))
+  EXPECT_EQ(failed.failure()->code(), "engine_request_not_available");
+  // The START's answer is no detail of the node's failure.
+  for (const auto &[name, value] : PresentedDetails(*failed.failure())) {
+    static_cast<void>(value);
     EXPECT_NE(name, "mock_simulation");
-  EXPECT_EQ(Member(PresentedDetails(*failed.failure()), "reason"), Text("engine_request_not_available"));
+  }
 }
 
 /// One Mock-lane run of a single `io.get_input` leaf `tool_move` with its

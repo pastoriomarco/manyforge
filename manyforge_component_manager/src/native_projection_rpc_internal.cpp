@@ -14,6 +14,7 @@
 #include <vector>
 
 #include <manyforge_core/types/error_catalog.generated.hpp>
+#include <manyforge_core/types/typed_error.hpp>
 #include <manyforge_scene/logical_scene_value_codec.hpp>
 
 namespace manyforge::component_manager::detail {
@@ -28,20 +29,23 @@ namespace scene = manyforge::scene;
 // number. Version 6 carries a collision policy as its static and touch pair
 // lists only: collision rules belong to one move and never cross this
 // boundary. Version 7 carries the static bodies of the policy instead of its
-// static pairs.
+// static pairs. Version 8 carries a typed error as its LinkError table.
 constexpr std::array<std::uint8_t, 8U> kMagic{'M', 'F', 'N', 'P',
-                                              'R', 'P', 'C', '7'};
+                                              'R', 'P', 'C', '8'};
 constexpr std::size_t kMaximumCollectionEntries = 4096U;
 
-[[noreturn]] void Fail(const std::string &detail) {
-  throw std::invalid_argument("native projection RPC codec: " + detail);
+// A packet that breaks its wire shape, or a value that breaks its rules:
+// the typed problem of the field at `path` (OD-516 (3.1)).
+[[noreturn]] void Fail(const std::string_view path,
+                       const core::ProblemKind kind) {
+  throw core::ProblemError(std::string(path), kind);
 }
 
 // A collection or the encoded packet exceeds its bound: the one request is
 // refused (native_projection_rpc_bound_exceeded), the process keeps running.
-[[noreturn]] void FailBound(const std::string &detail) {
-  throw NativeProjectionRpcBoundExceeded("native projection RPC codec: " +
-                                         detail);
+[[noreturn]] void FailBound(const std::string_view path,
+                            const core::ProblemKind kind) {
+  throw NativeProjectionRpcBoundExceeded(std::string(path), kind);
 }
 
 class Writer final {
@@ -74,14 +78,14 @@ public:
 
   void Double(const double value) {
     if (!std::isfinite(value)) {
-      Fail("floating-point field is non-finite");
+      Fail("packet", core::ProblemKind::not_finite);
     }
     U64(std::bit_cast<std::uint64_t>(value));
   }
 
   void String(const std::string_view value) {
     if (value.size() > std::numeric_limits<std::uint32_t>::max()) {
-      FailBound("string exceeds the wire length domain");
+      FailBound("packet", core::ProblemKind::too_large);
     }
     U32(static_cast<std::uint32_t>(value.size()));
     RequireSpace(value.size());
@@ -90,7 +94,7 @@ public:
 
   [[nodiscard]] std::string Finish() && {
     if (bytes_.size() > kMaximumNativeProjectionRpcPacketBytes) {
-      FailBound("encoded packet exceeds its byte bound");
+      FailBound("packet", core::ProblemKind::too_large);
     }
     return std::move(bytes_);
   }
@@ -98,7 +102,7 @@ public:
 private:
   void RequireSpace(const std::size_t additional) const {
     if (additional > kMaximumNativeProjectionRpcPacketBytes - bytes_.size()) {
-      FailBound("encoded packet exceeds its byte bound");
+      FailBound("packet", core::ProblemKind::too_large);
     }
   }
 
@@ -110,11 +114,11 @@ public:
   explicit Reader(const std::string_view bytes) : bytes_(bytes) {
     if (bytes_.empty() ||
         bytes_.size() > kMaximumNativeProjectionRpcPacketBytes) {
-      Fail("packet is empty or oversized");
+      Fail("packet", core::ProblemKind::syntax);
     }
     for (const auto expected : kMagic) {
       if (Byte() != expected) {
-        Fail("packet magic or version differs");
+        Fail("packet", core::ProblemKind::version_unsupported);
       }
     }
   }
@@ -127,7 +131,7 @@ public:
   [[nodiscard]] bool Boolean() {
     const auto value = Byte();
     if (value > 1U) {
-      Fail("boolean field is noncanonical");
+      Fail("packet", core::ProblemKind::not_canonical);
     }
     return value == 1U;
   }
@@ -151,7 +155,7 @@ public:
   [[nodiscard]] double Double() {
     const double value = std::bit_cast<double>(U64());
     if (!std::isfinite(value)) {
-      Fail("floating-point field is non-finite");
+      Fail("packet", core::ProblemKind::not_finite);
     }
     return value;
   }
@@ -168,14 +172,14 @@ public:
 
   void Finish() const {
     if (offset_ != bytes_.size()) {
-      Fail("packet has trailing fields");
+      Fail("packet", core::ProblemKind::not_canonical);
     }
   }
 
 private:
   void Require(const std::size_t size) const {
     if (size > bytes_.size() - offset_) {
-      Fail("packet ended inside a field");
+      Fail("packet", core::ProblemKind::incomplete);
     }
   }
 
@@ -223,7 +227,7 @@ template <typename Value, typename Encode>
 void WriteVector(Writer &writer, const std::vector<Value> &values,
                  Encode encode) {
   if (values.size() > kMaximumCollectionEntries) {
-    FailBound("collection exceeds its entry bound");
+    FailBound("packet", core::ProblemKind::cardinality);
   }
   writer.U32(static_cast<std::uint32_t>(values.size()));
   for (const auto &value : values) {
@@ -235,7 +239,7 @@ template <typename Value, typename Decode>
 [[nodiscard]] std::vector<Value> ReadVector(Reader &reader, Decode decode) {
   const auto size = static_cast<std::size_t>(reader.U32());
   if (size > kMaximumCollectionEntries) {
-    FailBound("collection exceeds its entry bound");
+    FailBound("packet", core::ProblemKind::cardinality);
   }
   std::vector<Value> result;
   result.reserve(size);
@@ -245,36 +249,45 @@ template <typename Value, typename Decode>
   return result;
 }
 
+// The one typed error on this private wire: the schema's LinkError table as a
+// length-prefixed raw blob, so its external text keeps its exact bytes (C7,
+// C19).
+[[nodiscard]] std::string PackError(const core::ErrorDTO &error) {
+  if (error.code.empty()) Fail("error", core::ProblemKind::empty);
+  core::ErrorDTO whole;
+  const core::ErrorDTO *source = &error;
+  if (error.details.type == core::ErrorDetailsArm::NONE) {
+    whole = error;
+    whole.details = core::EmptyDetailsOf(whole.code);
+    source = &whole;
+  }
+  flatbuffers::FlatBufferBuilder builder;
+  builder.Finish(manyforge::link::LinkError::Pack(builder, source));
+  return std::string(
+      reinterpret_cast<const char *>(builder.GetBufferPointer()),
+      builder.GetSize());
+}
+
+[[nodiscard]] core::ErrorDTO UnpackError(const std::string &bytes,
+                                         const std::string_view path) {
+  if (bytes.empty()) Fail(path, core::ProblemKind::empty);
+  flatbuffers::Verifier verifier(
+      reinterpret_cast<const std::uint8_t *>(bytes.data()), bytes.size());
+  if (!verifier.VerifyBuffer<manyforge::link::LinkError>(nullptr))
+    Fail(path, core::ProblemKind::syntax);
+  const auto *table =
+      flatbuffers::GetRoot<manyforge::link::LinkError>(bytes.data());
+  core::ErrorDTO error;
+  table->UnPackTo(&error);
+  return error;
+}
+
 void WriteError(Writer &writer, const core::ErrorDTO &error) {
-  writer.String(error.code);
-  writer.String(error.message);
-  if (error.details.size() > kMaximumCollectionEntries) {
-    FailBound("error detail map exceeds its entry bound");
-  }
-  writer.U32(static_cast<std::uint32_t>(error.details.size()));
-  for (const auto &[name, value] : error.details) {
-    writer.String(name);
-    writer.String(value);
-  }
+  writer.String(PackError(error));
 }
 
 [[nodiscard]] core::ErrorDTO ReadError(Reader &reader) {
-  core::ErrorDTO result{reader.String(), reader.String(), {}};
-  const auto size = static_cast<std::size_t>(reader.U32());
-  if (size > kMaximumCollectionEntries) {
-    FailBound("error detail map exceeds its entry bound");
-  }
-  for (std::size_t index = 0U; index < size; ++index) {
-    auto name = reader.String();
-    auto value = reader.String();
-    if (!result.details.emplace(std::move(name), std::move(value)).second) {
-      Fail("error detail map repeats a key");
-    }
-  }
-  if (result.code.empty() || result.message.empty()) {
-    Fail("error value is incomplete");
-  }
-  return result;
+  return UnpackError(reader.String(), "error");
 }
 
 void WriteSceneRevision(Writer &writer, const core::SceneRevision &revision) {
@@ -287,7 +300,7 @@ void WriteSceneRevision(Writer &writer, const core::SceneRevision &revision) {
   core::SceneRevision revision{ReadStrong<core::SceneId>(reader), reader.U64(),
                                ReadStrong<core::ContentDigest>(reader)};
   if (!revision.valid()) {
-    Fail("scene revision is invalid");
+    Fail("scene_revision", core::ProblemKind::invalid_value);
   }
   return revision;
 }
@@ -305,7 +318,7 @@ ReadProjectionRevision(Reader &reader) {
       ReadStrong<core::RetainedBundleId>(reader),
       ReadStrong<core::GraphRevision>(reader), ReadSceneRevision(reader)};
   if (!revision.valid()) {
-    Fail("projection revision is invalid");
+    Fail("projection_revision", core::ProblemKind::invalid_value);
   }
   return revision;
 }
@@ -326,7 +339,7 @@ ReadBinding(Reader &reader) {
       ReadStrong<core::RuntimeUnitId>(reader),
       ReadStrong<core::RuntimeEpoch>(reader)};
   if (!binding.valid()) {
-    Fail("execution host binding is invalid");
+    Fail("execution_host_binding", core::ProblemKind::invalid_value);
   }
   return binding;
 }
@@ -334,7 +347,7 @@ ReadBinding(Reader &reader) {
 void WriteLeaseBinding(Writer &writer,
                        const core::ProjectionLeaseBindingDTO &binding) {
   if (!binding.valid()) {
-    Fail("cannot encode invalid projection lease binding");
+    Fail("projection_lease_binding", core::ProblemKind::invalid_value);
   }
   WriteProjectionRevision(writer, binding.projection_revision);
   WriteStrong(writer, binding.projection_lease_id);
@@ -346,7 +359,7 @@ ReadLeaseBinding(Reader &reader) {
       ReadProjectionRevision(reader),
       ReadStrong<core::ProjectionLeaseId>(reader)};
   if (!binding.valid()) {
-    Fail("decoded projection lease binding is invalid");
+    Fail("projection_lease_binding", core::ProblemKind::invalid_value);
   }
   return binding;
 }
@@ -404,7 +417,7 @@ void WriteSceneFrameRef(Writer &writer,
         ReadStrong<core::ModelInstanceId>(reader),
         ReadStrong<core::FrameRoleId>(reader)};
   default:
-    Fail("scene-frame reference kind is unknown");
+    Fail("scene_frame.reference_kind", core::ProblemKind::unsupported);
   }
 }
 
@@ -453,14 +466,14 @@ void WriteResolvedFrame(Writer &writer,
         ReadStrong<core::FrameRoleId>(reader), reader.String(),
         ReadStrong<core::ModelRevision>(reader)};
   default:
-    Fail("resolved scene-frame kind is unknown");
+    Fail("scene_frame.resolved_kind", core::ProblemKind::unsupported);
   }
 }
 
 void WriteSceneFrameQuery(Writer &writer,
                           const core::SceneFrameResolutionQueryDTO &query) {
   if (!query.valid()) {
-    Fail("cannot encode invalid scene-frame resolution query");
+    Fail("scene_frame_query", core::ProblemKind::invalid_value);
   }
   std::visit(
       [&](const auto &selector) {
@@ -502,13 +515,13 @@ ReadSceneFrameQuery(Reader &reader) {
                     return ReadStrong<core::ControllableComponentId>(input);
                   })}};
     default:
-      Fail("scene-frame selector kind is unknown");
+      Fail("scene_frame_query.selector_kind", core::ProblemKind::unsupported);
     }
   }();
   core::SceneFrameResolutionQueryDTO query{std::move(selector),
                                            ReadLeaseBinding(reader)};
   if (!query.valid()) {
-    Fail("decoded scene-frame resolution query is invalid");
+    Fail("scene_frame_query", core::ProblemKind::invalid_value);
   }
   return query;
 }
@@ -516,7 +529,7 @@ ReadSceneFrameQuery(Reader &reader) {
 void WriteSceneFrameReceipt(
     Writer &writer, const core::SceneFrameResolutionReceiptDTO &receipt) {
   if (!receipt.valid()) {
-    Fail("cannot encode invalid scene-frame resolution receipt");
+    Fail("scene_frame_receipt", core::ProblemKind::invalid_value);
   }
   WriteResolvedFrame(writer, receipt.resolved_frame);
   WritePose(writer, receipt.frame_pose_in_cell);
@@ -549,7 +562,7 @@ ReadSceneFrameReceipt(Reader &reader) {
           }),
       ReadStrong<core::ContentDigest>(reader)};
   if (!receipt.valid()) {
-    Fail("decoded scene-frame resolution receipt is invalid");
+    Fail("scene_frame_receipt", core::ProblemKind::invalid_value);
   }
   return receipt;
 }
@@ -566,7 +579,7 @@ void WriteCollisionPair(Writer &writer, const core::CollisionPairId &pair) {
 void WriteCollisionPolicy(Writer &writer,
                           const core::CollisionPolicySnapshot &policy) {
   if (!policy.contact_rules.empty()) {
-    Fail("a projected collision policy cannot carry collision rules");
+    Fail("collision_policy.rules", core::ProblemKind::not_allowed);
   }
   writer.String(policy.policy_id);
   writer.U64(policy.revision.revision_id);
@@ -591,7 +604,7 @@ ReadCollisionPolicy(Reader &reader) {
   policy.require_full_diagnostics = reader.Boolean();
   if (policy.policy_id.empty() || policy.revision.revision_id == 0U ||
       policy.revision.content_hash.empty()) {
-    Fail("decoded collision policy is incomplete");
+    Fail("collision_policy", core::ProblemKind::incomplete);
   }
   return policy;
 }
@@ -632,7 +645,7 @@ void WriteProduct(Writer &writer, const core::RetainedProductDTO &product) {
   case 4U:
     return core::RetainedProductKind::kRuntimeUnitConfiguration;
   default:
-    Fail("retained product kind is unknown");
+    Fail("retained_product_kind", core::ProblemKind::unsupported);
   }
 }
 
@@ -661,7 +674,7 @@ void WriteHealthState(Writer &writer, const core::ProjectionHealthState state) {
     writer.Byte(4U);
     return;
   }
-  Fail("projection health state is unknown");
+  Fail("health_state", core::ProblemKind::unsupported);
 }
 
 [[nodiscard]] core::ProjectionHealthState ReadHealthState(Reader &reader) {
@@ -677,13 +690,13 @@ void WriteHealthState(Writer &writer, const core::ProjectionHealthState state) {
   case 4U:
     return core::ProjectionHealthState::kUnavailable;
   default:
-    Fail("projection health state is unknown");
+    Fail("health_state", core::ProblemKind::unsupported);
   }
 }
 
 void WriteHealth(Writer &writer, const core::ProjectionHealthDTO &health) {
   if (!health.valid()) {
-    Fail("cannot encode invalid projection health");
+    Fail("health", core::ProblemKind::invalid_value);
   }
   WriteBinding(writer, health.execution_host_binding);
   writer.U64(health.source_sequence);
@@ -713,7 +726,7 @@ void WriteHealth(Writer &writer, const core::ProjectionHealthDTO &health) {
           [](Reader &input) { return ReadStrong<core::ContentDigest>(input); }),
       ReadOptional<core::ErrorDTO>(reader, ReadError)};
   if (!health.valid()) {
-    Fail("decoded projection health is invalid");
+    Fail("health", core::ProblemKind::invalid_value);
   }
   return health;
 }
@@ -721,7 +734,7 @@ void WriteHealth(Writer &writer, const core::ProjectionHealthDTO &health) {
 void WritePrepare(Writer &writer,
                   const NativeProjectionPrepareRequest &request) {
   if (!request.valid()) {
-    Fail("cannot encode invalid candidate preparation request");
+    Fail("request", core::ProblemKind::invalid_value);
   }
   WriteBinding(writer, request.execution_host_binding);
   WriteStrong(writer, request.candidate_retained_bundle_id);
@@ -734,7 +747,7 @@ void WritePrepare(Writer &writer,
       ReadBinding(reader), ReadStrong<core::RetainedBundleId>(reader),
       ReadStrong<core::GraphRevision>(reader), ReadProduct(reader)};
   if (!request.valid()) {
-    Fail("decoded candidate preparation request is invalid");
+    Fail("request", core::ProblemKind::invalid_value);
   }
   return request;
 }
@@ -742,7 +755,7 @@ void WritePrepare(Writer &writer,
 void WriteRebuild(Writer &writer,
                   const core::NativeProjectionRebuildDTO &request) {
   if (!request.valid()) {
-    Fail("cannot encode invalid projection rebuild request");
+    Fail("request", core::ProblemKind::invalid_value);
   }
   WriteBinding(writer, request.expected_execution_host_binding);
   WriteProjectionRevision(writer, request.target_projection_revision);
@@ -768,7 +781,7 @@ void WriteRebuild(Writer &writer,
     request.maintenance_predecessor = ReadProjectionRevision(reader);
   }
   if (!request.valid()) {
-    Fail("decoded projection rebuild request is invalid");
+    Fail("request", core::ProblemKind::invalid_value);
   }
   return request;
 }
@@ -776,7 +789,7 @@ void WriteRebuild(Writer &writer,
 void WriteBootstrapRebuild(
     Writer &writer, const core::NativeProjectionBootstrapRebuildDTO &request) {
   if (!request.valid()) {
-    Fail("cannot encode invalid bootstrap rebuild request");
+    Fail("request", core::ProblemKind::invalid_value);
   }
   WriteStrong(writer, request.bootstrap_id);
   WriteGeneration(writer, request.bootstrap_generation);
@@ -799,7 +812,7 @@ ReadBootstrapRebuild(Reader &reader) {
           std::make_shared<const core::LogicalSceneSnapshotDTO>(
               scene::DecodeLogicalSceneSnapshot(reader.String())))};
   if (!request.valid()) {
-    Fail("decoded bootstrap rebuild request is invalid");
+    Fail("request", core::ProblemKind::invalid_value);
   }
   return request;
 }
@@ -808,7 +821,7 @@ void WriteBootstrapQuery(
     Writer &writer,
     const core::NativeProjectionBootstrapStatusQueryDTO &query) {
   if (!query.valid()) {
-    Fail("cannot encode invalid bootstrap status query");
+    Fail("request", core::ProblemKind::invalid_value);
   }
   WriteStrong(writer, query.bootstrap_id);
   WriteGeneration(writer, query.bootstrap_generation);
@@ -823,7 +836,7 @@ ReadBootstrapQuery(Reader &reader) {
       ReadGeneration<core::BootstrapGeneration>(reader), ReadBinding(reader),
       ReadProjectionRevision(reader)};
   if (!query.valid()) {
-    Fail("decoded bootstrap status query is invalid");
+    Fail("request", core::ProblemKind::invalid_value);
   }
   return query;
 }
@@ -831,7 +844,7 @@ ReadBootstrapQuery(Reader &reader) {
 void WriteProjectionCommit(Writer &writer,
                            const core::ProjectionCommitResultDTO &result) {
   if (!result.presence_valid()) {
-    Fail("cannot encode invalid projection commit result");
+    Fail("response", core::ProblemKind::invalid_value);
   }
   WriteOptional(
       writer, result.transaction_sequence,
@@ -860,7 +873,7 @@ ReadProjectionCommitState(Reader &reader) {
   case 3U:
     return core::ProjectionCommitResultStateDTO::kFailedProjectionUncertain;
   default:
-    Fail("projection commit result state is unknown");
+    Fail("response", core::ProblemKind::unsupported);
   }
 }
 
@@ -878,7 +891,7 @@ ReadProjectionCommit(Reader &reader) {
       ReadHealth(reader),
       ReadOptional<core::ErrorDTO>(reader, ReadError)};
   if (!result.presence_valid()) {
-    Fail("decoded projection commit result is invalid");
+    Fail("response", core::ProblemKind::invalid_value);
   }
   return result;
 }
@@ -887,7 +900,7 @@ void WriteBootstrapRebuildResult(
     Writer &writer,
     const core::NativeProjectionBootstrapRebuildResultDTO &result) {
   if (!result.presence_valid()) {
-    Fail("cannot encode invalid bootstrap rebuild result");
+    Fail("response", core::ProblemKind::invalid_value);
   }
   WriteStrong(writer, result.bootstrap_id);
   WriteGeneration(writer, result.bootstrap_generation);
@@ -920,7 +933,7 @@ ReadBootstrapRebuildState(Reader &reader) {
     return core::NativeProjectionBootstrapRebuildState::
         kFailedProjectionUncertain;
   default:
-    Fail("bootstrap rebuild result state is unknown");
+    Fail("response", core::ProblemKind::unsupported);
   }
 }
 
@@ -945,7 +958,7 @@ ReadBootstrapRebuildResult(Reader &reader) {
       ReadHealth(reader),
       ReadOptional<core::ErrorDTO>(reader, ReadError)};
   if (!result.presence_valid()) {
-    Fail("decoded bootstrap rebuild result is invalid");
+    Fail("response", core::ProblemKind::invalid_value);
   }
   return result;
 }
@@ -953,7 +966,7 @@ ReadBootstrapRebuildResult(Reader &reader) {
 void WriteBootstrapStatus(
     Writer &writer, const core::NativeProjectionBootstrapStatusDTO &status) {
   if (!status.presence_valid()) {
-    Fail("cannot encode invalid bootstrap status");
+    Fail("response", core::ProblemKind::invalid_value);
   }
   WriteStrong(writer, status.bootstrap_id);
   WriteGeneration(writer, status.bootstrap_generation);
@@ -985,7 +998,7 @@ ReadBootstrapStatusState(Reader &reader) {
     return core::NativeProjectionBootstrapStatusState::
         kFailedProjectionUncertain;
   default:
-    Fail("bootstrap status state is unknown");
+    Fail("response", core::ProblemKind::unsupported);
   }
 }
 
@@ -1006,7 +1019,7 @@ ReadBootstrapStatus(Reader &reader) {
       ReadHealth(reader),
       ReadOptional<core::ErrorDTO>(reader, ReadError)};
   if (!status.presence_valid()) {
-    Fail("decoded bootstrap status is invalid");
+    Fail("response", core::ProblemKind::invalid_value);
   }
   return status;
 }
@@ -1073,7 +1086,7 @@ EncodeNativeProjectionRpcRequest(const NativeProjectionRpcRequest &request) {
           WritePrepare(writer, value);
         } else if constexpr (std::is_same_v<T, NativeProjectionHealthQuery>) {
           if (!value.execution_host_binding.valid()) {
-            Fail("cannot encode invalid projection health query");
+            Fail("request", core::ProblemKind::invalid_value);
           }
           writer.Byte(static_cast<std::uint8_t>(RequestKind::kHealth));
           WriteBinding(writer, value.execution_host_binding);
@@ -1081,7 +1094,7 @@ EncodeNativeProjectionRpcRequest(const NativeProjectionRpcRequest &request) {
           // zero marker is not an alternative encoding of absence.
           if (value.selected_projection_revision.has_value()) {
             if (!value.selected_projection_revision->valid()) {
-              Fail("cannot encode invalid projection health selector");
+              Fail("request.selected_projection_revision", core::ProblemKind::invalid_value);
             }
             writer.Byte(1U);
             WriteProjectionRevision(writer,
@@ -1090,7 +1103,7 @@ EncodeNativeProjectionRpcRequest(const NativeProjectionRpcRequest &request) {
         } else if constexpr (std::is_same_v<
                                  T, NativeProjectionTransactionRequest>) {
           if (!value.valid()) {
-            Fail("cannot encode invalid projection transaction request");
+            Fail("request", core::ProblemKind::invalid_value);
           }
           writer.Byte(static_cast<std::uint8_t>(RequestKind::kTransaction));
           WriteBinding(writer, value.execution_host_binding);
@@ -1112,7 +1125,7 @@ EncodeNativeProjectionRpcRequest(const NativeProjectionRpcRequest &request) {
         } else if constexpr (std::is_same_v<
                                  T, NativeProjectionRetainRequest>) {
           if (!value.valid()) {
-            Fail("cannot encode invalid projection retain request");
+            Fail("request", core::ProblemKind::invalid_value);
           }
           writer.Byte(static_cast<std::uint8_t>(RequestKind::kRetain));
           WriteBinding(writer, value.execution_host_binding);
@@ -1121,7 +1134,7 @@ EncodeNativeProjectionRpcRequest(const NativeProjectionRpcRequest &request) {
         } else if constexpr (std::is_same_v<
                                  T, NativeProjectionReleaseRequest>) {
           if (!value.valid()) {
-            Fail("cannot encode invalid projection release request");
+            Fail("request", core::ProblemKind::invalid_value);
           }
           writer.Byte(static_cast<std::uint8_t>(RequestKind::kRelease));
           WriteBinding(writer, value.execution_host_binding);
@@ -1129,7 +1142,7 @@ EncodeNativeProjectionRpcRequest(const NativeProjectionRpcRequest &request) {
         } else if constexpr (std::is_same_v<
                                  T, NativeProjectionSceneFrameRequest>) {
           if (!value.valid()) {
-            Fail("cannot encode invalid projection scene-frame request");
+            Fail("request", core::ProblemKind::invalid_value);
           }
           writer.Byte(static_cast<std::uint8_t>(RequestKind::kSceneFrame));
           WriteBinding(writer, value.execution_host_binding);
@@ -1137,7 +1150,7 @@ EncodeNativeProjectionRpcRequest(const NativeProjectionRpcRequest &request) {
         } else if constexpr (std::is_same_v<
                                  T, NativeProjectionEffectivePolicyRequest>) {
           if (!value.valid()) {
-            Fail("cannot encode invalid effective-policy request");
+            Fail("request", core::ProblemKind::invalid_value);
           }
           writer.Byte(
               static_cast<std::uint8_t>(RequestKind::kEffectivePolicy));
@@ -1149,7 +1162,7 @@ EncodeNativeProjectionRpcRequest(const NativeProjectionRpcRequest &request) {
           static_assert(
               std::is_same_v<T, NativeProjectionCommitPreflightRequest>);
           if (!value.valid()) {
-            Fail("cannot encode invalid commit preflight request");
+            Fail("request", core::ProblemKind::invalid_value);
           }
           writer.Byte(
               static_cast<std::uint8_t>(RequestKind::kCommitPreflight));
@@ -1178,7 +1191,7 @@ DecodeNativeProjectionRpcRequest(const std::string_view bytes) {
       NativeProjectionHealthQuery query{ReadBinding(reader)};
       if (reader.HasRemaining()) {
         if (reader.Byte() != 1U) {
-          Fail("projection health selector marker is noncanonical");
+          Fail("request.selected_projection_revision", core::ProblemKind::not_canonical);
         }
         query.selected_projection_revision = ReadProjectionRevision(reader);
       }
@@ -1215,7 +1228,7 @@ DecodeNativeProjectionRpcRequest(const std::string_view bytes) {
                 return scene::DecodeSceneTransaction(in.String());
               })};
     }
-    Fail("request kind is unknown");
+    Fail("request.kind", core::ProblemKind::unsupported);
   }();
   reader.Finish();
   return result;
@@ -1258,7 +1271,7 @@ EncodeNativeProjectionRpcResponse(const NativeProjectionRpcResponse &response) {
         } else if constexpr (std::is_same_v<
                                  T, NativeProjectionReleaseResult>) {
           if (value.projection_lease_id.empty()) {
-            Fail("cannot encode empty projection release result");
+            Fail("response.projection_lease_id", core::ProblemKind::empty);
           }
           writer.Byte(static_cast<std::uint8_t>(ResponseKind::kReleased));
           WriteStrong(writer, value.projection_lease_id);
@@ -1289,11 +1302,10 @@ std::string EncodeNativeProjectionRpcResponseOrRefusal(
     const NativeProjectionRpcResponse &response) {
   try {
     return EncodeNativeProjectionRpcResponse(response);
-  } catch (const NativeProjectionRpcBoundExceeded &error) {
+  } catch (const NativeProjectionRpcBoundExceeded &) {
     return EncodeNativeProjectionRpcResponse(NativeProjectionRpcFailure{
-        core::ErrorDTO{std::string(core::error_codes::kNativeProjectionRpcBoundExceeded),
-                       error.what(),
-                       {}}});
+        core::MakeError(
+            core::error_codes::kNativeProjectionRpcBoundExceeded)});
   }
 }
 
@@ -1332,7 +1344,7 @@ DecodeNativeProjectionRpcResponse(const std::string_view bytes) {
               reader, ReadEffectivePolicyResult)};
     }
     }
-    Fail("response kind is unknown");
+    Fail("response.kind", core::ProblemKind::unsupported);
   }();
   reader.Finish();
   return result;

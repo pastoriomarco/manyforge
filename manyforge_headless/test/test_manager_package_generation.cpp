@@ -8,6 +8,8 @@
 #include <stdexcept>
 #include <vector>
 
+#include <manyforge_core/types/typed_error.hpp>
+
 #include <manyforge_core/runtime_contract_manifest_codec.hpp>
 
 namespace manyforge::headless {
@@ -74,11 +76,22 @@ TEST(ManagerPackageGeneration, RootReplacementLatchesRestartRequired) {
       FAIL() << "replacement must require a full stack restart";
     } catch (const ManagerPackageGenerationRestartRequired &error) {
       EXPECT_EQ(error.error().code, "full_stack_restart_required");
-      EXPECT_EQ(error.error().details.at("reason"),
-                "snapshot_integrity_lost");
-      EXPECT_EQ(error.error().details.at("retryable"), "false");
-      EXPECT_EQ(error.error().details.at("required_action"),
-                "complete_stack_stop_start");
+      const auto json = core::ErrorCanonicalValue(error.error());
+      const auto *reason = json.find_object_member("reason");
+      ASSERT_NE(reason, nullptr);
+      EXPECT_EQ(reason->as_string(), "snapshot_integrity_lost");
+      const auto *details = json.find_object_member("details");
+      ASSERT_NE(details, nullptr);
+      ASSERT_TRUE(details->is_object());
+      const auto *required_action = details->find_object_member("required_action");
+      ASSERT_NE(required_action, nullptr);
+      EXPECT_EQ(required_action->as_string(), "complete_stack_stop_start");
+      const auto *expected_digest =
+          details->find_object_member("expected_manifest_set_digest");
+      ASSERT_NE(expected_digest, nullptr);
+      EXPECT_EQ(expected_digest->as_string(),
+                manifest.manifest_set_digest.value());
+      EXPECT_EQ(details->find_object_member("retryable"), nullptr);
     }
   }
 }

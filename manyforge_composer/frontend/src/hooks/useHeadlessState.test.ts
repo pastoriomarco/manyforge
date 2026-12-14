@@ -1573,7 +1573,7 @@ describe('HeadlessStateSource delivery scheduling', () => {
     expect(() => parseExecutionObservationFrame(frame)).toThrow(/source_joint_names/);
   });
 
-  it('coalesces an observation burst without publishing React state lanes', () => {
+  it('delivers observations immediately without publishing React state lanes', () => {
     const animationFrames: FrameRequestCallback[] = [];
     class FakeWebSocket {
       static instance: FakeWebSocket;
@@ -1615,13 +1615,9 @@ describe('HeadlessStateSource delivery scheduling', () => {
     expect(source.getExecutionObservationTransportStatus()).toEqual({
       phase: 'live', message: null,
     });
-    expect(animationFrames).toHaveLength(1);
+    expect(animationFrames).toHaveLength(0);
     expect(source.getLatestExecutionObservation()?.sourceSequence).toBe(100);
-    expect(shellNotifications).toBe(shellBaseline);
-    expect(viewerNotifications).toBe(viewerBaseline);
-    expect(observationNotifications).toBe(observationBaseline);
-    animationFrames[0]!(16);
-    expect(observationNotifications).toBe(observationBaseline + 1);
+    expect(observationNotifications).toBe(observationBaseline + 100);
     expect(shellNotifications).toBe(shellBaseline);
     expect(viewerNotifications).toBe(viewerBaseline);
     source.dispose();
@@ -1659,7 +1655,7 @@ describe('HeadlessStateSource delivery scheduling', () => {
       (socket) => new URL(socket.url).pathname === '/ws/scene/viewer',
     )!;
     firstSocket.send(wireObservation(50));
-    animationFrames.shift()!(16);
+    expect(animationFrames).toHaveLength(0);
     expect(source.getLatestExecutionObservation()?.sourceSequence).toBe(50);
 
     source.reconnect();
@@ -1670,7 +1666,7 @@ describe('HeadlessStateSource delivery scheduling', () => {
     FakeWebSocket.instances.filter(
       (socket) => new URL(socket.url).pathname === '/ws/scene/viewer',
     )[1]!.send(restarted);
-    animationFrames.shift()!(32);
+    expect(animationFrames).toHaveLength(0);
     expect(source.getLatestExecutionObservation()).toMatchObject({
       applicationStartId: 'execution-owner.2',
       sourceEpoch: 'joint-source.2',
@@ -2028,6 +2024,23 @@ describe('HeadlessStateSource delivery scheduling', () => {
     vi.advanceTimersByTime(HEADLESS_SHELL_PUBLICATION_MS);
     expect(source.getCellState().readiness?.can_execute).toBe(true);
     expect(source.getCellState().latch).toEqual({ latched: false, causes: [] });
+    // Identical facts keep the cell state object; a changed fact replaces it.
+    const heldCellState = source.getCellState();
+    cellDelta({
+      component_state: [], cell_latch: { latched: false, causes: [] }, io_signals: [],
+      run_readiness: { can_execute: true, can_resume: false, motion_clear: true, blocked_reasons: [] },
+    });
+    vi.advanceTimersByTime(HEADLESS_SHELL_PUBLICATION_MS);
+    expect(source.getCellState()).toBe(heldCellState);
+    cellDelta({ cell_latch: { latched: false, causes: [] }, io_signals: [] });
+    vi.advanceTimersByTime(HEADLESS_SHELL_PUBLICATION_MS);
+    expect(source.getCellState()).toBe(heldCellState);
+    cellDelta({ cell_latch: { latched: true, causes: [] } });
+    vi.advanceTimersByTime(HEADLESS_SHELL_PUBLICATION_MS);
+    expect(source.getCellState()).not.toBe(heldCellState);
+    expect(source.getCellState().latch?.latched).toBe(true);
+    cellDelta({ cell_latch: { latched: false, causes: [] } });
+    vi.advanceTimersByTime(HEADLESS_SHELL_PUBLICATION_MS);
     cellDelta({ component_state: null, cell_latch: null, io_signals: null, run_readiness: null });
     vi.advanceTimersByTime(HEADLESS_SHELL_PUBLICATION_MS);
     expect(source.getCellState()).toEqual({ components: null, latch: null, io: null, readiness: null });
@@ -2412,12 +2425,16 @@ describe('HeadlessStateSource delivery scheduling', () => {
     const source = new HeadlessStateSource();
     source.setViewerPoseRateHz(30);
     const applied: number[] = [];
+    const received: number[] = [];
     source.subscribeExecutionObservation(() => {
       const frame = source.getLatestExecutionObservation();
-      if (frame === null || applied.at(-1) === frame.sourceSequence) return;
+      if (frame !== null) received.push(frame.sourceSequence);
+    });
+    const render = () => {
+      const frame = source.getLatestExecutionObservation()!;
       applied.push(frame.sourceSequence);
       source.markExecutionObservationApplied(frame);
-    });
+    };
     source.setViewerDemand(true);
     source.setEnabled(true);
     const viewer = FakeWebSocket.instances.find(
@@ -2425,22 +2442,20 @@ describe('HeadlessStateSource delivery scheduling', () => {
     )!;
     viewer.open();
     viewer.sendFrame(wireObservation(1));
-    const firstCallback = animationFrames.get(1)!;
-    animationFrames.delete(1);
-    firstCallback(16);
+    expect(received).toEqual([1]);
+    expect(animationFrames.size).toBe(0);
+    render();
     expect(applied).toEqual([1]);
 
     viewer.sendFrame(wireObservation(2));
-    expect(animationFrames.size).toBe(1);
+    expect(received).toEqual([1, 2]);
     const control = FakeWebSocket.instances.find(
       (socket) => new URL(socket.url).pathname === '/ws/control',
     )!;
     control.onerror?.();
     expect(source.getShellSnapshot().transportStatus).toBe('disconnected');
-    expect(animationFrames.size).toBe(1);
-    const [secondId, secondCallback] = [...animationFrames.entries()][0]!;
-    animationFrames.delete(secondId);
-    secondCallback(32);
+    expect(animationFrames.size).toBe(0);
+    render();
     expect(applied).toEqual([1, 2]);
 
     viewer.sendFrame(wireObservation(3));
@@ -2481,10 +2496,10 @@ describe('HeadlessStateSource delivery scheduling', () => {
     expect(replacement.sent.length).toBeGreaterThanOrEqual(
       recovery === 'model rejection' ? 2 : 1,
     );
-    expect(animationFrames.size).toBe(1);
-    const [currentId, currentCallback] = [...animationFrames.entries()][0]!;
-    animationFrames.delete(currentId);
-    currentCallback(48);
+    expect(animationFrames.size).toBe(0);
+    expect(received.at(-1)).toBe(4);
+    expect(JSON.parse(replacement.sent.at(-1)!).last_applied?.source_sequence).not.toBe(4);
+    render();
 
     expect(applied).toEqual([1, 2, 4]);
     expect(source.getLatestExecutionObservation()?.sourceSequence).toBe(4);
@@ -2551,8 +2566,8 @@ describe('HeadlessStateSource delivery scheduling', () => {
     )!;
     viewer.open();
     viewer.sendFrame(wireObservation(1));
-    expect(animationFrames).toHaveLength(1);
-    animationFrames.shift()!(16);
+    expect(animationFrames).toHaveLength(0);
+    expect(observationNotifications).toBe(1);
     const frame = source.getLatestExecutionObservation();
     expect(frame).not.toBeNull();
     source.markExecutionObservationApplied(frame!);

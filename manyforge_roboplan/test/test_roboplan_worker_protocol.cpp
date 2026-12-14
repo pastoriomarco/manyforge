@@ -333,7 +333,7 @@ TEST(RoboPlanWorkerProtocolTest, PlanAndIkRequestsCarryContactAllowedPairs) {
 }
 
 TEST(RoboPlanWorkerProtocolTest, DiagnosticV13RoundTripsQualifiedTargetAndDeadline) {
-  EXPECT_EQ(kProtocolVersion, 17U);
+  EXPECT_EQ(kProtocolVersion, 18U);
   auto input = candidate_request();
   input.collision_mode = PlannerCollisionMode::kDiagnosticDisabled;
   input.diagnostic_qualified_target = state();
@@ -355,7 +355,8 @@ TEST(RoboPlanWorkerProtocolTest, DiagnosticV13RoundTripsQualifiedTargetAndDeadli
   ASSERT_TRUE(solved.diagnostic_tolerances);
   EXPECT_DOUBLE_EQ(solved.diagnostic_tolerances->translation_tol_m, 0.02);
 
-  const ErrorDTO failure{"planning_failed", "no path", {{"reason", "native_rrt_failed"}}};
+  const ErrorDTO failure = manyforge::core::MakeError(
+      "planning_failed", manyforge::core::ErrorReason::native_rrt_failed);
   std::optional<ControlledStateDTO> target;
   const auto result = decode_trajectory_result(
       encode_trajectory_result(Result<TrajectoryDTO>::Err(failure), state()), &target);
@@ -546,22 +547,41 @@ TEST(RoboPlanWorkerProtocolTest,
   EXPECT_EQ(decoded_success.value().waypoints[1].positions_rad,
             trajectory.waypoints[1].positions_rad);
 
-  const ErrorDTO error{"planning_failed", "bounded failure",
-                       {{"reason", "test-reason"}, {"stage", "planning"}}};
+  link::ErrorDetailsPlanningFailureT details;
+  details.failure_stage = "planning";
+  details.mesh = "mesh-a";
+  const auto error = MakeError("planning_failed",
+                               ErrorReason::scene_mesh_unavailable,
+                               std::move(details));
   const auto decoded_error = decode_trajectory_result(
       encode_trajectory_result(Result<TrajectoryDTO>::Err(error)));
   ASSERT_FALSE(decoded_error.ok());
   EXPECT_EQ(decoded_error.error().code, error.code);
-  EXPECT_EQ(decoded_error.error().message, error.message);
-  EXPECT_EQ(decoded_error.error().details, error.details);
+  ASSERT_TRUE(decoded_error.error().reason.has_value());
+  EXPECT_EQ(*decoded_error.error().reason, ErrorReason::scene_mesh_unavailable);
+  const auto *decoded_details =
+      DetailsOf<link::ErrorDetailsPlanningFailureT>(decoded_error.error());
+  ASSERT_NE(decoded_details, nullptr);
+  EXPECT_EQ(decoded_details->failure_stage, "planning");
+  EXPECT_EQ(decoded_details->mesh, "mesh-a");
+  // The framing names the worker as the producer when the error has none.
+  EXPECT_EQ(decoded_error.error().producer, "candidate_worker");
 
   const auto decoded_ik = decode_ik_result(
       encode_ik_result(Result<std::vector<double>>::Ok(
           std::vector<double>{0.1, 0.2})));
   ASSERT_TRUE(decoded_ik.ok());
   EXPECT_EQ(decoded_ik.value(), (std::vector<double>{0.1, 0.2}));
-  EXPECT_EQ(decode_protocol_error(encode_protocol_error("closed detail")),
-            "closed detail");
+  const auto protocol = decode_protocol_error(encode_protocol_error(
+      ProtocolErrorDTO{ProtocolErrorKind::kSceneMeshUnavailable, "mesh-a",
+                       MakeError("planning_failed",
+                                 ErrorReason::scene_mesh_unavailable)}));
+  EXPECT_EQ(protocol.kind, ProtocolErrorKind::kSceneMeshUnavailable);
+  EXPECT_EQ(protocol.mesh, "mesh-a");
+  EXPECT_EQ(protocol.error.code, "planning_failed");
+  ASSERT_TRUE(protocol.error.reason.has_value());
+  EXPECT_EQ(*protocol.error.reason, ErrorReason::scene_mesh_unavailable);
+  EXPECT_EQ(protocol.error.producer, "candidate_worker");
 }
 
 TEST(RoboPlanWorkerProtocolTest,

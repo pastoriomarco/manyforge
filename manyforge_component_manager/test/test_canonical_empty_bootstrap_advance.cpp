@@ -362,10 +362,7 @@ class RecoverableSceneOwner final
                   ProjectionBootstrapStatusState::
                       kFailedProjectionUncertain
               ? std::optional<ErrorDTO>(
-                    ErrorDTO{
-                        "projection_uncertain",
-                        "test projection uncertainty",
-                        {}})
+                    core::MakeError("projection_uncertain"))
               : std::nullopt;
       return ProjectionBootstrapStatusDTO{
           intent_.bootstrap_id,

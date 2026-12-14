@@ -22,7 +22,7 @@
 //   "accepted"                 the request's `accepted` frame
 //   "result:<outcome>"         its `result` (the arm's `outcome` or `status`,
 //                              ":<code>" with an `error`, or "ok")
-//   "refused:<code>"           its typed refusal
+//   "refused:<code>[/<reason>]" its typed refusal (code, and reason when set)
 // and a cell joins the frames of the requests it names with " | ".
 //
 // No sleeps: waits are bounded condition waits; ends are pumped explicitly.
@@ -326,8 +326,17 @@ struct Frame {
   std::uint64_t request_id{};
   /// The encoded frame; empty for a router refusal.
   std::string bytes;
+  /// A refusal's code, and "/<reason>" when it carries one.
   std::string code;
 };
+
+/// A refusal as "<code>" or "<code>/<reason>": every cell names the exact refusal.
+[[nodiscard]] std::string RefusalText(const std::string_view code,
+                                      const std::optional<link::ErrorReason> reason) {
+  std::string text(code);
+  if (reason) text += std::string("/") + link::EnumNameErrorReason(*reason);
+  return text;
+}
 
 /// A result frame's outcome text: the arm's `outcome` (or `status`), with
 /// ":<code>" when it carries an `error`; "ok" for an arm without one.
@@ -394,7 +403,10 @@ class Link {
             frame.request_id = result->request_id();
             if (result->error() != nullptr) {
               frame.kind = Frame::kRefusal;
-              frame.code = Str(result->error()->code());
+              const auto reason = result->error()->reason();
+              frame.code = RefusalText(
+                  Str(result->error()->code()),
+                  reason ? std::optional<link::ErrorReason>(*reason) : std::nullopt);
             } else {
               frame.code = ResultText(*result);
             }
@@ -403,7 +415,7 @@ class Link {
           return true;
         },
         [this](std::uint64_t id, const el::LinkErrorIn &error) {
-          Push(Frame{Frame::kRefusal, id, {}, std::string(error.code)});
+          Push(Frame{Frame::kRefusal, id, {}, RefusalText(error.code, error.reason)});
           return true;
         },
         [](const std::string &) {}, [](const std::string &) {}};
@@ -479,7 +491,10 @@ class Gate {
 // The Kernel's replies, by the host's own typed writers.
 
 /// Today's typed refusal (the surface's ErrorDTO).
-core::ErrorDTO Refusal(std::string_view code) { return core::ErrorDTO{std::string(code), "fake kernel", {}}; }
+core::ErrorDTO Refusal(std::string_view code) { return core::MakeError(code); }
+core::ErrorDTO Rejected(const core::ErrorReason reason) {
+  return core::MakeError(codes::kExecutionRejected, reason);
+}
 
 /// Today's `submit` reply (execution_host_surface.cpp, the submit response):
 /// the acceptance by `WriteOperationAccepted`; `active_tcp` is the
@@ -717,7 +732,7 @@ class FakeKernel final : public EngineHost {
   }
   std::variant<OpenRunRead, core::ErrorDTO> OpenRun(std::uint64_t, const link::OpenRunMembers &,
                                                     er::RunCapacities &capacities) noexcept override {
-    if (open_run_busy) return core::ErrorDTO{std::string(codes::kApplyInProgress), "busy", {}};
+    if (open_run_busy) return core::MakeError(codes::kApplyInProgress);
     // Sized as `SizeRunCapacities` would for a Program naming these
     // elements; the capacity rows themselves are E5's third test.
     capacities.any_node = 64U;
@@ -957,11 +972,11 @@ TEST(ElementTable, Robot) {
          return b.Seen(10U);
        }},
       {"Moving A", "Start from node B", "§5.1 row 3: refused `participant_engine_busy`",
-       "accepted | refused:participant_engine_busy",
+       "accepted | refused:execution_rejected/participant_engine_busy",
        [](Bench &b) {
          b.router.Route(Req(10U, Row::robot_submit, Robot(), Submit(10U)));
          const auto a = b.Seen(10U);
-         b.kernel.Script(link::Command::submit, Refusal(codes::kParticipantEngineBusy));
+         b.kernel.Script(link::Command::submit, Rejected(core::ErrorReason::participant_engine_busy));
          b.router.Route(Req(11U, Row::robot_submit, Robot(), Submit(11U), "n2"));
          return a + " | " + b.Seen(11U);
        }},
@@ -993,13 +1008,13 @@ TEST(ElementTable, Robot) {
        }},
       {"Stopping after a Cancel", "Start B (other branch)",
        "§5.1 row 15: from another branch refused `participant_engine_busy`",
-       "refused:participant_engine_busy",
+       "refused:execution_rejected/participant_engine_busy",
        [](Bench &b) {
          b.router.Route(Req(10U, Row::robot_submit, Robot(), Submit(10U)));
          static_cast<void>(b.Seen(10U));
          b.router.Route(Req(11U, Row::robot_cancel, Robot(), Cancel(10U)));
          static_cast<void>(b.Seen(11U));
-         b.kernel.Script(link::Command::submit, Refusal(codes::kParticipantEngineBusy));
+         b.kernel.Script(link::Command::submit, Rejected(core::ErrorReason::participant_engine_busy));
          b.router.Route(Req(12U, Row::robot_submit, Robot(), Submit(12U), "n2"));
          return b.Seen(12U);
        }},
@@ -1052,11 +1067,11 @@ TEST(ElementTable, Robot) {
          return b.Seen(10U);
        }},
       {"Held", "Start (the Stop does not cover the node)", "§5.1 row 18: `resource_scope_busy`",
-       "refused:resource_scope_busy",
+       "refused:execution_rejected/resource_scope_busy",
        [](Bench &b) {
          b.router.Route(Req(10U, Row::robot_stop, Robot(), Stop()));
          static_cast<void>(b.Seen(10U));
-         b.kernel.Script(link::Command::submit, Refusal(codes::kResourceScopeBusy));
+         b.kernel.Script(link::Command::submit, Rejected(core::ErrorReason::resource_scope_busy));
          b.router.Route(Req(11U, Row::robot_submit, Robot(), Submit(11U)));
          return b.Seen(11U);
        }},
@@ -1134,13 +1149,13 @@ TEST(ElementTable, RobotRapidSuccessions) {
        }},
       {"Moving A", "Cancel A, Start B (other branch), Stop",
        "§5.1 successions row 4: A Stopping; B refused busy; Stop joins; A `interrupted`",
-       "result:cancelling | refused:participant_engine_busy | accepted | result:interrupted",
+       "result:cancelling | refused:execution_rejected/participant_engine_busy | accepted | result:interrupted",
        [](Bench &b) {
          b.router.Route(Req(10U, Row::robot_submit, Robot(), Submit(10U)));
          static_cast<void>(b.Seen(10U));
          b.router.Route(Req(11U, Row::robot_cancel, Robot(), Cancel(10U)));
          const auto cancel = b.Seen(11U);
-         b.kernel.Script(link::Command::submit, Refusal(codes::kParticipantEngineBusy));
+         b.kernel.Script(link::Command::submit, Rejected(core::ErrorReason::participant_engine_busy));
          b.router.Route(Req(12U, Row::robot_submit, Robot(), Submit(12U), "n2"));
          const auto busy = b.Seen(12U);
          b.router.Route(Req(13U, Row::robot_stop, Robot(), Stop()));
@@ -1209,11 +1224,11 @@ TEST(ElementTable, ServoGripper) {
          return accepted + " | " + b.Seen(10U);
        }},
       {"Moving", "Start", "§5.2 row 1: a Start while it moves `participant_engine_busy`",
-       "refused:participant_engine_busy",
+       "refused:execution_rejected/participant_engine_busy",
        [](Bench &b) {
          b.router.Route(Req(10U, Row::gripper_submit, Gripper(), Submit(10U)));
          static_cast<void>(b.Seen(10U));
-         b.kernel.Script(link::Command::submit, Refusal(codes::kParticipantEngineBusy));
+         b.kernel.Script(link::Command::submit, Rejected(core::ErrorReason::participant_engine_busy));
          b.router.Route(Req(11U, Row::gripper_submit, Gripper(), Submit(11U), "n2"));
          return b.Seen(11U);
        }},
@@ -1622,7 +1637,7 @@ TEST(ElementTable, RunScope) {
          return b.Seen(10U);
        }},
       {"No run, an Apply in progress", "open_run", "§5.8 row 1 + contract §1: typed refusal, no capacities",
-       "refused:apply_in_progress | refused:engine_link_capacity_exceeded",
+       "refused:apply_in_progress | refused:engine_link_capacity_exceeded/run_capacities_not_open",
        [](Bench &b) {
          b.router.Route(RunReq(10U, Row::run_close_run, CloseRun()));
          static_cast<void>(b.Ends(10U));
@@ -1697,7 +1712,7 @@ TEST(ElementTable, RunScope) {
          return stop + " | " + start;
        }},
       {"Closed run", "A Start of it", "§5.8 row 6 + contract §1 Capacities: the run's rows dropped",
-       "refused:engine_link_capacity_exceeded",
+       "refused:engine_link_capacity_exceeded/run_capacities_not_open",
        [](Bench &b) {
          b.router.Route(RunReq(10U, Row::run_close_run, CloseRun()));
          static_cast<void>(b.Ends(10U));

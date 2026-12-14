@@ -33,8 +33,41 @@ if(NOT TARGET manyforge::content_identity)
     "manyforge_core could not resolve the shared content-identity target")
 endif()
 
+# The one generated typed error (OD-516 (3.2)): core's ErrorDTO is the
+# link schema's LinkError in its object-API form, and ErrorJson writes it
+# through the schema's canonical writer. No cycle: link_schema includes core
+# headers only in one test, by include path.
+set(
+  MANYFORGE_LINK_SCHEMA_SOURCE_DIR
+  "${CMAKE_CURRENT_SOURCE_DIR}/../manyforge_link_schema"
+  CACHE PATH
+  "Path to the ManyForge link schema source tree")
+if(NOT TARGET manyforge_link_schema)
+  set(_MANYFORGE_CORE_BUILD_TESTING_WAS_DEFINED FALSE)
+  if(DEFINED BUILD_TESTING)
+    set(_MANYFORGE_CORE_BUILD_TESTING_WAS_DEFINED TRUE)
+    set(_MANYFORGE_CORE_BUILD_TESTING "${BUILD_TESTING}")
+  endif()
+  set(BUILD_TESTING OFF)
+  add_subdirectory(
+    "${MANYFORGE_LINK_SCHEMA_SOURCE_DIR}"
+    "${CMAKE_CURRENT_BINARY_DIR}/manyforge_link_schema"
+    EXCLUDE_FROM_ALL)
+  if(_MANYFORGE_CORE_BUILD_TESTING_WAS_DEFINED)
+    set(BUILD_TESTING "${_MANYFORGE_CORE_BUILD_TESTING}")
+  else()
+    unset(BUILD_TESTING)
+  endif()
+endif()
+if(NOT TARGET manyforge::link_schema_object_api OR
+   NOT TARGET manyforge::link_schema_canonical)
+  message(FATAL_ERROR
+    "manyforge_core requires the link schema's object API and canonical writer")
+endif()
+
 # Core library
 add_library(manyforge_core
+  src/typed_error.cpp
   src/addressed_observed_state_publication.cpp
   src/cell_model_state.cpp
   src/configured_robot_measured_state.cpp
@@ -148,7 +181,9 @@ target_include_directories(manyforge_core PUBLIC
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
   $<INSTALL_INTERFACE:include>
 )
-target_link_libraries(manyforge_core PUBLIC manyforge::content_identity)
+target_link_libraries(manyforge_core
+  PUBLIC manyforge::link_schema_object_api manyforge::content_identity
+  PRIVATE manyforge::link_schema_canonical)
 
 # The static library is linked into both standalone test executables AND
 # the pybind11 shared module (manyforge_core_py). Shared modules require

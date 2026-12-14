@@ -386,7 +386,7 @@ TEST(ManagerPlannedMaintenanceCoordinator,
 
   EXPECT_EQ(result.outcome,
             ManagerPlannedMaintenanceOutcome::kFailedBeforeEffect);
-  EXPECT_EQ(result.failure_code, "apply_refused_active_execution");
+  EXPECT_EQ(result.failure_error.code, "apply_refused_active_execution");
   // Nothing happened, so every effect of the attempt is known.
   EXPECT_EQ(result.effect_disposition, ManagerApplyEffectDisposition::kKnown);
   EXPECT_TRUE(result.valid());
@@ -408,7 +408,7 @@ TEST(ManagerPlannedMaintenanceCoordinator,
       intent, intent.expected_active_projection_revision);
 
   ASSERT_TRUE(refusal.has_value());
-  EXPECT_EQ(refusal->failure_code, "apply_refused_active_execution");
+  EXPECT_EQ(refusal->failure_error.code, "apply_refused_active_execution");
   EXPECT_EQ(refusal->effect_disposition,
             ManagerApplyEffectDisposition::kKnown);
   EXPECT_EQ(fixture.gate_.close_calls, 0);
@@ -438,7 +438,7 @@ TEST(ManagerPlannedMaintenanceCoordinator,
 
     const auto result = fixture.Enter();
 
-    EXPECT_EQ(result.failure_code, code) << ToString(state);
+    EXPECT_EQ(result.failure_error.code, code) << ToString(state);
     EXPECT_EQ(result.effect_disposition,
               ManagerApplyEffectDisposition::kKnown)
         << ToString(state);
@@ -486,7 +486,7 @@ TEST(ManagerPlannedMaintenanceCoordinator,
   const auto result = coordinator.EnterIdleMaintenance(
       intent, intent.expected_active_projection_revision);
 
-  EXPECT_EQ(result.failure_code, "planned_maintenance_predecessor_stale");
+  EXPECT_EQ(result.failure_error.code, "planned_maintenance_predecessor_stale");
   EXPECT_EQ(result.effect_disposition, ManagerApplyEffectDisposition::kKnown);
   EXPECT_TRUE(fixture.ports_.stop_calls.empty());
   EXPECT_EQ(gate.close_calls, 0);
@@ -505,7 +505,7 @@ TEST(ManagerPlannedMaintenanceCoordinator,
 
   const auto result = fixture.Enter(nullptr, &intent);
 
-  EXPECT_TRUE(result.entered_idle_maintenance()) << result.failure_code;
+  EXPECT_TRUE(result.entered_idle_maintenance()) << result.failure_error.code;
   EXPECT_EQ(fixture.gate_.close_calls, 1);
 }
 
@@ -518,7 +518,7 @@ TEST(ManagerPlannedMaintenanceCoordinator,
 
   const auto result = fixture.Enter(&foreign, &intent);
 
-  EXPECT_EQ(result.failure_code, "planned_maintenance_predecessor_mismatch");
+  EXPECT_EQ(result.failure_error.code, "planned_maintenance_predecessor_mismatch");
   EXPECT_TRUE(fixture.events.empty());
   EXPECT_EQ(fixture.source_.read_calls, 0);
 }
@@ -531,7 +531,7 @@ TEST(ManagerPlannedMaintenanceCoordinator,
 
   const auto result = fixture.Enter(nullptr, &intent);
 
-  EXPECT_EQ(result.failure_code, "planned_maintenance_intent_invalid");
+  EXPECT_EQ(result.failure_error.code, "planned_maintenance_intent_invalid");
   EXPECT_TRUE(fixture.events.empty());
   EXPECT_TRUE(fixture.ports_.stop_calls.empty());
 }
@@ -543,7 +543,7 @@ TEST(ManagerPlannedMaintenanceCoordinator,
 
   const auto result = fixture.Enter();
 
-  EXPECT_EQ(result.failure_code, "planned_maintenance_admission_not_closed");
+  EXPECT_EQ(result.failure_error.code, "planned_maintenance_admission_not_closed");
   EXPECT_EQ(result.effect_disposition, ManagerApplyEffectDisposition::kKnown);
   EXPECT_EQ(fixture.events, (std::vector<std::string>{"close_admission"}));
   EXPECT_TRUE(fixture.ports_.stop_calls.empty());
@@ -630,21 +630,19 @@ TEST(ManagerPlannedMaintenanceCoordinator,
 
   ManagerPlannedMaintenanceResult refused;
   refused.outcome = ManagerPlannedMaintenanceOutcome::kFailedBeforeEffect;
-  refused.failure_code = "some_code";
-  refused.failure_message = "some message";
+  refused.failure_error = core::MakeError("some_code");
   refused.effect_disposition = ManagerApplyEffectDisposition::kKnown;
   EXPECT_TRUE(refused.valid());
   // A known pre-effect failure may not claim unknown effects.
   refused.effect_disposition = ManagerApplyEffectDisposition::kUnknown;
   EXPECT_FALSE(refused.valid());
   refused.effect_disposition = ManagerApplyEffectDisposition::kKnown;
-  refused.failure_message.clear();
+  refused.failure_error = core::ErrorDTO{};
   EXPECT_FALSE(refused.valid());
 
   ManagerPlannedMaintenanceResult uncertain;
   uncertain.outcome = ManagerPlannedMaintenanceOutcome::kUnknownEffect;
-  uncertain.failure_code = "some_code";
-  uncertain.failure_message = "some message";
+  uncertain.failure_error = core::MakeError("some_code");
   uncertain.effect_disposition = ManagerApplyEffectDisposition::kUnknown;
   EXPECT_TRUE(uncertain.valid());
   uncertain.effect_disposition = ManagerApplyEffectDisposition::kKnown;
@@ -652,8 +650,7 @@ TEST(ManagerPlannedMaintenanceCoordinator,
 
   // A successful entry carries no failure evidence.
   auto succeeded = entered;
-  succeeded.failure_code = "unexpected";
-  succeeded.failure_message = "unexpected";
+  succeeded.failure_error = core::MakeError("unexpected");
   EXPECT_FALSE(succeeded.valid());
 
   EXPECT_EQ(std::string(ToString(ManagementIdleState::kIdle)), "idle");

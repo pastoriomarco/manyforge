@@ -50,7 +50,9 @@ TEST(XArmFault, CatalogueCodesMapToTheirFaultAndKeepTheVendorCode) {
     EXPECT_EQ(fault->operator_action, row.action) << row.code;
     EXPECT_EQ(fault->clearable, row.fault != FaultCode::kDriveFault) << row.code;
     EXPECT_EQ(fault->vendor_code, "C" + std::to_string(row.code));
-    EXPECT_EQ(fault->vendor_text, std::string(xarm_error_text(row.code)));
+    ASSERT_TRUE(fault->external_text.has_value()) << row.code;
+    EXPECT_EQ(fault->external_text->text, std::string(xarm_error_text(row.code)));
+    EXPECT_FALSE(fault->external_text->cut);
     EXPECT_EQ(fault->since_ns, 42);
   }
 }
@@ -60,7 +62,8 @@ TEST(XArmFault, UnmappedCodesPassThroughAsVendorFaultAndZeroIsNoFault) {
   ASSERT_TRUE(fault.has_value());
   EXPECT_EQ(fault->code, FaultCode::kVendorFault);
   EXPECT_EQ(fault->vendor_code, "C26");
-  EXPECT_EQ(fault->vendor_text, "System Real Time Error");
+  ASSERT_TRUE(fault->external_text.has_value());
+  EXPECT_EQ(fault->external_text->text, "System Real Time Error");
   EXPECT_EQ(xarm_fault(999, 0)->code, FaultCode::kVendorFault);
   EXPECT_FALSE(xarm_fault(0, 0).has_value());
   EXPECT_FALSE(xarm_fault(-1, 0).has_value());

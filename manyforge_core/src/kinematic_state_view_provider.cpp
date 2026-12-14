@@ -4,6 +4,7 @@
 #include <manyforge_content_identity/canonical_value.hpp>
 #include <manyforge_content_identity/content_identity.hpp>
 #include <manyforge_core/kinematic_state_view_provider.hpp>
+#include <manyforge_core/types/typed_error.hpp>
 #include <map>
 #include <set>
 #include <stdexcept>
@@ -19,11 +20,10 @@ namespace {
 using content_identity::CanonicalValue;
 using SourceKey = std::pair<ControlBindingId, ControlBindingRevision>;
 using ModelKey = std::tuple<ControllableComponentId, ModelInstanceId, ModelRevision>;
+using MismatchField = decltype(link::ErrorDetailsInvalidRequestT::mismatch_field)::value_type;
 
-[[nodiscard]] ErrorDTO state_view_error(std::string reason, std::string message) {
-  return ErrorDTO{std::string(to_string(ErrorCode::kInvalidRequest)),
-                  std::move(message),
-                  {{"reason", std::move(reason)}}};
+[[nodiscard]] ErrorDTO state_view_error(const ErrorReason reason) {
+  return MakeError(ErrorCode::kInvalidRequest, reason);
 }
 
 [[nodiscard]] bool finite_pose(const PlacementPoseDTO& pose) noexcept {
@@ -112,37 +112,32 @@ using ModelKey = std::tuple<ControllableComponentId, ModelInstanceId, ModelRevis
     const KinematicStatePathQueryDTO& query) {
   if (query.retained_bundle_id.empty() || query.graph_revision.empty() ||
       !valid_terminal_frame(query.frame_path.terminal_frame)) {
-    return state_view_error("kinematic_query_identity_invalid",
-                            "Kinematic state query identity is incomplete");
+    return state_view_error(ErrorReason::kinematic_query_identity_invalid);
   }
 
   if (query.frame_path.segments.empty()) {
     if (!std::holds_alternative<ResolvedCellFrameDTO>(query.frame_path.terminal_frame)) {
-      return state_view_error("kinematic_path_disconnected",
-                              "Only the cell frame may have an empty path");
+      return state_view_error(ErrorReason::kinematic_path_disconnected);
     }
   } else {
     if (!std::holds_alternative<KinematicDirectModelAnchorPathSegmentDTO>(
             query.frame_path.segments.front()) &&
         !std::holds_alternative<KinematicDirectComponentAnchorPathSegmentDTO>(
             query.frame_path.segments.front())) {
-      return state_view_error("kinematic_path_not_cell_rooted",
-                              "Kinematic path does not begin at a cell anchor");
+      return state_view_error(ErrorReason::kinematic_path_not_cell_rooted);
     }
     std::string current = segment_parent_link(query.frame_path.segments.front());
     for (const auto& segment : query.frame_path.segments) {
       if (!valid_fixed_segment(segment) || segment_parent_link(segment) != current ||
           segment_parent_link(segment) == segment_child_link(segment)) {
-        return state_view_error("kinematic_path_disconnected",
-                                "Kinematic path is incomplete or malformed");
+        return state_view_error(ErrorReason::kinematic_path_disconnected);
       }
       current = segment_child_link(segment);
       if (const auto* joint = std::get_if<KinematicModelJointPathSegmentDTO>(&segment)) {
         if (joint->model_instance_id.empty() || joint->model_revision.empty() ||
             joint->source_joint_name.empty() || joint->compiled_joint_name.empty() ||
             joint->compiled_parent_link_name.empty() || joint->compiled_child_link_name.empty()) {
-          return state_view_error("kinematic_joint_identity_invalid",
-                                  "Kinematic joint segment is incomplete");
+          return state_view_error(ErrorReason::kinematic_joint_identity_invalid);
         }
         std::optional<std::tuple<ControlDomainId, ControlDomainRevision, ControlBindingId,
                                  ControlBindingRevision, ResourceId>>
@@ -157,8 +152,7 @@ using ModelKey = std::tuple<ControllableComponentId, ModelInstanceId, ModelRevis
               dependency.control_binding_revision.empty() || dependency.resource_id.empty() ||
               !std::isfinite(dependency.multiplier) || !std::isfinite(dependency.offset) ||
               (previous.has_value() && *previous >= key)) {
-            return state_view_error("kinematic_dependency_invalid",
-                                    "Kinematic coordinate dependencies are not canonical");
+            return state_view_error(ErrorReason::kinematic_dependency_invalid);
           }
           previous = key;
         }
@@ -166,14 +160,12 @@ using ModelKey = std::tuple<ControllableComponentId, ModelInstanceId, ModelRevis
                              joint->coordinate_kind == KinematicJointCoordinateKind::kLinear;
         if ((dynamic && joint->eligible_resource_dependencies.empty()) ||
             (!dynamic && !joint->eligible_resource_dependencies.empty())) {
-          return state_view_error("kinematic_dependency_shape_invalid",
-                                  "Kinematic joint dependency shape disagrees with its kind");
+          return state_view_error(ErrorReason::kinematic_dependency_shape_invalid);
         }
       }
     }
     if (current != compiled_frame_name(query.frame_path.terminal_frame)) {
-      return state_view_error("kinematic_path_wrong_terminal",
-                              "Kinematic path ends at another frame");
+      return state_view_error(ErrorReason::kinematic_path_wrong_terminal);
     }
   }
 
@@ -183,8 +175,7 @@ using ModelKey = std::tuple<ControllableComponentId, ModelInstanceId, ModelRevis
         expected.active_control_configuration_id.empty() ||
         !expected.active_control_configuration_generation.nonzero() ||
         (previous_domain.has_value() && *previous_domain >= expected.control_domain_id)) {
-      return state_view_error("active_configuration_expectation_invalid",
-                              "Active-control expectations are incomplete or non-canonical");
+      return state_view_error(ErrorReason::active_configuration_expectation_invalid);
     }
     previous_domain = expected.control_domain_id;
   }
@@ -195,8 +186,7 @@ using ModelKey = std::tuple<ControllableComponentId, ModelInstanceId, ModelRevis
         source.provider_manifest_id.empty() || source.provider_manifest_revision.empty() ||
         source.state_authority_id.empty() || source.contributing_control_bindings.empty() ||
         (previous_resource.has_value() && *previous_resource >= source.resource_id)) {
-      return state_view_error("kinematic_source_projection_invalid",
-                              "Kinematic source projections are incomplete or non-canonical");
+      return state_view_error(ErrorReason::kinematic_source_projection_invalid);
     }
     previous_resource = source.resource_id;
     std::optional<SourceKey> previous_binding;
@@ -204,8 +194,7 @@ using ModelKey = std::tuple<ControllableComponentId, ModelInstanceId, ModelRevis
       const SourceKey key{binding.control_binding_id, binding.control_binding_revision};
       if (binding.control_binding_id.empty() || binding.control_binding_revision.empty() ||
           (previous_binding.has_value() && *previous_binding >= key)) {
-        return state_view_error("kinematic_source_binding_invalid",
-                                "Kinematic source bindings are incomplete or non-canonical");
+        return state_view_error(ErrorReason::kinematic_source_binding_invalid);
       }
       previous_binding = key;
     }
@@ -570,7 +559,9 @@ ImmutableKinematicStateViewProvider::ImmutableKinematicStateViewProvider(
     const SourceKey key{source.control_binding_id, source.control_binding_revision};
     if (source.control_binding_id.empty() || source.control_binding_revision.empty() ||
         !source.provider || (previous.has_value() && *previous == key)) {
-      throw std::invalid_argument("kinematic state-view sources must be exact and unique");
+      throw ProblemError("sources", previous.has_value() && *previous == key
+                                        ? ProblemKind::duplicate
+                                        : ProblemKind::incomplete);
     }
     previous = key;
   }
@@ -580,8 +571,7 @@ Result<KinematicStatePathViewDTO> ImmutableKinematicStateViewProvider::current_k
     const KinematicStatePathQueryDTO& query, std::int64_t now_ns) const {
   if (now_ns < 0) {
     return Result<KinematicStatePathViewDTO>::Err(
-        state_view_error("kinematic_evaluation_time_invalid",
-                         "Kinematic state evaluation time must be non-negative"));
+        state_view_error(ErrorReason::kinematic_evaluation_time_invalid));
   }
   if (auto error = validate_query_shape(query); error.has_value()) {
     return Result<KinematicStatePathViewDTO>::Err(std::move(*error));
@@ -619,8 +609,7 @@ Result<KinematicStatePathViewDTO> ImmutableKinematicStateViewProvider::current_k
       const auto [found, inserted] = path_source_candidates.emplace(key, domain);
       if (!inserted && found->second != domain) {
         return Result<KinematicStatePathViewDTO>::Err(
-            state_view_error("kinematic_dependency_domain_conflict",
-                             "One path resource binding maps to multiple control domains"));
+            state_view_error(ErrorReason::kinematic_dependency_domain_conflict));
       }
     }
   }
@@ -635,16 +624,14 @@ Result<KinematicStatePathViewDTO> ImmutableKinematicStateViewProvider::current_k
       const auto path_source = path_source_candidates.find({source_projection.resource_id, key});
       if (path_source == path_source_candidates.end()) {
         return Result<KinematicStatePathViewDTO>::Err(
-            state_view_error("kinematic_source_not_required_by_path",
-                             "State source is not a compiler-derived path dependency"));
+            state_view_error(ErrorReason::kinematic_source_not_required_by_path));
       }
       auto publication = publications.find(key);
       if (publication == publications.end()) {
         const auto* registered = find_source(key);
         if (registered == nullptr) {
           return Result<KinematicStatePathViewDTO>::Err(
-              state_view_error("kinematic_state_source_unavailable",
-                               "Required observed-state source is unavailable"));
+              state_view_error(ErrorReason::kinematic_state_source_unavailable));
         }
         auto read =
             registered->provider->publication_at(key.first, key.second, now_ns);
@@ -658,39 +645,41 @@ Result<KinematicStatePathViewDTO> ImmutableKinematicStateViewProvider::current_k
       const CoordinatePositionDTO* position =
           find_resource_position(value, source_projection.resource_id);
       const auto valid_publication = validate_observed_state_publication(value, now_ns);
-      std::string mismatch_field;
+      std::optional<MismatchField> mismatch_field;
       if (!valid_publication.ok()) {
-        const auto reason = valid_publication.error().details.find("reason");
-        mismatch_field = reason == valid_publication.error().details.end()
-                             ? "publication_invalid"
-                             : "publication_invalid:" + reason->second;
+        mismatch_field = MismatchField::publication_invalid;
       } else if (configuration == nullptr) {
-        mismatch_field = "active_control_configuration";
+        mismatch_field = MismatchField::active_control_configuration;
       } else if (position == nullptr) {
-        mismatch_field = "resource_position";
+        mismatch_field = MismatchField::resource_position;
       } else if (value.control_domain_id != path_source->second.first) {
-        mismatch_field = "control_domain_id";
+        mismatch_field = MismatchField::control_domain_id;
       } else if (value.control_domain_revision != path_source->second.second) {
-        mismatch_field = "control_domain_revision";
+        mismatch_field = MismatchField::control_domain_revision;
       } else if (value.provider_instance_id != source_projection.provider_instance_id) {
-        mismatch_field = "provider_instance_id";
+        mismatch_field = MismatchField::provider_instance_id;
       } else if (value.provider_manifest_id != source_projection.provider_manifest_id) {
-        mismatch_field = "provider_manifest_id";
+        mismatch_field = MismatchField::provider_manifest_id;
       } else if (value.provider_manifest_revision !=
                  source_projection.provider_manifest_revision) {
-        mismatch_field = "provider_manifest_revision";
+        mismatch_field = MismatchField::provider_manifest_revision;
       } else if (value.state_authority_id != source_projection.state_authority_id) {
-        mismatch_field = "state_authority_id";
+        mismatch_field = MismatchField::state_authority_id;
       } else if (value.state_authority_class != source_projection.state_authority_class) {
-        mismatch_field = "state_authority_class";
+        mismatch_field = MismatchField::state_authority_class;
       } else if (value.snapshot.source_kind != source_projection.publication_source) {
-        mismatch_field = "publication_source";
+        mismatch_field = MismatchField::publication_source;
       }
-      if (!mismatch_field.empty()) {
-        auto error = state_view_error(
-            "kinematic_state_publication_mismatch",
-            "Observed state differs from the retained path expectation");
-        error.details.emplace("mismatch_field", std::move(mismatch_field));
+      if (mismatch_field.has_value()) {
+        link::ErrorDetailsInvalidRequestT details;
+        details.mismatch_field = *mismatch_field;
+        auto error =
+            MakeError(ErrorCode::kInvalidRequest, ErrorReason::kinematic_state_publication_mismatch,
+                      std::move(details));
+        // An invalid publication: its own refusal is the cause (C18).
+        if (!valid_publication.ok()) {
+          SetCause(error, valid_publication.error());
+        }
         return Result<KinematicStatePathViewDTO>::Err(std::move(error));
       }
       used_domains.insert(configuration->control_domain_id);
@@ -700,13 +689,12 @@ Result<KinematicStatePathViewDTO> ImmutableKinematicStateViewProvider::current_k
       } else if (!same_collapsed_publication(*first_publication, *first_position, value,
                                              *position)) {
         return Result<KinematicStatePathViewDTO>::Err(
-            state_view_error("kinematic_collapsed_source_conflict",
-                             "Bindings collapsed to one resource published different state"));
+            state_view_error(ErrorReason::kinematic_collapsed_source_conflict));
       }
     }
     if (first_publication == nullptr || first_position == nullptr) {
-      return Result<KinematicStatePathViewDTO>::Err(state_view_error(
-          "kinematic_state_resource_missing", "Kinematic resource has no authoritative state"));
+      return Result<KinematicStatePathViewDTO>::Err(
+          state_view_error(ErrorReason::kinematic_state_resource_missing));
     }
     resource_states.push_back(KinematicResourceStateRowDTO{
         source_projection.resource_id, *first_position, source_projection,
@@ -720,8 +708,7 @@ Result<KinematicStatePathViewDTO> ImmutableKinematicStateViewProvider::current_k
 
   if (used_domains.size() != query.expected_active_control_configurations.size()) {
     return Result<KinematicStatePathViewDTO>::Err(
-        state_view_error("kinematic_active_configuration_scope_mismatch",
-                         "Active-control expectations do not exactly cover the path"));
+        state_view_error(ErrorReason::kinematic_active_configuration_scope_mismatch));
   }
 
   const auto find_resource_state =
@@ -751,13 +738,11 @@ Result<KinematicStatePathViewDTO> ImmutableKinematicStateViewProvider::current_k
     if (joint->coordinate_kind == KinematicJointCoordinateKind::kPlanar ||
         joint->coordinate_kind == KinematicJointCoordinateKind::kFloating) {
       return Result<KinematicStatePathViewDTO>::Err(
-          state_view_error("kinematic_coordinate_kind_unsupported",
-                           "Planar or floating frame-state projection is unavailable"));
+          state_view_error(ErrorReason::kinematic_coordinate_kind_unsupported));
     }
     if (!joint->controllable_component_id.has_value()) {
       return Result<KinematicStatePathViewDTO>::Err(
-          state_view_error("kinematic_dynamic_passive_model_unavailable",
-                           "Dynamic passive model has no selected state authority"));
+          state_view_error(ErrorReason::kinematic_dynamic_passive_model_unavailable));
     }
 
     const KinematicResourceCoordinateDependencyDTO* selected = nullptr;
@@ -784,27 +769,24 @@ Result<KinematicStatePathViewDTO> ImmutableKinematicStateViewProvider::current_k
            selected->multiplier != dependency.multiplier || selected->offset != dependency.offset ||
            selected->derived_mimic != dependency.derived_mimic)) {
         return Result<KinematicStatePathViewDTO>::Err(
-            state_view_error("kinematic_coordinate_source_ambiguous",
-                             "Active sources map one coordinate inconsistently"));
+            state_view_error(ErrorReason::kinematic_coordinate_source_ambiguous));
       }
       selected = &dependency;
     }
     if (selected == nullptr) {
       return Result<KinematicStatePathViewDTO>::Err(
-          state_view_error("kinematic_coordinate_state_missing",
-                           "Path coordinate has no selected authoritative resource"));
+          state_view_error(ErrorReason::kinematic_coordinate_state_missing));
     }
     const auto* resource = find_resource_state(selected->resource_id);
     if (resource == nullptr || coordinate_kind(resource->position) != selected->coordinate_kind) {
-      return Result<KinematicStatePathViewDTO>::Err(state_view_error(
-          "kinematic_coordinate_unit_mismatch", "Resource and model coordinate units differ"));
+      return Result<KinematicStatePathViewDTO>::Err(
+          state_view_error(ErrorReason::kinematic_coordinate_unit_mismatch));
     }
     const double projected =
         coordinate_position_value(resource->position) * selected->multiplier + selected->offset;
     if (!std::isfinite(projected)) {
       return Result<KinematicStatePathViewDTO>::Err(
-          state_view_error("kinematic_coordinate_projection_nonfinite",
-                           "Model coordinate projection is not finite"));
+          state_view_error(ErrorReason::kinematic_coordinate_projection_nonfinite));
     }
     used_resources.insert(selected->resource_id);
     const ModelKey model_key{*joint->controllable_component_id, joint->model_instance_id,
@@ -824,15 +806,13 @@ Result<KinematicStatePathViewDTO> ImmutableKinematicStateViewProvider::current_k
                                 tagged_position(selected->coordinate_kind, projected)})
              .second) {
       return Result<KinematicStatePathViewDTO>::Err(
-          state_view_error("kinematic_model_coordinate_duplicate",
-                           "A model coordinate is repeated on the frame path"));
+          state_view_error(ErrorReason::kinematic_model_coordinate_duplicate));
     }
   }
 
   if (used_resources.size() != resource_states.size()) {
     return Result<KinematicStatePathViewDTO>::Err(
-        state_view_error("kinematic_resource_scope_mismatch",
-                         "State source projections do not exactly cover dynamic path resources"));
+        state_view_error(ErrorReason::kinematic_resource_scope_mismatch));
   }
 
   std::vector<ComponentModelStateViewDTO> model_states;
@@ -860,8 +840,7 @@ Result<KinematicStatePathViewDTO> ImmutableKinematicStateViewProvider::current_k
     result.view_digest = compute_view_digest(result);
   } catch (const std::exception&) {
     return Result<KinematicStatePathViewDTO>::Err(
-        state_view_error("kinematic_view_identity_invalid",
-                         "Kinematic state view cannot be assigned a canonical identity"));
+        state_view_error(ErrorReason::kinematic_view_identity_invalid));
   }
   return Result<KinematicStatePathViewDTO>::Ok(std::move(result));
 }

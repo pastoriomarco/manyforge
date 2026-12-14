@@ -92,11 +92,11 @@ TEST(RuntimeRef8H01, ADraftNotEqualToTheAppliedRevisionIsRefusedBeforeAnyClaimAn
   rig.Post(1U, "start_run", draft, "k-start-draft");
   rig.AnswerManager(CycleRig::Applied());  // the selection names revision p1
   ASSERT_FALSE(Ended(rig).empty());
-  EXPECT_EQ(Member(Member(Ended(rig), "end").as_object(), "code"), Text("program_run_draft_applied_mismatch"));
+  EXPECT_EQ(EndMember(Member(Ended(rig), "end").as_object(), "code"), Text("program_run_draft_applied_mismatch"));
 
   rig.Post(2U, "start_run", draft, "k-start-draft-2");
   rig.AnswerManager(CycleRig::Applied());
-  EXPECT_EQ(Member(Member(Ended(rig), "end").as_object(), "code"), Text("program_run_draft_applied_mismatch"));
+  EXPECT_EQ(EndMember(Member(Ended(rig), "end").as_object(), "code"), Text("program_run_draft_applied_mismatch"));
   EXPECT_EQ(Count(rig, "cell_admission_acquire"), 0U);
   EXPECT_EQ(rig.owner.state(), CycleState::kIdleAfterReset);
 }
@@ -124,8 +124,9 @@ TEST(RuntimeRef8H01, AKnownReleaseRefusalEndsTheResetAndTheNextResetReleasesAgai
 }
 
 // test_release_failure_is_visible_and_only_known_rejection_can_resume expects
-// the failure's `failed_phase` == "releasing" next to its code and message
-// (cycle_journal.py `fail_reset`: every failed Reset records its phase).
+// the failure's `failed_phase` == "releasing" next to its code and the
+// outside text it carries (cycle_journal.py `fail_reset`: every failed Reset
+// records its phase).
 TEST(RuntimeRef8H01, AReleaseRefusalRecordsTheReleasingPhaseOfItsFailure) {
   CycleRig rig;
   std::set<std::uint64_t> answered;
@@ -133,7 +134,10 @@ TEST(RuntimeRef8H01, AReleaseRefusalRecordsTheReleasingPhaseOfItsFailure) {
   const CanonicalValue failure = Member(FrameOf(rig.owner), "failure");
   ASSERT_TRUE(failure.is_object());
   EXPECT_EQ(Member(failure.as_object(), "failed_phase"), Text("releasing"));
-  EXPECT_EQ(Member(failure.as_object(), "message"), Text("settlement validator is unavailable"));
+  const CanonicalValue &outside = Member(failure.as_object(), "external_text");
+  ASSERT_TRUE(outside.is_object());
+  EXPECT_EQ(Member(outside.as_object(), "text"), Text("settlement validator is unavailable"));
+  EXPECT_EQ(Member(outside.as_object(), "cut"), CanonicalValue(false));
 }
 
 }  // namespace

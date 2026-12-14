@@ -35,8 +35,6 @@ const std::string kH2Binding = "sha256:" + std::string(64, 'e');
 const std::string kH2Environment = "sha256:" + std::string(64, 'f');
 const std::string kH2Record = "sha256:" + std::string(64, '1');
 const std::string kH2Document = "sha256:" + std::string(64, '2');
-const std::string kH2Unavailable =
-    "Cannot start Program: required simulator is unavailable for the applied cell or configured owner";
 
 // --- Part 1: the cycle owner (native admission, failed start). ---
 
@@ -79,8 +77,8 @@ TEST(ProgramRuntimeH02, ARefusedNativeAdmissionLeavesNoClaimAndANewStartIsRechec
                  "native authoring admission is closed");
   EXPECT_TRUE(rig.replies.refused.empty());  // accepted at once (OD-214)
   CanonicalValue::Object end = H2LastEnd(rig);
-  EXPECT_EQ(Member(end, "code"), Text("authoring_not_ready"));
-  EXPECT_EQ(Member(end, "details"), CanonicalValue(CanonicalValue::Object{{"admission_generation", IntegerValue(1)}}));
+  EXPECT_EQ(EndMember(end, "code"), Text("authoring_not_ready"));
+  EXPECT_EQ(EndMember(end, "details"), CanonicalValue(CanonicalValue::Object{{"admission_generation", IntegerValue(1)}}));
   EXPECT_EQ(rig.owner.state(), CycleState::kIdleAfterReset);
   EXPECT_TRUE(Member(rig.owner.Frame().kernel_cycle_status, "cycle_claim_generation").is_null());
 
@@ -95,8 +93,8 @@ TEST(ProgramRuntimeH02, ARefusedNativeAdmissionLeavesNoClaimAndANewStartIsRechec
   rig.RefuseHost("cell_admission_acquire", "authoring_not_ready", {{"admission_generation", IntegerValue(1)}},
                  "native authoring admission is closed");
   end = H2LastEnd(rig);
-  EXPECT_EQ(Member(end, "code"), Text("authoring_not_ready"));
-  EXPECT_EQ(Member(end, "details"), CanonicalValue(CanonicalValue::Object{{"admission_generation", IntegerValue(1)}}));
+  EXPECT_EQ(EndMember(end, "code"), Text("authoring_not_ready"));
+  EXPECT_EQ(EndMember(end, "details"), CanonicalValue(CanonicalValue::Object{{"admission_generation", IntegerValue(1)}}));
   EXPECT_EQ(rig.owner.state(), CycleState::kIdleAfterReset);
 }
 
@@ -107,7 +105,7 @@ TEST(ProgramRuntimeH02, ARefusedNativeAdmissionLeavesNoClaimAndANewStartIsRechec
 TEST(ProgramRuntimeH02, AStartAfterAFailedStartIsRefusedUntilItsReset) {
   CycleRig rig;
   rig.starter.build_refusal =
-      TypedError::Plain("program_run_admission_failed", "query_model has no retained assistant projection");
+      TypedError::Make("program_run_admission_failed", ErrorReason::assistant_projection_missing);
   rig.Start();
   EXPECT_EQ(rig.owner.state(), CycleState::kTerminalAwaitingReset);
   const std::size_t acquires = rig.Sent("cell_admission_acquire").size();
@@ -403,8 +401,7 @@ CanonicalValue H2Selection() {
 
 struct H2Outcome {
   bool described{false};
-  std::string code;
-  std::string message;
+  TypedError failure;
 };
 
 // Describe of one Program against one World (a new start reads its Manager graph
@@ -433,8 +430,8 @@ H2Outcome H2Describe(const CanonicalValue &program, const H2World &world, const 
   const CanonicalValue::Object members{{"scenario_id", Text("cell")}, {"source_document_digest", Text(kH2Document)}};
   auto described = starter.Describe(5U, TypedStart(members), applied, {});
   if (const auto *refused = std::get_if<TypedError>(&described))
-    return H2Outcome{false, std::string(refused->code()), std::string(refused->message())};
-  return H2Outcome{true, "", ""};
+    return H2Outcome{false, *refused};
+  return H2Outcome{true, {}};
 }
 
 // KEEP-AS-REFERENCE test_actual_cell_global_simulator_capability_has_typed_cell_eligibility:
@@ -453,11 +450,11 @@ TEST(ProgramRuntimeH02, ASimulatorNodeNeedsAnIsaacComponentOfTheAppliedCell) {
       const H2World world = H2Cell(lanes[i].first, lanes[i].second);
       const H2Outcome outcome = H2Describe(H2SimulationProgram(node_id), world);
       if (eligible[i]) {
-        EXPECT_TRUE(outcome.described) << outcome.message;
+        EXPECT_TRUE(outcome.described) << ErrorJson(outcome.failure);
       } else {
         EXPECT_FALSE(outcome.described);
-        EXPECT_EQ(outcome.code, "program_run_admission_failed");
-        EXPECT_EQ(outcome.message, kH2Unavailable);
+        EXPECT_EQ(outcome.failure.code(), "program_run_admission_failed");
+        EXPECT_TRUE(outcome.failure.has_reason(ErrorReason::required_simulator_unavailable));
       }
     }
 }
@@ -467,7 +464,7 @@ TEST(ProgramRuntimeH02, ASimulatorNodeNeedsAnIsaacComponentOfTheAppliedCell) {
 // use is no simulator dependency, so the start is not refused for it.
 TEST(ProgramRuntimeH02, AnUnusedIsaacTargetIsNoSimulatorDependency) {
   const H2Outcome outcome = H2Describe(H2MotionProgram("lite6_robot"), H2Cell("mock", "isaac"));
-  EXPECT_TRUE(outcome.described) << outcome.code << ": " << outcome.message;
+  EXPECT_TRUE(outcome.described) << ErrorJson(outcome.failure);
 }
 
 // KEEP-AS-REFERENCE test_simulation_dependency_follows_only_actual_used_target_components
@@ -476,41 +473,32 @@ TEST(ProgramRuntimeH02, AnUnusedIsaacTargetIsNoSimulatorDependency) {
 // admitted without one (run_starter.cpp RequireSimulatorDependency).
 TEST(ProgramRuntimeH02, AUsedIsaacTargetNeedsNoSimulatorComponent) {
   const H2Outcome outcome = H2Describe(H2MotionProgram("robot.other"), H2Cell("mock", "isaac", false));
-  EXPECT_TRUE(outcome.described) << outcome.code << ": " << outcome.message;
+  EXPECT_TRUE(outcome.described) << ErrorJson(outcome.failure);
 }
 
 // KEEP-AS-REFERENCE test_simulation_dependency_refuses_inexact_source_or_used_component_join:
 // a Program's simulator dependency whose Manager graph or used component join is
 // not exact is refused with its cause, whatever the lane.
 TEST(ProgramRuntimeH02, AnInexactSimulatorJoinIsRefusedWithItsCause) {
-  const std::string no_fresh = "Program simulation dependency has no fresh captured Manager graph";
-  const std::string crosses = "Program simulation dependency crosses its component binding";
-  const std::string not_current = "Program simulation dependency component is not current";
-  const std::string runtime_not_current = "Program simulation dependency runtime is not current";
-  const std::string unique_profile = "Program simulation dependency has no unique ROS controller profile";
-  const std::string ambiguous_target = "Program simulation dependency has ambiguous target binding";
-  const std::string bad_ownership = "Program simulation dependency has invalid runtime ownership";
-  const std::string no_profile = "Program simulation dependency has no runtime profile";
-  const std::string no_captured = "Program simulation dependency has no captured retained graph";
-  const std::vector<std::pair<std::string, std::string>> cases{
-      {"stale", no_fresh},
-      {"unavailable", no_fresh},
-      {"gap", no_fresh},
-      {"bundle", no_fresh},
-      {"graph", no_fresh},
-      {"nested_graph", no_captured},
-      {"duplicate_profile", unique_profile},
-      {"foreign_profile", unique_profile},
-      {"missing_bound_component", crosses},
-      {"duplicate_component", crosses},
-      {"duplicate_target", ambiguous_target},
-      {"duplicate_graph_component", not_current},
-      {"foreign_graph_component", not_current},
-      {"duplicate_runtime", runtime_not_current},
-      {"foreign_runtime", runtime_not_current},
-      {"missing_runtime_profile", no_profile},
-      {"duplicate_runtime_owner", bad_ownership}};
-  for (const auto &[defect, message] : cases) {
+  const std::vector<std::pair<std::string, ErrorReason>> cases{
+      {"stale", ErrorReason::simulation_dependency_graph_unavailable},
+      {"unavailable", ErrorReason::simulation_dependency_graph_unavailable},
+      {"gap", ErrorReason::simulation_dependency_graph_unavailable},
+      {"bundle", ErrorReason::simulation_dependency_graph_unavailable},
+      {"graph", ErrorReason::simulation_dependency_graph_unavailable},
+      {"nested_graph", ErrorReason::simulation_dependency_graph_unavailable},
+      {"duplicate_profile", ErrorReason::simulation_dependency_invalid},
+      {"foreign_profile", ErrorReason::simulation_dependency_invalid},
+      {"missing_bound_component", ErrorReason::simulation_dependency_invalid},
+      {"duplicate_component", ErrorReason::simulation_dependency_invalid},
+      {"duplicate_target", ErrorReason::simulation_dependency_invalid},
+      {"duplicate_graph_component", ErrorReason::simulation_dependency_not_current},
+      {"foreign_graph_component", ErrorReason::simulation_dependency_not_current},
+      {"duplicate_runtime", ErrorReason::simulation_dependency_not_current},
+      {"foreign_runtime", ErrorReason::simulation_dependency_not_current},
+      {"missing_runtime_profile", ErrorReason::simulation_dependency_invalid},
+      {"duplicate_runtime_owner", ErrorReason::simulation_dependency_invalid}};
+  for (const auto &[defect, reason] : cases) {
     SCOPED_TRACE(defect);
     H2World world = H2Cell("mock", "isaac");
     if (defect == "stale") {
@@ -555,8 +543,8 @@ TEST(ProgramRuntimeH02, AnInexactSimulatorJoinIsRefusedWithItsCause) {
     }
     const H2Outcome outcome = H2Describe(H2MotionProgram("lite6_robot"), world);
     EXPECT_FALSE(outcome.described);
-    EXPECT_EQ(outcome.code, "program_run_admission_failed");
-    EXPECT_EQ(outcome.message, message);
+    EXPECT_EQ(outcome.failure.code(), "program_run_admission_failed");
+    EXPECT_TRUE(outcome.failure.has_reason(reason)) << defect;
   }
 }
 
@@ -576,25 +564,25 @@ TEST(ProgramRuntimeH02, AConditionalTargetIsADependencyOnlyWhileItsConditionHold
   const H2Outcome idle = H2Describe(H2GripperProgram({{"expected_state", Text("idle")},
                                                       {"target", H2Target("lite6_robot", "arm")}}),
                                     H2Cell("mock", "isaac"), /*with_graph=*/false);
-  EXPECT_TRUE(idle.described) << idle.code << ": " << idle.message;
+  EXPECT_TRUE(idle.described) << ErrorJson(idle.failure);
   const H2Outcome no_target = H2Describe(H2GripperProgram({{"expected_state", Text("idle")}}),
-                                         H2Cell("mock", "isaac"), /*with_graph=*/false);
+                                        H2Cell("mock", "isaac"), /*with_graph=*/false);
   EXPECT_FALSE(no_target.described);
-  EXPECT_EQ(no_target.message, "Program simulation dependency has no exact reference");
+  EXPECT_TRUE(no_target.failure.has_reason(ErrorReason::simulation_dependency_invalid));
   // Idle and moving, on a Mock target: no simulator dependency.
   for (const char *state : {"idle", "moving"}) {
     SCOPED_TRACE(state);
     const H2Outcome mock = H2Describe(
         H2GripperProgram({{"expected_state", Text(state)}, {"target", H2Target("lite6_robot", "arm")}}),
         H2Cell("mock", "isaac"));
-    EXPECT_TRUE(mock.described) << mock.code << ": " << mock.message;
+    EXPECT_TRUE(mock.described) << ErrorJson(mock.failure);
   }
   // An Isaac target (robot.other) while moving is a dependency; it needs no
   // simulator component (OD-427), so it is admitted without one.
   const H2Outcome isaac = H2Describe(
       H2GripperProgram({{"expected_state", Text("moving")}, {"target", H2Target("robot.other", "arm")}}),
       H2Cell("mock", "isaac", false));
-  EXPECT_TRUE(isaac.described) << isaac.code << ": " << isaac.message;
+  EXPECT_TRUE(isaac.described) << ErrorJson(isaac.failure);
 }
 
 // KEEP-AS-REFERENCE test_one_runtime_rechecks_used_lane_after_each_current_graph_change
@@ -604,12 +592,12 @@ TEST(ProgramRuntimeH02, EachStartRechecksTheSimulatorAgainstTheCurrentGraph) {
   const CanonicalValue program = H2SimulationProgram("simulation.step");
   const H2Outcome mock = H2Describe(program, H2Cell("mock", "mock"));
   EXPECT_FALSE(mock.described);
-  EXPECT_EQ(mock.message, kH2Unavailable);
+  EXPECT_TRUE(mock.failure.has_reason(ErrorReason::required_simulator_unavailable));
   const H2Outcome isaac = H2Describe(program, H2Cell("mock", "isaac"));
-  EXPECT_TRUE(isaac.described) << isaac.code << ": " << isaac.message;
+  EXPECT_TRUE(isaac.described) << ErrorJson(isaac.failure);
   const H2Outcome removed = H2Describe(program, H2Cell("mock", "isaac", false));
   EXPECT_FALSE(removed.described);
-  EXPECT_EQ(removed.message, kH2Unavailable);
+  EXPECT_TRUE(removed.failure.has_reason(ErrorReason::required_simulator_unavailable));
 }
 
 }  // namespace

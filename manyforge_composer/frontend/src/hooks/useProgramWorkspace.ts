@@ -25,6 +25,7 @@ import {
   programActionUnavailableReason,
   scenarioLocalFence,
   withSharedProgramAuthoring,
+  type LocalFenceSnapshot,
   type PublishedAuthoringWorkspace,
 } from '../state/authoringWorkspace';
 import {
@@ -466,6 +467,14 @@ export function useProgramWorkspace(
    */
   const admissionGeneration = snapshot?.authoringAdmission.admissionGeneration ?? null;
   const applicationStartId = snapshot?.applicationStartId ?? null;
+  // The Scenario fences read only the admission and the start: keyed on
+  // those, the controller keeps its identity across other publications.
+  const fenceAdmission = snapshot?.authoringAdmission ?? null;
+  const fenceSnapshot = useMemo<LocalFenceSnapshot | null>(() => (
+    fenceAdmission === null || applicationStartId === null
+      ? null
+      : { authoringAdmission: fenceAdmission, applicationStartId }
+  ), [applicationStartId, fenceAdmission]);
   const localFence = useCallback((
     kind: 'edit' | 'document',
     expected?: ExpectedProgramDraft,
@@ -496,10 +505,10 @@ export function useProgramWorkspace(
     if (
       documentUnavailableReason !== null
       || published === null
-      || snapshot === null
+      || fenceSnapshot === null
     ) return null;
-    return scenarioLocalFence(published, snapshot, newRequestKey());
-  }, [documentUnavailableReason, published, snapshot]);
+    return scenarioLocalFence(published, fenceSnapshot, newRequestKey());
+  }, [documentUnavailableReason, fenceSnapshot, published]);
 
   const mutate = useCallback(async (
     mutation: string,
@@ -575,8 +584,8 @@ export function useProgramWorkspace(
 
   /** Discard unapplied Draft changes of the whole Scenario (Program and Deployment). */
   const discardScenario = useCallback(() => {
-    if (mutationUnavailableReason !== null || published === null || snapshot === null) return;
-    const requestFence = scenarioLocalFence(published, snapshot, newRequestKey());
+    if (mutationUnavailableReason !== null || published === null || fenceSnapshot === null) return;
+    const requestFence = scenarioLocalFence(published, fenceSnapshot, newRequestKey());
     void run(
       'discard_scenario',
       () => api.scenarioDocuments.discard(requestFence).then((next) =>
@@ -585,7 +594,7 @@ export function useProgramWorkspace(
           'Unapplied Draft changes discarded to Applied; Saved was unchanged.',
         )),
     );
-  }, [mutationUnavailableReason, published, run, snapshot]);
+  }, [fenceSnapshot, mutationUnavailableReason, published, run]);
 
   /**
    * Revert Draft and Applied to Saved, like `apply`: also the step a

@@ -249,7 +249,7 @@ class Probes final : public LeafFactory {
 /// `frame` through the link rules, then its arrival (a port's read step).
 void Arrive(EventLoop &loop, const HeldEvent &frame) {
   if (const auto broken = loop.Admit(frame.frame()); broken.has_value()) {
-    ADD_FAILURE() << *broken;
+    ADD_FAILURE() << broken->path << " " << link::EnumNameProblemKind(broken->problem);
     return;
   }
   loop.Arrive(frame.frame());
@@ -574,8 +574,9 @@ TEST(RunAllocations, JudgingAMotionsResultAndF4RowsAllocatesNothing_C2) {
        {"outcome", test::Text("failed")},
        {"operation", OperationOf("failed")},
        {"terminal_error", test::Obj({{"code", test::Text("planning_failed")},
-                                     {"message", test::Text("no path")},
-                                     {"details", test::Obj({})}})}});
+                                     {"external_text", test::Obj({{"text", test::Text("no path")}, {"cut", CanonicalValue(false)}})},
+                                     {"details", test::Obj({})},
+                                     {"producer", test::Text("kernel")}})}});
   const HeldEvent before_frame = test::FactOf(submit, "operation_assessment", Assessment("waiting", false));
   const HeldEvent decides_frame = test::FactOf(submit, "operation_assessment", Assessment("retry_ready", true));
   const HeldEvent after_frame = test::FactOf(submit, "operation_assessment", Assessment("waiting", false));
@@ -617,8 +618,9 @@ TEST(RunAllocations, TheRunOwnerKeepsAMotionsRowAndResultFromTheirAdmissionAlloc
       LinkId::kExecutionHost, submit, sent->arm,
       {{"outcome", test::Text("failed")},
        {"terminal_error", test::Obj({{"code", test::Text("planning_failed")},
-                                     {"message", test::Text("no path")},
-                                     {"details", test::Obj({})}})}});
+                                     {"external_text", test::Obj({{"text", test::Text("no path")}, {"cut", CanonicalValue(false)}})},
+                                     {"details", test::Obj({})},
+                                     {"producer", test::Text("kernel")}})}});
   ASSERT_EQ(rig.owner->Admit(warm.frame()), std::nullopt);
   rig.owner->OnEvent(warm.event());  // warm: the owner's first row of the run
   std::size_t made = 0U;
@@ -812,12 +814,12 @@ TEST(RunAllocations, ARunsWorkGoesOnItsOwnRoutesSizedAtItsOpen_OD497_29a) {
   const auto full = rig.loop.SendOwnerRequest(RunId{7U}, work, sink);
   ASSERT_TRUE(std::holds_alternative<TypedError>(full));
   EXPECT_EQ(std::get<TypedError>(full).code(), core::error_codes::kEngineLinkCapacityExceeded);
-  EXPECT_EQ(std::get<TypedError>(full).message(), "the run's own routes are full");
+  EXPECT_EQ(std::get<TypedError>(full).reason(), std::optional<ErrorReason>(ErrorReason::run_routes_full));
   // Unmarked, the run's request is an ordinary owner request: refused while
   // the shared routes are full.
   const auto unmarked = rig.loop.SendOwnerRequest(RunId{7U}, ProbeRequest(), sink);
   ASSERT_TRUE(std::holds_alternative<TypedError>(unmarked));
-  EXPECT_EQ(std::get<TypedError>(unmarked).message(), "the engine's owner request routes are full");
+  EXPECT_EQ(std::get<TypedError>(unmarked).reason(), std::optional<ErrorReason>(ErrorReason::owner_routes_full));
   rig.Answer(held.front());
   auto again = rig.loop.SendOwnerRequest(RunId{7U}, work, sink);
   ASSERT_TRUE(std::holds_alternative<RequestRef>(again));

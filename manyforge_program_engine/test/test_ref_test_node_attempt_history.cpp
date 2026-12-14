@@ -87,7 +87,6 @@ TEST(NodeAttemptHistoryReference, RunStopClosesEachRunningAttemptWithItsStopResu
   EXPECT_EQ(Field(Field(arm[0], "error"), "code"), Text("owner_cancellation_failed"));
   EXPECT_EQ(Field(tool[0], "outcome"), Text("interrupted"));
   EXPECT_EQ(Field(Field(tool[0], "error"), "code"), Text("program_node_interrupted"));
-  EXPECT_EQ(Field(Field(tool[0], "error"), "message"), Text("the running attempt was stopped"));
 }
 
 // KEEP-AS-REFERENCE test_a_failed_attempt_carries_its_code_and_the_retry_is_a_new_attempt
@@ -100,7 +99,7 @@ TEST(NodeAttemptHistoryReference, AFailedAttemptCarriesItsCodeAndTheRetryIsANewA
   // code), not a refused submit (that one is `owner_request_failed`).
   Answer(rig, rig.Submit("tool_move"),
              {{"outcome", Text("failed")},
-              {"terminal_error", Obj({{"code", Text("planning_no_feasible_plan")}, {"message", Text("no path")},
+              {"terminal_error", Obj({{"code", Text("planning_no_feasible_plan")},
                                       {"details", Obj({})}})}});
   auto tool = AttemptsOf(rig, "tool_move");
   ASSERT_EQ(tool.size(), 1U);
@@ -181,7 +180,7 @@ TEST(NodeAttemptHistoryReference, AnAutomaticRetryStaysOneAttemptWithOneRow) {
                                                         {"effect", Text("known_no_effect")}})}})}});
   rig.engine.Settle();
   Answer(rig, first, {{"outcome", Text("failed")},
-                     {"terminal_error", Obj({{"code", Text("planning_failed")}, {"message", Text("no feasible path")},
+                     {"terminal_error", Obj({{"code", Text("planning_failed")},
                                              {"details", Obj({})}})}});
   // The close before the retry, the node's own request; accepted.
   const auto closes = rig.Sent("apply_operation_recovery");

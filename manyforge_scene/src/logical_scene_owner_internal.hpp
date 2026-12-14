@@ -9,6 +9,7 @@
 #include <manyforge_core/logical_scene_identity.hpp>
 #include <manyforge_core/logical_scene_projection.hpp>
 #include <manyforge_core/types/native_projection_capability.hpp>
+#include <manyforge_core/types/error_catalog.generated.hpp>
 #include <manyforge_core/types/typed_error.hpp>
 #include <manyforge_deployment/canonical_empty_admission.hpp>
 #include <manyforge_deployment/verified_retained_bundle.hpp>
@@ -146,7 +147,12 @@ constexpr std::size_t kMaximumLogicalSceneOwnerEvents =
 
 class CellAdmissionTemporarilyUnavailable final : public std::runtime_error {
 public:
-  using std::runtime_error::runtime_error;
+  explicit CellAdmissionTemporarilyUnavailable(ErrorDTO error)
+      : std::runtime_error(core::ErrorJson(error)), error_(std::move(error)) {}
+  [[nodiscard]] const ErrorDTO &error() const noexcept { return error_; }
+
+private:
+  ErrorDTO error_;
 };
 
 [[noreturn]] void ThrowCellAdmissionFailure(
@@ -402,8 +408,85 @@ void CompactSceneTransactionHistory(
     const DurableState &durable_state,
     const SceneTransactionStoreState &transactions);
 
-ErrorDTO SceneError(const std::string_view code, const std::string_view message,
-                    std::map<std::string, std::string> details = {});
+/// The typed error for one owner code, with `reason` when the site names one
+/// (the code's OD-520 concept arm is attached by MakeError).
+[[nodiscard]] inline ErrorDTO
+SceneError(const std::string_view code,
+           const std::optional<core::ErrorReason> reason = std::nullopt) {
+  return reason.has_value() ? core::MakeError(code, *reason)
+                            : core::MakeError(code);
+}
+
+/// A boundary's own `code` with an inner typed failure as its cause (C18):
+/// the boundary re-codes what it does not pass whole.
+[[nodiscard]] inline ErrorDTO
+SceneErrorCausedBy(const std::string_view code, const core::TypedError &inner) {
+  auto error = SceneError(code);
+  error.producer = "scene";
+  core::SetCause(error, inner.error());
+  return error;
+}
+
+/// A Commit or preview refused by a broken scene invariant keeps the
+/// boundary's code (live_scene_snapshot_unavailable, as before the errors
+/// were typed); the invariant is its cause.
+[[nodiscard]] inline ErrorDTO
+SceneIntegrityRefusal(const LogicalSceneOwnerIntegrityError &error) {
+  auto refusal = SceneError("live_scene_snapshot_unavailable");
+  refusal.producer = "scene";
+  core::SetCause(refusal, core::MakeError("invariant_violation", error.reason()));
+  return refusal;
+}
+
+/// The typed error for one scene-object code, naming the resource it is about.
+[[nodiscard]] inline ErrorDTO
+SceneObjectError(const std::string_view code, const core::SceneResourceId &id,
+                 const std::optional<core::ErrorReason> reason = std::nullopt) {
+  auto error = SceneError(code, reason);
+  if (auto *arm = core::DetailsOf<link::ErrorDetailsSceneObjectT>(error)) {
+    arm->scene_resource_id = id.value();
+  }
+  return error;
+}
+
+/// The typed refusal of a Scene mesh, naming its resource and the URI it
+/// names (the `scene_mesh` arm the code decides).
+[[nodiscard]] inline ErrorDTO
+SceneMeshError(const std::string_view code, const core::SceneResourceId &id,
+               std::string resource_uri) {
+  auto error = SceneError(code);
+  if (auto *arm = core::DetailsOf<link::ErrorDetailsSceneMeshT>(error)) {
+    arm->scene_resource_id = id.value();
+    arm->resource_uri = std::move(resource_uri);
+  }
+  return error;
+}
+
+/// The typed error for one scene reference that did not resolve.
+[[nodiscard]] inline ErrorDTO
+SceneReferenceError(const std::string_view code, std::string reference_type,
+                    std::string reference_id,
+                    const std::optional<core::ErrorReason> reason =
+                        std::nullopt) {
+  auto error = SceneError(code, reason);
+  if (auto *arm = core::DetailsOf<link::ErrorDetailsSceneObjectT>(error)) {
+    arm->reference_type = std::move(reference_type);
+    arm->reference_id = std::move(reference_id);
+  }
+  return error;
+}
+
+/// The typed refusal of a Scene larger than its fixed size bound.
+[[nodiscard]] inline ErrorDTO
+SceneSizeError(const std::string_view code, const std::uint64_t bytes,
+               const std::uint64_t maximum_bytes) {
+  auto error = core::MakeError(code);
+  if (auto *arm = core::DetailsOf<link::ErrorDetailsSizeLimitT>(error)) {
+    arm->scene_bytes = bytes;
+    arm->maximum_scene_bytes = maximum_bytes;
+  }
+  return error;
+}
 
 SceneCommitResultDTO
 FailedSceneResult(const RequestKey &request_key,
@@ -415,10 +498,19 @@ bool SamePose(const core::Pose3DTO &left,
 
 class SceneRequestRejectionError final : public core::TypedError {
 public:
-  SceneRequestRejectionError(std::string code, std::string message,
-                             std::map<std::string, std::string> details = {})
-      : core::TypedError(std::move(code), message, std::move(details)) {}
+  explicit SceneRequestRejectionError(ErrorDTO error)
+      : core::TypedError(std::move(error)) {}
 };
+
+/// The replay status of a Commit the scene refuses with its own typed error:
+/// an exhausted Scene identity counter is a full request ledger, as it was
+/// before the identity refusals were typed; every other refusal is new.
+[[nodiscard]] inline core::RequestReplayStatusDTO
+SceneRejectionReplayStatus(const ErrorDTO &error) {
+  return error.code == core::error_codes::kSceneIdentityExhausted
+             ? core::RequestReplayStatusDTO::kRequestLedgerFull
+             : core::RequestReplayStatusDTO::kAcceptedNew;
+}
 
 struct NormalizedScenePose final {
   core::Pose3DTO pose_in_cell;

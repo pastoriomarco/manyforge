@@ -13,12 +13,27 @@
 #include <manyforge_deployment/artifact_codec.hpp>
 
 #include <manyforge_core/types/carried_object_lost.hpp>
+#include <manyforge_core/types/typed_error.hpp>
 #include "manyforge_headless/operator_alarm_catalog.hpp"
+#include "manyforge_headless/operator_alarm_owner.hpp"
 
 namespace manyforge::headless {
 namespace {
 
 using content_identity::CanonicalValue;
+
+/// Run a catalog refusal and check the typed problem it carries.
+template <typename Callback>
+void ExpectCatalogProblem(Callback &&callback, const std::string_view path,
+                          const manyforge::core::ProblemKind kind) {
+  try {
+    callback();
+    ADD_FAILURE() << "expected the alarm catalog to refuse the document";
+  } catch (const OperatorAlarmCatalogError &error) {
+    EXPECT_EQ(error.problem().path, path);
+    EXPECT_EQ(error.problem().problem, kind);
+  }
+}
 
 class TemporaryDirectory final {
 public:
@@ -108,7 +123,7 @@ TEST(OperatorAlarmCatalog, LoadsThePackagedDigestVerifiedClosedCatalog) {
   EXPECT_EQ(catalog.catalog_version(), "2.13.0");
   EXPECT_EQ(catalog.descriptor_digest(),
             "sha256:"
-            "c59c4c1404b2bb7712ae53c31f8840c65fa66c3d97372316d4a280960003ddf9");
+            "fff94bd6dc581af1d4289b7ac113addd23794463c20c8afa455c76a36bd54615");
   ASSERT_FALSE(catalog.definitions().empty());
   // The dedicated carried-object alarm repeats its error row's compact text,
   // needs acknowledgement and gates no motion.
@@ -244,25 +259,36 @@ TEST(OperatorAlarmCatalog,
   ASSERT_NE(title, std::string::npos);
   tampered.replace(title, std::string("Runtime collision stop").size(),
                    "Changed collision stop");
-  EXPECT_THROW(OperatorAlarmCatalog::Decode(tampered),
-               OperatorAlarmCatalogError);
+  ExpectCatalogProblem(
+      [&]() { static_cast<void>(OperatorAlarmCatalog::Decode(tampered)); },
+      "descriptor_digest", manyforge::core::ProblemKind::integrity_failed);
 
   auto unknown = source;
   const auto definitions = unknown.find("definitions:");
   ASSERT_NE(definitions, std::string::npos);
   unknown.insert(definitions, "unknown: true\n");
-  EXPECT_THROW(OperatorAlarmCatalog::Decode(unknown),
-               OperatorAlarmCatalogError);
+  ExpectCatalogProblem(
+      [&]() { static_cast<void>(OperatorAlarmCatalog::Decode(unknown)); }, "",
+      manyforge::core::ProblemKind::unknown_member);
 
-  EXPECT_THROW(OperatorAlarmCatalog::Decode(
-                   "schema_version: manyforge.operator_alarm_catalog.v1\n"
-                   "schema_version: duplicate\n"),
-               OperatorAlarmCatalogError);
-  EXPECT_THROW(
-      OperatorAlarmCatalog::Decode("base: &base {value: one}\ncopy: *base\n"),
-      OperatorAlarmCatalogError);
-  EXPECT_THROW(OperatorAlarmCatalog::Decode("value: !!str text\n"),
-               OperatorAlarmCatalogError);
+  ExpectCatalogProblem(
+      [&]() {
+        static_cast<void>(OperatorAlarmCatalog::Decode(
+            "schema_version: manyforge.operator_alarm_catalog.v1\n"
+            "schema_version: duplicate\n"));
+      },
+      "document", manyforge::core::ProblemKind::syntax);
+  ExpectCatalogProblem(
+      [&]() {
+        static_cast<void>(OperatorAlarmCatalog::Decode(
+            "base: &base {value: one}\ncopy: *base\n"));
+      },
+      "document", manyforge::core::ProblemKind::syntax);
+  ExpectCatalogProblem(
+      [&]() {
+        static_cast<void>(OperatorAlarmCatalog::Decode("value: !!str text\n"));
+      },
+      "document", manyforge::core::ProblemKind::syntax);
 
   auto invalid_authority = source;
   const auto authority =
@@ -272,24 +298,39 @@ TEST(OperatorAlarmCatalog,
       authority,
       std::string("manyforge.kernel.runtime_collision_condition").size(),
       "InvalidAuthority");
-  EXPECT_THROW(OperatorAlarmCatalog::Decode(Redigest(invalid_authority)),
-               OperatorAlarmCatalogError);
+  ExpectCatalogProblem(
+      [&]() {
+        static_cast<void>(OperatorAlarmCatalog::Decode(
+            Redigest(invalid_authority)));
+      },
+      "definitions[0].set_authority",
+      manyforge::core::ProblemKind::invalid_identifier);
 
   auto invalid_template = source;
   const auto placeholder = invalid_template.find("{subject_id}");
   ASSERT_NE(placeholder, std::string::npos);
   invalid_template.replace(placeholder, std::string("{subject_id}").size(),
                            "{unknown}");
-  EXPECT_THROW(OperatorAlarmCatalog::Decode(Redigest(invalid_template)),
-               OperatorAlarmCatalogError);
+  ExpectCatalogProblem(
+      [&]() {
+        static_cast<void>(OperatorAlarmCatalog::Decode(
+            Redigest(invalid_template)));
+      },
+      "definitions[0].message_template",
+      manyforge::core::ProblemKind::unsupported);
 
   auto invalid_mode = source;
   const auto mode = invalid_mode.find("      - program\n");
   ASSERT_NE(mode, std::string::npos);
   invalid_mode.replace(mode, std::string("      - program\n").size(),
                        "      - Invalid\n");
-  EXPECT_THROW(OperatorAlarmCatalog::Decode(Redigest(invalid_mode)),
-               OperatorAlarmCatalogError);
+  ExpectCatalogProblem(
+      [&]() {
+        static_cast<void>(
+            OperatorAlarmCatalog::Decode(Redigest(invalid_mode)));
+      },
+      "definitions[0].runtime_modes",
+      manyforge::core::ProblemKind::invalid_identifier);
 }
 
 TEST(OperatorAlarmCatalog, AcknowledgementPolicyIsPerDefinition) {
@@ -315,14 +356,20 @@ TEST(OperatorAlarmCatalog, AcknowledgementPolicyIsPerDefinition) {
   ASSERT_NE(reason_field, std::string::npos);
   reason.replace(reason_field, kNoReason.size(),
                  "    acknowledgement_reason_required: true\n");
-  EXPECT_THROW(OperatorAlarmCatalog::Decode(Redigest(reason)),
-               OperatorAlarmCatalogError);
+  ExpectCatalogProblem(
+      [&]() { static_cast<void>(OperatorAlarmCatalog::Decode(Redigest(reason))); },
+      "definitions[0].acknowledgement_reason_required",
+      manyforge::core::ProblemKind::invalid_value);
 
   auto not_boolean = source;
   not_boolean.replace(first, kRequired.size(),
                       "    acknowledgement_required: until_acknowledged\n");
-  EXPECT_THROW(OperatorAlarmCatalog::Decode(Redigest(not_boolean)),
-               OperatorAlarmCatalogError);
+  ExpectCatalogProblem(
+      [&]() {
+        static_cast<void>(OperatorAlarmCatalog::Decode(Redigest(not_boolean)));
+      },
+      "definitions[0].acknowledgement_required",
+      manyforge::core::ProblemKind::wrong_type);
 }
 
 TEST(OperatorAlarmCatalog, RejectsSymlinkAndNonCatalogFiles) {
@@ -334,11 +381,22 @@ TEST(OperatorAlarmCatalog, RejectsSymlinkAndNonCatalogFiles) {
   }
   const auto link = directory.path() / "catalog-link.yaml";
   std::filesystem::create_symlink(target.filename(), link);
-  EXPECT_THROW(OperatorAlarmCatalog::Load(link), OperatorAlarmCatalogError);
+  try {
+    static_cast<void>(OperatorAlarmCatalog::Load(link));
+    ADD_FAILURE() << "a symbolic link was accepted as the runtime catalog";
+  } catch (const OperatorAlarmCatalogError &error) {
+    EXPECT_EQ(error.problem().path, "catalog.open");
+    EXPECT_EQ(error.problem().problem,
+              manyforge::core::ProblemKind::not_allowed);
+    // The operating system's refusal (ELOOP) is the outside text.
+    EXPECT_FALSE(error.external_text().empty());
+  }
 
   const auto empty = directory.path() / "empty.yaml";
   { std::ofstream stream(empty); }
-  EXPECT_THROW(OperatorAlarmCatalog::Load(empty), OperatorAlarmCatalogError);
+  ExpectCatalogProblem(
+      [&]() { static_cast<void>(OperatorAlarmCatalog::Load(empty)); },
+      "document", manyforge::core::ProblemKind::empty);
 }
 
 } // namespace
@@ -354,7 +412,10 @@ TEST(OperatorAlarmCatalog, RefusesAnAcknowledgementAlarmThatGatesMotion) {
   ASSERT_NE(field, std::string::npos);
   ASSERT_LT(field, gating.find("  - definition_id:", gating.find("  - definition_id:") + 1U));
   gating.replace(field, kNoMotion.size(), "    requires_motion_attention: true\n");
-  EXPECT_THROW(OperatorAlarmCatalog::Decode(Redigest(gating)), OperatorAlarmCatalogError);
+  ExpectCatalogProblem(
+      [&]() { static_cast<void>(OperatorAlarmCatalog::Decode(Redigest(gating))); },
+      "definitions[0].requires_motion_attention",
+      manyforge::core::ProblemKind::invalid_value);
 }
 
 } // namespace manyforge::headless

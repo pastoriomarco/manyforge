@@ -43,6 +43,21 @@ afterEach(() => {
   cellStateOverride.value = null;
 });
 
+it('shows the resolved ROS discovery scope as a read-only badge', () => {
+  healthProjection.value = {
+    status: 'ready', mode: 'headless_client', components: {},
+    runtimeAvailability: null, headless: null, timestamp: 0,
+    rosDiscovery: {
+      mode: 'site-setting', rmw: 'rmw_fastrtps_cpp', scope: 'peers',
+      interface: 'eth0', peers: ['192.168.10.7', '2001:db8::7'],
+      shm: 'off', duplicatesCollapsed: false,
+    },
+  };
+  const markup = renderToStaticMarkup(<App />);
+  expect(markup).toContain('class="ros-discovery-badge"');
+  expect(markup).toContain('Peers: 192.168.10.7, 2001:db8::7 on eth0');
+});
+
 describe('Composer shell continuity', () => {
   it('shows a refused startup project in the warning rail until it is cleared', async () => {
     const health: HealthResponse = {
@@ -140,7 +155,7 @@ describe('Composer shell continuity', () => {
     expect(markup).toContain('title="plc_io: Prepared"');
     cellStateOverride.value = cell([healthy[0]!, state('lite6_robot', 'fault', {
       owner_id: 'lite6',
-      fault: { code: 'fault_stream_stale', message: '', clearable: true, operator_action: 'recover', since_ns: 1 },
+      fault: { code: 'fault_stream_stale', clearable: true, operator_action: 'recover', since_ns: 1 },
     }), healthy[2]!], true);
     markup = renderToStaticMarkup(<App />);
     expect(markup).toContain('class="components-status-button readiness-fault"');

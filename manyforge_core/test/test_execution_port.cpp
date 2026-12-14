@@ -1,15 +1,16 @@
 #include <gtest/gtest.h>
 
+#include <cmath>
+#include <cstdint>
 #include <manyforge_core/ports/iexecution_port.hpp>
 #include <manyforge_core/robot_at_target.hpp>
 #include <manyforge_core/testing/fake_execution_port.hpp>
-#include <cmath>
-#include <cstdint>
+#include <manyforge_core/types/typed_error.hpp>
 #include <optional>
 #include <string>
 #include <type_traits>
-#include <vector>
 #include <variant>
+#include <vector>
 
 namespace manyforge::core {
 namespace {
@@ -55,9 +56,8 @@ TEST(ExecutionPortTest, DispatchedSubmitIsPendingUntilScripted) {
 
 TEST(ExecutionPortTest, RefusedCommandRegistersNoGoal) {
   FakeExecutionPort port;
-  port.QueueCommandResult({ExecutionPortDispatch::kNotDispatched,
-                           ExecutionPortRefusal::kNotReady,
-                           ErrorDTO{"execution_rejected", "controller inactive", {}}});
+  port.QueueCommandResult({ExecutionPortDispatch::kNotDispatched, ExecutionPortRefusal::kNotReady,
+                           MakeError("execution_rejected")});
 
   const auto result = port.Submit(Key(1U), Trajectory(1.0));
   EXPECT_EQ(result.dispatch, ExecutionPortDispatch::kNotDispatched);

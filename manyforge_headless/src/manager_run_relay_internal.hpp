@@ -164,14 +164,19 @@ enum class Sent : std::uint8_t { kDone, kBlocked, kFailed };
   return Sent::kDone;
 }
 
-[[nodiscard]] inline LinkError Unavailable(const std::string_view transport_error) {
-  return ProgramError(core::error_codes::kProgramRunnerUnavailable,
-                      "independent Program runner is unavailable", transport_error);
+/// The engine's independent runner is unavailable: `reason` names the
+/// operation that found it (the connect, the read, the loss).
+[[nodiscard]] inline LinkError Unavailable(const link::ErrorReason reason) {
+  return ErrorOf(core::error_codes::kProgramRunnerUnavailable, reason, kRunnerProducer);
 }
 
-[[nodiscard]] inline LinkError Invalid(std::string reason) {
-  return ProgramError(core::error_codes::kProgramRunnerResponseInvalid,
-                      "Program runner returned an invalid response: " + reason);
+/// An engine message that breaks the link's rules: `program_runner_response_
+/// invalid` with the typed problem of the check (`path` in the message).
+[[nodiscard]] inline LinkError Invalid(const std::string_view path, const core::ProblemKind kind,
+                                       const link::ErrorReason reason) {
+  return core::ProblemError(std::string(path), kind)
+      .AsError<link::ErrorDetailsValidationProblemT>(
+          core::error_codes::kProgramRunnerResponseInvalid, reason, kRunnerProducer);
 }
 
 }  // namespace relay
@@ -309,7 +314,7 @@ class ManagerRunRelay final {
             POLLOUT, 0};
       if (::poll(ready.data(), ready.size(), -1) < 0) {
         if (errno == EINTR) continue;
-        Lose(relay::Unavailable("receive_failed"));
+        Lose(relay::Unavailable(link::ErrorReason::receive_failed));
         return;
       }
       if (ready[0].revents != 0) relay::Drain(wake_.get());
@@ -346,7 +351,7 @@ class ManagerRunRelay final {
     }
     if (command_fd < 0) {
       if (status_fd >= 0) ::close(status_fd);
-      FailOpen(relay::Unavailable("connect_failed"));
+      FailOpen(relay::Unavailable(link::ErrorReason::connect_failed));
       return;
     }
     p2_.emplace(status_fd);
@@ -365,7 +370,7 @@ class ManagerRunRelay final {
     // Fresh connections: their send buffers hold the Hellos.
     if (!relay::SendNow(status_fd, EncodeP2Hello(start_id_), p2_packet) ||
         !relay::SendNow(command_fd, EncodeP1RequestHello(start_id_), p1_packet_))
-      Lose(relay::Unavailable("closed_without_reply"));
+      Lose(relay::Unavailable(link::ErrorReason::closed_without_reply));
   }
 
   /// A connect failed: the needs waiting now are answered; the link stays
@@ -388,7 +393,8 @@ class ManagerRunRelay final {
     for (auto &subscriber : subscribers_)
       if (subscriber.fd.has_value()) End(subscriber, error);
     core::LogLine(core::LogSeverity::kError,
-                  "the Manager's link to the Program engine ended: " + error.message, error.code);
+                  "the Manager's link to the Program engine ended: " + core::ErrorJson(error),
+                  error.code);
   }
 
   /// Every slot that waits for the link (its opening, its turn, its reply)
@@ -432,10 +438,18 @@ class ManagerRunRelay final {
         }
         case relay::Read::kEnd:
         case relay::Read::kTruncated:
-          Lose(relay::Unavailable("closed_by_runner"));
+          Lose(relay::Unavailable(link::ErrorReason::closed_by_runner));
           return;
+        case relay::Read::kMalformed: {
+          // A packet without this link's framing marker: a protocol
+          // violation, as a frame that does not verify (G-9).
+          const auto error = relay::Invalid("packet", core::ProblemKind::syntax,
+                                            link::ErrorReason::malformed_packet);
+          Violation(p2_->get(), EncodeP2Error(error), error);
+          return;
+        }
         default:
-          Lose(relay::Unavailable("receive_failed"));
+          Lose(relay::Unavailable(link::ErrorReason::receive_failed));
           return;
       }
     }
@@ -445,13 +459,13 @@ class ManagerRunRelay final {
   [[nodiscard]] bool HandleP2() {
     const int fd = p2_->get();
     if (p2_over_) {
-      Lose(ProgramError(core::error_codes::kProgramRunnerResponseOversized,
-                        "Program-runner response exceeds its byte bound"));
+      Lose(ProgramError(core::error_codes::kProgramRunnerResponseOversized));
       return false;
     }
     const link::P2Frame *frame = VerifiedP2Frame(p2_in_);
     if (frame == nullptr) {
-      const auto error = relay::Invalid("a status frame does not verify");
+      const auto error = relay::Invalid("status_frame", core::ProblemKind::syntax,
+                                        link::ErrorReason::frame_not_verified);
       Violation(fd, EncodeP2Error(error), error);
       return false;
     }
@@ -462,7 +476,8 @@ class ManagerRunRelay final {
     if (!p2_greeted_) {
       const link::Hello *hello = frame->message_as_hello();
       if (hello == nullptr || hello->role() != link::Role::program_runner) {
-        const auto error = relay::Invalid("the first status frame is not the engine's hello");
+        const auto error = relay::Invalid("status_frame.hello", core::ProblemKind::mismatch,
+                                          link::ErrorReason::first_frame_not_hello);
         Violation(fd, EncodeP2Error(error), error);
         return false;
       }
@@ -476,7 +491,8 @@ class ManagerRunRelay final {
       return true;
     }
     if (frame->message_as_hello() != nullptr || !status_.Apply(*frame)) {
-      const auto error = relay::Invalid("a status frame is out of sequence or names no node of the run");
+      const auto error = relay::Invalid("status_frame", core::ProblemKind::stale,
+                                        link::ErrorReason::frame_out_of_sequence);
       Violation(fd, EncodeP2Error(error), error);
       return false;
     }
@@ -508,10 +524,18 @@ class ManagerRunRelay final {
         }
         case relay::Read::kEnd:
         case relay::Read::kTruncated:
-          Lose(relay::Unavailable("closed_without_reply"));
+          Lose(relay::Unavailable(link::ErrorReason::closed_without_reply));
           return;
+        case relay::Read::kMalformed: {
+          // A packet without this link's framing marker: a protocol
+          // violation, as a frame that does not verify (G-9).
+          const auto error = relay::Invalid("packet", core::ProblemKind::syntax,
+                                            link::ErrorReason::malformed_packet);
+          Violation(p1_->get(), EncodeP1RequestError(error), error);
+          return;
+        }
         default:
-          Lose(relay::Unavailable("receive_failed"));
+          Lose(relay::Unavailable(link::ErrorReason::receive_failed));
           return;
       }
     }
@@ -521,13 +545,13 @@ class ManagerRunRelay final {
   [[nodiscard]] bool HandleP1() {
     const int fd = p1_->get();
     if (p1_over_) {
-      Lose(ProgramError(core::error_codes::kProgramRunnerResponseOversized,
-                        "Program-runner response exceeds its byte bound"));
+      Lose(ProgramError(core::error_codes::kProgramRunnerResponseOversized));
       return false;
     }
     const link::P1Reply *root = VerifiedP1Reply(p1_in_);
     if (root == nullptr) {
-      const auto error = relay::Invalid("a command reply does not verify");
+      const auto error = relay::Invalid("command_reply", core::ProblemKind::syntax,
+                                        link::ErrorReason::frame_not_verified);
       Violation(fd, EncodeP1RequestError(error), error);
       return false;
     }
@@ -538,7 +562,8 @@ class ManagerRunRelay final {
     if (!p1_greeted_) {
       const link::Hello *hello = root->message_as_hello();
       if (hello == nullptr || hello->role() != link::Role::program_runner) {
-        const auto error = relay::Invalid("the first command frame is not the engine's hello");
+        const auto error = relay::Invalid("command_reply.hello", core::ProblemKind::mismatch,
+                                          link::ErrorReason::first_frame_not_hello);
         Violation(fd, EncodeP1RequestError(error), error);
         return false;
       }
@@ -554,7 +579,9 @@ class ManagerRunRelay final {
     const link::P1ReplyFrame *reply = root->message_as_reply();
     if (reply == nullptr || reply->request_id() == nullptr ||
         reply->request_id()->slot() >= kMaximumRelayedRequests) {
-      const auto error = relay::Invalid("a command reply names no relay slot");
+      const auto error = relay::Invalid("command_reply.request_id",
+                                        core::ProblemKind::invalid_identifier,
+                                        link::ErrorReason::reply_slot_unknown);
       Violation(fd, EncodeP1RequestError(error), error);
       return false;
     }
@@ -563,7 +590,8 @@ class ManagerRunRelay final {
       ReadP2();
       if (!p1_.has_value()) return false;
       if (status_.sequence() < reply->status_sequence()) {
-        const auto error = relay::Invalid("the status stream is behind a command reply");
+        const auto error = relay::Invalid("status_frame", core::ProblemKind::stale,
+                                          link::ErrorReason::status_behind_reply);
         Violation(fd, EncodeP1RequestError(error), error);
         return false;
       }
@@ -613,7 +641,7 @@ class ManagerRunRelay final {
         case relay::Sent::kBlocked:
           return;
         case relay::Sent::kFailed:
-          Lose(relay::Unavailable("closed_without_reply"));
+          Lose(relay::Unavailable(link::ErrorReason::closed_without_reply));
           return;
       }
     }
@@ -676,8 +704,7 @@ class ManagerRunRelay final {
     if (client.over) {
       // Today's refusal of a request over the bound (the runner's).
       AnswerOnce(connection,
-                 EncodeP1Refusal(ProgramError(core::error_codes::kProgramRunnerRequestBodyOversized,
-                                              "Program-runner request body exceeds its byte bound"),
+                 EncodeP1Refusal(ProgramError(core::error_codes::kProgramRunnerRequestBodyOversized),
                                  status_.sequence()));
       return;
     }
@@ -698,16 +725,14 @@ class ManagerRunRelay final {
     const link::P1Request *greeting = VerifiedP1Request(exchange.hello);
     const link::Hello *hello = greeting != nullptr ? greeting->message_as_hello() : nullptr;
     if (hello == nullptr) {
-      Answer(slot, EncodeP1Refusal(Malformed("the first frame is not a hello"), status_.sequence()));
+      Answer(slot, EncodeP1Refusal(Malformed(link::ErrorReason::first_frame_not_hello),
+                                   status_.sequence()));
       return;
     }
     if (hello->schema_version() != link::catalog::kP1RequestSchemaVersion) {
-      Answer(slot, EncodeP1ReplyError(ProgramError(
-                       core::error_codes::kLinkSchemaVersionMismatch,
-                       "the Manager reads M1 schema version " +
-                           std::to_string(link::catalog::kP1RequestSchemaVersion) +
-                           ", the peer sends version " + std::to_string(hello->schema_version()),
-                       {}, "manager")));
+      LinkError error = Mismatch("M1", link::catalog::kP1RequestSchemaVersion,
+                                 hello->schema_version());
+      Answer(slot, EncodeP1ReplyError(error));
       return;
     }
     const link::P1Request *root = VerifiedP1Request(exchange.request);
@@ -718,12 +743,13 @@ class ManagerRunRelay final {
     }
     const link::P1RequestFrame *request = root != nullptr ? root->message_as_request() : nullptr;
     if (request == nullptr) {
-      Answer(slot, EncodeP1Refusal(Malformed("the frame after the hello is not a request"),
+      Answer(slot, EncodeP1Refusal(Malformed(link::ErrorReason::frame_after_hello),
                                    status_.sequence()));
       return;
     }
     if (request->request_id() != nullptr) {
-      Answer(slot, EncodeP1Refusal(Malformed("an M1 request carries no request_id"), status_.sequence()));
+      Answer(slot, EncodeP1Refusal(Malformed(link::ErrorReason::request_shape_invalid),
+                                   status_.sequence()));
       return;
     }
     slot.command = request->request_type();
@@ -818,20 +844,21 @@ class ManagerRunRelay final {
   }
 
   [[nodiscard]] std::string Busy() const {
-    // Its own details shape (decision 8), empty as 0.4.1's `{}`.
-    LinkError busy;
-    busy.code = std::string(core::error_codes::kExecutionControlIngressBusy);
-    busy.message = "the Program runner's command intake is at its limit";
-    busy.details.Set(link::HistErrorDetailsExecutionControlIngressBusyT{});
+    // Its own details shape (decision 8): the admission bound it reached.
+    link::ErrorDetailsExecutionControlT details;
+    details.busy = true;
+    details.maximum_admitted = static_cast<std::int64_t>(kMaximumRelayedRequests);
+    auto busy = core::MakeError(core::error_codes::kExecutionControlIngressBusy,
+                                std::move(details));
     busy.producer = std::string(kRunnerProducer);
     return EncodeP1Refusal(busy, status_.sequence());
   }
 
   /// The engine's refusal of a malformed request (0.4.1 engine_surface.cpp
-  /// `Malformed()`), given by the Manager before it reaches P1.
-  [[nodiscard]] static LinkError Malformed(const std::string_view reason) {
-    return ProgramError(core::error_codes::kProgramEngineRequestInvalid,
-                        "the Program engine refused a malformed request: " + std::string(reason));
+  /// `Malformed()`), given by the Manager before it reaches P1: the request
+  /// frame breaks the rules `reason` names.
+  [[nodiscard]] static LinkError Malformed(const link::ErrorReason reason) {
+    return ProgramError(core::error_codes::kProgramEngineRequestInvalid, reason);
   }
 
   // --- M2 ----------------------------------------------------------------------
@@ -856,14 +883,13 @@ class ManagerRunRelay final {
           break;
         }
       if (place == nullptr) {
-        static_cast<void>(relay::SendNow(raw, m2_hello_, packet_size) &&
-                          relay::SendNow(raw,
-                                         EncodeP2Error(ProgramError(
-                                             core::error_codes::kProgramRunnerUnavailable,
-                                             "the Program runner serves its bounded number of status "
-                                             "subscriptions",
-                                             {}, "manager")),
-                                         packet_size));
+        static_cast<void>(
+            relay::SendNow(raw, m2_hello_, packet_size) &&
+            relay::SendNow(raw,
+                           EncodeP2Error(ProgramError(
+                               core::error_codes::kProgramRunnerUnavailable,
+                               link::ErrorReason::status_subscribers_full, "manager")),
+                           packet_size));
         continue;
       }
       place->fd.emplace(std::move(client));
@@ -941,12 +967,18 @@ class ManagerRunRelay final {
     }
   }
 
+  /// The Manager's and the peer's schema versions of `link_name` differ: the
+  /// one typed version mismatch (PD-520 link_version arm).
   [[nodiscard]] static LinkError Mismatch(const std::string_view link_name, const std::uint32_t expected,
                                           const std::uint32_t received) {
-    return ProgramError(core::error_codes::kLinkSchemaVersionMismatch,
-                        "the Manager reads " + std::string(link_name) + " schema version " +
-                            std::to_string(expected) + ", the peer sends version " + std::to_string(received),
-                        {}, "manager");
+    link::ErrorDetailsLinkVersionT details;
+    details.link = std::string(link_name);
+    details.expected_version = expected;
+    details.received_version = received;
+    auto error = core::MakeError(core::error_codes::kLinkSchemaVersionMismatch,
+                                 std::move(details));
+    error.producer = std::string(kSilenceProducer);
+    return error;
   }
 
   gateway::PinnedRunRoot root_;

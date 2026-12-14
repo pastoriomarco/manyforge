@@ -22,6 +22,22 @@ MAXIMUM_ENDED_COMMAND_ROWS = 8
 MAXIMUM_FAILURE_RELEASES = 8
 _MAXIMUM_SAFE_INTEGER = 9_007_199_254_740_991
 _MAXIMUM_OPERATION_FAILURES = 4_096
+# The members of the failed operation's typed error (LinkError).
+_TYPED_ERROR_MEMBERS = frozenset(
+    {"code", "reason", "details", "producer", "cause", "external_text", "reference"}
+)
+
+
+def is_typed_error(value: Any) -> bool:
+    """One typed error whole in the schema's JSON form (LinkError): its
+    required members, no others, a non-empty code."""
+
+    return (
+        isinstance(value, dict)
+        and {"code", "details", "producer"} <= set(value) <= _TYPED_ERROR_MEMBERS
+        and isinstance(value["code"], str)
+        and bool(value["code"])
+    )
 
 
 def _failure_text(value: Any, maximum_bytes: int, *, empty: bool = False) -> bool:
@@ -85,10 +101,8 @@ def program_operation_failures(run: dict[str, Any] | None) -> list[dict[str, Any
             or len(resources) > _MAXIMUM_OPERATION_FAILURES
             or any(not _failure_text(value, 1024) for value in resources)
             or resources != sorted(set(resources))
-            or not isinstance(failure, dict)
-            or set(failure) != {"code", "message"}
+            or not is_typed_error(failure)
             or not _failure_text(failure["code"], 256)
-            or not _failure_text(failure["message"], 4096, empty=True)
             or not _failure_text(row["recovery_class"], 128)
             or not isinstance(facts, list)
             or len(facts) > _MAXIMUM_OPERATION_FAILURES
@@ -204,22 +218,22 @@ _EPOCH_NS = Annotated[str, Field(pattern=r"^(0|[1-9][0-9]{0,18})$")]
 
 
 class CommandEndDTO(BaseModel):
-    """How one command ended: its outcome and, unless it succeeded, its typed
-    code with the error's own details (no text: the catalogue gives it)."""
+    """How one command ended: its outcome and, unless it succeeded, the
+    refusal's typed error whole (LinkError: code, reason, details, cause; no
+    text: the catalogue gives it)."""
 
     model_config = ConfigDict(extra="forbid", strict=True)
 
     outcome: CommandOutcome
-    code: Identity | None
-    details: dict[str, Any] | None
+    error: dict[str, Any] | None
     finished_at_ns: _EPOCH_NS
 
     @model_validator(mode="after")
-    def code_unless_succeeded(self) -> "CommandEndDTO":
-        if (self.outcome == "succeeded") != (self.code is None):
-            raise ValueError("a command end has a code exactly when it did not succeed")
-        if self.outcome == "succeeded" and self.details is not None:
-            raise ValueError("a succeeded command end carries no details")
+    def error_unless_succeeded(self) -> "CommandEndDTO":
+        if (self.outcome == "succeeded") != (self.error is None):
+            raise ValueError("a command end has an error exactly when it did not succeed")
+        if self.error is not None and not is_typed_error(self.error):
+            raise ValueError("a command end's error is not a typed error")
         return self
 
 
@@ -312,13 +326,6 @@ class AcceptedProgramResetDTO(_ProgramResetSelectorsDTO):
     reset_claim_generation: Revision | None
 
 
-class ScenePreparationFailureDTO(BaseModel):
-    model_config = ConfigDict(extra="forbid", strict=True)
-
-    code: Literal["program_scene_preparation_failed"]
-    message: str
-
-
 class ProgramResetPositionAvailabilityDTO(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
 
@@ -369,7 +376,11 @@ class ProgramCycleStatusDTO(BaseModel):
     @model_validator(mode="after")
     def exact_state_shape(self) -> "ProgramCycleStatusDTO":
         if self.failure is not None and "prior_scene_preparation_failure" in self.failure:
-            ScenePreparationFailureDTO.model_validate(self.failure["prior_scene_preparation_failure"])
+            # P2CycleError.prior_scene_preparation_failure: a LinkError (p2.fbs),
+            # always the Scene preparation's failure (cycle_owner.cpp SceneFailure).
+            prior = self.failure["prior_scene_preparation_failure"]
+            if not is_typed_error(prior) or prior["code"] != "program_scene_preparation_failed":
+                raise ValueError("prior_scene_preparation_failure must be the typed Scene preparation failure")
         if self.state == "idle_after_reset":
             if not (
                 self.program_run_id is None
@@ -383,6 +394,14 @@ class ProgramCycleStatusDTO(BaseModel):
             if self.state == "starting":
                 if self.cycle_claim_generation is not None:
                     raise ValueError("starting Program cycle has no claim before its run")
+            elif self.state == "terminal_awaiting_reset":
+                # OD-494 (5), C24: a failed idle Reset ends terminal with no
+                # run, no claim and no evidence; nothing is invented.
+                if not (
+                    self.cycle_claim_generation is None
+                    and self.terminal_or_settlement_reference is None
+                ):
+                    raise ValueError("no-run terminal Program cycle has no claim or reference")
             elif self.state != "resetting":
                 raise ValueError("active Program cycle requires its run identity")
             if (self.state == "resetting" or self.reset_options is not None) and not (
@@ -400,6 +419,7 @@ class ProgramCycleStatusDTO(BaseModel):
             raise ValueError("acquired Program cycle requires its claim generation")
         if (
             self.state == "terminal_awaiting_reset"
+            and self.program_run_id is not None
             and self.terminal_or_settlement_reference is None
         ):
             raise ValueError("terminal Program cycle requires its reference")

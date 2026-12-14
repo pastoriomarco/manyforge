@@ -7,6 +7,7 @@ import pytest
 
 from manyforge_headless_api.component_model import ComponentModel, parse_component_model
 from manyforge_headless_api.component_overview import build_component_overview
+from manyforge_headless_api.error_render import render_error, typed_error
 
 
 def _model(*states: dict[str, Any]) -> ComponentModel:
@@ -173,7 +174,9 @@ def _by_id(overview: dict[str, Any]) -> dict[str, dict[str, Any]]:
 
 def test_stopped_prepared_owner_is_not_projected_as_healthy() -> None:
     facts = _facts()
-    stop = {"code": "estop", "message": "E-stop (C2)", "since_ns": 1, "vendor_code": "C2"}
+    # The host's ComponentStopValue: no text but the controller's own.
+    stop = {"code": "estop", "since_ns": 1, "since_utc_ns": 2, "vendor_code": "C2",
+            "external_text": {"text": "C2", "cut": False}}
     facts["component_model"] = _model(
         _component("controller", "prepared", stop=stop),
         _component("robot", "prepared", owner_id="controller"),
@@ -181,7 +184,8 @@ def test_stopped_prepared_owner_is_not_projected_as_healthy() -> None:
     tile = _by_id(build_component_overview(**facts))["component:controller"]
     assert tile["status"] == "waiting"
     assert tile["reason_code"] == "estop"
-    assert tile["detail"] == "E-stop (C2)"
+    # Rendered from the catalog at presentation (OD-518 D-C4).
+    assert tile["detail"] == render_error(typed_error(stop))
 
 
 def test_ready_overview_keeps_normal_terminal_cycle_out_of_health() -> None:
@@ -566,8 +570,8 @@ def test_empty_publication_does_not_hide_actual_source_or_owner_errors(fault, ca
         facts[fault]["source"]["freshness"] = "stale"
     elif fault == "component":
         facts["component_model"] = _model(_component("io", "fault", fault={
-            "code": "fault_communication", "message": "link lost", "clearable": True,
-            "operator_action": "recover", "since_ns": 1}))
+            "code": "fault_communication", "clearable": True,
+            "operator_action": "recover", "since_ns": 1, "since_utc_ns": 2}))
     elif fault == "alarms":
         facts["alarms"].update(active_count=1, motion_attention_count=1)
     else:
@@ -661,7 +665,7 @@ def test_component_with_an_unconfirmed_stop_carries_the_reason() -> None:
     activity unknown and reason ``stop_unconfirmed``; the view carries it."""
 
     facts = _facts()
-    reason = {"code": "stop_unconfirmed", "message": "Last Stop not confirmed"}
+    reason = {"code": "stop_unconfirmed"}
     facts["component_model"] = parse_component_model({
         "component_states": [
             _component("robot", activity="unknown", reason=reason),
@@ -674,6 +678,6 @@ def test_component_with_an_unconfirmed_stop_carries_the_reason() -> None:
     })
     tile = _by_id(build_component_overview(**facts))["component:robot"]
     assert tile["reason_code"] == "stop_unconfirmed"
-    assert tile["detail"] == "Last Stop not confirmed"
+    assert tile["detail"] == render_error(typed_error(reason))
     cause = facts["component_model"].cell_latch["causes"][0]
     assert cause["reason"] == reason

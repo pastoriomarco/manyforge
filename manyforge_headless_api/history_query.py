@@ -16,6 +16,7 @@ CORRELATION_FIELDS = (
     "program_run_id", "operation_id", "action_span_id", "node_instance_id", "node_attempt_id",
     "intervention_session_id", "rule_id", "incident_id", "condition_id", "alarm_condition_id",
     "activation_id", "stop_event_id", "resource_id", "channel", "phase", "parent_node_attempt_id",
+    "error_reference",
 )
 
 
@@ -66,6 +67,9 @@ class HistorianQueryRequest(BaseModel):
     resource_id: HistoryIdentity | None = None
     channel: HistoryIdentity | None = None
     phase: HistoryIdentity | None = None
+    # The record that holds an error whole (OD-547 (4)): its reference as
+    # "<16 hex writer epoch>-<decimal sequence>" (core ErrorReferenceText).
+    error_reference: Annotated[str, Field(pattern=r"^[0-9a-f]{16}-[1-9][0-9]{0,19}$")] | None = None
     # One retained failure capture's protected range; unknown or retired
     # captures are reported as not found, never widened to all history.
     capture_id: Annotated[int, Field(ge=1, le=9_007_199_254_740_991)] | None = None

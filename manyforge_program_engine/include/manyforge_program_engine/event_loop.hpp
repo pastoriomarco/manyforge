@@ -57,6 +57,7 @@
 #include "manyforge_program_engine/wait.hpp"
 
 #include <manyforge_core/process_diagnostics.hpp>
+#include <manyforge_core/types/error_code.hpp>
 #include <manyforge_private_stream/engine_link.hpp>
 #include <manyforge_private_stream/engine_link_connection.hpp>
 
@@ -232,8 +233,8 @@ class LoopClient {
   /// a pushed change after `authoring_not_ready`).
   virtual void OnGlobalFact(const LinkFrame &fact) { static_cast<void>(fact); }
   /// The link closed (OD-405, OD-470 (bd)), after its owner sinks and runs
-  /// were told.
-  virtual void OnLinkClosed(LinkId link) { static_cast<void>(link); }
+  /// were told: its close cause and the error frame, when there was one.
+  virtual void OnLinkClosed(const LinkLost &lost) { static_cast<void>(lost); }
   /// After every handled arrival and every turn.
   virtual void OnTurnEnd() {}
   /// The monotonic time the loop must turn at even with no run ready.
@@ -345,7 +346,7 @@ class EventLoop final : private RunServices {
   /// `accepted`. A result or fact for a run's request is within the run's
   /// declared capacities (OD-510 (2), Run::Admit). A link port calls it
   /// before Arrive.
-  [[nodiscard]] std::optional<std::string> Admit(const LinkFrame &frame);
+  [[nodiscard]] std::optional<LinkBreach> Admit(const LinkFrame &frame);
   /// An `accepted`, `result` or `fact` after the hello (a link port's read
   /// step, after Admit; tests): handled completely, within this call (the
   /// frame's views are the port's read buffer).
@@ -368,12 +369,16 @@ class EventLoop final : private RunServices {
   /// The production loop: turns, reads one message per ready source per
   /// round, waits on the epoll set until the earliest deadline, until
   /// `stop`. An exception out of a turn is the engine's internal error
-  /// (OD-411 R19): `on_internal_error` is called once with its text and the
-  /// loop turns no more (its state is not trusted), waiting on its wake
+  /// (OD-411 R19): `on_internal_error` is called once with the typed error
+  /// (`program_engine_internal_error`; a ManyForge error escaping the turn
+  /// is its whole cause, any other exception its outside text) and the loop
+  /// turns no more (its state is not trusted), waiting on its wake
   /// descriptor only until `stop`. Nothing terminates by design.
   void RunUntil(const std::atomic<bool> &stop, LoopProgress &progress,
-                const std::function<void(std::string)> &on_internal_error);
+                const std::function<void(core::ErrorDTO)> &on_internal_error);
   [[nodiscard]] int epoll_fd() const noexcept { return epoll_; }
+  /// The engine's one log (a client's cold-path warning, e.g. a lost link).
+  [[nodiscard]] LogSink &log() const noexcept { return log_; }
 
   [[nodiscard]] LateCounts LateCountsOf(RunId run) const;
 
@@ -435,7 +440,7 @@ class EventLoop final : private RunServices {
   [[nodiscard]] RunRecord *Find(RunId run) noexcept;
   [[nodiscard]] const RunRecord *Find(RunId run) const noexcept;
   /// OD-510 (2): the run `route` routes `frame` to admits it (Run::Admit).
-  [[nodiscard]] std::optional<std::string> AdmitToRun(const RequestRoute *route, const LinkFrame &frame);
+  [[nodiscard]] std::optional<LinkBreach> AdmitToRun(const RequestRoute *route, const LinkFrame &frame);
   void Route(const LinkFrame &frame);
   void RouteGlobalFact(const LinkFrame &frame);
   void AddRoute(RequestRef ref, RequestRoute route);

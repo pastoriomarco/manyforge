@@ -133,9 +133,6 @@ TEST(AttemptInputs, AKeyWithNoValueNamesTheInputItsPathAndItsSource) {
   EXPECT_EQ(Member(PresentedDetails(failure), "path"), Text("goal.position_m[2]"));
   EXPECT_EQ(Member(PresentedDetails(failure), "source_kind"), Text("blackboard_key"));
   EXPECT_EQ(Member(PresentedDetails(failure), "source_reference"), Text("height"));
-  EXPECT_EQ(failure.message(),
-            "missing input goal.position_m[2] from blackboard_key 'height': "
-            "blackboard key 'height' has no value");
 }
 
 TEST(AttemptInputs, DerivedCurrentReadIsInTheAttemptSnapshotAndNamesMissingKey) {
@@ -174,9 +171,11 @@ TEST(AttemptInputs, ADynamicSpeedAboveTheProgramCeilingRefusesTheMove) {
   ASSERT_TRUE(std::holds_alternative<NodeFailure>(resolved));
   const auto &failure = std::get<NodeFailure>(resolved);
   EXPECT_EQ(failure.code(), codes::kMotionValueAboveProgramLimit);
-  EXPECT_NE(failure.message().find("velocity_scale=0.8 exceeds Program velocity_scale=0.5"),
-            std::string::npos)
-      << failure.message();
+  EXPECT_EQ(failure.reason(), std::nullopt);
+  EXPECT_EQ(Member(PresentedDetails(failure), "input_problem"), Text("invalid"));
+  EXPECT_EQ(Member(PresentedDetails(failure), "path"), Text("velocity_scale"));
+  EXPECT_EQ(Member(PresentedDetails(failure), "source_kind"), Text("blackboard_key"));
+  EXPECT_EQ(Member(PresentedDetails(failure), "source_reference"), Text("speed"));
 }
 
 TEST(AttemptInputs, AnExpressionIsEvaluatedFromTheSameSnapshot) {

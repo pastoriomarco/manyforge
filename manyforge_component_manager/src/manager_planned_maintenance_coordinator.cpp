@@ -1,19 +1,31 @@
 #include "manyforge_component_manager/manager_planned_maintenance_coordinator.hpp"
 
+#include <manyforge_component_manager/manager_problem.hpp>
+
+#include <manyforge_core/types/typed_error.hpp>
+
+#include <string_view>
 #include <utility>
 
 namespace manyforge::component_manager {
 namespace {
 
+// The owner a planned-maintenance failure names when it carries no other.
+constexpr std::string_view kPlannedMaintenanceProducer = "component_manager";
+
 [[nodiscard]] ManagerPlannedMaintenanceResult RefusedBeforeEffect(
-    std::string code, std::string message) {
+    core::ErrorDTO error) {
   ManagerPlannedMaintenanceResult result;
   result.outcome = ManagerPlannedMaintenanceOutcome::kFailedBeforeEffect;
-  result.failure_code = std::move(code);
-  result.failure_message = std::move(message);
+  result.failure_error = std::move(error);
   // No runtime lifecycle effect was issued, so this attempt is known.
   result.effect_disposition = ManagerApplyEffectDisposition::kKnown;
   return result;
+}
+
+[[nodiscard]] ManagerPlannedMaintenanceResult RefusedBeforeEffect(
+    const std::string_view code) {
+  return RefusedBeforeEffect(core::MakeError(code));
 }
 
 } // namespace
@@ -44,10 +56,10 @@ const char *ToString(const ManagementIdleState state) noexcept {
 
 bool ManagerPlannedMaintenanceResult::valid() const noexcept {
   if (entered_idle_maintenance() || admission_close_pending()) {
-    return failure_code.empty() && failure_message.empty() &&
+    return failure_error.code.empty() &&
            effect_disposition == ManagerApplyEffectDisposition::kKnown;
   }
-  return !failure_code.empty() && !failure_message.empty() &&
+  return !failure_error.code.empty() &&
          effect_disposition ==
              (outcome == ManagerPlannedMaintenanceOutcome::kFailedBeforeEffect
                   ? ManagerApplyEffectDisposition::kKnown
@@ -64,14 +76,10 @@ ManagerPlannedMaintenanceCoordinator::Preflight(
     const ManagerApplyIntentDTO &intent,
     const manyforge::core::ProjectionRevisionDTO &expected_predecessor) const {
   if (!intent.valid()) {
-    return RefusedBeforeEffect(
-        "planned_maintenance_intent_invalid",
-        "planned reconfiguration has no valid durable operation intent");
+    return RefusedBeforeEffect("planned_maintenance_intent_invalid");
   }
   if (!(intent.expected_active_projection_revision == expected_predecessor)) {
-    return RefusedBeforeEffect(
-        "planned_maintenance_predecessor_mismatch",
-        "planned reconfiguration predecessor is not the accepted intent");
+    return RefusedBeforeEffect("planned_maintenance_predecessor_mismatch");
   }
 
   // Refuse before any Apply effect unless the affected surface is
@@ -81,37 +89,21 @@ ManagerPlannedMaintenanceCoordinator::Preflight(
   case ManagementIdleState::kIdle:
     break;
   case ManagementIdleState::kStarting:
-    return RefusedBeforeEffect(
-        "apply_refused_starting_execution",
-        "planned reconfiguration refuses an execution that is starting");
+    return RefusedBeforeEffect("apply_refused_starting_execution");
   case ManagementIdleState::kActive:
-    return RefusedBeforeEffect(
-        "apply_refused_active_execution",
-        "planned reconfiguration refuses active execution");
+    return RefusedBeforeEffect("apply_refused_active_execution");
   case ManagementIdleState::kStopping:
-    return RefusedBeforeEffect(
-        "apply_refused_stopping_execution",
-        "planned reconfiguration refuses an execution that is stopping");
+    return RefusedBeforeEffect("apply_refused_stopping_execution");
   case ManagementIdleState::kTerminalAwaitingReset:
-    return RefusedBeforeEffect(
-        "apply_refused_terminal_awaiting_reset",
-        "planned reconfiguration requires the completed execution to be reset");
+    return RefusedBeforeEffect("apply_refused_terminal_awaiting_reset");
   case ManagementIdleState::kInterventionOrRecovery:
-    return RefusedBeforeEffect(
-        "apply_refused_intervention_or_recovery",
-        "planned reconfiguration refuses an intervention or recovery state");
+    return RefusedBeforeEffect("apply_refused_intervention_or_recovery");
   case ManagementIdleState::kResetting:
-    return RefusedBeforeEffect(
-        "apply_refused_resetting_execution",
-        "planned reconfiguration refuses an execution that is resetting");
+    return RefusedBeforeEffect("apply_refused_resetting_execution");
   case ManagementIdleState::kRecoveryRequired:
-    return RefusedBeforeEffect(
-        "apply_refused_recovery_required",
-        "planned reconfiguration refuses while execution recovery is required");
+    return RefusedBeforeEffect("apply_refused_recovery_required");
   case ManagementIdleState::kUnavailable:
-    return RefusedBeforeEffect(
-        "apply_refused_cycle_status_unavailable",
-        "planned reconfiguration could not establish current execution state");
+    return RefusedBeforeEffect("apply_refused_cycle_status_unavailable");
   }
 
   // Recheck that the original inputs and revisions are still current.
@@ -122,18 +114,16 @@ ManagerPlannedMaintenanceCoordinator::Preflight(
         !manyforge::core::SameActiveDeployment(
             plan.active_publication.request.candidate_projection_revision,
             expected_predecessor)) {
-      return RefusedBeforeEffect(
-          "planned_maintenance_predecessor_stale",
-          "active configuration changed before planned reconfiguration");
+      return RefusedBeforeEffect("planned_maintenance_predecessor_stale");
     }
   } catch (const std::exception &error) {
+    // The plan read's own failure stays the typed cause.
     return RefusedBeforeEffect(
-        "planned_maintenance_plan_unavailable",
-        std::string("active configuration could not be rechecked: ") +
-            error.what());
+        ManagerCauseOf<link::ErrorDetailsValidationProblemT>(
+            error, "planned_maintenance_plan_unavailable",
+            kPlannedMaintenanceProducer));
   } catch (...) {
-    return RefusedBeforeEffect("planned_maintenance_plan_unavailable",
-                               "active configuration could not be rechecked");
+    return RefusedBeforeEffect("planned_maintenance_plan_unavailable");
   }
   return std::nullopt;
 }
@@ -161,9 +151,7 @@ ManagerPlannedMaintenanceCoordinator::EnterIdleMaintenance(
     return pending;
   }
   case AdmissionCloseState::kNotClosed:
-    return RefusedBeforeEffect(
-        "planned_maintenance_admission_not_closed",
-        "planned reconfiguration could not prove admission closed");
+    return RefusedBeforeEffect("planned_maintenance_admission_not_closed");
   }
 
   // Keep the Manager-owned host process and all unaffected component owners

@@ -1,6 +1,7 @@
 #include "cell_admission_command_codec.hpp"
 
 #include <manyforge_content_identity/content_identity.hpp>
+#include <manyforge_core/types/typed_error.hpp>
 
 #include <cstdint>
 #include <limits>
@@ -274,13 +275,15 @@ Readiness(const link::CellAdmissionReadinessSnapshot &v) {
   if (const auto *x = v.program_runner_loss()) {
     const std::string_view predicate =
         link::EnumNameProgramRunnerLossPredicate(x->failure_predicate());
-    Require(!predicate.empty(), "Program Runner loss predicate is unsupported");
+    if (predicate.empty())
+      throw core::ProblemError(
+          "cell_admission.readiness.program_runner_loss.failure_predicate",
+          core::ProblemKind::unsupported);
+    core::ErrorDTO error;
+    x->error()->UnPackTo(&error);
     result.program_runner_loss = core::ProgramRunnerContactLossDTO{
         CycleStatus(*x->established_cycle()), std::string(predicate),
-        Text(*x->message(), 1024U),
-        x->fault_code() == nullptr
-            ? std::nullopt
-            : std::optional<std::string>(Text(*x->fault_code(), 128U))};
+        std::move(error)};
   }
   result.required_component_status_current =
       v.required_component_status_current();
@@ -465,14 +468,13 @@ Value AdmissionValue(const core::AuthoringAdmissionDTO &v) {
        Value(static_cast<double>(v.admission_generation.value()))},
       {"authoring_allowed", Value(v.authoring_allowed)}});
 }
+/// The one typed error as the RPC's `error`: the schema's canonical LinkError
+/// form, its producer named as `producer` when it has none of its own.
 Value ErrorValue(const core::ErrorDTO &v, const std::string_view producer) {
-  Value::Object details;
-  for (const auto &[key, value] : v.details)
-    details.emplace_back(key, Value(value));
-  return Value(Value::Object{{"code", Value(v.code)},
-                             {"details", Value(std::move(details))},
-                             {"message", Value(v.message)},
-                             {"producer", Value(std::string(producer))}});
+  if (!v.producer.empty()) return Value(core::ErrorCanonicalValue(v));
+  auto named = v;
+  named.producer = std::string(producer);
+  return Value(core::ErrorCanonicalValue(named));
 }
 bool IsCommand(std::string_view v) {
   return v == "cell_admission_get" ||
@@ -496,9 +498,7 @@ Value ProgramRunnerLossValue(const core::ProgramRunnerContactLossDTO &loss,
       {"application_start_id",
        Value(std::string(core::FormatApplicationStartId(application_start_id).data(), 16U))},
       {"failure_predicate", Value(loss.failure_predicate)},
-      {"message", Value(loss.message)},
-      {"fault_code", OptionalValue(loss.fault_code,
-                                   [](const std::string &code) { return Value(code); })},
+      {"error", Value(core::ErrorCanonicalValue(loss.error))},
       {"established_cycle", Value(Value::Object{
           {"cycle_generation", Value(static_cast<double>(cycle.cycle_generation))},
           {"state", Value(std::string(core::to_string(cycle.state)))},

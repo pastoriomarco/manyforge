@@ -56,10 +56,6 @@ constexpr std::uint64_t kRun = 7U;
 
 [[nodiscard]] std::string Str(const flatbuffers::String *text) { return text != nullptr ? text->str() : std::string{}; }
 
-[[nodiscard]] core::ErrorDTO Error(std::string code, std::string message) {
-  return core::ErrorDTO{std::move(code), std::move(message), {}};
-}
-
 // ---------------------------------------------------------------------------
 // Request frames (the engine's side)
 
@@ -270,7 +266,11 @@ class FakeHost final : public EngineHost {
   bool grasp_evidence_value{true};
   /// The required-input wait, scripted per wait (index in wait order);
   /// unset: met at once (or at the cancel with `inputs_wait_for_cancel`).
-  std::function<bool(std::size_t, std::stop_token)> await_input;
+  // An input wait: the awaited input's index, the command's deadline (none: no
+  // time limit) and the cancel, as the host port's AwaitInput receives them.
+  std::function<bool(std::size_t, std::optional<std::chrono::steady_clock::time_point>,
+                     std::stop_token)>
+      await_input;
   /// The level each read answers, scripted per read (index in read order);
   /// unset: `grasp_evidence_value`.
   std::function<bool(std::size_t)> read_input;
@@ -333,7 +333,7 @@ class FakeHost final : public EngineHost {
   std::variant<Offset<link::PlanningJob>, core::ErrorDTO> PlanJob(link::Command, const void *, Builder &,
                                                                   const JobAccepted &,
                                                                   std::stop_token) noexcept override {
-    return Error("engine_request_not_available", "not wired");
+    return core::MakeError("engine_request_not_available");
   }
   std::variant<OpenRunRead, core::ErrorDTO> OpenRun(std::uint64_t, const link::OpenRunMembers &,
                                                     er::RunCapacities &capacities) noexcept override {
@@ -381,7 +381,7 @@ class FakeHost final : public EngineHost {
     return link::ActionOutcome::succeeded;
   }
   std::variant<bool, core::ErrorDTO> AwaitInput(std::uint64_t, const NodeKey &, const PneumaticInput &,
-                                                std::optional<std::chrono::steady_clock::time_point>,
+                                                std::optional<std::chrono::steady_clock::time_point> deadline,
                                                 std::stop_token cancel) noexcept override {
     std::size_t index = 0U;
     {
@@ -389,7 +389,7 @@ class FakeHost final : public EngineHost {
       index = awaited_++;
       steps_.emplace_back("input");
     }
-    if (await_input) return await_input(index, cancel);
+    if (await_input) return await_input(index, deadline, cancel);
     if (!inputs_wait_for_cancel) return true;
     std::mutex mutex;
     std::condition_variable_any changed;
@@ -420,7 +420,7 @@ class FakeHost final : public EngineHost {
   }
   std::variant<SimulationEnd, core::ErrorDTO> Simulate(link::L1Request, const void *,
                                                        std::stop_token) noexcept override {
-    return Error("engine_request_not_available", "not wired");
+    return core::MakeError("engine_request_not_available");
   }
 
  private:
@@ -554,7 +554,9 @@ TEST_F(Bench, ConfirmationRewatchesChangedInputWithoutRewritingValves) {
   // again), then both are read again (`read closed` twice).
   std::atomic<bool> part{true};
   std::atomic<bool> part_at_logical{false};
-  host.await_input = [&part](std::size_t index, std::stop_token) {
+  host.await_input = [&part](std::size_t index,
+                             std::optional<std::chrono::steady_clock::time_point>,
+                             std::stop_token) {
     if (index == 2U) part = true;  // watched again: it holds again
     return true;
   };
@@ -599,11 +601,18 @@ TEST_F(Bench, InputWaitWithZeroDwellHasNoDeadline) {
 // the command fails without a logical position.
 TEST_F(Bench, InputWaitWithPositiveDwellExpires) {
   host.plan = Plan(1U, false);
-  host.await_input = [](std::size_t, std::stop_token cancel) {
+  // The input never reads its expected value: like the host port, the wait
+  // ends at the command's deadline (or its cancel), unmet.
+  host.await_input = [](std::size_t,
+                        const std::optional<std::chrono::steady_clock::time_point> deadline,
+                        std::stop_token cancel) {
+    EXPECT_TRUE(deadline.has_value());
     std::mutex mutex;
     std::condition_variable_any changed;
     std::unique_lock lock(mutex);
-    changed.wait_for(lock, cancel, 2 * kBound, [] { return false; });
+    changed.wait_until(lock, cancel,
+                       deadline.value_or(std::chrono::steady_clock::now() + 2 * kBound),
+                       [] { return false; });
     return false;
   };
   Route(330U, Row::gripper_gripper_command, Gripper(), GripperCommand(kClose, 0.5));
@@ -625,7 +634,7 @@ TEST_F(Bench, FailedValveWriteFailsTheCommandWithoutResendOrLaterWrites) {
   std::uint64_t id = 340U;
   std::size_t written = 0U;
   for (const char *code : {"io_output_write_failed", "io_output_acceptance_unknown", "cell_latched"}) {
-    host.valve_refusal = Error(code, "refused");
+    host.valve_refusal = core::MakeError(code);
     Route(id, Row::gripper_gripper_command, Gripper(), GripperCommand(kClose, 0.0));
     Expect(id, Frame::kAccepted);
     const auto result = Expect(id, Frame::kResult);

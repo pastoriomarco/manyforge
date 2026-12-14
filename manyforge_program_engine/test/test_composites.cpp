@@ -236,15 +236,15 @@ TEST(Parallel, AnInvalidResolvedPolicyIsAnInvalidInput) {
   ASSERT_EQ(observer.composite_failures.size(), 1U);
   const NodeFailure &failure = observer.composite_failures[0].second;
   EXPECT_EQ(failure.code(), "node_input_unavailable");
-  EXPECT_EQ(failure.message(),
-            "invalid input success_policy from blackboard_key 'policy': "
-            "parallel success_policy must be 'all' or 'one'");
-  manyforge::link::HistErrorDetailsNodeInputUnavailableIn details;
-  details.input_problem = manyforge::link::HistErrorDetailsNodeInputUnavailableInputProblem::invalid;
-  details.path = "success_policy";
-  details.source_kind = "blackboard_key";
-  details.source_reference = "policy";
-  EXPECT_EQ(failure, TypedError::Encode(failure.code(), failure.message(), details));
+  EXPECT_EQ(failure.reason(), std::nullopt);
+  const CanonicalValue::Object details = PresentedDetails(failure);
+  EXPECT_EQ(Member(details, "input_problem"), Text("invalid"));
+  EXPECT_EQ(Member(details, "path"), Text("success_policy"));
+  EXPECT_EQ(Member(details, "source_kind"), Text("blackboard_key"));
+  EXPECT_EQ(Member(details, "source_reference"), Text("policy"));
+  const CanonicalValue::Object &problem = Member(details, "problem").as_object();
+  EXPECT_EQ(Member(problem, "path"), Text("success_policy"));
+  EXPECT_EQ(Member(problem, "problem"), Text("invalid_value"));
 }
 
 TEST(Parallel, ItsPolicyIsResolvedPerAttempt) {

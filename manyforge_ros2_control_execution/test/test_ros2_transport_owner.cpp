@@ -985,21 +985,20 @@ TEST(Ros2TransportOwner, CreationRefusesWhileClosingThenRunsAfterJoin) {
   const bool exited = Ros2TransportOwnerTestPeer::wait_owner_exit(resources);
   bool created = false;
   std::string code;
-  std::string reason;
+  std::optional<core::ErrorReason> reason;
   if (exited) {
     try {
       resources.invoke_creation([&] { created = true; });
     } catch (const core::TypedError &error) {
       code = error.code();
-      const auto found = error.details().find("reason");
-      if (found != error.details().end()) reason = found->second;
+      if (error.error().reason) reason = *error.error().reason;
     }
   }
   Ros2TransportOwnerTestPeer::release_foreign_invocation(resources);
   closing.get();
   ASSERT_TRUE(exited);
   EXPECT_EQ(code, "component_not_ready");
-  EXPECT_EQ(reason, "owner_closing");
+  EXPECT_EQ(reason, core::ErrorReason::owner_closing);
   EXPECT_FALSE(created);
   const auto caller = std::this_thread::get_id();
   std::thread::id actual;

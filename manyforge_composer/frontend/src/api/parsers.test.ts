@@ -831,31 +831,40 @@ describe('Program product projections', () => {
       active_operation_count: 1,
       operation_failures: [],
       reason_code: null,
-      message: '',
-      details: null,
+      error: null,
       origin: null,
       halt: null,
     };
   }
 
   function failedRunStatus(
-    details: unknown,
+    error: unknown,
     origin: unknown = { kind: 'owner', node_instance_id: 'move', owner_api: 'scene.frames' },
   ): Record<string, unknown> {
     return {
       ...runStatus('failed'),
       tree_status: 'failure',
       node_statuses: { root: 'failure', move: 'failure' },
-      reason_code: 'owner_request_failed',
-      message: 'frame role tool0 is not available',
-      details,
+      reason_code: null,
+      error,
       origin,
     };
   }
 
+  /** A recovery offer's reason, parsed from its flat `details` and `origin`. */
+  function offerReason(
+    details: unknown,
+    origin: unknown = { kind: 'program_node', node_instance_id: 'move', owner_api: null },
+  ) {
+    return parseProgramRuntimeControlProjection({
+      ...runtimeControlsProjection(),
+      recovery_offer: { ...recoveryOffer(), details, origin },
+    }).recoveryOffer?.reason;
+  }
+
   function recoveryOffer(): Record<string, unknown> {
     return {
-      schema_version: 'manyforge.cycle_recovery_offer.v6',
+      schema_version: 'manyforge.cycle_recovery_offer.v7',
       offer_id: digestA,
       offer_revision: 1,
       generated_at_ns: 10,
@@ -885,7 +894,6 @@ describe('Program product projections', () => {
         disabled_reason_code: null,
       }],
       reason_code: 'node_input_unavailable',
-      message: "missing input duration_s from blackboard_key 'delay'",
       details: {
         input_problem: 'missing',
         path: 'duration_s',
@@ -1203,7 +1211,7 @@ describe('Program product projections', () => {
       operator_facing_run_revision: 3,
       operation: { operation_id: 5, operation_revision: 2 },
       resource_ids: ['lite6_robot.arm.coordinate.000000'],
-      failure: { code: 'planning_failed', message: 'original failure' },
+      failure: { code: 'planning_failed', details: {}, producer: 'program_runner' },
       recovery_class: 'failed_validation', terminal_facts: [{ kind: 'local_failure', effect: 'no_effect' }] };
   }
 
@@ -1224,7 +1232,7 @@ describe('Program product projections', () => {
       operatorFacingRunRevision: 3,
       operation: { operationId: 5, operationRevision: 2 },
       resourceIds: ['lite6_robot.arm.coordinate.000000'],
-      failure: { code: 'planning_failed', message: 'original failure' },
+      failure: { code: 'planning_failed', details: {}, producer: 'program_runner' },
       recoveryClass: 'failed_validation', terminalFacts: [{ kind: 'local_failure', effect: 'no_effect' }] }]);
   });
 
@@ -1233,12 +1241,11 @@ describe('Program product projections', () => {
     row.operator_facing_run_revision = Number.MAX_SAFE_INTEGER;
     row.operation.operation_revision = Number.MAX_SAFE_INTEGER;
     row.node_instance_id = 'é'.repeat(64); // Exactly 128 UTF-8 bytes.
-    row.failure.message = '';
     row.resource_ids = ['\uE000', '\u{10000}']; // Python order differs from UTF-16 sort.
     row.terminal_facts = []; // No terminal facts are inferred.
     expect(parseProgramRunStatus({ ...runStatus(), operation_failures: [row] }).operationFailures[0])
       .toMatchObject({ nodeInstanceId: row.node_instance_id, resourceIds: row.resource_ids,
-        operatorFacingRunRevision: Number.MAX_SAFE_INTEGER, failure: { message: '' }, terminalFacts: [] });
+        operatorFacingRunRevision: Number.MAX_SAFE_INTEGER, failure: { producer: 'program_runner' }, terminalFacts: [] });
   });
 
   it.each([null, {}, Array(4097).fill(operationFailureRow())])(
@@ -1269,9 +1276,11 @@ describe('Program product projections', () => {
     { ...operationFailureRow(), resource_ids: ['a', 'a'] },
     { ...operationFailureRow(), resource_ids: ['a'.repeat(1025)] },
     { ...operationFailureRow(), resource_ids: Array.from({ length: 4097 }, (_, index) => String(index).padStart(4, '0')) },
-    { ...operationFailureRow(), failure: { code: '', message: '' } },
-    { ...operationFailureRow(), failure: { code: 'failed', message: 'é'.repeat(2049) } },
-    { ...operationFailureRow(), failure: { code: 'failed', message: '', extra: true } },
+    { ...operationFailureRow(), failure: { code: '', details: {}, producer: 'x' } },
+    { ...operationFailureRow(), failure: { code: 'failed', message: 'text', details: {}, producer: 'x' } },
+    { ...operationFailureRow(), failure: { code: 'failed', details: {} } },
+    { ...operationFailureRow(), failure: { code: 'failed', details: {}, producer: '' } },
+    { ...operationFailureRow(), failure: { code: 'failed', details: [], producer: 'x' } },
     { ...operationFailureRow(), recovery_class: '' },
     { ...operationFailureRow(), terminal_facts: [{ kind: 'failed', effect: '', extra: true }] },
     { ...operationFailureRow(), terminal_facts: [{ kind: 'failed', effect: 1 }] },
@@ -1405,96 +1414,79 @@ describe('Program product projections', () => {
     } }).runEnd).toEqual({ end_reason: 'stopped', details: { stopped_by: 'rule', rule_id: 'door' } });
     expect(parseProgramRunStatus({ ...runStatus(), run_end: {
       end_reason: 'cell_fault',
-      details: { component_id: 'lite6_robot', error: { code: 'fault_protective_stop', message: 'protective stop' } },
+      details: { component_id: 'lite6_robot', error: { code: 'fault_protective_stop', details: {}, producer: 'execution_host' } },
     } }).runEnd).toEqual({ end_reason: 'cell_fault',
-      details: { component_id: 'lite6_robot', error: { code: 'fault_protective_stop', message: 'protective stop' } } });
+      details: { component_id: 'lite6_robot', error: { code: 'fault_protective_stop', details: {}, producer: 'execution_host' } } });
     expect(() => parseProgramRunStatus({ ...runStatus(), run_end: { end_reason: 'aborted', details: {} } }))
       .toThrow(/end_reason/);
   });
 
-  it('carries a run failure as one structured error', () => {
-    const status = parseProgramRunStatus(failedRunStatus({
+  it('carries a run failure as its typed error whole', () => {
+    const error = {
+      code: 'owner_request_failed',
       reason: 'frame_unresolved',
-      reference_type: 'component_frame',
-      reference_id: 'tool0',
-      component_id: 'arm',
-      retryable: false,
-    }));
+      details: { reference_type: 'component_frame', reference_id: 'tool0', nested: { retryable: false } },
+      producer: 'scene',
+      cause: { code: 'frame_missing', producer: 'scene' },
+      external_text: { text: 'outside', cut: false },
+    };
+    const status = parseProgramRunStatus(failedRunStatus(error));
 
-    expect(status.reason).toEqual({
+    expect(status.error).toEqual({
       code: 'owner_request_failed',
-      message: 'frame role tool0 is not available',
-      details: {
-        reason: 'frame_unresolved',
-        reference_type: 'component_frame',
-        reference_id: 'tool0',
-        component_id: 'arm',
-        retryable: false,
-      },
-      origin: { kind: 'owner', nodeInstanceId: 'move', ownerApi: 'scene.frames' },
+      reason: 'frame_unresolved',
+      details: error.details,
+      producer: 'scene',
+      cause: error.cause,
+      external_text: error.external_text,
     });
-    expect(status.message).toBe('frame role tool0 is not available');
-    expect(parseProgramRunStatus(runStatus()).reason).toBeNull();
-    const stopped = { ...runStatus('stopped'), reason_code: 'operator_stop', message: 'Stopped' };
-    expect(parseProgramRunStatus(stopped).reason).toEqual({
-      code: 'operator_stop', message: 'Stopped', details: null, origin: null,
-    });
+    expect(status.reasonCode).toBeNull();
+    expect(status.origin).toEqual({ kind: 'owner', nodeInstanceId: 'move', ownerApi: 'scene.frames' });
+    expect(parseProgramRunStatus(failedRunStatus({
+      code: 'owner_request_failed', details: {}, producer: 'scene',
+    }, null)).error).toEqual({ code: 'owner_request_failed', details: {}, producer: 'scene' });
+    const idle = parseProgramRunStatus(runStatus());
+    expect(idle.error).toBeNull();
+    expect(idle.reasonCode).toBeNull();
+    // A hold's outcome code alone: no error.
+    const stopped = { ...runStatus('stopped'), reason_code: 'operator_stop' };
+    expect(parseProgramRunStatus(stopped)).toMatchObject({ error: null, reasonCode: 'operator_stop', origin: null });
   });
 
-  it('accepts a retained failed run migrated without details or origin', () => {
-    expect(parseProgramRunStatus(failedRunStatus(null, null)).reason).toEqual({
-      code: 'owner_request_failed',
-      message: 'frame role tool0 is not available',
-      details: null,
-      origin: null,
-    });
-  });
-
-  it('refuses failure details outside their registered bounds', () => {
-    expect(() => parseProgramRunStatus(failedRunStatus({ stack: 'trace' })))
-      .toThrow(/registered failure-detail key/);
-    expect(() => parseProgramRunStatus(failedRunStatus({ reason: { nested: true } })))
-      .toThrow(/scalar failure detail/);
-    expect(() => parseProgramRunStatus(failedRunStatus({ reason: ['a'] })))
-      .toThrow(/scalar failure detail/);
-    expect(() => parseProgramRunStatus(failedRunStatus({ retryable: 2 ** 53 })))
-      .toThrow(/scalar failure detail/);
-    expect(parseProgramRunStatus(failedRunStatus({ retryable: -1.5 }))
-      .reason?.details?.retryable).toBe(-1.5);
-    expect(() => parseProgramRunStatus(failedRunStatus({ reason: 'é'.repeat(129) })))
-      .toThrow(/at most 256 bytes/);
-    expect(parseProgramRunStatus(failedRunStatus({ reason: 'é'.repeat(128) }))
-      .reason?.details?.reason).toBe('é'.repeat(128));
-    expect(() => parseProgramRunStatus(failedRunStatus([]))).toThrow(/an object/);
-    const keys = [
-      'reason', 'reference_type', 'reference_id', 'input_problem',
-      'path', 'source_kind', 'source_reference', 'rule_id', 'component_id', 'retryable', 'required_action',
-    ];
-    const large = Object.fromEntries(keys.map((key) => [key, 'x'.repeat(200)]));
-    expect(() => parseProgramRunStatus(failedRunStatus(large)))
-      .toThrow(/at most 2048 bytes/);
-    expect(() => parseProgramRunStatus(failedRunStatus(
-      { retryable: true },
-      null,
-    ))).toThrow(/null unless the record names a failure origin/);
+  it('refuses a run error outside its typed shape', () => {
+    const typed = { code: 'owner_request_failed', details: {}, producer: 'scene' };
+    expect(() => parseProgramRunStatus(failedRunStatus({ code: typed.code, details: {} }))).toThrow(/programRun\.error must be an object/);
+    expect(() => parseProgramRunStatus(failedRunStatus({ ...typed, producer: '' }))).toThrow(/error\.producer/);
+    expect(() => parseProgramRunStatus(failedRunStatus({ ...typed, details: [] }))).toThrow(/error\.details must be an object/);
+    expect(() => parseProgramRunStatus({ ...failedRunStatus(typed), reason_code: 'owner_request_failed' }))
+      .toThrow(/null when the run has an error/);
+    expect(() => parseProgramRunStatus({ ...runStatus(), message: '' })).toThrow(/programRun must be an object/);
+    expect(() => parseProgramRunStatus({ ...runStatus(), details: null })).toThrow(/programRun must be an object/);
     expect(() => parseProgramRunStatus({
       ...runStatus(),
       origin: { kind: 'program_runner', node_instance_id: null, owner_api: null },
     })).toThrow(/null when the run names no reason/);
   });
 
-  it('preserves a qualified signal in failure details and enforces its byte bound', () => {
-    const details = { reference_type: 'signal', reference: {
+  it('accepts a recovery offer without details or origin', () => {
+    expect(offerReason(null, null)).toEqual({
+      code: 'node_input_unavailable',
+      details: null,
+      origin: null,
+    });
+  });
+
+  it('carries the offer details as the typed ErrorDetails whole', () => {
+    const details = { sequence_id: 'pick-sequence-1', reference_type: 'signal', reference: {
       component_id: 'robot', signal_name: 'é'.repeat(256),
     } };
-    expect(parseProgramRunStatus(failedRunStatus(details)).reason?.details).toEqual(details);
-    expect(() => parseProgramRunStatus(failedRunStatus({
-      ...details, reference: { ...details.reference, signal_name: `${details.reference.signal_name}x` },
-    }))).toThrow(/bounded qualified reference/);
+    expect(offerReason(details)?.details).toEqual(details);
+    expect(() => offerReason([])).toThrow(/JSON object/);
+    expect(() => offerReason('x')).toThrow(/JSON object/);
   });
 
   it('refuses failure origins outside their kinds', () => {
-    const origin = (value: unknown) => parseProgramRunStatus(failedRunStatus(null, value)).reason?.origin;
+    const origin = (value: unknown) => offerReason(null, value)?.origin;
     expect(origin({ kind: 'program_runner', node_instance_id: null, owner_api: null }))
       .toEqual({ kind: 'program_runner', nodeInstanceId: null, ownerApi: null });
     expect(origin({ kind: 'owner', node_instance_id: 'move', owner_api: null }))
@@ -1626,7 +1618,6 @@ describe('Program product projections', () => {
 
     expect(offer?.reason).toEqual({
       code: 'node_input_unavailable',
-      message: "missing input duration_s from blackboard_key 'delay'",
       details: {
         input_problem: 'missing',
         path: 'duration_s',
@@ -1635,24 +1626,23 @@ describe('Program product projections', () => {
       },
       origin: { kind: 'program_node', nodeInstanceId: 'move', ownerApi: null },
     });
-    const withoutMessage = recoveryOffer();
-    delete withoutMessage.message;
+    // v7 carries no `message`; `reason` is optional and a non-empty token.
     expect(() => parseProgramRuntimeControlProjection({
       ...runtimeControlsProjection(),
-      recovery_offer: withoutMessage,
-    })).toThrow(/exactly/);
+      recovery_offer: { ...recoveryOffer(), message: 'text' },
+    })).toThrow();
     expect(() => parseProgramRuntimeControlProjection({
       ...runtimeControlsProjection(),
-      recovery_offer: { ...recoveryOffer(), message: 'é'.repeat(2049) },
-    })).toThrow(/at most 4096 bytes/);
+      recovery_offer: { ...recoveryOffer(), reason: '' },
+    })).toThrow(/reason/);
     expect(parseProgramRuntimeControlProjection({
       ...runtimeControlsProjection(),
-      recovery_offer: { ...recoveryOffer(), message: 'é'.repeat(2048) },
-    }).recoveryOffer?.reason.message).toBe('é'.repeat(2048));
+      recovery_offer: { ...recoveryOffer(), reason: 'input_missing' },
+    }).recoveryOffer?.reason.reason).toBe('input_missing');
     expect(() => parseProgramRuntimeControlProjection({
       ...runtimeControlsProjection(),
       recovery_offer: { ...recoveryOffer(), schema_version: 'manyforge.cycle_recovery_offer.v5' },
-    })).toThrow(/cycle_recovery_offer.v6/);
+    })).toThrow(/cycle_recovery_offer.v7/);
     // Omitted stop scope stays omitted: zero is Unlimited and the used count
     // may exceed the finite configured range.
     expect(offer?.policy).toEqual({ allowIntervention: true, maxRetries: 0 });
@@ -1668,10 +1658,6 @@ describe('Program product projections', () => {
         recovery_offer: { ...recoveryOffer(), policy },
       })).toThrow();
     }
-    expect(() => parseProgramRuntimeControlProjection({
-      ...runtimeControlsProjection(),
-      recovery_offer: { ...recoveryOffer(), details: { secret: 'x' } },
-    })).toThrow(/registered failure-detail key/);
   });
 
   it('exposes a Composer ErrorDTO as a structured error without an origin', () => {
@@ -2143,8 +2129,8 @@ describe('Program product projections', () => {
     const row = {
       kind: 'program_apply', request_key: '1'.repeat(32), step: 'applying',
       step_source: { status: 'manager_apply', apply_id: 1, apply_generation: 1 },
-      accepted_at_ns: '10',
-      end: { outcome: 'succeeded', code: null, details: null, finished_at_ns: '20' },
+      accepted_at_ns: '10', components: null,
+      end: { outcome: 'succeeded', error: null, finished_at_ns: '20' },
     };
     const reply = { schema_version: 'manyforge.apply_command_reply.v1', command: row };
     expect(parseApplyCommandReply(reply).stepSource)
@@ -3948,14 +3934,11 @@ describe('headless projection parsers', () => {
       ...base,
       failure_acknowledgement: 'available',
       failure: {
-        cause_code: 'stale_generation',
-        cause_details: { reason: 'expected_generation_stale' },
-        code: 'apply_admission_failed',
+        error: { code: 'apply_admission_failed', reason: null, details: {}, producer: 'kernel',
+          cause: { code: 'stale_generation', reason: null, producer: 'kernel' } },
         effect_boundary: 'before_effect',
         effect_disposition: 'known',
-        message: 'Apply refused before effects began.',
         phase: 'runtime_converged',
-        producer: 'kernel',
       },
       state: 'failed',
     };
@@ -3985,14 +3968,11 @@ describe('headless projection parsers', () => {
     const failed = parseManagerApplyStatus({
       ...base,
       failure: {
-        cause_code: 'stale_generation',
-        cause_details: { reason: 'expected_generation_stale' },
-        code: 'runtime_initialization_failed',
+        error: { code: 'runtime_initialization_failed', reason: null, details: {}, producer: 'kernel',
+          cause: { code: 'stale_generation', reason: null, producer: 'kernel' } },
         effect_boundary: 'unknown',
         effect_disposition: 'unknown',
-        message: 'replacement state could not be established',
         phase: 'runtime_converged',
-        producer: 'kernel',
       },
       state: 'unknown_effect',
     });
@@ -4003,39 +3983,31 @@ describe('headless projection parsers', () => {
       const ended = parseManagerApplyStatus({
         ...base,
         failure: {
-          cause_code: code,
-          cause_details: {},
-          code,
+          error: { code, reason: null, details: {}, producer: 'component_manager' },
           effect_boundary: 'unknown',
           effect_disposition: 'unknown',
-          message: 'the Apply ended',
           phase: 'runtime_converged',
-          producer: 'component_manager',
         },
         state: 'unknown_effect',
       });
       expect(ended.state).toBe('unknown_effect');
-      expect(ended.failure).toMatchObject({ code, causeCode: code, effectDisposition: 'unknown' });
+      expect(ended.failure).toMatchObject({ error: { code }, effectDisposition: 'unknown' });
     }
     expect(failed.failure?.effectDisposition).toBe('unknown');
     expect(failed.failure).toMatchObject({
-      causeCode: 'stale_generation',
-      causeDetails: { reason: 'expected_generation_stale' },
-      producer: 'kernel',
+      error: { code: 'runtime_initialization_failed', producer: 'kernel',
+        cause: { code: 'stale_generation', producer: 'kernel' } },
       effectBoundary: 'unknown',
     });
     expect(() => parseManagerApplyStatus({
       ...base,
       failure_acknowledgement: 'acknowledged',
       failure: {
-        cause_code: 'stale_generation',
-        cause_details: { reason: 'expected_generation_stale' },
-        code: 'runtime_initialization_failed',
+        error: { code: 'runtime_initialization_failed', reason: null, details: {}, producer: 'kernel',
+          cause: { code: 'stale_generation', reason: null, producer: 'kernel' } },
         effect_boundary: 'unknown',
         effect_disposition: 'unknown',
-        message: 'replacement state could not be established',
         phase: 'runtime_converged',
-        producer: 'kernel',
       },
       state: 'unknown_effect',
     })).toThrow(/available or acknowledged only/);
@@ -4043,14 +4015,10 @@ describe('headless projection parsers', () => {
       ...base,
       failure_acknowledgement: 'available',
       failure: {
-        cause_code: 'runtime_convergence_failed',
-        cause_details: {},
-        code: 'runtime_convergence_failed',
+        error: { code: 'planned_maintenance_initialization_failed', reason: null, details: {}, producer: 'component_manager' },
         effect_boundary: 'unknown',
         effect_disposition: 'known',
-        message: 'Runtime convergence failed.',
         phase: 'runtime_converged',
-        producer: 'component_manager',
       },
       state: 'failed',
     })).toThrow(/available or acknowledged only/);
@@ -4058,14 +4026,10 @@ describe('headless projection parsers', () => {
       ...base,
       failure_acknowledgement: 'acknowledged',
       failure: {
-        cause_code: 'runtime_convergence_failed',
-        cause_details: {},
-        code: 'runtime_convergence_failed',
+        error: { code: 'planned_maintenance_initialization_failed', reason: null, details: {}, producer: 'component_manager' },
         effect_boundary: 'unknown',
         effect_disposition: 'known',
-        message: 'Runtime convergence failed.',
         phase: 'runtime_converged',
-        producer: 'component_manager',
       },
       state: 'failed',
     })).toThrow(/available or acknowledged only/);
@@ -4084,14 +4048,10 @@ describe('headless projection parsers', () => {
     expect(() => parseManagerApplyStatus({
       ...base,
       failure: {
-        cause_code: 'runtime_initialization_failed',
-        cause_details: {},
-        code: 'runtime_initialization_failed',
+        error: { code: 'runtime_initialization_failed', reason: null, details: {}, producer: 'component_manager' },
         effect_boundary: 'unknown',
         effect_disposition: 'known',
-        message: 'mismatched disposition',
         phase: 'runtime_converged',
-        producer: 'component_manager',
       },
       state: 'unknown_effect',
     })).toThrow(/unknown/);
@@ -4231,11 +4191,13 @@ describe('headless projection parsers', () => {
     const faulted = structuredClone(statusWire);
     (faulted.status as Record<string, unknown>).fault = {
       code: 'manager_descriptors_exhausted',
-      details: { cause: 'process_limit', listener: 'manager_command' },
+      details: {},
+      producer: '',
+      reason: 'process_descriptor_limit',
     };
     expect(parseManagerStatusProjection(faulted).status.fault).toEqual({
       code: 'manager_descriptors_exhausted',
-      details: { cause: 'process_limit', listener: 'manager_command' },
+      reason: 'process_descriptor_limit',
     });
     (faulted.status as Record<string, unknown>).fault = { code: 'manager_descriptors_exhausted' };
     expect(() => parseManagerStatusProjection(faulted)).toThrow();
@@ -4389,7 +4351,7 @@ describe('headless projection parsers', () => {
         sequence: 7,
         application_start_id: '3f9a0000000000a1',
         event: {
-          schema_version: 'manyforge.historian_event_summary.v3',
+          schema_version: 'manyforge.historian_event_summary.v4',
           condition_severity: 'ERROR',
           occurred_at_utc_ns: '1785931200000000000',
           clock_owner: 'headless:test-epoch',
@@ -4400,7 +4362,6 @@ describe('headless projection parsers', () => {
           severity: 'INFO',
           occurred_at_ns: '9007199254740992',
           occurred_at_wall: '2026-08-05T12:00:00Z',
-          message: 'operator alarm activated',
           program_run_id: null,
           operation_id: null,
           condition_id: 'condition-1',
@@ -4443,6 +4404,22 @@ describe('headless projection parsers', () => {
     const textIds = structuredClone(wire);
     Object.assign(textIds.events[0]!.event, { operation_id: 'operation.1.7' });
     expect(() => parseHistorianPage(textIds)).toThrow();
+    // The record's typed error: code and reason are omittable, never null.
+    expect(page.events[0]?.event).not.toHaveProperty('code');
+    expect(page.events[0]?.event).not.toHaveProperty('reason');
+    const typed = structuredClone(wire);
+    Object.assign(typed.events[0]!.event, { code: 'planning_failed', reason: 'no_solution' });
+    expect(parseHistorianPage(typed).events[0]?.event).toMatchObject({
+      code: 'planning_failed', reason: 'no_solution',
+    });
+    const codeOnly = structuredClone(wire);
+    Object.assign(codeOnly.events[0]!.event, { code: 'planning_failed' });
+    expect(parseHistorianPage(codeOnly).events[0]?.event).not.toHaveProperty('reason');
+    for (const absent of [{ code: null }, { reason: null }, { code: '' }, { code: 7 }]) {
+      const invalid = structuredClone(wire);
+      Object.assign(invalid.events[0]!.event, absent);
+      expect(() => parseHistorianPage(invalid)).toThrow();
+    }
   });
 
   it('accepts typed exact historian detail availability unions', () => {
@@ -4517,6 +4494,46 @@ describe('addressed Robot Control parsers', () => {
         ...response, operation: { ...response.operation, participants: [participant] },
       })).toThrow();
     }
+  });
+
+  it('parses a runtime-scale reason as the owner\'s typed error (live regression)', () => {
+    const control = {
+      active_control_configuration_generation: null,
+      active_control_configuration_id: null,
+      active_operation_id: null,
+      active_operation_revision: null,
+      active_operation_scale_generation: null,
+      application_state: null,
+      control_binding_id: null,
+      control_binding_revision: null,
+      control_domain_id: null,
+      control_domain_revision: null,
+      control_generation: 0,
+      effective_scale: null,
+      frozen: false,
+      reason: {
+        code: 'invalid_state_transition', details: {}, producer: 'kernel',
+        reason: 'runtime_route_configuration_not_ready',
+      },
+      requested_scale: 1,
+      scaling_domain_id: null,
+      selector: { component_id: 'robot', program_binding_id: 'binding-program-1', command_target_id: 'arm' },
+      supported: false,
+    };
+    const status = parseRuntimeScaleControlStatus({
+      api_version: 'manyforge.execution_command_response.v7',
+      command: 'get_runtime_scale_control', ok: true, runtime_scale_control: control,
+    });
+    expect(status.reason).toMatchObject({
+      code: 'invalid_state_transition', producer: 'kernel',
+      reason: 'runtime_route_configuration_not_ready',
+    });
+    // The retired {code, details, message} form is refused.
+    expect(() => parseRuntimeScaleControlStatus({
+      api_version: 'manyforge.execution_command_response.v7',
+      command: 'get_runtime_scale_control', ok: true,
+      runtime_scale_control: { ...control, reason: { code: 'x', details: {}, message: 'text' } },
+    })).toThrow();
   });
 
   it('parses the persistent runtime-scale control without making its operation evidence routable', () => {
@@ -5300,11 +5317,13 @@ describe('addressed Robot Control parsers', () => {
     // An unreadable Stop metadata source is published as null plus the
     // owner's error: a fact about the target, not a malformed snapshot.
     const unreadable = {
-      code: 'invalid_request', details: {}, message: 'Stop metadata is outside the exact composed binding',
+      code: 'invalid_request', details: {}, producer: 'execution_host',
     };
     expect(withStop(null, unreadable).directControlTargets[0].stopResponse).toBeUndefined();
     expect(() => withStop(stopResponse, unreadable)).toThrow(/only without a Stop response/);
     expect(() => withStop(null, { code: 'x' })).toThrow();
+    // The retired {code, message} form is refused.
+    expect(() => withStop(null, { code: 'invalid_request', message: 'text', details: {} })).toThrow();
 
     // Pneumatic dwell may be zero; position duration stays strictly positive.
     // The snapshot and paired targets/control delta use the same descriptor rule.

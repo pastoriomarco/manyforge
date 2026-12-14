@@ -10,6 +10,7 @@
 #include <manyforge_core/types/runtime_scale.hpp>
 #include <manyforge_core/types/stop_event.hpp>
 #include <manyforge_core/types/strong_id.hpp>
+#include <manyforge_core/types/typed_error.hpp>
 #include <optional>
 #include <stdexcept>
 #include <utility>
@@ -94,6 +95,10 @@ struct OperationParticipantStateDTO final {
   /// for the stop pose of Move until signal and Probe search. Last field;
   /// the constructors leave it empty.
   std::optional<ParticipantFinalStateDTO> final_state{};
+  /// The terminal error is the final error of a pneumatic transaction (its
+  /// command reached a final result; the former `pneumatic_transaction_final`
+  /// detail, OD-518). The constructors leave it false.
+  bool pneumatic_transaction_final{};
 
   OperationParticipantStateDTO() = default;
 
@@ -132,7 +137,7 @@ struct OperationParticipantStateDTO final {
             kind, phase, supplied_progress, std::move(owned_resources), std::move(error), std::move(scope),
             std::move(fact), std::move(rules)) {
     if (provider.has_value() != provider_revision.has_value())
-      throw std::invalid_argument("participant capability provider identity is partial");
+      throw ProblemError("provider", ProblemKind::incomplete);
   }
 
   friend bool operator==(const OperationParticipantStateDTO&,

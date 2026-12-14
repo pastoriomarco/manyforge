@@ -342,7 +342,7 @@ TEST(ManagedProjectionRegistry,
   EXPECT_THROW(static_cast<void>(registry.Dispatch(
                    component_manager::detail::NativeProjectionHealthQuery{
                        Binding("arm-b")})),
-               std::runtime_error);
+               core::ProblemError);
   EXPECT_FALSE(registry
                    .FindCurrentProjectionRevision(core::ProjectionRevisionDTO{},
                                                   Binding("arm-a"))
@@ -350,6 +350,7 @@ TEST(ManagedProjectionRegistry,
   registry.ReclaimRetiredProjections();
 
   release.set_value();
+  // The fake's own verification failure passes through unchanged.
   EXPECT_THROW(static_cast<void>(preparing.get()), std::runtime_error);
   EXPECT_EQ(notifications.load(), 0U);
 
@@ -357,7 +358,7 @@ TEST(ManagedProjectionRegistry,
   EXPECT_THROW(static_cast<void>(registry.Dispatch(
                    component_manager::detail::NativeProjectionHealthQuery{
                        Binding("arm-a")})),
-               std::runtime_error);
+               core::ProblemError);
   EXPECT_EQ(notifications.load(), 0U);
 }
 
@@ -371,8 +372,8 @@ TEST(ManagedProjectionRegistry,
 
 TEST(NativeProjectionRpcCodec, HealthSelectorPreservesLegacyAndHasOneEncoding) {
   namespace detail = component_manager::detail;
-  // Frozen MFNPRPC7/tag-2 request, independent of codec writers.
-  static constexpr char legacy_bytes[] = "MFNPRPC7\x02"
+  // Frozen MFNPRPC8/tag-2 request, independent of codec writers.
+  static constexpr char legacy_bytes[] = "MFNPRPC8\x02"
                                          "\x00\x00\x00\x05"
                                          "arm-a"
                                          "\x00\x00\x00\x0e"
@@ -392,7 +393,7 @@ TEST(NativeProjectionRpcCodec, HealthSelectorPreservesLegacyAndHasOneEncoding) {
   EXPECT_FALSE(plain.selected_projection_revision.has_value());
   // An earlier version is refused like an unknown magic.
   auto old_version = legacy;
-  old_version[7] = '6';
+  old_version[7] = '7';
   EXPECT_THROW(static_cast<void>(
                    detail::DecodeNativeProjectionRpcRequest(old_version)),
                std::invalid_argument);
@@ -554,8 +555,8 @@ TEST(NativeProjectionRpcCodec, CommitPreflightRoundTripsWithoutACandidate) {
   policy.policy_id = "free_space";
   policy.revision = {3U, digest};
   policy.static_body_ids = {"body-a", "body-b"};
-  const core::ErrorDTO refusal{"invariant_violation", "delta does not apply",
-                               {{"reason", "native_projection_resolved_delta_mismatch"}}};
+  const core::ErrorDTO refusal = core::MakeError(
+      "invariant_violation", core::ErrorReason::native_projection_resolved_delta_mismatch);
   using PolicyResult =
       std::optional<std::variant<core::CollisionPolicySnapshot, core::ErrorDTO>>;
   for (const auto &effective_policy :
@@ -586,7 +587,7 @@ TEST(ManagedProjectionRegistry, CommitPreflightRefusesAnUnpreparedBinding) {
   EXPECT_THROW(static_cast<void>(registry.Dispatch(
                    component_manager::detail::NativeProjectionCommitPreflightRequest{
                        Binding("arm-a"), SelectedRevision()})),
-               std::runtime_error);
+               core::ProblemError);
 }
 
 /// A private directory removed with everything in it.

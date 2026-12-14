@@ -23,9 +23,9 @@
 namespace manyforge::roboplan_backend {
 namespace {
 
-[[noreturn]] void fail(const std::string &message) {
-  throw ControllerLaunchArtifactError("controller launch artifacts: " +
-                                      message);
+/// One unusable launch artifact: `path` is the field that is wrong.
+[[noreturn]] void fail(const std::string_view path, const core::ProblemKind kind) {
+  throw core::ProblemError(std::string(path), kind);
 }
 
 [[nodiscard]] bool is_ros_name_token(const std::string_view token) noexcept {
@@ -40,11 +40,10 @@ namespace {
   });
 }
 
-void require_token(const std::string_view value, const std::string_view role) {
-  if (!is_ros_name_token(value)) {
-    fail(std::string(role) + " '" + std::string(value) +
-         "' is not one bounded ROS name token");
-  }
+/// A ROS name token in `path`: not empty, at most 255 bytes, one name token.
+void require_token(const std::string_view value, const std::string_view path) {
+  if (!is_ros_name_token(value))
+    throw core::ProblemError(std::string(path), core::ProblemKind::invalid_identifier);
 }
 
 /// The shared launch's `hardware_remappings` value: `from=to` pairs joined
@@ -56,7 +55,7 @@ remapping_argument(const std::vector<std::pair<std::string, std::string>> &remap
     for (const auto &name : {from, to}) {
       if (name.empty() || name.front() != '/' ||
           name.find_first_of("=;") != std::string::npos) {
-        fail("remapping name '" + name + "' is not one absolute ROS name");
+        fail("remappings.name", core::ProblemKind::invalid_identifier);
       }
     }
     if (!out.empty()) out += ';';
@@ -69,12 +68,12 @@ remapping_argument(const std::vector<std::pair<std::string, std::string>> &remap
 [[nodiscard]] std::string yaml_double(const double value,
                                       const std::string_view what) {
   if (!std::isfinite(value) || !(value > 0.0)) {
-    fail(std::string(what) + " must be a finite positive number");
+    fail(what, core::ProblemKind::out_of_range);
   }
   char buffer[64];
   const int written = std::snprintf(buffer, sizeof(buffer), "%.17g", value);
   if (written <= 0 || static_cast<std::size_t>(written) >= sizeof(buffer)) {
-    fail("a numeric value could not be formatted");
+    fail("number", core::ProblemKind::invalid_value);
   }
   std::string text(buffer, static_cast<std::size_t>(written));
   if (text.find_first_of(".eE") == std::string::npos) text += ".0";
@@ -86,11 +85,11 @@ remapping_argument(const std::vector<std::pair<std::string, std::string>> &remap
 [[nodiscard]] std::string yaml_tolerance(const double value,
                                          const std::string_view what) {
   if (!std::isfinite(value) || !(value > 0.0)) {
-    fail(std::string(what) + " must be a finite positive number");
+    fail(what, core::ProblemKind::out_of_range);
   }
   char buffer[64];
   const auto [end, error] = std::to_chars(buffer, buffer + sizeof(buffer), value);
-  if (error != std::errc{}) fail("a numeric value could not be formatted");
+  if (error != std::errc{}) fail("number", core::ProblemKind::invalid_value);
   std::string text(buffer, end);
   if (text.find_first_of(".eE") == std::string::npos) text += ".0";
   return text;
@@ -139,14 +138,16 @@ void write_exact(const std::filesystem::path &path, const std::string &bytes) {
   const auto temporary = path.string() + ".partial";
   {
     std::ofstream stream(temporary, std::ios::binary | std::ios::trunc);
-    if (!stream) fail("cannot create " + temporary);
+    if (!stream) fail("artifacts.temporary", core::ProblemKind::integrity_failed);
     stream.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
     stream.flush();
-    if (!stream) fail("cannot write " + temporary);
+    if (!stream) fail("artifacts.temporary", core::ProblemKind::integrity_failed);
   }
   std::error_code error;
   std::filesystem::rename(temporary, path, error);
-  if (error) fail("cannot publish " + path.string() + ": " + error.message());
+  if (error)
+    throw core::ProblemError("artifacts.path", core::ProblemKind::integrity_failed,
+                              error.message());
 }
 
 [[nodiscard]] std::string json_string(const std::string_view value) {
@@ -199,8 +200,7 @@ std::size_t replace_all(std::string &text, const std::string_view token,
     };
     if (address.empty() || address.size() > 253U ||
         !std::all_of(address.begin(), address.end(), host_character)) {
-      fail("the component needs its device address from the site settings, got '" +
-           std::string(address) + "'");
+      fail("device_address_ref", core::ProblemKind::unknown_reference);
     }
     replace_all(text, kLaunchAddressToken, address);
   }
@@ -238,7 +238,7 @@ expand_controllers(const ModelLaneRow &row, const std::string &controllers,
       continue;
     }
     if (content == "joints: [__joint__]") {
-      if (arm.empty()) fail("the controllers list arm joints for a component without an arm");
+      if (arm.empty()) fail("controllers.arm_joints", core::ProblemKind::invalid_value);
       expanded.push_back(indentation(line) + "joints: [" + joint_list + "]");
       ++joint_lists;
       continue;
@@ -247,22 +247,21 @@ expand_controllers(const ModelLaneRow &row, const std::string &controllers,
       constexpr std::string_view kOpen = "__joint__: {";
       constexpr std::string_view kNullBound = "max_deceleration_on_cancel: null}";
       if (arm.empty() || !content.ends_with(kNullBound)) {
-        fail("the controllers' joint constraint has no arm or no cancel bound placeholder");
+        fail("controllers.joint_constraint", core::ProblemKind::missing);
       }
       const auto head = content.substr(kOpen.size(),
                                        content.size() - kOpen.size() - kNullBound.size());
       if (head.find("goal:") != std::string::npos) {
-        fail("the controllers carry their own goal constraint; the row's arrival "
-             "tolerance is the goal");
+        fail("controllers.joint_constraint", core::ProblemKind::not_allowed);
       }
       if (!row.arrival_tolerance_rad.has_value()) {
-        fail("the lane row of a robot needs arrival_tolerance_rad");
+        fail("lane_row.arrival_tolerance_rad", core::ProblemKind::missing);
       }
       for (const auto &joint : arm) {
         const auto found = instance.max_deceleration_on_cancel_rad_s2.find(joint);
         if (found == instance.max_deceleration_on_cancel_rad_s2.end()) {
-          fail("the deployment's operator Stop profile has no maximum "
-               "deceleration for arm joint '" + joint + "'");
+          fail("operator_stop.max_deceleration_on_cancel_rad_s2",
+               core::ProblemKind::missing);
         }
         expanded.push_back(
             indentation(line) + joint + ": {" + head + "goal: " +
@@ -281,33 +280,31 @@ expand_controllers(const ModelLaneRow &row, const std::string &controllers,
     }
     expanded.push_back(line);
   }
-  if (managers != 1U) fail("the controllers do not carry exactly one " +
-                           std::string(kTemplateManagerSelector) + " block");
+  if (managers != 1U) fail("controllers.controller_manager", core::ProblemKind::cardinality);
   if (!arm.empty() && (joint_lists == 0U || constraint_lines != 1U)) {
-    fail("the controllers of an arm need its joint list and exactly one joint "
-         "constraint placeholder");
+    fail("controllers.joint_constraint", core::ProblemKind::cardinality);
   }
   if (!instance.arm_deactivated && row.goal_time_s.has_value() && goal_times != 1U) {
-    fail("the controllers do not carry exactly one goal_time for the row's goal_time_s");
+    fail("controllers.goal_time", core::ProblemKind::cardinality);
   }
   for (const auto &[joint, limit] : instance.max_deceleration_on_cancel_rad_s2) {
     static_cast<void>(limit);
     if (std::find(arm.begin(), arm.end(), joint) == arm.end()) {
-      fail("the operator Stop profile names joint '" + joint +
-           "', which is not an arm joint of the binding");
+      fail("operator_stop.joints", core::ProblemKind::unknown_reference);
     }
   }
   std::string out = join_lines(expanded);
   if (instance.arm_deactivated) return out;  // no controller to name
-  require_token(row.controller, "lane row controller");
+  require_token(row.controller, "lane_row.controller");
   if (replace_all(out, "__controller__", row.controller) == 0U) {
-    fail("the controllers do not name the row's controller (__controller__)");
+    fail("controllers.__controller__", core::ProblemKind::missing);
   }
   if (out.find("__gripper_joint__") != std::string::npos) {
     if (!instance.gripper.has_value() || !instance.gripper->source_joint_name.has_value()) {
-      fail("the controllers name a gripper joint the component does not have");
+      fail("controllers.__gripper_joint__", core::ProblemKind::unknown_reference);
     }
-    require_token(*instance.gripper->source_joint_name, "gripper joint");
+    require_token(*instance.gripper->source_joint_name,
+                  "lane_row.gripper.source_joint_name");
     replace_all(out, "__gripper_joint__", *instance.gripper->source_joint_name);
   }
   return out;
@@ -320,10 +317,10 @@ reset_writer(const LaunchInstance &instance, const std::string &plugin,
              const std::optional<std::string> &command_echo_topic) {
   if (instance.arm_joint_names.empty() ||
       instance.initial_joint_positions_rad.size() != instance.arm_joint_names.size()) {
-    fail("a reset-position writer needs the arm's initial joint positions");
+    fail("lane_row.initial_joint_positions_rad", core::ProblemKind::missing);
   }
   if (!content_identity::is_sha256_digest(instance.component_runtime_identity)) {
-    fail("a reset-position writer requires the exact component runtime identity");
+    fail("lane_row.component_runtime_identity", core::ProblemKind::missing);
   }
   using Value = content_identity::CanonicalValue;
   Value::Array joints;
@@ -360,7 +357,8 @@ reset_writer(const LaunchInstance &instance, const std::string &plugin,
         content[key.size()] != ':') {
       continue;
     }
-    if (found.has_value()) fail("the controllers repeat '" + std::string(key) + "'");
+    if (found.has_value())
+      fail(std::string(key), core::ProblemKind::duplicate);
     const auto text = trimmed(content.substr(key.size() + 1U));
     double value = 0.0;
     std::size_t used = 0U;
@@ -370,7 +368,7 @@ reset_writer(const LaunchInstance &instance, const std::string &plugin,
       used = 0U;
     }
     if (text.empty() || used != text.size() || !std::isfinite(value) || !(value > 0.0)) {
-      fail("the controllers' '" + std::string(key) + "' is not a positive number");
+      fail(std::string(key), core::ProblemKind::out_of_range);
     }
     found = value;
   }
@@ -394,7 +392,8 @@ constexpr std::string_view kManagerSelector = "/**/controller_manager:";
 std::string with_reset_position_writer(const std::string_view controllers) {
   const auto lines = lines_of(controllers);
   const auto selector = std::find(lines.begin(), lines.end(), kManagerSelector);
-  if (selector == lines.end()) fail("the controllers file has no /**/controller_manager: block");
+  if (selector == lines.end())
+    fail("controllers.controller_manager", core::ProblemKind::missing);
   // The manager block runs up to the next top-level line.
   auto end = std::next(selector);
   while (end != lines.end() && (end->empty() || end->front() == ' ')) ++end;
@@ -435,12 +434,12 @@ controller_command_interfaces(const std::string_view controllers_yaml) {
     if (is_comment(lines[index])) continue;
     const auto content = trimmed(lines[index]);
     if (!content.starts_with(key)) continue;
-    if (found) fail("the controllers repeat 'command_interfaces'");
+    if (found) fail("controllers.command_interfaces", core::ProblemKind::duplicate);
     found = true;
     const auto rest = trimmed(content.substr(key.size()));
     if (!rest.empty()) {
       if (rest.front() != '[' || rest.find(']') == std::string::npos)
-        fail("the controllers' 'command_interfaces' is not a list");
+        fail("controllers.command_interfaces", core::ProblemKind::wrong_type);
       const auto inner = rest.substr(1U, rest.find(']') - 1U);
       std::size_t cursor = 0U;
       while (cursor <= inner.size()) {
@@ -481,7 +480,7 @@ bool jtc_accepts_speed_scaling(const std::vector<std::string> &command_interface
 
 std::string
 controller_runtime_namespace(const std::string_view controllable_component_id) {
-  require_token(controllable_component_id, "controllable component id");
+  require_token(controllable_component_id, "controllable_component_id");
   return "/manyforge/" + std::string(controllable_component_id);
 }
 
@@ -491,26 +490,25 @@ ControllerLaunchArtifacts write_launch_artifacts(const ModelLaneRow &row,
   const auto runtime_namespace =
       controller_runtime_namespace(instance.controllable_component_id);
   if (instance.artifacts_root.empty() || !instance.artifacts_root.is_absolute()) {
-    fail("the artifacts root must be an absolute host-owned directory");
+    fail("artifacts_root", core::ProblemKind::not_canonical);
   }
   const auto component = "component " + instance.controllable_component_id + ": ";
   if (instance.arm_deactivated &&
       (instance.arm_joint_names.empty() || instance.gripper.has_value() ||
        !instance.max_deceleration_on_cancel_rad_s2.empty())) {
-    fail(component + "a robot controller's process with its arm deactivated has the arm's joints "
-         "and no controller values");
+    fail("lane_row.arm_joints", core::ProblemKind::invalid_value);
   }
   const bool arm = !instance.arm_joint_names.empty() && !instance.arm_deactivated;
   if (!instance.arm_deactivated && arm == instance.gripper.has_value()) {
-    fail(component + "a ros2_control component moves either an arm or a tool's "
-         "commanded gripper");
+    fail("lane_row", core::ProblemKind::invalid_value);
   }
   if (std::set<std::string>(instance.arm_joint_names.begin(),
                             instance.arm_joint_names.end())
           .size() != instance.arm_joint_names.size()) {
-    fail(component + "the binding names an arm joint more than once");
+    fail("lane_row.arm_joints", core::ProblemKind::duplicate);
   }
-  for (const auto &joint : instance.arm_joint_names) require_token(joint, "arm joint");
+  for (const auto &joint : instance.arm_joint_names)
+    require_token(joint, "lane_row.arm_joints");
 
   ControllerLaunchArtifacts result;
   result.lane = ControllerLaunchLane::kRos2Control;
@@ -536,8 +534,10 @@ ControllerLaunchArtifacts write_launch_artifacts(const ModelLaneRow &row,
   try {
     description = generate_controller_robot_description(ControllerRobotDescriptionRequest{
         instance.model_urdf, instance.arm_joint_names, std::move(lane)});
-  } catch (const ControllerRobotDescriptionError &error) {
-    fail(component + error.what());
+  } catch (const ControllerRobotDescriptionError &) {
+    // The generated description is unusable as a whole (the generator's own
+    // typed refusal stays where it is made: controller_robot_description.cpp).
+    fail("robot_description", core::ProblemKind::invalid_value);
   }
 
   auto controllers = with_instance(
@@ -546,11 +546,12 @@ ControllerLaunchArtifacts write_launch_artifacts(const ModelLaneRow &row,
   if (controllers.find("__command_interfaces__") != std::string::npos) {
     std::string interfaces;
     for (const auto &interface : contribution.hardware.joint_command_interfaces) {
-      require_token(interface, "hardware command interface");
+      require_token(interface, "hardware.joint_command_interfaces");
       if (!interfaces.empty()) interfaces += ", ";
       interfaces += interface;
     }
-    if (interfaces.empty()) fail(component + "the hardware exports no command interface");
+    if (interfaces.empty())
+      fail("hardware.joint_command_interfaces", core::ProblemKind::empty);
     replace_all(controllers, "[__command_interfaces__]", "[" + interfaces + "]");
   }
   if (controllers.find("__reset_writer__") != std::string::npos) {
@@ -571,13 +572,12 @@ ControllerLaunchArtifacts write_launch_artifacts(const ModelLaneRow &row,
       ++end;
     }
     if (end > at + 2U && controllers.compare(end, 2U, "__") == 0) {
-      fail(component + "the controllers keep the unsubstituted '" +
-           controllers.substr(at, end + 2U - at) + "'");
+      fail("controllers", core::ProblemKind::incomplete);
     }
     at = end - 2U;
   }
   if (controllers.find("${") != std::string::npos) {
-    fail(component + "the controllers keep an unsubstituted '${'");
+    fail("controllers", core::ProblemKind::incomplete);
   }
   if (arm) {
     result.arm_controller_name = row.controller;
@@ -590,7 +590,7 @@ ControllerLaunchArtifacts write_launch_artifacts(const ModelLaneRow &row,
     // The adapter's declared runtime scaling matches its written arm
     // controller (Mock, Isaac and every vendor adapter write it here).
     if (!row.runtime_scale_supported.has_value()) {
-      fail(component + "the lane row of a robot needs runtime_scale");
+      fail("lane_row.runtime_scale", core::ProblemKind::missing);
     }
     if (*row.runtime_scale_supported !=
         jtc_accepts_speed_scaling(result.arm_command_interfaces)) {
@@ -601,13 +601,7 @@ ControllerLaunchArtifacts write_launch_artifacts(const ModelLaneRow &row,
       const std::string declared =
           *row.runtime_scale_supported ? "supported" : "unsupported";
       throw core::TypedError(
-          std::string(core::error_codes::kComponentRuntimeScaleMismatch),
-          component + "the lane row declares runtime_scale: " + declared +
-              ", but its arm controller claims [" + claimed +
-              "] (only a position-only claim accepts runtime speed scaling)",
-          {{"component_id", instance.controllable_component_id},
-           {"runtime_scale", declared},
-           {"command_interfaces", claimed}});
+          core::MakeError(core::error_codes::kComponentRuntimeScaleMismatch));
     }
   }
 
@@ -615,7 +609,7 @@ ControllerLaunchArtifacts write_launch_artifacts(const ModelLaneRow &row,
   std::error_code error;
   std::filesystem::create_directories(result.directory, error);
   if (error || !std::filesystem::is_directory(result.directory)) {
-    fail("cannot create " + result.directory.string());
+    fail("artifacts_root", core::ProblemKind::integrity_failed);
   }
   result.robot_description_file = result.directory / "robot_description.urdf";
   result.controllers_file = result.directory / "controllers.yaml";
@@ -661,7 +655,7 @@ ControllerLaunchArtifacts write_launch_artifacts(const ModelLaneRow &row,
                                       result.driver_parameters_file.string());
   }
   if (contribution.world_parent_frame.has_value()) {
-    require_token(*contribution.world_parent_frame, "world parent frame");
+    require_token(*contribution.world_parent_frame, "world_parent_frame");
     result.launch_arguments.push_back("world_parent_frame:=" +
                                       *contribution.world_parent_frame);
   }
@@ -682,7 +676,7 @@ ControllerLaunchArtifacts write_isaac_gripper_launch_artifacts(
     const std::string_view controllable_component_id, const ModelLaneRow &row,
     const std::string &model_urdf, const std::string &frame_prefix) {
   if (artifacts_root.empty() || !artifacts_root.is_absolute()) {
-    fail("the artifacts root must be an absolute host-owned directory");
+    fail("artifacts_root", core::ProblemKind::not_canonical);
   }
   ControllerLaunchArtifacts result;
   result.lane = ControllerLaunchLane::kIsaac;
@@ -695,7 +689,7 @@ ControllerLaunchArtifacts write_isaac_gripper_launch_artifacts(
   std::error_code error;
   std::filesystem::create_directories(result.directory, error);
   if (error || !std::filesystem::is_directory(result.directory)) {
-    fail("cannot create " + result.directory.string());
+    fail("artifacts_root", core::ProblemKind::integrity_failed);
   }
   result.robot_description_file = result.directory / "robot_description.urdf";
   write_exact(result.robot_description_file, model_urdf);

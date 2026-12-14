@@ -168,6 +168,22 @@ if(NOT TARGET manyforge::content_identity)
     "manyforge_deployment could not resolve the shared content-identity target")
 endif()
 
+# The one generated typed error (OD-516 (3.2)): core's headers, which the
+# public headers include, carry the link schema's LinkError in its object-API
+# form. Guarded as the other packages add it (whichever comes first); its own
+# tests stay off as a subdirectory.
+set(
+  MANYFORGE_LINK_SCHEMA_SOURCE_DIR
+  "${CMAKE_CURRENT_SOURCE_DIR}/../manyforge_link_schema"
+  CACHE PATH
+  "Path to the link schema package")
+if(NOT TARGET manyforge::link_schema)
+  add_subdirectory(
+    "${MANYFORGE_LINK_SCHEMA_SOURCE_DIR}"
+    "${CMAKE_CURRENT_BINARY_DIR}/manyforge_link_schema"
+    EXCLUDE_FROM_ALL)
+endif()
+
 file(
   GLOB_RECURSE
   MANYFORGE_COMPILER_SOURCE_INPUTS
@@ -587,7 +603,8 @@ else()
     "${_MANYFORGE_WORKSPACE_ROOT}/manyforge_core/src/io_signal_descriptor.cpp"
     "${_MANYFORGE_WORKSPACE_ROOT}/manyforge_core/src/io_condition_evaluator.cpp"
     "${_MANYFORGE_WORKSPACE_ROOT}/manyforge_core/src/io_rule_stop_response.cpp"
-    "${_MANYFORGE_WORKSPACE_ROOT}/manyforge_core/src/component_lifecycle.cpp")
+    "${_MANYFORGE_WORKSPACE_ROOT}/manyforge_core/src/component_lifecycle.cpp"
+    "${_MANYFORGE_WORKSPACE_ROOT}/manyforge_core/src/typed_error.cpp")
   set_target_properties(manyforge_deployment_runtime_contract_codec
     PROPERTIES POSITION_INDEPENDENT_CODE ON)
   target_include_directories(manyforge_deployment_runtime_contract_codec
@@ -595,7 +612,8 @@ else()
     "${MANYFORGE_CORE_INCLUDE_DIR}"
     "${MANYFORGE_CONTENT_IDENTITY_SOURCE_DIR}/include")
   target_link_libraries(manyforge_deployment_runtime_contract_codec PUBLIC
-    manyforge::content_identity)
+    manyforge::content_identity manyforge::link_schema_object_api
+    manyforge::link_schema_canonical)
   set(MANYFORGE_RUNTIME_CONTRACT_CODEC_TARGET
     manyforge_deployment_runtime_contract_codec)
 endif()
@@ -899,7 +917,8 @@ target_include_directories(
 target_link_libraries(
   manyforge_generate_canonical_empty_package PRIVATE
   manyforge_deployment_canonical_package_generator
-  manyforge::deployment_admission)
+  manyforge::deployment_admission
+  manyforge::link_schema_object_api)
 
 option(BUILD_TESTING "Build unit tests" ON)
 if(BUILD_TESTING)
@@ -989,135 +1008,51 @@ if(BUILD_TESTING)
     DualRobotScenarioSemantics
     PROPERTIES TIMEOUT ${MANYFORGE_GTEST_TIMEOUT_SECONDS})
 
-  function(manyforge_try_public_header result_variable source_file)
-    unset(${result_variable} CACHE)
-    set(CMAKE_TRY_COMPILE_TARGET_TYPE STATIC_LIBRARY)
-    try_compile(
-      ${result_variable}
-      "${CMAKE_CURRENT_BINARY_DIR}/compile_surface/${result_variable}"
-      SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/test/compile_surface/${source_file}"
-      COMPILE_DEFINITIONS
-        "-I${CMAKE_CURRENT_SOURCE_DIR}/include"
-        "-I${MANYFORGE_CORE_INCLUDE_DIR}"
-        "-I${MANYFORGE_CONTENT_IDENTITY_SOURCE_DIR}/include"
-      CXX_STANDARD 20
-      CXX_STANDARD_REQUIRED ON
-      CXX_EXTENSIONS OFF
-      OUTPUT_VARIABLE compile_output)
-    set(${result_variable} "${${result_variable}}" PARENT_SCOPE)
-    set(${result_variable}_OUTPUT "${compile_output}" PARENT_SCOPE)
+  # Public-header compile surface. The public headers include generated
+  # link-schema headers, so the checks run at build time: the controls compile
+  # as part of the test build, and each probe that names a private API is a
+  # test that builds it and expects the build to fail.
+  set(_MANYFORGE_COMPILE_SURFACE_DIR
+      "${CMAKE_CURRENT_SOURCE_DIR}/test/compile_surface")
+  function(manyforge_compile_surface_target target)
+    add_library(${target} OBJECT ${ARGN})
+    target_include_directories(${target} PRIVATE
+      "${CMAKE_CURRENT_SOURCE_DIR}/include"
+      "${MANYFORGE_CORE_INCLUDE_DIR}"
+      "${MANYFORGE_CONTENT_IDENTITY_SOURCE_DIR}/include")
+    target_link_libraries(${target} PRIVATE manyforge::link_schema_object_api)
+    set_target_properties(${target} PROPERTIES
+      CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
   endfunction()
 
-  manyforge_try_public_header(
-    MANYFORGE_RETAINED_BUNDLE_PUBLIC_HEADER_COMPILES
-    retained_bundle_public_header_compiles.cpp)
-  if(NOT MANYFORGE_RETAINED_BUNDLE_PUBLIC_HEADER_COMPILES)
-    message(FATAL_ERROR
-      "The retained-bundle public-header compile control failed:\n"
-      "${MANYFORGE_RETAINED_BUNDLE_PUBLIC_HEADER_COMPILES_OUTPUT}")
-  endif()
+  manyforge_compile_surface_target(manyforge_deployment_public_header_controls
+    "${_MANYFORGE_COMPILE_SURFACE_DIR}/retained_bundle_public_header_compiles.cpp"
+    "${_MANYFORGE_COMPILE_SURFACE_DIR}/assistant_settings_public_header_compiles.cpp"
+    "${_MANYFORGE_COMPILE_SURFACE_DIR}/verified_retained_bundle_public_header_compiles.cpp"
+    "${_MANYFORGE_COMPILE_SURFACE_DIR}/structural_model_preparation_public_header_compiles.cpp"
+    "${_MANYFORGE_COMPILE_SURFACE_DIR}/canonical_empty_admission_public_header_compiles.cpp")
 
-  manyforge_try_public_header(
-    MANYFORGE_ASSISTANT_SETTINGS_PUBLIC_HEADER_COMPILES
-    assistant_settings_public_header_compiles.cpp)
-  if(NOT MANYFORGE_ASSISTANT_SETTINGS_PUBLIC_HEADER_COMPILES)
-    message(FATAL_ERROR
-      "The assistant-settings public-header compile control failed:\n"
-      "${MANYFORGE_ASSISTANT_SETTINGS_PUBLIC_HEADER_COMPILES_OUTPUT}")
-  endif()
-
-  manyforge_try_public_header(
-    MANYFORGE_VERIFIED_RETAINED_BUNDLE_PUBLIC_HEADER_COMPILES
-    verified_retained_bundle_public_header_compiles.cpp)
-  if(NOT MANYFORGE_VERIFIED_RETAINED_BUNDLE_PUBLIC_HEADER_COMPILES)
-    message(FATAL_ERROR
-      "The verified retained-bundle public-header compile control failed:\n"
-      "${MANYFORGE_VERIFIED_RETAINED_BUNDLE_PUBLIC_HEADER_COMPILES_OUTPUT}")
-  endif()
-
-  manyforge_try_public_header(
-    MANYFORGE_STRUCTURAL_MODEL_PREPARATION_PUBLIC_HEADER_COMPILES
-    structural_model_preparation_public_header_compiles.cpp)
-  if(NOT MANYFORGE_STRUCTURAL_MODEL_PREPARATION_PUBLIC_HEADER_COMPILES)
-    message(FATAL_ERROR
-      "The structural-model preparation public-header compile control "
-      "failed:\n"
-      "${MANYFORGE_STRUCTURAL_MODEL_PREPARATION_PUBLIC_HEADER_COMPILES_OUTPUT}")
-  endif()
-
-  manyforge_try_public_header(
-    MANYFORGE_VERIFIED_RETAINED_BUNDLE_WRITER_API_IS_PUBLIC
-    verified_retained_bundle_writer_api_is_private.cpp)
-  if(MANYFORGE_VERIFIED_RETAINED_BUNDLE_WRITER_API_IS_PUBLIC)
-    message(FATAL_ERROR
-      "The narrow verified retained-bundle header exposes writer APIs")
-  endif()
-
-  manyforge_try_public_header(
-    MANYFORGE_CANONICAL_EMPTY_ADMISSION_PUBLIC_HEADER_COMPILES
-    canonical_empty_admission_public_header_compiles.cpp)
-  if(NOT MANYFORGE_CANONICAL_EMPTY_ADMISSION_PUBLIC_HEADER_COMPILES)
-    message(FATAL_ERROR
-      "The canonical-empty admission public-header compile control failed:\n"
-      "${MANYFORGE_CANONICAL_EMPTY_ADMISSION_PUBLIC_HEADER_COMPILES_OUTPUT}")
-  endif()
-
-  manyforge_try_public_header(
-    MANYFORGE_CANONICAL_EMPTY_ADMISSION_PRODUCER_IS_PUBLIC
-    canonical_empty_admission_producer_is_private.cpp)
-  if(MANYFORGE_CANONICAL_EMPTY_ADMISSION_PRODUCER_IS_PUBLIC)
-    message(FATAL_ERROR
-      "canonical-empty admission producer remains callable from the public "
-      "header")
-  endif()
-
-  manyforge_try_public_header(
-    MANYFORGE_RETAINED_ARTIFACT_INPUT_IS_PUBLIC
-    retained_artifact_input_is_private.cpp)
-  if(MANYFORGE_RETAINED_ARTIFACT_INPUT_IS_PUBLIC)
-    message(FATAL_ERROR
-      "RetainedArtifactInput remains nameable from the public header")
-  endif()
-
-  manyforge_try_public_header(
-    MANYFORGE_BUILD_AND_RETAIN_PRODUCT_IS_PUBLIC
-    build_and_retain_product_is_private.cpp)
-  if(MANYFORGE_BUILD_AND_RETAIN_PRODUCT_IS_PUBLIC)
-    message(FATAL_ERROR
-      "build_and_retain_product remains callable from the public header")
-  endif()
-
-  manyforge_try_public_header(
-    MANYFORGE_RETAINED_PRODUCT_PROJECTION_IS_PUBLIC
-    retained_product_projection_is_private.cpp)
-  if(MANYFORGE_RETAINED_PRODUCT_PROJECTION_IS_PUBLIC)
-    message(FATAL_ERROR
-      "retained_product_projection remains callable from the public header")
-  endif()
-
-  manyforge_try_public_header(
-    MANYFORGE_RETAINED_PRODUCT_OUTPUT_DIGEST_IS_PUBLIC
-    retained_product_output_digest_is_private.cpp)
-  if(MANYFORGE_RETAINED_PRODUCT_OUTPUT_DIGEST_IS_PUBLIC)
-    message(FATAL_ERROR
-      "retained_product_output_digest remains callable from the public header")
-  endif()
-
-  manyforge_try_public_header(
-    MANYFORGE_BUILD_QUALIFIED_RETENTION_CONTEXT_IS_PUBLIC
-    build_qualified_retention_context_is_private.cpp)
-  if(MANYFORGE_BUILD_QUALIFIED_RETENTION_CONTEXT_IS_PUBLIC)
-    message(FATAL_ERROR
-      "BuildQualifiedRetentionContext remains nameable from the public header")
-  endif()
-
-  manyforge_try_public_header(
-    MANYFORGE_RETAINED_BUNDLE_MATERIALIZER_IS_PUBLIC
-    retained_bundle_materializer_is_private.cpp)
-  if(MANYFORGE_RETAINED_BUNDLE_MATERIALIZER_IS_PUBLIC)
-    message(FATAL_ERROR
-      "RetainedBundleMaterializer remains callable from the public header")
-  endif()
+  foreach(probe IN ITEMS
+      verified_retained_bundle_writer_api_is_private
+      canonical_empty_admission_producer_is_private
+      retained_artifact_input_is_private
+      build_and_retain_product_is_private
+      retained_product_projection_is_private
+      retained_product_output_digest_is_private
+      build_qualified_retention_context_is_private
+      retained_bundle_materializer_is_private)
+    manyforge_compile_surface_target(manyforge_deployment_probe_${probe}
+      "${_MANYFORGE_COMPILE_SURFACE_DIR}/${probe}.cpp")
+    set_target_properties(manyforge_deployment_probe_${probe} PROPERTIES
+      EXCLUDE_FROM_ALL ON)
+    add_test(
+      NAME CompileSurface.${probe}
+      COMMAND "${CMAKE_COMMAND}" --build "${CMAKE_BINARY_DIR}"
+        --target manyforge_deployment_probe_${probe})
+    # The probes build in the one shared build tree: one at a time.
+    set_tests_properties(CompileSurface.${probe} PROPERTIES
+      WILL_FAIL TRUE RESOURCE_LOCK manyforge_deployment_build_tree)
+  endforeach()
 
   add_executable(test_io_provider_domain test/test_io_provider_domain.cpp)
   target_compile_definitions(test_io_provider_domain PRIVATE

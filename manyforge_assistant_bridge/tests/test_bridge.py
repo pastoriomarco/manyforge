@@ -2556,7 +2556,7 @@ def test_a_missing_capability_names_the_targets_that_provide_it() -> None:
          "capabilities": [{"capability_id": "tool.gripper.command", "available": True}]}]}
     row = {"code": "capability_missing", "location": {"path": "/x"}, "payload": {
         "component_id": "robotiq_2f_140", "command_target_id": "gripper",
-        "capability_id": "state.observed.current", "required_parameters": {}}}
+        "capability_id": "state.observed.current"}}
     assert _reference_row(row, facts)["message"].endswith(
         "; state.observed.current is provided by: ur10e_robot/arm")
     row["payload"]["capability_id"] = "planning.motion.pose_goal"

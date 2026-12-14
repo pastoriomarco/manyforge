@@ -1,6 +1,7 @@
 #include "managed_projection_registry.hpp"
 
 #include <manyforge_core/process_diagnostics.hpp>
+#include <manyforge_core/types/typed_error.hpp>
 
 #include <algorithm>
 #include <chrono>
@@ -39,13 +40,10 @@ namespace component_manager = manyforge::component_manager;
 namespace core = manyforge::core;
 namespace deployment = manyforge::deployment;
 
-[[noreturn]] void Fail(std::string detail) {
-  throw std::runtime_error("Execution host: " + std::move(detail));
-}
-
-void Require(bool condition, std::string detail) {
+void Require(const bool condition, std::string path,
+             const core::ProblemKind kind) {
   if (!condition) {
-    Fail(std::move(detail));
+    throw core::ProblemError(std::move(path), kind);
   }
 }
 
@@ -64,10 +62,10 @@ void AppendNativeProjectionTestTrace(const std::string &line) {
   std::ofstream stream(std::filesystem::path(root) / "trace.log",
                        std::ios::binary | std::ios::app);
   Require(static_cast<bool>(stream),
-          "native projection test trace could not be opened");
+          "test_trace.open", core::ProblemKind::invalid_value);
   stream << line << '\n';
   Require(static_cast<bool>(stream),
-          "native projection test trace could not be written");
+          "test_trace.write", core::ProblemKind::invalid_value);
 }
 #endif
 
@@ -96,18 +94,17 @@ public:
                     candidate.graph_revision &&
                 bundle->value().compiled_products.planning_collision_model ==
                     candidate.planning_collision_model,
-            "prepared native projection differs from bundles in the two "
-            "verified retained roots");
+            "native_projection.bundle", core::ProblemKind::mismatch);
     const auto &products = bundle->value().compiled_products;
     Require(products.symbol_role_maps.size() == 1U,
-            "native projection requires one exact retained model map");
+            "native_projection.symbol_role_maps", core::ProblemKind::cardinality);
     const deployment::FilesystemVerifiedRetainedModelMapSource map_source(
         selected_root);
     auto model_map = map_source.get_verified(deployment::RetainedModelMapQuery{
         bundle->retained_bundle_id(),
         products.symbol_role_maps.front().product_id});
     Require(model_map.has_value(),
-            "native projection retained model map is absent or invalid");
+            "native_projection.model_map", core::ProblemKind::missing);
     const deployment::FilesystemVerifiedRetainedPlanningModelSource
         planning_source(selected_root);
     auto planning_model =
@@ -115,7 +112,7 @@ public:
             bundle->retained_bundle_id(),
             candidate.planning_collision_model.product_id});
     Require(planning_model.has_value(),
-            "native projection retained planning model is absent or invalid");
+            "native_projection.planning_model", core::ProblemKind::missing);
     const auto started = std::chrono::steady_clock::now();
     auto stage = RetainedPlanningModelStage::create_verified(
         *planning_model, config_.execution_run_root);
@@ -188,7 +185,7 @@ public:
         clock_(std::move(monotonic_now_ns)),
         snapshot_changed_(std::move(snapshot_changed)) {
     Require(assets_ != nullptr && clock_ != nullptr,
-            "native projection registry requires assets and a clock");
+            "registry.assets", core::ProblemKind::missing);
   }
 
   [[nodiscard]] component_manager::detail::NativeProjectionRpcResponse Dispatch(
@@ -255,7 +252,7 @@ public:
               // Release is idempotent. An absent lease must not be redirected
               // to a progressing candidate, nor acknowledge a foreign binding.
               Require(Find(value.execution_host_binding) != nullptr,
-                      "native projection release names an unprepared binding");
+                      "release.execution_host_binding", core::ProblemKind::unknown_reference);
             }
             owner.reset();
             ReclaimRetiredProjections();
@@ -460,7 +457,7 @@ public:
                 bundle.retained_bundle_id() == expected.retained_bundle_id &&
                 bundle.value().cell_graph.graph_revision ==
                     expected.graph_revision,
-            "active frame-resolver set does not name one retained product");
+            "frame_resolver_set", core::ProblemKind::mismatch);
 
     // Required handles are resolved under mutex_; the stale-row validation and
     // the resolver installation itself run afterwards, so a provider whose
@@ -487,11 +484,11 @@ public:
           const auto *runtime_unit =
               std::get_if<core::RuntimeUnitId>(&endpoint.source_id);
           Require(runtime_unit != nullptr && !runtime_unit->empty(),
-                  "active native projection has a malformed runtime endpoint");
+                  "native_projection.runtime_endpoint", core::ProblemKind::invalid_value);
           runtime_sources.insert(*runtime_unit);
         }
         Require(runtime_sources.size() == 1U,
-                "active native projection does not resolve one runtime unit");
+                "native_projection.runtime_unit", core::ProblemKind::cardinality);
         if (runtime_sources.begin()->value() != config_.runtime_unit_id) {
           continue;
         }
@@ -500,7 +497,7 @@ public:
             provider.capability_provider_binding_id,
             provider.capability_provider_binding_revision};
         Require(required_keys.insert(key).second,
-                "active native projection binding is repeated");
+                "native_projection.provider_binding", core::ProblemKind::duplicate);
         const core::ProjectionExecutionHostBindingDTO expected_binding{
             provider.capability_provider_binding_id,
             provider.capability_provider_binding_revision,
@@ -508,27 +505,26 @@ public:
             core::RuntimeEpoch(config_.runtime_epoch)};
         const auto projection = FindRevisionLocked(expected_binding, expected);
         Require(projection != nullptr,
-                "active frame-resolver set lacks a required projection");
+                "frame_resolver_set.projection", core::ProblemKind::unknown_reference);
         Require(!WorkPendingForLocked(key, projection),
-                "active frame-resolver set names progressing projection work");
+                "frame_resolver_set.work", core::ProblemKind::not_allowed);
         required.emplace_back(expected_binding, projection);
       }
     }
     Require(!required.empty(),
-            "active retained product has no native projection set");
+            "frame_resolver_set.projection", core::ProblemKind::empty);
 
     for (const auto &[binding, projection] : required) {
       const auto health = projection->ProjectionHealth();
       Require(health.execution_host_binding == binding &&
                   health.healthy_for_identity(expected),
-              "active frame-resolver set contains a stale projection");
+              "frame_resolver_set.health", core::ProblemKind::stale);
     }
     for (const auto &[_, projection] : required) {
       auto installed =
           projection->InstallActiveFrameResolver(expected, frame_resolver);
       if (!installed.ok()) {
-        Fail("direct native frame resolver set installation failed: " +
-             installed.error().message);
+        throw core::TypedError(installed.error());
       }
     }
   }
@@ -713,23 +709,20 @@ private:
     }
     return UncertainRebuild(
         job.request, job.accepted_health,
-        WorkerFailure("rebuild", job.request.expected_execution_host_binding,
-                      "native_projection_rebuild_aborted",
-                      "the Rebuild worker did not settle"));
+        core::MakeError("native_projection_rebuild_aborted"));
   }
-
   [[nodiscard]] static core::ErrorDTO WorkerFailure(
       const std::string_view operation,
       const core::ProjectionExecutionHostBindingDTO &binding,
-      const std::string_view reason, const std::string_view detail) {
-    return core::ErrorDTO{
-        "projection_state_uncertain",
-        std::string(operation) + " for native projection provider " +
-            binding.provider_binding_id.value() +
-            " ended without a terminal result: " + std::string(detail),
-        {{"reason", std::string(reason)},
-         {"operation", std::string(operation)},
-         {"provider_binding_id", binding.provider_binding_id.value()}}};
+      const core::ErrorReason reason,
+      std::optional<core::ErrorDTO> cause = std::nullopt) {
+    link::ErrorDetailsApplyT details;
+    details.operation = std::string(operation);
+    details.provider_binding_id = binding.provider_binding_id.value();
+    auto error = core::MakeError("projection_state_uncertain", reason,
+                                 std::move(details));
+    if (cause.has_value()) core::SetCause(error, std::move(*cause));
+    return error;
   }
 
   /// Forces only the state needed to say "candidate readiness is not proven".
@@ -795,7 +788,7 @@ private:
     Require(binding.valid() &&
                 binding.runtime_unit_id.value() == config_.runtime_unit_id &&
                 binding.runtime_epoch.value() == config_.runtime_epoch,
-            "native projection request names another runtime child");
+            "native_projection.request.execution_host_binding", core::ProblemKind::mismatch);
   }
 
   /// Resolves the exact projection for one complete local binding. The whole
@@ -856,7 +849,7 @@ private:
       const core::ProjectionRevisionDTO &revision) const {
     auto projection = FindRevision(binding, revision);
     Require(projection != nullptr,
-            "native projection request names an unprepared retained model");
+            "native_projection.request.retained_model", core::ProblemKind::unknown_reference);
     return projection;
   }
 
@@ -883,7 +876,7 @@ private:
                                  .retained_ids_oldest_first;
       if (std::find(ids.begin(), ids.end(), lease_id) != ids.end()) {
         Require(owner == nullptr,
-                "native projection lease has ambiguous model ownership");
+                "native_projection.lease.owner", core::ProblemKind::ambiguous_reference);
         owner = entry.projection;
       }
     }
@@ -901,7 +894,7 @@ private:
       const auto snapshot = entry.projection->logical_snapshot();
       if (snapshot != nullptr && *snapshot == scene) {
         Require(owner == nullptr,
-                "native collision policy has ambiguous Scene ownership");
+                "native_projection.scene.owner", core::ProblemKind::ambiguous_reference);
         owner = entry.projection;
       }
     }
@@ -913,7 +906,7 @@ private:
   Handle(const core::ProjectionExecutionHostBindingDTO &binding) const {
     auto projection = Find(binding);
     Require(projection != nullptr,
-            "native projection request names an unprepared binding");
+            "native_projection.request.binding", core::ProblemKind::unknown_reference);
     return projection;
   }
 
@@ -928,22 +921,20 @@ private:
     }
     std::lock_guard lock(mutex_);
     Require(!WorkPendingForLocked(Key(binding), projection),
-            "native projection " + std::string(operation) +
-                " conflicts with progressing projection work");
+            "native_projection." + std::string(operation),
+            core::ProblemKind::not_allowed);
     return projection;
   }
 
   [[nodiscard]] static core::ErrorDTO PendingOperationError(
       const std::string_view operation,
-      const core::ProjectionExecutionHostBindingDTO &binding) {
-    return core::ErrorDTO{
-        "projection_state_uncertain",
-        "native projection " + std::string(operation) +
-            " cannot settle while projection construction is progressing",
-        {{"reason", "native_projection_" + std::string(operation) +
-                        "_progressing"},
-         {"operation", std::string(operation)},
-         {"provider_binding_id", binding.provider_binding_id.value()}}};
+      const core::ProjectionExecutionHostBindingDTO &binding,
+      const core::ErrorReason reason) {
+    link::ErrorDetailsApplyT details;
+    details.operation = std::string(operation);
+    details.provider_binding_id = binding.provider_binding_id.value();
+    return core::MakeError("projection_state_uncertain", reason,
+                           std::move(details));
   }
 
   static void
@@ -960,7 +951,7 @@ private:
   [[nodiscard]] core::ProjectionCommitResultDTO ApplyTransaction(
       const component_manager::detail::NativeProjectionTransactionRequest
           &request) {
-    Require(request.valid(), "native projection transaction is invalid");
+    Require(request.valid(), "native_projection.transaction", core::ProblemKind::invalid_value);
     auto projection = RevisionHandle(
         request.execution_host_binding,
         request.transaction.prior_projection_revision);
@@ -979,8 +970,9 @@ private:
       }
       return result;
     }
-    const auto failure =
-        PendingOperationError("transaction", request.execution_host_binding);
+    const auto failure = PendingOperationError(
+        "transaction", request.execution_host_binding,
+        core::ErrorReason::native_projection_transaction_progressing);
     auto uncertain = UncertainHealth(*pending, failure);
     core::ProjectionCommitResultDTO result{
         request.transaction.transaction_sequence,
@@ -993,13 +985,13 @@ private:
         failure,
     };
     Require(result.presence_valid(),
-            "progressing native projection transaction result is invalid");
+            "native_projection.transaction.result", core::ProblemKind::invalid_value);
     return result;
   }
 
   [[nodiscard]] core::NativeProjectionBootstrapRebuildResultDTO
   BootstrapRebuild(const core::NativeProjectionBootstrapRebuildDTO &request) {
-    Require(request.valid(), "native projection bootstrap rebuild is invalid");
+    Require(request.valid(), "native_projection.bootstrap_rebuild", core::ProblemKind::invalid_value);
     auto projection = RevisionHandle(request.execution_host_binding,
                                      request.canonical_empty_target);
     std::optional<core::ProjectionHealthDTO> pending;
@@ -1019,7 +1011,8 @@ private:
       return result;
     }
     const auto failure = PendingOperationError(
-        "bootstrap_rebuild", request.execution_host_binding);
+        "bootstrap_rebuild", request.execution_host_binding,
+        core::ErrorReason::native_projection_bootstrap_rebuild_progressing);
     core::NativeProjectionBootstrapRebuildResultDTO result{
         request.bootstrap_id,
         request.bootstrap_generation,
@@ -1036,13 +1029,13 @@ private:
         failure,
     };
     Require(result.presence_valid(),
-            "progressing native bootstrap rebuild result is invalid");
+            "native_projection.bootstrap_rebuild.result", core::ProblemKind::invalid_value);
     return result;
   }
 
   [[nodiscard]] core::NativeProjectionBootstrapStatusDTO BootstrapStatus(
       const core::NativeProjectionBootstrapStatusQueryDTO &query) {
-    Require(query.valid(), "native projection bootstrap status is invalid");
+    Require(query.valid(), "native_projection.bootstrap_status", core::ProblemKind::invalid_value);
     auto projection = RevisionHandle(query.execution_host_binding,
                                      query.canonical_empty_target);
     std::optional<core::ProjectionHealthDTO> pending;
@@ -1054,8 +1047,9 @@ private:
     if (!pending.has_value()) {
       return projection->BootstrapProjectionStatus(query);
     }
-    const auto failure =
-        PendingOperationError("bootstrap_status", query.execution_host_binding);
+    const auto failure = PendingOperationError(
+        "bootstrap_status", query.execution_host_binding,
+        core::ErrorReason::native_projection_bootstrap_status_progressing);
     core::NativeProjectionBootstrapStatusDTO result{
         query.bootstrap_id,
         query.bootstrap_generation,
@@ -1070,14 +1064,14 @@ private:
         failure,
     };
     Require(result.presence_valid(),
-            "progressing native bootstrap status result is invalid");
+            "native_projection.bootstrap_status.result", core::ProblemKind::invalid_value);
     return result;
   }
 
   /// Accepts one exact recovery Rebuild for one provider.
   [[nodiscard]] core::ProjectionCommitResultDTO
   BeginRebuild(const core::NativeProjectionRebuildDTO &request) {
-    Require(request.valid(), "native projection rebuild request is invalid");
+    Require(request.valid(), "native_projection.rebuild.request", core::ProblemKind::invalid_value);
     const auto &binding = request.expected_execution_host_binding;
     auto projection = RevisionHandle(binding, request.target_projection_revision);
     const auto key = Key(binding);
@@ -1096,7 +1090,7 @@ private:
       if (const auto pending = pending_rebuilds_.find(key);
           pending != pending_rebuilds_.end()) {
         if (!Settled(pending->second.result)) {
-          Fail("another native projection rebuild is already progressing");
+          throw core::ProblemError("native_projection.rebuild", core::ProblemKind::not_allowed);
         }
         // A recovery for a different target supersedes the retained record so
         // the retry can run; the projection still refuses an unnecessary or
@@ -1164,7 +1158,7 @@ private:
         key, PendingRebuild{request, accepted_health, result, progress, projection,
                             std::move(retained_lease_ids),
                             JoinedWorker{}});
-    Require(unique, "native projection rebuild registration conflicted");
+    Require(unique, "native_projection.rebuild.registration", core::ProblemKind::duplicate);
     try {
       inserted->second.worker = JoinedWorker{std::thread(
           [job, projection, request, binding,
@@ -1189,16 +1183,20 @@ private:
               progress->Advance("worker_failed");
               job->set_value(UncertainRebuild(
                   request, ObservedHealth(projection, binding),
-                  WorkerFailure("rebuild", binding,
-                                "native_projection_rebuild_worker_failed",
-                                error.what())));
+                  WorkerFailure(
+                      "rebuild", binding,
+                      core::ErrorReason::native_projection_rebuild_worker_failed,
+                      core::CauseOf(
+                          error, "projection_state_uncertain", "kernel",
+                          core::ErrorReason::
+                              native_projection_rebuild_worker_failed))));
             } catch (...) {
               progress->Advance("worker_failed");
               job->set_value(UncertainRebuild(
                   request, ObservedHealth(projection, binding),
-                  WorkerFailure("rebuild", binding,
-                                "native_projection_rebuild_worker_failed",
-                                "unknown Rebuild worker failure")));
+                  WorkerFailure(
+                      "rebuild", binding,
+                      core::ErrorReason::native_projection_rebuild_worker_failed)));
             }
           })};
     } catch (...) {
@@ -1235,7 +1233,7 @@ private:
         std::nullopt,
     };
     Require(accepted.presence_valid(),
-            "accepted native projection rebuild result is invalid");
+            "native_projection.rebuild.result", core::ProblemKind::invalid_value);
     return accepted;
   }
 
@@ -1260,7 +1258,7 @@ private:
     {
       std::lock_guard lock(mutex_);
       Require(projection != nullptr,
-              "native projection request names an unprepared binding");
+              "native_projection.request.binding", core::ProblemKind::unknown_reference);
       if (const auto pending = CapturedJobHealthLocked(key, projection);
           pending.has_value()) {
         captured = pending;
@@ -1292,7 +1290,7 @@ private:
   CommitPreflight(
       const component_manager::detail::NativeProjectionCommitPreflightRequest
           &request) {
-    Require(request.valid(), "native projection commit preflight is invalid");
+    Require(request.valid(), "native_projection.commit_preflight", core::ProblemKind::invalid_value);
     component_manager::detail::NativeProjectionCommitPreflightResult result{
         ProjectionHealth(request.execution_host_binding,
                          request.selected_projection_revision)};
@@ -1332,8 +1330,7 @@ private:
         found != bindings.end() &&
             core::RequiresNativeSceneProjection(
                 found->capability_id, found->capability_definition_revision),
-        "prepared provider is absent or not a native projection "
-        "participant");
+        "native_projection.prepared_provider", core::ProblemKind::missing);
     std::set<core::RuntimeUnitId> runtime_sources;
     for (const auto &endpoint : found->endpoint_bindings) {
       if (endpoint.source_kind !=
@@ -1343,12 +1340,12 @@ private:
       const auto *runtime_unit =
           std::get_if<core::RuntimeUnitId>(&endpoint.source_id);
       Require(runtime_unit != nullptr && !runtime_unit->empty(),
-              "prepared provider has a mismatched runtime endpoint");
+              "native_projection.prepared_provider.runtime_endpoint", core::ProblemKind::mismatch);
       runtime_sources.insert(*runtime_unit);
     }
     Require(runtime_sources.size() == 1U &&
                 runtime_sources.begin()->value() == config_.runtime_unit_id,
-            "prepared provider is assigned to another runtime unit");
+            "native_projection.prepared_provider.runtime_unit", core::ProblemKind::mismatch);
     return *found;
   }
 
@@ -1362,7 +1359,7 @@ private:
       const auto *resolved = model_map.find_target(
           target->controllable_component_id, target->command_target_id);
       Require(resolved != nullptr,
-              "native provider target is absent from its retained model map");
+              "native_projection.provider_target", core::ProblemKind::missing);
       for (const auto &group : resolved->model_groups) {
         groups.push_back(group.compiled_group_name);
       }
@@ -1378,7 +1375,7 @@ private:
     std::sort(groups.begin(), groups.end());
     groups.erase(std::unique(groups.begin(), groups.end()), groups.end());
     Require(!groups.empty(),
-            "retained native projection has no compiled planning group");
+            "native_projection.planning_groups", core::ProblemKind::empty);
     return groups.front();
   }
 
@@ -1417,7 +1414,7 @@ private:
   /// is candidate staging, not recovery of an already healthy projection.
   void Prepare(const component_manager::detail::NativeProjectionPrepareRequest
                    &request) {
-    Require(request.valid(), "native projection preparation is invalid");
+    Require(request.valid(), "native_projection.preparation", core::ProblemKind::invalid_value);
     RequireLocalBinding(request.execution_host_binding);
     const auto key = Key(request.execution_host_binding);
     ReclaimRetiredProjections();
@@ -1433,17 +1430,15 @@ private:
         return;
       }
       Require(!WorkPendingLocked(key),
-              "native projection preparation conflicts with progressing "
-              "projection work");
+              "native_projection.preparation.work", core::ProblemKind::not_allowed);
       Require(!retired_projections_.contains(key),
-              "native projection predecessor is still retained; model "
-              "preparation requires its leases and composition to settle");
+              "native_projection.preparation.predecessor", core::ProblemKind::stale);
       if (const auto prior = projections_.find(key); prior != projections_.end()) {
         predecessor = prior->second.projection;
       }
       Require(projection_incarnation_ !=
                   std::numeric_limits<std::uint64_t>::max(),
-              "native projection construction incarnation is exhausted");
+              "native_projection.preparation.incarnation", core::ProblemKind::out_of_range);
       incarnation = ++projection_incarnation_;
     }
     auto created = RetainedPlannerSceneProjection::CreateUninitialized(
@@ -1457,8 +1452,7 @@ private:
             256U},
         clock_);
     if (!created.ok()) {
-      Fail("native projection construction failed: " +
-           created.error().message);
+      throw core::TypedError(created.error());
     }
     // Construction failure leaves the predecessor untouched. Recheck the
     // slot before installing the private candidate; a stale preparer cannot
@@ -1477,7 +1471,7 @@ private:
                   ((prior == projections_.end() && predecessor == nullptr) ||
                    (prior != projections_.end() &&
                     prior->second.projection == predecessor)),
-              "native projection candidate preparation was superseded");
+              "native_projection.candidate_preparation", core::ProblemKind::stale);
       // Stable terminal results belong to their exact projection incarnation.
       // Do not let a later model inherit a prior rebuild's replay record.
       superseded = TakeSettledRebuildLocked(key);

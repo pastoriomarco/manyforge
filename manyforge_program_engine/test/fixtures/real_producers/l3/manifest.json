@@ -5,14 +5,14 @@
       "kind": "model_refusal",
       "link": "l3",
       "producer": "manyforge_model_receiver/receiver.py:ModelReceiver._answer_failure",
-      "sha256": "sha256:22ce5b2a47b7147ddcaa310c4f5ecaa8b39daa890c851363cd01f1e5bfc41620"
+      "sha256": "sha256:935f318fd9e7b4303a9d43d9ec9a71bb3e3682ca3ac592e5bde4be30adccd2f8"
     },
     {
       "file": "l3/model_result_interrupted.json",
       "kind": "model_result_interrupted",
       "link": "l3",
       "producer": "manyforge_model_receiver/receiver.py:ModelReceiver._cancel",
-      "sha256": "sha256:741f75c8ea593feb66ae6e04d8c012cd2b32ca4dc1288a1e34e80d15827f7acc"
+      "sha256": "sha256:8861f0d247348632f327b63f72db0a7ed35e16d793ea8b1c9fb70b13534014c0"
     },
     {
       "file": "l3/model_result_ok.json",

@@ -201,10 +201,9 @@
       "disabled_reason_code": null,
       "enabled": true
     },
-    "message": "original failure",
     "node_attempt_id": 1,
     "node_instance_id": "a",
-    "offer_id": "sha256:bca2bc944af19d92637dc1b19772eb8fcdac4fd6e73163d2397affb4d30db380",
+    "offer_id": "sha256:28cebe7b28955b3dbffc133b6bf19d1947f63fadea8373db98578e6dd8c8e7cc",
     "offer_revision": 6,
     "operation_id": null,
     "operation_revision": 1,
@@ -228,7 +227,7 @@
     "retained_bundle_id": "sha256:5555555555555555555555555555555555555555555555555555555555555555",
     "retries_used": 0,
     "scene_admission_epoch": 41,
-    "schema_version": "manyforge.cycle_recovery_offer.v6",
+    "schema_version": "manyforge.cycle_recovery_offer.v7",
     "status": "action_required"
   },
   "reset_options": null,
@@ -282,10 +281,15 @@
       "schema_version": "manyforge.program_run_capture.v3",
       "source_document_digest": "sha256:2222222222222222222222222222222222222222222222222222222222222222"
     },
-    "details": null,
+    "error": {
+      "code": "no_feasible_candidate",
+      "details": {
+        "sequence_id": "pick-sequence-1"
+      },
+      "producer": "kernel"
+    },
     "halt": null,
     "look_ahead": [],
-    "message": "original failure",
     "motion_marks": {},
     "node_running_since_utc_ns": {},
     "node_status_revision": 6,
@@ -299,7 +303,8 @@
       {
         "failure": {
           "code": "operation_failed",
-          "message": "native operation did not succeed"
+          "details": {},
+          "producer": "program_runner"
         },
         "node_attempt_id": 1,
         "node_instance_id": "a",
@@ -322,7 +327,8 @@
       {
         "failure": {
           "code": "operation_failed",
-          "message": "native operation did not succeed"
+          "details": {},
+          "producer": "program_runner"
         },
         "node_attempt_id": 2,
         "node_instance_id": "b",
@@ -349,7 +355,7 @@
       "owner_api": "kernel.operation"
     },
     "owner_id": "program-runner",
-    "reason_code": "no_feasible_candidate",
+    "reason_code": null,
     "run_end": null,
     "run_revision": 5,
     "schema_version": "manyforge.program_run_status.v8",
@@ -364,8 +370,7 @@
       {
         "accepted_at_ns": 1000000000000,
         "end": {
-          "code": null,
-          "details": null,
+          "error": null,
           "finished_at_ns": 1000000000000,
           "outcome": "succeeded"
         },
@@ -476,10 +481,9 @@
         "disabled_reason_code": null,
         "enabled": true
       },
-      "message": "original failure",
       "node_attempt_id": 1,
       "node_instance_id": "a",
-      "offer_id": "sha256:bca2bc944af19d92637dc1b19772eb8fcdac4fd6e73163d2397affb4d30db380",
+      "offer_id": "sha256:28cebe7b28955b3dbffc133b6bf19d1947f63fadea8373db98578e6dd8c8e7cc",
       "offer_revision": 6,
       "operation_id": null,
       "operation_revision": 1,
@@ -503,7 +507,7 @@
       "retained_bundle_id": "sha256:5555555555555555555555555555555555555555555555555555555555555555",
       "retries_used": 0,
       "scene_admission_epoch": 41,
-      "schema_version": "manyforge.cycle_recovery_offer.v6",
+      "schema_version": "manyforge.cycle_recovery_offer.v7",
       "status": "action_required"
     },
     "recovery_offers": [
@@ -550,10 +554,9 @@
             "disabled_reason_code": null,
             "enabled": true
           },
-          "message": "original failure",
           "node_attempt_id": 1,
           "node_instance_id": "a",
-          "offer_id": "sha256:bca2bc944af19d92637dc1b19772eb8fcdac4fd6e73163d2397affb4d30db380",
+          "offer_id": "sha256:28cebe7b28955b3dbffc133b6bf19d1947f63fadea8373db98578e6dd8c8e7cc",
           "offer_revision": 6,
           "operation_id": null,
           "operation_revision": 1,
@@ -577,7 +580,7 @@
           "retained_bundle_id": "sha256:5555555555555555555555555555555555555555555555555555555555555555",
           "retries_used": 0,
           "scene_admission_epoch": 41,
-          "schema_version": "manyforge.cycle_recovery_offer.v6",
+          "schema_version": "manyforge.cycle_recovery_offer.v7",
           "status": "action_required"
         }
       },
@@ -624,10 +627,9 @@
             "disabled_reason_code": null,
             "enabled": true
           },
-          "message": "original failure",
           "node_attempt_id": 2,
           "node_instance_id": "b",
-          "offer_id": "sha256:631aa83fedfcdd58f3e4a745b7509de2ea889e6051dc7783eb28a959a9db19c3",
+          "offer_id": "sha256:aeacffbacc605b6dabb1c23b8601f4a2873b40308c821b5eb70f3fd688a3a977",
           "offer_revision": 7,
           "operation_id": null,
           "operation_revision": 1,
@@ -651,7 +653,7 @@
           "retained_bundle_id": "sha256:5555555555555555555555555555555555555555555555555555555555555555",
           "retries_used": 0,
           "scene_admission_epoch": 41,
-          "schema_version": "manyforge.cycle_recovery_offer.v6",
+          "schema_version": "manyforge.cycle_recovery_offer.v7",
           "status": "action_required"
         }
       }

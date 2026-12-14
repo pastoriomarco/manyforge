@@ -680,46 +680,71 @@ RecoveryAdmissionDecision evaluate_recovery_admission(
   return decision;
 }
 
+namespace {
+
+/// The member enum value named `name` (the generated enums carry the wire
+/// names of the core enums and of ErrorReason); none when it names none.
+template <typename Enum, std::size_t Count>
+[[nodiscard]] std::optional<Enum> member_by_name(const Enum (&values)[Count],
+                                                 const char* (*name_of)(Enum),
+                                                 const std::string_view name) {
+  for (const auto value : values) {
+    if (name == name_of(value)) return value;
+  }
+  return std::nullopt;
+}
+
+}  // namespace
+
 ErrorDTO recovery_action_rejection_error(const KernelRecoveryActionRequestDTO& request,
                                          const KernelRecoveryAssessmentDTO& assessment,
                                          std::string_view rejection_reason) {
-  ErrorDTO error;
-  error.code = kErrorRecoveryActionRejected;
-  error.message = "Recovery action rejected";
-  error.details = {
-      {"reason",
-       rejection_reason.empty() ? "recovery_action_rejected" : std::string(rejection_reason)},
-      {"request_key", RequestKeyText(request.request_key)},
-      {"action", recovery_action_name(request.action)},
-      {"principal_id", request.principal_id},
-      {"expected_assessment_revision", std::to_string(request.expected_assessment_revision)},
-      {"current_assessment_revision", std::to_string(assessment.assessment_revision)},
-      {"assessment_status", recovery_assessment_status_name(assessment.status)},
-      {"assessment_reason", assessment.reason_code},
-      {"recovery_class", recovery_class_name(assessment.recovery_class)},
-      {"execution_state", to_string(assessment.execution_state)},
-  };
-  if (assessment.stop_event_id != 0U) {
-    error.details["stop_event_id"] = std::to_string(assessment.stop_event_id);
-  }
-  error.details["execution_id"] = std::to_string(assessment.execution_id);
+  using Arm = link::ErrorDetailsRecoveryT;
+  Arm details;
+  details.request_key = RequestKeyText(request.request_key);
+  details.action = recovery_action_name(request.action);
+  details.principal_id = request.principal_id;
+  details.expected_assessment_revision = request.expected_assessment_revision;
+  details.current_assessment_revision = assessment.assessment_revision;
+  details.assessment_status = member_by_name(
+      link::EnumValuesErrorDetailsRecoveryAssessmentStatus(),
+      link::EnumNameErrorDetailsRecoveryAssessmentStatus,
+      recovery_assessment_status_name(assessment.status));
+  details.assessment_reason = member_by_name(link::EnumValuesErrorReason(),
+                                             link::EnumNameErrorReason, assessment.reason_code);
+  details.recovery_class = member_by_name(
+      link::EnumValuesErrorDetailsRecoveryRecoveryClass(),
+      link::EnumNameErrorDetailsRecoveryRecoveryClass,
+      recovery_class_name(assessment.recovery_class));
+  details.execution_state = to_string(assessment.execution_state);
+  if (assessment.stop_event_id != 0U) details.stop_event_id = assessment.stop_event_id;
+  details.execution_id = assessment.execution_id;
   if (assessment.recovery_class == RecoveryClass::kRuntimeCollision) {
-    error.details["preemption_result"] =
-        interrupt_preemption_result_name(assessment.preemption_result);
-    error.details["required_preemption_result"] = "succeeded";
-    error.details["stop_owner_active"] = assessment.stop_owner_active ? "true" : "false";
+    details.preemption_result = member_by_name(
+        link::EnumValuesErrorDetailsRecoveryPreemptionResult(),
+        link::EnumNameErrorDetailsRecoveryPreemptionResult,
+        interrupt_preemption_result_name(assessment.preemption_result));
+    details.required_preemption_result =
+        link::ErrorDetailsRecoveryRequiredPreemptionResult::succeeded;
+    details.stop_owner_active = assessment.stop_owner_active;
   }
   // `retryable`: true when the same action can become
   // admissible without a reset (waiting states); false for identity/stale
   // mismatches, which need a freshly bound request instead.
   const std::string_view reason = rejection_reason;
-  const bool retryable = reason == reason_codes::kRecoveryStopNotCertified ||
-                         reason == reason_codes::kRecoveryStopOwnerActive ||
-                         reason == reason_codes::kRecoveryObservedStateUnavailable ||
-                         reason == reason_codes::kRecoveryObservedStateStale ||
-                         reason == reason_codes::kRecoveryObservedStateNotAtRest ||
-                         reason == reason_codes::kRecoveryObservedStateAuthorityNotMeasured;
-  error.details["retryable"] = retryable ? "true" : "false";
+  details.retryable = reason == reason_codes::kRecoveryStopNotCertified ||
+                      reason == reason_codes::kRecoveryStopOwnerActive ||
+                      reason == reason_codes::kRecoveryObservedStateUnavailable ||
+                      reason == reason_codes::kRecoveryObservedStateStale ||
+                      reason == reason_codes::kRecoveryObservedStateNotAtRest ||
+                      reason == reason_codes::kRecoveryObservedStateAuthorityNotMeasured;
+  auto error = MakeError(kErrorRecoveryActionRejected, std::move(details));
+  // The rejection reason is one of the recovery reason tokens; an empty one
+  // leaves the reason absent.
+  if (const auto typed = member_by_name(link::EnumValuesErrorReason(), link::EnumNameErrorReason,
+                                        rejection_reason)) {
+    error.reason = *typed;
+  }
   return error;
 }
 

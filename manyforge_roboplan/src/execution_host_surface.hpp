@@ -157,12 +157,22 @@ private:
     ResolvedTargetObservation resolved;
   };
 
+  /// Why no unique owner qualified (OD-521 (1)): the refusal's candidates,
+  /// each candidate step's full typed error (aligned with the candidates;
+  /// nullopt for a step without one) for the History record, and whether
+  /// several owners qualified.
+  struct ObservationOwnerFailures final {
+    link::ErrorDetailsProgramRunT run;
+    std::vector<std::optional<core::ErrorDTO>> step_errors;
+    bool ambiguous{};
+  };
+
   [[nodiscard]] std::optional<ResolvedObservationOwner>
   ResolveObservationOwner(const core::ProgramBindingId &program_binding_id,
                           const core::ProgramTargetReferenceDTO &target,
                           const core::CapabilityId &capability_id,
                           const bool motion, Composition &composition,
-                          std::map<std::string, std::string> *failures = nullptr) const;
+                          ObservationOwnerFailures *failures = nullptr) const;
 
   [[nodiscard]] Composition *
   FindBindingComposition(const core::RuntimeParticipantBindingDTO &binding,
@@ -206,9 +216,12 @@ private:
       const core::IoProgramBlackboardPublicationDTO &publication,
       core::ResourceAddressedExecutionKernel &owner, flatbuffers::FlatBufferBuilder &fbb) const;
 
+  /// `keep_history`: a refusal keeps its History record (OD-521 (1));
+  /// false for the host's own reads whose refusal is never sent.
   [[nodiscard]] ReplyOutcome
   QueryTargetResponse(const TargetObservationQuery &query,
-                      Composition &composition, flatbuffers::FlatBufferBuilder &fbb) const;
+                      Composition &composition, flatbuffers::FlatBufferBuilder &fbb,
+                      bool keep_history = true) const;
 
   [[nodiscard]] ReplyOutcome
   QueryOperationResponse(const ProgramOperationQuery &query,

@@ -94,11 +94,13 @@ struct StopResultDTO {
   // Present when the stop command failed or completed through a degraded
   // fallback path that the operator/audit trail must see.
   std::optional<ErrorDTO> error;
-  /// Not accepted because no execution was left to stop (it had ended or
-  /// was replaced). Any other refusal (a cancel not dispatched, or one whose
-  /// outcome was not confirmed) leaves the execution's end unknown: nothing
-  /// ends a wait for it.
-  bool nothing_in_flight = false;
+
+  /// True when Stop was refused solely because no execution was left to stop
+  /// (it had already ended or been replaced, OD-545). Any other refusal leaves
+  /// the execution's end unknown.
+  [[nodiscard]] bool not_in_flight() const noexcept {
+    return error.has_value() && error->code == kErrorExecutionNotInFlight;
+  }
 };
 
 /// Reset result

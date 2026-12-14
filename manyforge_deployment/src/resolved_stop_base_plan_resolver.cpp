@@ -4,6 +4,8 @@
 #include <cmath>
 #include <cstdint>
 #include <limits>
+#include <manyforge_core/types/typed_error.hpp>
+#include <memory>
 #include <map>
 #include <string>
 #include <string_view>
@@ -21,29 +23,37 @@
 namespace manyforge::deployment {
 namespace {
 
-[[noreturn]] void fail(std::string message) {
-  throw RetainedBundleError("resolved Stop base-plan composition: " +
-                            std::move(message));
+[[nodiscard]] std::string child_path(std::string_view parent,
+                                     std::string_view child) {
+  return std::string(parent) + "." + std::string(child);
+}
+
+/// One ManyForge validation finding: the path of the checked fact and its
+/// closed kind (OD-518 D1/D2); the boundary names the wrapper code.
+[[noreturn]] void fail(const std::string_view path, const core::ProblemKind kind) {
+  throw core::ProblemError(std::string(path), kind);
 }
 
 template <typename Value>
-[[nodiscard]] core::Result<Value> readiness_error(std::string reason,
-                                                  std::string message) {
-  return core::Result<Value>::Err(core::ErrorDTO{
-      std::string(core::to_string(core::ErrorCode::kInvariantViolation)),
-      std::move(message),
-      {{"reason", std::move(reason)}}});
+[[nodiscard]] core::Result<Value> readiness_error(const core::ErrorReason reason,
+                                                  std::string path,
+                                                  const core::ProblemKind kind) {
+  link::ErrorDetailsValidationProblemT details;
+  details.problem = std::make_unique<core::ValidationProblem>(
+      core::ProblemError::Problem(std::move(path), kind));
+  return core::Result<Value>::Err(core::MakeError(
+      "invariant_violation", reason, std::move(details)));
 }
 
 [[nodiscard]] const CanonicalValue &member(const CanonicalValue &value,
                                            std::string_view name,
                                            std::string_view path) {
   if (!value.is_object()) {
-    fail(std::string(path) + " is not an object");
+    fail(path, core::ProblemKind::wrong_type);
   }
   const auto *result = value.find_object_member(name);
   if (result == nullptr) {
-    fail(std::string(path) + " omits " + std::string(name));
+    fail(child_path(path, name), core::ProblemKind::missing);
   }
   return *result;
 }
@@ -51,7 +61,7 @@ template <typename Value>
 [[nodiscard]] const CanonicalValue::Array &array(const CanonicalValue &value,
                                                  std::string_view path) {
   if (!value.is_array()) {
-    fail(std::string(path) + " is not an array");
+    fail(path, core::ProblemKind::wrong_type);
   }
   return value.as_array();
 }
@@ -59,7 +69,7 @@ template <typename Value>
 [[nodiscard]] const std::string &text(const CanonicalValue &value,
                                       std::string_view path) {
   if (!value.is_string()) {
-    fail(std::string(path) + " is not a string");
+    fail(path, core::ProblemKind::wrong_type);
   }
   return value.as_string();
 }
@@ -67,13 +77,13 @@ template <typename Value>
 [[nodiscard]] std::int64_t integer(const CanonicalValue &value,
                                    std::string_view path) {
   if (!value.is_number()) {
-    fail(std::string(path) + " is not a number");
+    fail(path, core::ProblemKind::wrong_type);
   }
   const double number = value.as_number();
   if (!std::isfinite(number) || std::trunc(number) != number ||
       number < static_cast<double>(std::numeric_limits<std::int64_t>::min()) ||
       number > static_cast<double>(std::numeric_limits<std::int64_t>::max())) {
-    fail(std::string(path) + " is not an exact signed integer");
+    fail(path, core::ProblemKind::wrong_type);
   }
   return static_cast<std::int64_t>(number);
 }
@@ -82,7 +92,7 @@ template <typename Value>
                                              std::string_view path) {
   const auto number = integer(value, path);
   if (number < 0) {
-    fail(std::string(path) + " is negative");
+    fail(path, core::ProblemKind::out_of_range);
   }
   return static_cast<std::uint64_t>(number);
 }
@@ -134,7 +144,7 @@ parse_artifact(const CanonicalValue &value, std::string_view path) {
 [[nodiscard]] core::JsonValueDTO parse_json_value(const CanonicalValue &value,
                                                   std::size_t depth = 0U) {
   if (depth > 32U) {
-    fail("default contract parameters exceed their depth bound");
+    fail("stage.parameters", core::ProblemKind::too_large);
   }
   core::JsonValueDTO result;
   if (value.is_null()) {
@@ -165,7 +175,7 @@ parse_artifact(const CanonicalValue &value, std::string_view path) {
 [[nodiscard]] core::JsonObjectDTO parse_json_object(const CanonicalValue &value,
                                                     std::string_view path) {
   if (!value.is_object()) {
-    fail(std::string(path) + " is not an object");
+    fail(path, core::ProblemKind::wrong_type);
   }
   auto parsed = parse_json_value(value);
   return std::get<core::JsonObjectDTO>(std::move(parsed.value));
@@ -182,7 +192,7 @@ parse_granularity(std::string_view value) {
   if (value == "control_domain") {
     return core::ContainmentGranularity::kControlDomain;
   }
-  fail("containment granularity is unknown");
+  fail("stage.containment_granularity", core::ProblemKind::invalid_value);
 }
 
 [[nodiscard]] core::StopEscalationStageKind
@@ -199,7 +209,7 @@ parse_stage_kind(std::string_view value) {
   if (value == "safety_system_request") {
     return core::StopEscalationStageKind::kSafetySystemRequest;
   }
-  fail("Stop escalation stage kind is unknown");
+  fail("stage.stage_kind", core::ProblemKind::invalid_value);
 }
 
 [[nodiscard]] core::StopContainmentCommandKind
@@ -222,7 +232,7 @@ parse_command_kind(std::string_view value) {
   if (value == "registered") {
     return core::StopContainmentCommandKind::kRegistered;
   }
-  fail("Stop containment command kind is unknown");
+  fail("stage.containment_command.command_kind", core::ProblemKind::invalid_value);
 }
 
 [[nodiscard]] core::StopEvidenceRequirementKind
@@ -246,7 +256,7 @@ parse_evidence_kind(std::string_view value) {
   if (value == "registered") {
     return core::StopEvidenceRequirementKind::kRegistered;
   }
-  fail("Stop evidence kind is unknown");
+  fail("stop_evidence.kind", core::ProblemKind::invalid_value);
 }
 
 [[nodiscard]] core::StopEvidenceSourceKind
@@ -263,7 +273,7 @@ parse_source_kind(std::string_view value) {
   if (value == "provider_evidence") {
     return core::StopEvidenceSourceKind::kProviderEvidence;
   }
-  fail("Stop evidence source kind is unknown");
+  fail("stop_evidence.source_kind", core::ProblemKind::invalid_value);
 }
 
 [[nodiscard]] core::StopEvidenceObservationKind
@@ -277,7 +287,7 @@ parse_observation_kind(std::string_view value) {
   if (value == "post_command_dwell") {
     return core::StopEvidenceObservationKind::kPostCommandDwell;
   }
-  fail("Stop evidence observation kind is unknown");
+  fail("stop_evidence.observation_kind", core::ProblemKind::invalid_value);
 }
 
 [[nodiscard]] core::StateAuthorityClass
@@ -291,7 +301,7 @@ parse_authority_class(std::string_view value) {
   if (value == "predicted") {
     return core::StateAuthorityClass::kPredicted;
   }
-  fail("state authority class is unknown");
+  fail("state_authority.class", core::ProblemKind::invalid_value);
 }
 
 [[nodiscard]] core::SafetySystemRequestActionClass
@@ -302,7 +312,7 @@ parse_safety_action(std::string_view value) {
   if (value == "emergency_stop_request") {
     return core::SafetySystemRequestActionClass::kEmergencyStopRequest;
   }
-  fail("safety-system request action is unknown");
+  fail("safety_system_request.action", core::ProblemKind::invalid_value);
 }
 
 [[nodiscard]] core::ExternalResourceKind
@@ -319,7 +329,7 @@ parse_external_kind(std::string_view value) {
   if (value == "service_endpoint") {
     return core::ExternalResourceKind::kServiceEndpoint;
   }
-  fail("external resource kind is unknown");
+  fail("external_resource.kind", core::ProblemKind::invalid_value);
 }
 
 [[nodiscard]] core::StopContainmentCommandDTO
@@ -378,7 +388,7 @@ require_runtime_product(const RetainedBundle &retained_bundle,
        retained_bundle.value().compiled_products.runtime_unit_products) {
     if (candidate.runtime_unit_id == control_path.provider_runtime_unit_id) {
       if (group != nullptr) {
-        fail("retained bundle duplicates the provider runtime-unit group");
+        fail("provider_runtime_unit", core::ProblemKind::duplicate);
       }
       group = &candidate;
     }
@@ -386,7 +396,7 @@ require_runtime_product(const RetainedBundle &retained_bundle,
   if (group == nullptr || group->products.size() != 1U ||
       group->products.front().product_kind !=
           core::RetainedProductKind::kRuntimeUnitConfiguration) {
-    fail("provider runtime unit has no sole qualified runtime product");
+    fail("runtime_product", core::ProblemKind::ambiguous_reference);
   }
 
   const core::RetainedOutputRecordDTO *output = nullptr;
@@ -395,7 +405,7 @@ require_runtime_product(const RetainedBundle &retained_bundle,
     if (candidate.product_id == group->products.front().product_id &&
         candidate.product_kind == group->products.front().product_kind) {
       if (output != nullptr) {
-        fail("retained provenance duplicates the runtime product output");
+        fail("runtime_product", core::ProblemKind::duplicate);
       }
       output = &candidate;
     }
@@ -404,13 +414,13 @@ require_runtime_product(const RetainedBundle &retained_bundle,
   for (const auto &candidate : binding.runtime_unit_epochs) {
     if (candidate.runtime_unit_id == control_path.provider_runtime_unit_id) {
       if (epoch != nullptr) {
-        fail("runtime participant duplicates the provider runtime-unit epoch");
+        fail("runtime_product", core::ProblemKind::duplicate);
       }
       epoch = &candidate;
     }
   }
   if (output == nullptr || epoch == nullptr) {
-    fail("runtime product output or current runtime epoch is absent");
+    fail("runtime_product", core::ProblemKind::missing);
   }
   return {&group->products.front(), output->content_digest,
           epoch->runtime_epoch};
@@ -429,14 +439,14 @@ require_control_product(const RetainedBundle &retained_bundle,
       if (product.product_kind ==
           core::RetainedProductKind::kControlDomainControl) {
         if (result != nullptr) {
-          fail("retained bundle duplicates the control-domain product");
+          fail("control_domain_product", core::ProblemKind::duplicate);
         }
         result = &product;
       }
     }
   }
   if (result == nullptr) {
-    fail("retained bundle omits the control-domain product");
+    fail("control_domain_product", core::ProblemKind::missing);
   }
   return *result;
 }
@@ -448,13 +458,13 @@ require_control_artifact(const core::RetainedProductDTO &product) {
     if (artifact.artifact_role_id.value() ==
         detail::kControlDomainControlArtifactRole) {
       if (result != nullptr) {
-        fail("control-domain product duplicates its primary artifact");
+        fail("control_domain_product.artifact_refs", core::ProblemKind::duplicate);
       }
       result = &artifact;
     }
   }
   if (result == nullptr) {
-    fail("control-domain product omits its primary artifact");
+    fail("control_domain_product.artifact_refs", core::ProblemKind::missing);
   }
   return *result;
 }
@@ -504,7 +514,7 @@ void require_endpoint(
                                  : endpoint.is_state_endpoint);
       });
   if (count != 1) {
-    fail("Stop endpoint does not match the verified active route");
+    fail("stop_endpoint", core::ProblemKind::mismatch);
   }
 }
 
@@ -529,7 +539,7 @@ void require_active_configuration(
           control_path.active_control_configuration_generation ||
       active.binding_routes.size() !=
           expected.desired_configuration.binding_routes.size()) {
-    fail("active control configuration is not the reconciled expected closure");
+    fail("active_configuration", core::ProblemKind::mismatch);
   }
   for (std::size_t index = 0U; index < active.binding_routes.size(); ++index) {
     const auto &actual = active.binding_routes[index];
@@ -537,8 +547,7 @@ void require_active_configuration(
     if (actual.control_binding_id != desired.control_binding_id ||
         actual.control_binding_revision != desired.control_binding_revision ||
         actual.control_route_id != desired.control_route_id) {
-      fail("active binding-route table differs from the verified desired "
-           "closure");
+      fail("active_configuration.binding_routes", core::ProblemKind::mismatch);
     }
   }
   if (std::count_if(active.binding_routes.begin(), active.binding_routes.end(),
@@ -550,7 +559,7 @@ void require_active_configuration(
                              route.control_route_id ==
                                  control_path.control_route_id;
                     }) != 1) {
-    fail("runtime control path is not in the complete active route table");
+    fail("active_configuration.binding_routes", core::ProblemKind::unknown_reference);
   }
 
   for (const auto &resource : binding.resources) {
@@ -576,7 +585,7 @@ void require_active_configuration(
                                source.control_binding_revision ==
                                    control_path.control_binding_revision;
                       }) != 1) {
-      fail("active state-authority projection does not cover the participant");
+      fail("active_configuration.state_authority", core::ProblemKind::missing);
     }
   }
 }
@@ -589,7 +598,7 @@ parse_scope(const CanonicalValue &value, std::string_view path,
   const core::ActivationSetId activation_set_id(
       text(member(value, "activation_set_id", path), path));
   if (activation_set_id != control_path.activation_set_id) {
-    fail("Stop containment scope selects a non-active activation set");
+    fail("stage.scope", core::ProblemKind::mismatch);
   }
   const auto kind = text(member(value, "scope_kind", path), path);
   if (kind == "resource") {
@@ -603,7 +612,7 @@ parse_scope(const CanonicalValue &value, std::string_view path,
     }
     std::sort(participant_resources.begin(), participant_resources.end());
     if (resources != participant_resources) {
-      fail("resource Stop scope differs from the participant resource closure");
+      fail("stage.scope", core::ProblemKind::mismatch);
     }
     return core::ResolvedStopResourceContainmentScopeDTO{activation_set_id,
                                                          std::move(resources)};
@@ -614,7 +623,7 @@ parse_scope(const CanonicalValue &value, std::string_view path,
     const auto &symbol_values =
         array(member(value, "logical_controller_symbols", path), path);
     if (role_values.size() != symbol_values.size()) {
-      fail("controller Stop scope has mismatched role/symbol cardinality");
+      fail("stage.scope", core::ProblemKind::cardinality);
     }
     std::vector<core::ResolvedStopControllerContainmentRowDTO> rows;
     for (std::size_t index = 0U; index < role_values.size(); ++index) {
@@ -635,7 +644,7 @@ parse_scope(const CanonicalValue &value, std::string_view path,
       if (controller == expected.expected_controllers.end() ||
           topology_controller ==
               expected.controller_topology.controllers.end()) {
-        fail("controller Stop scope differs from the verified topology");
+        fail("stage.scope", core::ProblemKind::mismatch);
       }
       rows.push_back(std::move(row));
     }
@@ -652,11 +661,11 @@ parse_scope(const CanonicalValue &value, std::string_view path,
     if (result.control_domain_id != control_path.control_domain_id ||
         result.control_domain_revision !=
             control_path.control_domain_revision) {
-      fail("domain Stop scope differs from the active control domain");
+      fail("stage.scope", core::ProblemKind::mismatch);
     }
     return result;
   }
-  fail("Stop containment scope kind is unknown");
+  fail("stage.scope", core::ProblemKind::invalid_value);
 }
 
 [[nodiscard]] core::CommissionedStopInterfaceDTO
@@ -710,14 +719,14 @@ core::ResolvedStopBasePlanDTO resolve_verified_stop_base_plan(
     const core::ActiveControlConfigurationDTO &active_configuration,
     const core::RuntimeParticipantBinding &participant_binding) {
   if (!verify_retained_bundle_identity(retained_bundle)) {
-    fail("retained bundle identity is invalid");
+    fail("retained_bundle", core::ProblemKind::integrity_failed);
   }
   const auto &binding = participant_binding.value();
   if (!binding.control_path.has_value() ||
       binding.retained_bundle_id != retained_bundle.retained_bundle_id() ||
       binding.graph_revision !=
           retained_bundle.value().cell_graph.graph_revision) {
-    fail("runtime participant does not belong to the retained bundle");
+    fail("retained_bundle", core::ProblemKind::mismatch);
   }
   const auto &control_path = *binding.control_path;
   const auto &expected = expected_domain.value();
@@ -728,7 +737,7 @@ core::ResolvedStopBasePlanDTO resolve_verified_stop_base_plan(
       expected.topology_revision != control_path.topology_revision ||
       expected.desired_configuration.activation_set_id !=
           control_path.activation_set_id) {
-    fail("runtime control path differs from the verified expected domain");
+    fail("participant_binding.control_path", core::ProblemKind::mismatch);
   }
   require_active_configuration(active_configuration, expected, binding,
                                control_path);
@@ -740,7 +749,7 @@ core::ResolvedStopBasePlanDTO resolve_verified_stop_base_plan(
       product.product_contract_id != expected.product_contract_id ||
       product.product_contract_revision != expected.product_contract_revision ||
       artifact.content_digest != expected.control_artifact_digest) {
-    fail("verified expected-domain product differs from the retained product");
+    fail("retained_artifact", core::ProblemKind::mismatch);
   }
   const RetainedProductArtifactQuery query{
       retained_bundle.retained_bundle_id(), product.product_id,
@@ -751,12 +760,12 @@ core::ResolvedStopBasePlanDTO resolve_verified_stop_base_plan(
       loaded->product_contract_revision() !=
           product.product_contract_revision ||
       loaded->artifact_ref() != artifact) {
-    fail("exact retained control-domain artifact is absent or mismatched");
+    fail("retained_artifact", core::ProblemKind::unknown_reference);
   }
   const auto model_map = detail::RetainedModelMapVerificationAuthority::verify(
       retained_bundle, artifact_source);
   if (!model_map.has_value())
-    fail("exact retained binding model map is absent");
+    fail("retained_model_map", core::ProblemKind::missing);
   const auto &coordinate_maps = model_map->control_bindings();
   detail::require_control_domain_control_matches_retained_bundle(
       loaded->bytes(), retained_bundle.value(), control_path.control_domain_id,
@@ -776,7 +785,7 @@ core::ResolvedStopBasePlanDTO resolve_verified_stop_base_plan(
         text(member(candidate, "control_route_id", "stop"), "stop") ==
             control_path.control_route_id.value()) {
       if (selected_stop != nullptr) {
-        fail("control artifact duplicates the selected Stop row");
+        fail("control_artifact.stop_applicability", core::ProblemKind::duplicate);
       }
       selected_stop = &candidate;
     }
@@ -784,7 +793,7 @@ core::ResolvedStopBasePlanDTO resolve_verified_stop_base_plan(
   if (selected_stop == nullptr ||
       text(member(*selected_stop, "disposition", "stop"), "stop") !=
           "stoppable") {
-    fail("active route has no stoppable retained plan");
+    fail("control_artifact.stop_applicability", core::ProblemKind::missing);
   }
 
   std::vector<core::CommissionedStopInterfaceDTO> commissioned;
@@ -849,23 +858,21 @@ core::ResolvedStopBasePlanDTO resolve_verified_stop_base_plan(
       source_binding->command_target_id != binding.command_target_id ||
       source_binding->provider_runtime_unit_id !=
           control_path.provider_runtime_unit_id)
-    fail("resolved Stop actuation source differs from its exact participant "
-         "binding");
+    fail("stop_base_plan.actuation", core::ProblemKind::mismatch);
   const auto source_kind = detail::classify_ros_gripper_actuation_kind(
       source_graph, *source_binding, coordinate_maps);
   const std::optional<core::GripperActuationKind> retained_kind =
       source_kind == core::GripperActuationKind::kPneumatic ? source_kind
                                                             : std::nullopt;
   if (selected_expected_binding->gripper_actuation_kind != retained_kind)
-    fail("resolved Stop actuation source differs from its sealed expected "
-         "binding");
+    fail("stop_base_plan.actuation", core::ProblemKind::mismatch);
   plan.gripper_actuation_kind =
       selected_expected_binding->gripper_actuation_kind;
   if (plan.stop_evidence_policy_id != control_path.stop_evidence_policy_id ||
       plan.stop_evidence_policy_revision !=
           control_path.stop_evidence_policy_revision ||
       plan.containment_granularity != control_path.containment_granularity) {
-    fail("retained Stop policy differs from the runtime control path");
+    fail("stop_base_plan.policy", core::ProblemKind::mismatch);
   }
 
   const auto &stages =
@@ -894,7 +901,7 @@ core::ResolvedStopBasePlanDTO resolve_verified_stop_base_plan(
                "command endpoint");
       if (!command.provider_contract_ref.has_value() ||
           endpoint_contract != *command.provider_contract_ref) {
-        fail("provider command endpoint contract differs from the stage");
+        fail("stage.containment_command", core::ProblemKind::mismatch);
       }
       require_endpoint(expected, control_path, *command_endpoint_role,
                        *command_endpoint_symbol, true);
@@ -933,22 +940,22 @@ core::ResolvedStopBasePlanDTO resolve_verified_stop_base_plan(
             return core::MotionControlledStopMode::kSpringBackFast;
           if (mode && *mode == "hard_deceleration")
             return core::MotionControlledStopMode::kHardDeceleration;
-          fail("invalid Stop mode");
+          fail("stage.parameters.stop_mode", core::ProblemKind::invalid_value);
         };
         const auto primary = parse_mode(parameters->at("stop_mode"));
         if (selected != parameters->end()) {
           const auto *modes =
               std::get_if<core::JsonValueDTO::Array>(&selected->second.value);
           if (!modes || modes->size() > 2U)
-            fail("invalid Stop fallback list");
+            fail("stage.parameters.fallback_outcomes", core::ProblemKind::cardinality);
           for (const auto &item : *modes)
             fallbacks.push_back(parse_mode(item));
         }
         if (!core::motion_controlled_stop_fallbacks_valid(primary, fallbacks))
-          fail("invalid Stop fallback order");
+          fail("stage.parameters.fallback_outcomes", core::ProblemKind::not_canonical);
         if (!fallbacks.empty()) {
           if (!command.provider_contract_ref)
-            fail("nominal fallback has no provider contract");
+            fail("stage.parameters", core::ProblemKind::missing);
           qualification.controlled_substitution_contract =
               core::ControlledStopSubstitutionContractDTO{
                   *command.provider_contract_ref, primary,
@@ -961,7 +968,7 @@ core::ResolvedStopBasePlanDTO resolve_verified_stop_base_plan(
       const auto &interface =
           member(source, "commissioned_stop_interface", "stage");
       if (is_null(interface)) {
-        fail("safety-system stage omits its commissioned interface");
+        fail("stage.commissioned_stop_interface", core::ProblemKind::missing);
       }
       const auto interface_id = core::CommissionedStopInterfaceId(
           text(member(interface, "commissioned_stop_interface_id", "stage"),
@@ -975,7 +982,7 @@ core::ResolvedStopBasePlanDTO resolve_verified_stop_base_plan(
               std::next(found), commissioned.end(), [&](const auto &candidate) {
                 return candidate.commissioned_stop_interface_id == interface_id;
               }) != commissioned.end()) {
-        fail("safety-system stage has no sole commissioned interface");
+        fail("stage.commissioned_stop_interface", core::ProblemKind::ambiguous_reference);
       }
       qualification.safety_system_request_action_class =
           found->safety_system_request_action_class;
@@ -997,8 +1004,7 @@ core::ResolvedStopBasePlanDTO resolve_verified_stop_base_plan(
               control_path.control_binding_revision ||
           found->control_route_id != control_path.control_route_id ||
           found->endpoint_role_id != command_target.endpoint_role_id) {
-        fail("commissioned Stop interface lacks a matching current runtime "
-             "occurrence");
+        fail("stage.commissioned_stop_interface", core::ProblemKind::unknown_reference);
       }
       if (found->external_resource_alias.has_value()) {
         const auto external =
@@ -1017,7 +1023,7 @@ core::ResolvedStopBasePlanDTO resolve_verified_stop_base_plan(
                 found->provider_manifest_revision ||
             external->endpoint_role_id != found->endpoint_role_id ||
             external->site_overlay_value_ref != found->site_overlay_value_ref) {
-          fail("commissioned external Stop interface has no retained overlay");
+          fail("stage.commissioned_stop_interface", core::ProblemKind::unknown_reference);
         }
         command_target.external_resource_alias =
             external->external_resource_alias;
@@ -1038,7 +1044,7 @@ core::ResolvedStopBasePlanDTO resolve_verified_stop_base_plan(
     const auto &scopes =
         array(member(source, "containment_scopes", "stage"), "stage");
     if (scopes.size() != 1U) {
-      fail("selected Stop stage has no sole active containment scope");
+      fail("stage.scope", core::ProblemKind::cardinality);
     }
     auto scope = parse_scope(scopes.front(), "stage.scope", binding, expected,
                              control_path);
@@ -1049,7 +1055,7 @@ core::ResolvedStopBasePlanDTO resolve_verified_stop_base_plan(
                "stage")) {
       const auto key = text(member(row, "evidence_item_id", "stage"), "stage");
       if (!binding_sources.emplace(key, &row).second) {
-        fail("stage duplicates a binding-state evidence source");
+        fail("stage.evidence", core::ProblemKind::duplicate);
       }
     }
     std::map<std::string, const CanonicalValue *> provider_sources;
@@ -1057,7 +1063,7 @@ core::ResolvedStopBasePlanDTO resolve_verified_stop_base_plan(
              member(source, "provider_evidence_endpoints", "stage"), "stage")) {
       const auto key = text(member(row, "evidence_item_id", "stage"), "stage");
       if (!provider_sources.emplace(key, &row).second) {
-        fail("stage duplicates a provider evidence source");
+        fail("stage.evidence", core::ProblemKind::duplicate);
       }
     }
 
@@ -1075,7 +1081,7 @@ core::ResolvedStopBasePlanDTO resolve_verified_stop_base_plan(
         const auto found =
             binding_sources.find(requirement.evidence_item_id.value());
         if (found == binding_sources.end()) {
-          fail("binding-state evidence has no exact retained source");
+          fail("stage.evidence", core::ProblemKind::unknown_reference);
         }
         const auto &source_row = *found->second;
         const auto endpoint = core::EndpointRoleId(text(
@@ -1095,14 +1101,14 @@ core::ResolvedStopBasePlanDTO resolve_verified_stop_base_plan(
                  "evidence source"));
         if (*state_authority_id != control_path.state_authority_id ||
             *state_authority_class != control_path.state_authority_class) {
-          fail("binding-state evidence differs from the active authority");
+          fail("stage.evidence", core::ProblemKind::mismatch);
         }
       } else if (requirement.source_requirement.source_kind ==
                  core::StopEvidenceSourceKind::kProviderEvidence) {
         const auto found =
             provider_sources.find(requirement.evidence_item_id.value());
         if (found == provider_sources.end()) {
-          fail("provider evidence has no exact retained endpoint");
+          fail("stage.evidence", core::ProblemKind::unknown_reference);
         }
         const auto &source_row = *found->second;
         const auto endpoint = core::EndpointRoleId(
@@ -1146,7 +1152,7 @@ core::ResolvedStopBasePlanDTO resolve_verified_stop_base_plan(
 
   auto made = core::MakeResolvedStopBasePlan(std::move(plan));
   if (!made.ok()) {
-    fail("resolved plan validation failed: " + made.error().message);
+    throw core::TypedError(made.error());
   }
   return std::move(made.value());
 }
@@ -1161,8 +1167,8 @@ seal_runtime_participant_stop_readiness(
   if (!verify_retained_bundle_identity(retained_bundle) ||
       plan.retained_bundle_id != retained_bundle.retained_bundle_id())
     return readiness_error<core::RuntimeParticipantStopReadiness>(
-        "stop_readiness_retained_timing_mismatch",
-        "Stop readiness requires the exact retained bundle");
+        core::ErrorReason::stop_readiness_retained_timing_mismatch,
+        "retained_bundle", core::ProblemKind::stale);
   const auto verified = core::VerifyResolvedStopBasePlan(plan);
   if (!verified.ok()) {
     return core::Result<core::RuntimeParticipantStopReadiness>::Err(

@@ -94,10 +94,10 @@ TEST(ManagerReferenceDiagnostics, RetainsTypedRowsAndBoundsTheResponse) {
   using V = content_identity::CanonicalValue;
   const V response(V::Object{{"api_version", V("manyforge.manager_command_response.v3")},
       {"ok", V(false)}, {"error", V(V::Object{{"code", V("program_reference_validation_failed")},
-          {"message", V("invalid reference")}, {"details", V(V::Object{})}, {"producer", V("manager")}})}});
+          {"details", V(V::Object{})}, {"producer", V("manager")}})}});
   const deployment::ProgramReferenceDiagnostic row{
       "signal_missing", {"/tree/parameters/signal", std::string("read"), std::string("signal")},
-      V(V::Object{{"component_id", V("device")}, {"signal_name", V("ready")}})};
+      V(V::Object{{"component_id", V("device")}, {"signal_name", V("ready")}}), std::nullopt};
   const auto result = manyforge::headless::detail::AttachReferenceDiagnostics(response, {row});
   const auto *error = result.find_object_member("error");
   ASSERT_NE(error, nullptr);
@@ -173,12 +173,13 @@ TEST(ManagerCellAdmissionReadinessReducer,
      RunnerContactLossRequiresPreviouslyQualifiedActiveRun) {
   const auto loss = [&](const std::optional<core::ProgramCycleStatusDTO> &cycle,
                         std::string_view predicate =
-                            "program_runner_liveness_probe",
-                        std::string_view message = "contact failed") {
+                            "program_runner_liveness_probe") {
+    // A fault predicate carries the Runner's own typed error; every other
+    // predicate is a lost contact.
     return MakeProgramRunnerContactLoss(
-        cycle, predicate, message,
+        cycle, predicate,
         predicate == "program_runner_fault"
-            ? std::optional<std::string_view>("program_engine_internal_error")
+            ? std::optional(core::MakeError("program_engine_internal_error"))
             : std::nullopt);
   };
   EXPECT_FALSE(loss(std::nullopt));
@@ -210,21 +211,27 @@ TEST(ManagerCellAdmissionReadinessReducer,
   EXPECT_FALSE(loss(cycle));
   cycle.state = core::ProgramCycleStateDTO::kRunning;
   cycle.terminal_or_settlement_reference.reset();
-  const auto bounded =
-      loss(cycle, "program_runner_liveness_probe", std::string(2048U, 'x'));
+  // A lost contact carries the contact-lost code.
+  const auto bounded = loss(cycle, "program_runner_liveness_probe");
   ASSERT_TRUE(bounded);
-  EXPECT_EQ(bounded->message.size(), 1024U);
+  EXPECT_EQ(bounded->error.code, core::kProgramRunnerContactLostCode);
+  // A fault carries the Runner's own typed error whole.
+  auto fault = core::MakeError("program_engine_internal_error");
+  fault.producer = "program_runner";
+  const auto faulted = MakeProgramRunnerContactLoss(
+      cycle, "program_runner_fault", std::move(fault));
+  ASSERT_TRUE(faulted);
+  EXPECT_EQ(faulted->error.code, "program_engine_internal_error");
 }
 
 /// A P3RunnerFault (p3.fbs) in its own buffer, as the heartbeat
 /// acknowledgement carries it (test-only builder).
 class RunnerFaultBuffer final {
  public:
-  RunnerFaultBuffer(const manyforge::link::P3RunnerFaultCode code,
-                    const std::string_view message) {
-    const auto text = builder_.CreateString(message.data(), message.size());
+  explicit RunnerFaultBuffer(const manyforge::link::P3RunnerFaultCode code) {
     const auto details = manyforge::link::CreateP3FaultDetails(builder_);
-    builder_.Finish(manyforge::link::CreateP3RunnerFault(builder_, code, text, details));
+    builder_.Finish(
+        manyforge::link::CreateP3RunnerFault(builder_, code, details));
   }
   [[nodiscard]] const manyforge::link::P3RunnerFault *get() const {
     return flatbuffers::GetRoot<manyforge::link::P3RunnerFault>(
@@ -250,25 +257,17 @@ TEST(ManagerProgramRunnerFault, NullableTypedErrorIsClosedAndBounded) {
         std::pair{P3RunnerFaultCode::manager_connection_lost, "manager_connection_lost"},
         std::pair{P3RunnerFaultCode::model_receiver_connection_lost,
                   "model_receiver_connection_lost"}}) {
-    const RunnerFaultBuffer fault(code, "final key write was not acknowledged");
+    const RunnerFaultBuffer fault(code);
     const auto decoded = detail::DecodeProgramRunnerFault(fault.get());
     ASSERT_TRUE(decoded);
     EXPECT_EQ(decoded->code, text);
-    EXPECT_EQ(decoded->message, "final key write was not acknowledged");
-    EXPECT_TRUE(decoded->details.empty());
+    EXPECT_EQ(decoded->producer, "program_runner");
   }
-  // A code outside the enum (the verifier does not check enum ranges), a
-  // message over 1024 bytes, and text that is not UTF-8 NFC are refused.
-  for (const auto &[code, message] :
-       {std::pair{static_cast<P3RunnerFaultCode>(200U), std::string("failed")},
-        std::pair{P3RunnerFaultCode::program_bbkey_publication_failed,
-                  std::string(1025U, 'x')},
-        std::pair{P3RunnerFaultCode::program_bbkey_publication_failed,
-                  std::string("bad") + static_cast<char>(0xff)}}) {
-    const RunnerFaultBuffer fault(code, message);
-    EXPECT_THROW(static_cast<void>(detail::DecodeProgramRunnerFault(fault.get())),
-                 std::invalid_argument);
-  }
+  // A code outside the enum has no name (the verifier does not check enum
+  // ranges) and is refused like any other malformed fault.
+  const RunnerFaultBuffer unknown(static_cast<P3RunnerFaultCode>(200U));
+  EXPECT_THROW(static_cast<void>(detail::DecodeProgramRunnerFault(unknown.get())),
+               std::invalid_argument);
 }
 
 TEST(ManagerProgramRunnerFault,
@@ -278,7 +277,7 @@ TEST(ManagerProgramRunnerFault,
   cycle.program_run_id = core::ProgramRunNumber(107U);
   cycle.cycle_claim_generation = core::CellAdmissionClaimGeneration(9U);
   const RunnerFaultBuffer buffer(
-      manyforge::link::P3RunnerFaultCode::program_bbkey_publication_failed, "key ACK missing");
+      manyforge::link::P3RunnerFaultCode::program_bbkey_publication_failed);
   const auto *fault = buffer.get();
   EXPECT_NO_THROW(detail::CheckProgramRunnerHealth(nullptr, cycle, false));
   EXPECT_THROW(detail::CheckProgramRunnerHealth(fault, cycle, false),
@@ -288,18 +287,17 @@ TEST(ManagerProgramRunnerFault,
     FAIL() << "publisher failure did not stop normal renewal progression";
   } catch (const detail::ProgramRunnerFault &error) {
     EXPECT_EQ(error.cycle(), cycle);
-    EXPECT_EQ(std::string(error.what()),
-              "program_bbkey_publication_failed: key ACK missing");
+    EXPECT_EQ(std::string(error.what()), core::ErrorJson(error.error()));
+    EXPECT_EQ(error.error().code, "program_bbkey_publication_failed");
+    EXPECT_EQ(error.error().producer, "program_runner");
     const auto loss = MakeProgramRunnerContactLoss(
-        cycle, "program_runner_fault", error.error().message,
-        error.error().code);
+        cycle, "program_runner_fault", error.error());
     ASSERT_TRUE(loss);
     EXPECT_EQ(loss->established_cycle, cycle);
     EXPECT_EQ(loss->failure_predicate, "program_runner_fault");
-    EXPECT_EQ(loss->message, "key ACK missing");
-    EXPECT_EQ(loss->fault_code, "program_bbkey_publication_failed");
-    EXPECT_FALSE(MakeProgramRunnerContactLoss(cycle, "program_runner_fault",
-                                              error.error().message));
+    EXPECT_EQ(loss->error.code, "program_bbkey_publication_failed");
+    // A fault predicate without its fault is no loss.
+    EXPECT_FALSE(MakeProgramRunnerContactLoss(cycle, "program_runner_fault"));
   }
 }
 
@@ -308,14 +306,14 @@ TEST(ManagerProgramRunnerFault, FencedEngineInternalErrorIsTyped) {
   // liveness v3: the tick-worker fault is gone (not in P3RunnerFaultCode);
   // the engine's internal error (OD-411 R19) is a fault like it.
   const RunnerFaultBuffer fault(
-      manyforge::link::P3RunnerFaultCode::program_engine_internal_error, "RuntimeError: boom");
+      manyforge::link::P3RunnerFaultCode::program_engine_internal_error);
   try {
     detail::CheckProgramRunnerHealth(fault.get(), cycle, true);
     FAIL() << "the engine's internal error did not stop normal renewal progression";
   } catch (const detail::ProgramRunnerFault &error) {
     EXPECT_EQ(error.cycle(), cycle);
-    EXPECT_EQ(std::string(error.what()),
-              "program_engine_internal_error: RuntimeError: boom");
+    EXPECT_EQ(error.error().code, "program_engine_internal_error");
+    EXPECT_EQ(std::string(error.what()), core::ErrorJson(error.error()));
   }
 }
 
@@ -668,9 +666,11 @@ private:
 // The Manager's status stream (OD-216), read as its clients do: one
 // SEQPACKET connection to `manager-status.sock`, no request; the Manager
 // sends a `snapshot` frame, then one `section` frame per section with a
-// value, then a `section` frame per change and `keepalive` frames per tick.
+// value and one `scene_change` frame per record it holds, then a `section`
+// frame per change, a `scene_change` frame per new record and `keepalive`
+// frames per tick.
 constexpr std::string_view kStatusStreamApiVersion =
-    "manyforge.manager_status_stream.v2";
+    "manyforge.manager_status_stream.v3";
 /// One byte above the stream's frame bound (409,600 bytes): a larger packet
 /// is reported by MSG_TRUNC and refused.
 constexpr std::size_t kStatusFrameBufferBytes = 409'601U;
@@ -833,7 +833,8 @@ std::optional<StatusSection> ReadStatusSection(const DaemonDirectory &directory,
         throw std::runtime_error(
             "Manager status stream did not send its current sections");
       }
-      if (StatusFrameType(*frame) == "keepalive") {
+      if (StatusFrameType(*frame) == "keepalive" ||
+          StatusFrameType(*frame) == "scene_change") {
         continue;
       }
       if (StatusFrameType(*frame) != "section") {
@@ -852,6 +853,38 @@ std::optional<StatusSection> ReadStatusSection(const DaemonDirectory &directory,
     }
     return value;
   }
+}
+
+/// The scene change records the Manager holds (OD-400 amendment): connects,
+/// reads the snapshot and then frames until the `scene_change` frame of the
+/// snapshot's `scene_change_head` has arrived, and closes. Records in frame
+/// order (oldest first).
+std::vector<content_identity::CanonicalValue>
+ReadSceneChanges(const DaemonDirectory &directory) {
+  const auto deadline =
+      std::chrono::steady_clock::now() + std::chrono::seconds(5);
+  const StatusConnection connection(directory);
+  if (!connection.connected())
+    throw std::runtime_error("no Manager status stream");
+  const auto snapshot = connection.Receive(deadline);
+  if (!snapshot.has_value() || StatusFrameType(*snapshot) != "snapshot")
+    throw std::runtime_error("Manager status stream sent no snapshot");
+  const auto head = static_cast<std::uint64_t>(
+      RequiredMember(*snapshot, "scene_change_head").as_number());
+  std::vector<content_identity::CanonicalValue> records;
+  std::uint64_t last = 0U;
+  while (last < head) {
+    const auto frame = connection.Receive(deadline);
+    if (!frame.has_value())
+      throw std::runtime_error("Manager status stream did not send its scene changes");
+    if (StatusFrameType(*frame) != "scene_change")
+      continue;
+    if (RequiredMember(*frame, "oversized").as_bool())
+      throw std::runtime_error("Manager scene change is oversized");
+    last = static_cast<std::uint64_t>(RequiredMember(*frame, "sequence").as_number());
+    records.push_back(RequiredMember(*frame, "record"));
+  }
+  return records;
 }
 
 /// One named status section, read like the old status-file channel: every
@@ -2418,6 +2451,7 @@ struct StatusStreamState final {
   std::vector<std::pair<std::string, std::uint64_t>> generations;
   std::vector<std::pair<std::string, std::uint64_t>> sections;
   std::uint64_t tick{};
+  std::uint64_t scene_change_head{};
 };
 
 StatusStreamState ReadStatusStreamState(const StatusConnection &connection) {
@@ -2433,7 +2467,9 @@ StatusStreamState ReadStatusStreamState(const StatusConnection &connection) {
       RequiredMember(*snapshot, "application_start_id").as_string(),
       {},
       {},
-      StatusFrameTick(*snapshot)};
+      StatusFrameTick(*snapshot),
+      static_cast<std::uint64_t>(
+          RequiredMember(*snapshot, "scene_change_head").as_number())};
   std::size_t listed = 0U;
   for (const auto &[name, generation] :
        RequiredMember(*snapshot, "generations").as_object()) {
@@ -2472,15 +2508,12 @@ TEST(ManagerDaemonProcess,
   }
   EXPECT_FALSE(first.application_start_id.empty());
   // Every section has a value from the start-up publication, the viewer pose
-  // sessions included (published when the scene runtime opens);
-  // `scene_changes` (OD-400) has none before a scene commit.
-  ASSERT_EQ(first.generations.size(), 5U);
-  for (const auto &[name, generation] : first.generations) {
-    if (name == "scene_changes")
-      EXPECT_EQ(generation, 0U);
-    else
-      EXPECT_GE(generation, 1U) << name;
-  }
+  // sessions included (published when the scene runtime opens); there is
+  // no scene change (OD-400) before a scene commit.
+  ASSERT_EQ(first.generations.size(), 4U);
+  for (const auto &[name, generation] : first.generations)
+    EXPECT_GE(generation, 1U) << name;
+  EXPECT_EQ(first.scene_change_head, 0U);
   const std::vector<std::string> order{"manager", "logical_scene",
                                        "scene_runtime", "viewer_pose_sessions"};
   ASSERT_EQ(first.sections.size(), order.size());
@@ -2564,10 +2597,10 @@ TEST(ManagerDaemonProcess, NoStatusFilesAreWritten) {
   const auto status = refused.Wait();
   ASSERT_TRUE(WIFEXITED(status));
   EXPECT_NE(WEXITSTATUS(status), 0);
-  EXPECT_NE(ReadStartupStderr(refused_directory)
-                .find("unknown or duplicate option --projection-root"),
-            std::string::npos)
-      << ReadStartupStderr(refused_directory);
+  // The typed problem names the option.
+  for (const std::string_view part : {"arguments.--projection-root", "unknown_member"})
+    EXPECT_NE(ReadStartupStderr(refused_directory).find(part), std::string::npos)
+        << ReadStartupStderr(refused_directory);
   EXPECT_FALSE(std::filesystem::exists(refused_directory.socket_path()));
   EXPECT_FALSE(std::filesystem::exists(refused_directory.status_socket_path()));
 }
@@ -3194,8 +3227,6 @@ TEST(ManagerDaemonProcess,
   EXPECT_NE(apply.find("\"reason\":\"snapshot_integrity_lost\""),
             std::string::npos)
       << apply;
-  EXPECT_NE(apply.find("\"retryable\":\"false\""), std::string::npos)
-      << apply;
   EXPECT_NE(apply.find("\"required_action\":\"complete_stack_stop_start\""),
             std::string::npos)
       << apply;
@@ -3305,13 +3336,10 @@ TEST(ManagerDaemonProcess,
     EXPECT_NE(replayed.find("\"authoring_not_ready\""), std::string::npos);
     EXPECT_NE(replayed.find("\"replay_status\":\"replayed_exact\""),
               std::string::npos);
-    // OD-400: the refused commit is one `scene_changes` record; its exact
-    // replay adds none.
-    const auto changes = ReadStatusSection(directory, "scene_changes");
-    ASSERT_TRUE(changes.has_value());
-    const auto &records = RequiredMember(changes->payload, "records").as_array();
-    ASSERT_EQ(records.size(), 1U)
-        << content_identity::canonical_json(changes->payload);
+    // OD-400: the refused commit is one `scene_change` record, replayed to
+    // a new subscriber; its exact replay adds none.
+    const auto records = ReadSceneChanges(directory);
+    ASSERT_EQ(records.size(), 1U);
     EXPECT_EQ(RequiredMember(records[0], "sequence").as_number(), 1.0);
     EXPECT_EQ(RequiredMember(records[0], "operation_kind").as_string(),
               "add_object");
@@ -3407,8 +3435,10 @@ TEST(ManagerDaemonProcess, SceneMeshObjectsRequireCapturedContent) {
   EXPECT_NE(uncaptured.find("\"code\":\"scene_mesh_unavailable\""),
             std::string::npos)
       << uncaptured;
-  EXPECT_NE(uncaptured.find("meshes/part.obj was not captured"), std::string::npos)
-      << uncaptured;
+  // The typed details name the URI no Apply captured.
+  EXPECT_NE(uncaptured.find("\"resource_uri\":\""), std::string::npos) << uncaptured;
+  EXPECT_NE(uncaptured.find("meshes/part.obj"), std::string::npos) << uncaptured;
+  EXPECT_EQ(uncaptured.find("\"content_digest\""), std::string::npos) << uncaptured;
 
   // A supplied digest whose blob is not stored.
   const std::string bytes = "v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n";
@@ -3421,7 +3451,8 @@ TEST(ManagerDaemonProcess, SceneMeshObjectsRequireCapturedContent) {
   EXPECT_NE(unstored.find("\"code\":\"scene_mesh_unavailable\""),
             std::string::npos)
       << unstored;
-  EXPECT_NE(unstored.find("is not stored in the activation"), std::string::npos)
+  // The typed details name the digest that is not stored.
+  EXPECT_NE(unstored.find("\"content_digest\":\"" + digest + "\""), std::string::npos)
       << unstored;
   const auto published = scene_source.Read();
   ASSERT_TRUE(published.has_value());
@@ -3492,7 +3523,7 @@ public:
     status_.Attach(owner_);
     owner_.SetFaultLatch(&liveness_);
     loop_.SetWakeFd(wake_.fd());
-    thread_ = std::thread([this] { loop_.RunUntil(stop_, progress_, [](std::string) {}); });
+    thread_ = std::thread([this] { loop_.RunUntil(stop_, progress_, [](core::ErrorDTO) {}); });
     liveness_server_.Start();
   }
   ~EngineProgramSurfaces() {
@@ -3580,10 +3611,10 @@ TEST(ManagerDaemonProcess,
                 "predicate=program_runner_liveness_probe "
                 "scope=cell-role:program_runner"),
             std::string::npos);
-  EXPECT_NE(ReadStartupStderr(directory).find(
-                "Program Runner liveness socket does not exist yet (the process "
-                "has not started or is not ready)"),
+  // The cause is the typed problem: the socket path is missing.
+  EXPECT_NE(ReadStartupStderr(directory).find("Program Runner liveness.socket"),
             std::string::npos);
+  EXPECT_NE(ReadStartupStderr(directory).find("missing"), std::string::npos);
   EXPECT_FALSE(ReadAuthoringAdmissionProjection(directory).authoring_allowed);
   expect_unchanged_over_heartbeats(1U);
 
@@ -3601,8 +3632,7 @@ TEST(ManagerDaemonProcess,
   static_cast<void>(::close(stale));
   ASSERT_EQ(bound, 0);
   wait_for_warning(2U);
-  EXPECT_NE(ReadStartupStderr(directory).find(
-                "connect Program Runner liveness socket"),
+  EXPECT_NE(ReadStartupStderr(directory).find("Program Runner liveness.connect"),
             std::string::npos);
   expect_unchanged_over_heartbeats(2U);
   std::filesystem::remove(socket);
@@ -3622,15 +3652,14 @@ TEST(ManagerDaemonProcess,
   // its runner fault. The same fault twice gives the same warning text (same
   // cell, bundle, predicate and cause), so only the success-edge reset lets
   // the second one through.
-  const std::string lost =
-      "BB publication 2 was not acknowledged: code=bb_source_lost reason=source_lost: "
-      "the value source was lost";
+  const auto lost = program_engine::TypedError::Make(core::error_codes::kProgramBbkeyPublicationFailed,
+                                                     std::nullopt, {.producer = "program_engine"});
   auto reference = engine.liveness().LatchPublicationFault(lost);
   ASSERT_TRUE(reference.has_value());
   wait_for_warning(recovered_warnings + 1U);
   EXPECT_NE(ReadStartupStderr(directory).find(
                 "predicate=program_runner_fault scope=cell-role:program_runner "
-                "cause=program_bbkey_publication_failed"),
+                "cause="),
             std::string::npos)
       << ReadStartupStderr(directory);
   EXPECT_FALSE(ReadAuthoringAdmissionProjection(directory).authoring_allowed);
@@ -3647,13 +3676,16 @@ TEST(ManagerDaemonProcess,
   wait_for_warning(recovered_warnings + 2U);
   EXPECT_FALSE(ReadAuthoringAdmissionProjection(directory).authoring_allowed);
   const auto text = ReadStartupStderr(directory);
-  const auto first = text.find("cause=program_bbkey_publication_failed");
+  const auto first = text.find("program_bbkey_publication_failed");
   ASSERT_NE(first, std::string::npos);
   const auto line_of = [&](const std::size_t at) {
     const auto begin = text.rfind(prefix, at);
-    return text.substr(begin, text.find('"', at) - begin);
+    return text.substr(begin, text.find('\n', at) - begin);
   };
-  const auto second = text.find("cause=program_bbkey_publication_failed", first + 1U);
+  // The typed cause names the code twice in one line; the second warning is
+  // the next line's.
+  const auto second = text.find("program_bbkey_publication_failed",
+                                text.find('\n', first) + 1U);
   ASSERT_NE(second, std::string::npos);
   EXPECT_EQ(line_of(first), line_of(second));
   ASSERT_TRUE(engine.liveness().ClearPublicationFault(*reference));
@@ -3975,7 +4007,9 @@ TEST(ManagerDaemonProcess, TheManagersOnePacketExchangesMeetTheirRealPeers) {
     static_cast<void>(::close(connection));
     return ExecutionReplyJson(reply);
   };
-  constexpr std::string_view not_its_schema = "execution command does not match its schema";
+  // The refusal of a frame the host cannot verify carries this reason; the
+  // error has no message text.
+  constexpr std::string_view not_its_schema = "\"reason\":\"frame_not_verified\"";
   constexpr std::string_view not_one_packet = "execution command packet is empty or oversized";
   for (const auto *request : {&stop, &signal}) {
     const auto answer = exchange(*request);
@@ -4262,7 +4296,7 @@ TEST(ManagerDaemonProcess,
   EXPECT_NE(unaccepted.find("\"code\":\"confirmation_required\""),
             std::string::npos)
       << unaccepted;
-  EXPECT_NE(unaccepted.find("\"details\":{\"effect\":\"none\"}"),
+  EXPECT_NE(unaccepted.find("\"details\":{}"),
             std::string::npos)
       << unaccepted;
   const auto wrong = submit(
@@ -4271,7 +4305,7 @@ TEST(ManagerDaemonProcess,
   EXPECT_NE(wrong.find("\"code\":\"confirmation_required\""),
             std::string::npos)
       << wrong;
-  EXPECT_NE(wrong.find("\"details\":{\"effect\":\"none\"}"),
+  EXPECT_NE(wrong.find("\"details\":{}"),
             std::string::npos)
       << wrong;
   // Neither refusal recorded an operation or changed the active selection.
@@ -5027,15 +5061,25 @@ TEST(ManagerDaemonProcess,
                              content_identity::canonical_json(command)))
           .root();
     };
+    // The typed problem's path of a refused reply: its `invalid_request`
+    // arm's `problem` member (OD-516 (3.1)).
+    const auto ProblemPathOf = [](const CanonicalValue &reply) {
+      return RequiredText(
+          RequiredMember(
+              RequiredMember(RequiredMember(reply, "error"), "details"),
+              "problem"),
+          "path");
+    };
     for (const auto &field :
          {"claim_generation", "acquired_admission_generation"}) {
       const auto rejected =
           submit_parent(replace(claim, field, CanonicalValue(0.0)));
       EXPECT_EQ(RequiredText(RequiredMember(rejected, "error"), "code"),
                 "invalid_request");
-      EXPECT_EQ(RequiredText(RequiredMember(rejected, "error"), "message"),
-                "Manager daemon: parent " + std::string(field) +
-                    " must be one positive safe integer");
+      // The refusal is the typed problem of the parent claim field (OD-516
+      // (3.1)): the path names the field, no rendered sentence.
+      EXPECT_NE(ProblemPathOf(rejected).find(field), std::string::npos)
+          << ProblemPathOf(rejected);
     }
     // An authoring claim intent carries no transaction id and no payload digest.
     const auto with_intent = [&](CanonicalValue parent_intent) {
@@ -5045,9 +5089,9 @@ TEST(ManagerDaemonProcess,
         replace(intent, "owner_transaction_id", CanonicalValue(1.0))));
     EXPECT_EQ(RequiredText(RequiredMember(numbered, "error"), "code"),
               "invalid_request");
-    EXPECT_EQ(RequiredText(RequiredMember(numbered, "error"), "message"),
-              "Manager daemon: parent authoring claim carries an owner "
-              "transaction id");
+    EXPECT_NE(ProblemPathOf(numbered).find("owner_transaction_id"),
+              std::string::npos)
+        << ProblemPathOf(numbered);
     auto digest_fields = intent.as_object();
     digest_fields.emplace_back(
         "request_payload_digest",
@@ -5056,22 +5100,24 @@ TEST(ManagerDaemonProcess,
         submit_parent(with_intent(CanonicalValue(std::move(digest_fields))));
     EXPECT_EQ(RequiredText(RequiredMember(digested, "error"), "code"),
               "invalid_request");
-    EXPECT_EQ(RequiredText(RequiredMember(digested, "error"), "message"),
-              "Manager daemon: parent authoring claim intent has an unknown "
-              "or missing field");
+    EXPECT_NE(ProblemPathOf(digested).find("intent"), std::string::npos)
+        << ProblemPathOf(digested);
     const auto bad_timestamp = submit_parent(
         replace(claim, "accepted_at_ns", CanonicalValue("not-a-timestamp")));
     EXPECT_EQ(RequiredText(RequiredMember(bad_timestamp, "error"), "code"),
               "invalid_request");
-    EXPECT_EQ(RequiredText(RequiredMember(bad_timestamp, "error"), "message"),
-              "exact nonnegative int64 scalar required");
+    EXPECT_NE(ProblemPathOf(bad_timestamp).find("accepted_at_ns"),
+              std::string::npos)
+        << ProblemPathOf(bad_timestamp);
     // An earlier claim generation still wins over a malformed final timestamp.
     const auto precedence = submit_parent(replace(
         replace(claim, "accepted_at_ns", CanonicalValue("not-a-timestamp")),
         "claim_generation", CanonicalValue(0.0)));
-    EXPECT_EQ(RequiredText(RequiredMember(precedence, "error"), "message"),
-              "Manager daemon: parent claim_generation must be one positive "
-              "safe integer");
+    EXPECT_EQ(RequiredText(RequiredMember(precedence, "error"), "code"),
+              "invalid_request");
+    EXPECT_NE(ProblemPathOf(precedence).find("claim_generation"),
+              std::string::npos)
+        << ProblemPathOf(precedence);
     for (const auto &timestamp :
          {CanonicalValue(7.0), CanonicalValue("9007199254740992")}) {
       const auto valid =
@@ -6095,9 +6141,12 @@ namespace l2 {
 inline constexpr std::string_view kSceneRevision = "scene_revision";
 struct Error {
   std::string code;
-  std::string message;
+  /// The error's reason (`ErrorReason`'s name), empty when it has none.
+  std::string reason;
   CanonicalValue::Object details;
   std::string producer;
+  /// The whole error (with its cause), for failure messages.
+  std::string json;
 };
 struct Result {
   std::uint64_t request_id{};
@@ -6136,9 +6185,12 @@ CanonicalValue::Object TableJson(const void *table, const int index) {
 Error ErrorOf(const link::LinkError &error) {
   const auto json = TableJson(&error, sj::TableIndex("LinkError"));
   const auto *producer = sj::FindMember(json, "producer");
-  return Error{Field(json, "code").as_string(), Field(json, "message").as_string(),
+  const auto *reason = sj::FindMember(json, "reason");
+  return Error{Field(json, "code").as_string(),
+               reason != nullptr && reason->is_string() ? reason->as_string() : "",
                Field(json, "details").as_object(),
-               producer != nullptr && producer->is_string() ? producer->as_string() : ""};
+               producer != nullptr && producer->is_string() ? producer->as_string() : "",
+               content_identity::canonical_json(CanonicalValue(json))};
 }
 Frame FrameOf(const link::L2Frame &frame) {
   if (const auto *result = frame.message_as_result()) {
@@ -6307,6 +6359,11 @@ std::string RefusalCode(const l2::Result &result) {
   return result.ok() ? std::string("ok")
                      : std::get<l2::Error>(result.outcome).code;
 }
+/// The refusal whole, with its cause, for failure messages.
+std::string RefusalText(const l2::Result &result) {
+  return result.ok() ? std::string("ok")
+                     : std::get<l2::Error>(result.outcome).json;
+}
 
 const CanonicalValue &FactValue(const l2::Fact &fact, const std::string_view name) {
   for (const auto &[member, value] : fact.value)
@@ -6338,7 +6395,7 @@ TEST(ManagerDaemonProcess, ASilentCommandClientHoldsUpNoOtherClientNorTheEngineL
   const auto result = engine.NextResult();
   ASSERT_TRUE(result.has_value()) << "a silent client held the engine link";
   EXPECT_EQ(result->request_id, id);
-  EXPECT_TRUE(result->ok()) << RefusalCode(*result);
+  EXPECT_TRUE(result->ok()) << RefusalText(*result);
 
   // The silent clients still get their answer when they send.
   const std::string request(kSceneOwnerReadV5);
@@ -6381,7 +6438,7 @@ TEST(ManagerDaemonProcess, TheRunStartReadsAreServedOnBothManagerSurfaces) {
   const auto result = engine.NextResult();
   ASSERT_TRUE(result.has_value());
   EXPECT_EQ(result->request_id, id);
-  ASSERT_TRUE(result->ok()) << RefusalCode(*result);
+  ASSERT_TRUE(result->ok()) << RefusalText(*result);
   const auto *read = ValueMember(*result, "read");
   ASSERT_NE(read, nullptr);
   EXPECT_EQ(read->as_string(), "manager_status");
@@ -6479,7 +6536,7 @@ TEST(ManagerDaemonProcess, RunReadinessLetsTheHostReadTheSceneBeforeAnswering) {
   const auto readiness = engine.NextResult();
   ASSERT_TRUE(readiness.has_value());
   EXPECT_EQ(readiness->request_id, id);
-  ASSERT_TRUE(readiness->ok()) << RefusalCode(*readiness);
+  ASSERT_TRUE(readiness->ok()) << RefusalText(*readiness);
   const auto *read = ValueMember(*readiness, "read");
   ASSERT_NE(read, nullptr);
   EXPECT_EQ(read->as_string(), "run_readiness");
@@ -6552,11 +6609,11 @@ TEST(ManagerDaemonProcess, TheManagerElementAnswersRunStartReadsInArrivalOrder) 
   const auto first = engine.NextResult();
   ASSERT_TRUE(first.has_value());
   EXPECT_EQ(first->request_id, readiness_id);
-  EXPECT_TRUE(first->ok()) << RefusalCode(*first);
+  EXPECT_TRUE(first->ok()) << RefusalText(*first);
   const auto second = engine.NextResult();
   ASSERT_TRUE(second.has_value());
   EXPECT_EQ(second->request_id, status_id);
-  EXPECT_TRUE(second->ok()) << RefusalCode(*second);
+  EXPECT_TRUE(second->ok()) << RefusalText(*second);
 }
 
 // OD-470 (bh) 113: the engine's manager-element reads are answered on the
@@ -6600,7 +6657,7 @@ TEST(ManagerDaemonProcess, AHeadlessReadinessReadDoesNotHoldUpTheEnginesManagerR
   const auto answer = engine.NextResult();
   ASSERT_TRUE(answer.has_value()) << "the engine's read waited behind Headless's";
   EXPECT_EQ(answer->request_id, id);
-  EXPECT_TRUE(answer->ok()) << RefusalCode(*answer);
+  EXPECT_TRUE(answer->ok()) << RefusalText(*answer);
   // Headless's read still waits for the host.
   pollfd reply_ready{headless.get(), POLLIN, 0};
   EXPECT_EQ(::poll(&reply_ready, 1, 0), 0);

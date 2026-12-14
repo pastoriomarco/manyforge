@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <manyforge_core/types/deployment_applicability.hpp>
+#include <manyforge_core/types/typed_error.hpp>
 #include <manyforge_deployment/artifact_codec.hpp>
 #include <manyforge_deployment/canonical_value.hpp>
 #include <manyforge_deployment/content_identity.hpp>
@@ -1054,11 +1055,12 @@ TEST(DeploymentApplicabilityCodec,
     try {
       (void)decode(document_for(legacy));
       FAIL() << "a Deployment carrying recoverable_substitution_mode loaded";
-    } catch (const std::invalid_argument &error) {
-      EXPECT_NE(std::string_view(error.what())
-                    .find("unknown field recoverable_substitution_mode"),
-                std::string_view::npos)
-          << error.what();
+    } catch (const manyforge::core::ProblemError &error) {
+      EXPECT_EQ(error.problem().path,
+                "manyforge.value_schema.provider_contract.motion_controlled_"
+                "stop.v1.recoverable_substitution_mode");
+      EXPECT_EQ(error.problem().problem,
+                manyforge::core::ProblemKind::unknown_member);
     }
   }
 }
@@ -1179,52 +1181,59 @@ TEST(DeploymentApplicabilityCodec, ScenePoseSourceKeysRoundTripOneRowPerObject) 
       compute_capability_provider_binding_revisions(candidate);
   EXPECT_EQ(revisioned.value().scene_pose_sources, expected);
 
-  const auto refused = [&](const std::string &rows, std::string_view text) {
+  const auto refused = [&](const std::string &rows, std::string_view path,
+                           const core::ProblemKind kind) {
     try {
       (void)decode(document_for(rows));
       ADD_FAILURE() << "accepted " << rows;
-    } catch (const std::invalid_argument &error) {
-      EXPECT_NE(std::string(error.what()).find(text), std::string::npos)
-          << error.what();
+    } catch (const core::ProblemError &error) {
+      EXPECT_EQ(error.problem().path, path) << error.what();
+      EXPECT_EQ(error.problem().problem, kind) << error.what();
     }
   };
+  using K = core::ProblemKind;
   // One source per object: a second row for "box", even from another
   // source, is refused.
   auto other_source = entity;
   other_source.replace(other_source.find("\"sim\""), 5U, "\"cam\"");
   refused("[" + entity + "," + other_source + "]",
-          "scene_pose_source_duplicate_object");
+          "scene_pose_sources[1].scene_resource_id", K::duplicate);
   const auto keyed = [](const std::string &key) {
     return R"([{"source_id":"sim","scene_resource_id":"box","source_key":)" +
            key + R"(,"apply_policy":"continuous"}])";
   };
-  refused(keyed(R"({})"), "exactly one member");
+  refused(keyed(R"({})"), "scene_pose_sources[0].source_key", K::cardinality);
   refused(keyed(R"({"simulation_entity":{"entity":"/a","source_header_frame_id":"a"},)"
                 R"("detection3d":{"class_id":"","detection_id":"",)"
                 R"("confidence_min":0,"max_position_variance_m2":0,)"
                 R"("selection":""}})"),
-          "exactly one member");
-  refused(keyed(R"({"camera":{}})"), "unsupported scene pose-source source_key");
+          "scene_pose_sources[0].source_key", K::cardinality);
+  refused(keyed(R"({"camera":{}})"), "scene_pose_sources[0].source_key",
+          K::unsupported);
   refused(keyed(R"({"simulation_entity":{"entity":"","source_header_frame_id":"a"}})"),
-          "entity");
+          "scene_pose_sources[0].source_key.simulation_entity.entity",
+          K::invalid_value);
   refused(keyed(R"({"simulation_entity":{"entity":"/a"}})"),
-          "source_header_frame_id");
+          "scene_pose_sources[0].source_key.simulation_entity.source_header_frame_id",
+          K::missing);
   refused(keyed(R"({"simulation_entity":{"entity":"/a","source_header_frame_id":"a",)"
                 R"("link":"a"}})"),
-          "unknown fields");
+          "scene_pose_sources[0].source_key.simulation_entity", K::unknown_member);
   refused(keyed(R"({"simulation_entity":{"entity":"/a","source_header_frame_id":"a",)"
                 R"("local_position_xyz":[0,0]}})"),
-          "local_position_xyz");
+          "scene_pose_sources[0].source_key.simulation_entity.local_position_xyz",
+          K::invalid_value);
   refused(keyed(R"({"detection3d":{"class_id":"","detection_id":"",)"
                 R"("confidence_min":0,"max_position_variance_m2":0}})"),
-          "selection");
+          "scene_pose_sources[0].source_key.detection3d.selection", K::missing);
   refused(keyed(R"({"detection3d":{"class_id":"","detection_id":"",)"
                 R"("confidence_min":0,"max_position_variance_m2":0,)"
                 R"("selection":"last"}})"),
-          "selection");
+          "scene_pose_sources[0].source_key.detection3d.selection",
+          K::unsupported);
   refused(R"([{"source_id":"sim","scene_resource_id":"box",)"
           R"("apply_policy":"continuous"}])",
-          "source_key");
+          "scene_pose_sources[0].source_key", K::missing);
 }
 
 TEST(DeploymentApplicabilityCodec,

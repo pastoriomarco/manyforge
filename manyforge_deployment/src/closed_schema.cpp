@@ -1,4 +1,5 @@
 #include "manyforge_deployment/closed_schema.hpp"
+#include <manyforge_core/types/typed_error.hpp>
 
 #include <utf8proc.h>
 
@@ -121,15 +122,16 @@ struct Definition final {
 using ConstDefinitionMap =
     std::map<std::string, const SchemaNode *, std::less<>>;
 
-[[noreturn]] void fail(std::string_view label, std::string message) {
-  throw ClosedSchemaError(std::string(label) + ": " + std::move(message));
+[[noreturn]] void fail(std::string_view path,
+                       const core::ProblemKind kind) {
+  throw core::ProblemError(std::string(path), kind);
 }
 
 [[nodiscard]] const CanonicalValue::Object &
 require_object(const CanonicalValue &value, std::string_view label) {
   const auto *object = std::get_if<CanonicalValue::Object>(&value.storage());
   if (object == nullptr) {
-    fail(label, "expected object");
+    fail(label, core::ProblemKind::wrong_type);
   }
   return *object;
 }
@@ -140,11 +142,14 @@ require_array(const CanonicalValue &value, std::string_view label,
               std::size_t maximum = kMaxClosedSchemaArrayItems) {
   const auto *array = std::get_if<CanonicalValue::Array>(&value.storage());
   if (array == nullptr) {
-    fail(label, "expected array");
+    fail(label, core::ProblemKind::wrong_type);
   }
-  if (array->size() < minimum || array->size() > maximum) {
-    fail(label, "item count outside [" + std::to_string(minimum) + ", " +
-                    std::to_string(maximum) + "]");
+  if (array->size() < minimum) {
+    fail(label, array->empty() ? core::ProblemKind::empty
+                               : core::ProblemKind::cardinality);
+  }
+  if (array->size() > maximum) {
+    fail(label, core::ProblemKind::too_large);
   }
   return *array;
 }
@@ -156,7 +161,8 @@ require_member(const CanonicalValue::Object &object, std::string_view name,
       std::find_if(object.begin(), object.end(),
                    [name](const auto &member) { return member.first == name; });
   if (found == object.end()) {
-    fail(label, "missing required field " + std::string(name));
+    fail(std::string(label) + "." + std::string(name),
+         core::ProblemKind::missing);
   }
   return found->second;
 }
@@ -165,7 +171,7 @@ void require_exact_fields(const CanonicalValue::Object &object,
                           std::initializer_list<std::string_view> expected,
                           std::string_view label) {
   if (object.size() != expected.size()) {
-    fail(label, "exact fields required");
+    fail(label, core::ProblemKind::invalid_value);
   }
   for (const auto name : expected) {
     (void)require_member(object, name, label);
@@ -176,7 +182,7 @@ void require_exact_fields(const CanonicalValue::Object &object,
                                                 std::string_view label) {
   const auto *string = std::get_if<std::string>(&value.storage());
   if (string == nullptr) {
-    fail(label, "expected string");
+    fail(label, core::ProblemKind::wrong_type);
   }
   return *string;
 }
@@ -187,11 +193,11 @@ void require_exact_fields(const CanonicalValue::Object &object,
   const auto *number = std::get_if<double>(&value.storage());
   if (number == nullptr ||
       (require_integer && std::trunc(*number) != *number)) {
-    fail(label, require_integer ? "expected integer" : "expected number");
+    fail(label, core::ProblemKind::wrong_type);
   }
   if (std::trunc(*number) == *number &&
       std::abs(*number) > static_cast<double>(kMaxArtifactSafeInteger)) {
-    fail(label, "integral number exceeds I-JSON safe range");
+    fail(label, core::ProblemKind::too_large);
   }
   return *number;
 }
@@ -203,8 +209,7 @@ void require_exact_fields(const CanonicalValue::Object &object,
   const double number = require_number(value, label, true);
   if (number < static_cast<double>(minimum) ||
       number > static_cast<double>(maximum)) {
-    fail(label, "integer outside [" + std::to_string(minimum) + ", " +
-                    std::to_string(maximum) + "]");
+    fail(label, core::ProblemKind::out_of_range);
   }
   return static_cast<std::size_t>(number);
 }
@@ -218,7 +223,7 @@ void require_exact_fields(const CanonicalValue::Object &object,
         reinterpret_cast<const utf8proc_uint8_t *>(value.data()) + offset,
         static_cast<utf8proc_ssize_t>(value.size()) - offset, &code_point);
     if (consumed <= 0) {
-      throw ClosedSchemaError("invalid UTF-8 reached closed-schema validation");
+      throw core::ProblemError("utf8", core::ProblemKind::invalid_identifier);
     }
     offset += consumed;
     ++count;
@@ -287,7 +292,7 @@ void require_exact_fields(const CanonicalValue::Object &object,
                                               std::string_view label) {
   const auto &text = require_string(value, label);
   if (!is_portable_id(text)) {
-    fail(label, "expected portable v1 identifier");
+    fail(label, core::ProblemKind::invalid_identifier);
   }
   return text;
 }
@@ -366,7 +371,7 @@ collection_kind_name(CollectionKind kind) noexcept {
   if (value == "string") {
     return ScalarType::kString;
   }
-  fail(label, "unsupported scalar type " + std::string(value));
+  fail(label, core::ProblemKind::unsupported);
 }
 
 [[nodiscard]] ConstraintKind parse_constraint_kind(std::string_view value,
@@ -395,7 +400,7 @@ collection_kind_name(CollectionKind kind) noexcept {
   if (value == "enum") {
     return ConstraintKind::kEnum;
   }
-  fail(label, "unsupported constraint " + std::string(value));
+  fail(label, core::ProblemKind::unsupported);
 }
 
 [[nodiscard]] CanonicalValue normalize_scalar(const SchemaNode &schema,
@@ -429,7 +434,7 @@ collection_kind_name(CollectionKind kind) noexcept {
                                        std::to_string(index) + "]");
       auto key = canonical_json(item);
       if (!seen.insert(key).second) {
-        fail(label, "duplicate enum value");
+        fail(label, core::ProblemKind::duplicate);
       }
       keyed.emplace_back(std::move(key), std::move(item));
     }
@@ -456,8 +461,7 @@ collection_kind_name(CollectionKind kind) noexcept {
       kind == ConstraintKind::kExclusiveMaximum) {
     if (scalar_type != ScalarType::kInteger &&
         scalar_type != ScalarType::kNumber) {
-      fail(label, std::string(constraint_kind_name(kind)) +
-                      " requires integer or number scalar");
+      fail(label, core::ProblemKind::cardinality);
     }
     return {
         kind,
@@ -469,8 +473,7 @@ collection_kind_name(CollectionKind kind) noexcept {
   if (kind == ConstraintKind::kMinLength ||
       kind == ConstraintKind::kMaxLength) {
     if (scalar_type != ScalarType::kString) {
-      fail(label,
-           std::string(constraint_kind_name(kind)) + " requires string scalar");
+      fail(label, core::ProblemKind::cardinality);
     }
     return {kind,
             CanonicalValue(static_cast<double>(
@@ -480,12 +483,12 @@ collection_kind_name(CollectionKind kind) noexcept {
             {}};
   }
   if (scalar_type != ScalarType::kString) {
-    fail(label, "string_format requires string scalar");
+    fail(label, core::ProblemKind::cardinality);
   }
   const auto &format = require_string(authored, std::string(label) + ".value");
   if (format != "portable_id" && format != "sha256_digest" &&
       format != "api_version") {
-    fail(std::string(label) + ".value", "unregistered string format " + format);
+    fail(std::string(label) + ".value", core::ProblemKind::invalid_value);
   }
   return {kind, CanonicalValue(format), {}, {}};
 }
@@ -495,13 +498,11 @@ struct SchemaBudget final {
 
   void consume(std::string_view label, std::size_t depth) {
     if (depth > kMaxArtifactNestingDepth) {
-      fail(label, "schema nesting exceeds " +
-                      std::to_string(kMaxArtifactNestingDepth));
+      fail(label, core::ProblemKind::too_large);
     }
     ++nodes;
     if (nodes > kMaxArtifactNodeCount) {
-      fail(label, "schema node count exceeds " +
-                      std::to_string(kMaxArtifactNodeCount));
+      fail(label, core::ProblemKind::too_large);
     }
   }
 };
@@ -522,7 +523,7 @@ parse_collection(const CanonicalValue &value, std::string_view label,
                              : CollectionKind::kScalarSet;
   }
   if (kind != "keyed_record_set") {
-    fail(std::string(label) + ".kind", "unsupported collection kind " + kind);
+    fail(std::string(label) + ".kind", core::ProblemKind::unsupported);
   }
   require_exact_fields(node, {"kind", "key_paths"}, label);
   const auto &paths = require_array(require_member(node, "key_paths", label),
@@ -541,7 +542,7 @@ parse_collection(const CanonicalValue &value, std::string_view label,
           segments[index], path_label + "[" + std::to_string(index) + "]"));
     }
     if (!seen.insert(normalized).second) {
-      fail(label, "duplicate key path");
+      fail(label, core::ProblemKind::duplicate);
     }
     key_paths.push_back(std::move(normalized));
   }
@@ -573,7 +574,7 @@ parse_node(const CanonicalValue &value, std::string label, SchemaBudget &budget,
           constraints[index], result->scalar_type,
           label + ".constraints[" + std::to_string(index) + "]");
       if (!seen.insert(constraint.kind).second) {
-        fail(label + ".constraints", "duplicate constraint kind");
+        fail(label + ".constraints", core::ProblemKind::duplicate);
       }
       result->constraints.push_back(std::move(constraint));
     }
@@ -601,13 +602,13 @@ parse_node(const CanonicalValue &value, std::string label, SchemaBudget &budget,
           require_portable_id(require_member(field, "field_id", field_label),
                               field_label + ".field_id");
       if (!seen.insert(field_id).second) {
-        fail(label + ".fields", "duplicate field_id " + field_id);
+        fail(label + ".fields", core::ProblemKind::duplicate);
       }
       const auto &presence =
           require_string(require_member(field, "presence", field_label),
                          field_label + ".presence");
       if (presence != "required" && presence != "optional") {
-        fail(field_label + ".presence", "expected required or optional");
+        fail(field_label + ".presence", core::ProblemKind::invalid_value);
       }
       const auto &default_object =
           require_object(require_member(field, "default", field_label),
@@ -624,14 +625,13 @@ parse_node(const CanonicalValue &value, std::string label, SchemaBudget &budget,
         require_exact_fields(default_object, {"kind", "value"},
                              field_label + ".default");
         if (presence != "optional") {
-          fail(field_label + ".default",
-               "required fields cannot materialize defaults");
+          fail(field_label + ".default", core::ProblemKind::cardinality);
         }
         materialized = true;
         default_value =
             require_member(default_object, "value", field_label + ".default");
       } else {
-        fail(field_label + ".default.kind", "expected absent or materialized");
+        fail(field_label + ".default.kind", core::ProblemKind::invalid_value);
       }
       result->fields.push_back(
           {std::move(field_id), presence == "required", materialized,
@@ -669,7 +669,7 @@ parse_node(const CanonicalValue &value, std::string label, SchemaBudget &budget,
         require_member(authored, "max_items", label), label + ".max_items", 0U,
         kMaxClosedSchemaArrayItems);
     if (result->min_items > result->max_items) {
-      fail(label, "min_items exceeds max_items");
+      fail(label, core::ProblemKind::too_large);
     }
     result->collection_kind =
         parse_collection(require_member(authored, "collection", label),
@@ -688,7 +688,7 @@ parse_node(const CanonicalValue &value, std::string label, SchemaBudget &budget,
     return result;
   }
   if (kind != "tagged_union") {
-    fail(label + ".kind", "unsupported node kind " + kind);
+    fail(label + ".kind", core::ProblemKind::unsupported);
   }
   require_exact_fields(authored, {"kind", "tag_field", "alternatives"}, label);
   result->kind = NodeKind::kTaggedUnion;
@@ -709,7 +709,7 @@ parse_node(const CanonicalValue &value, std::string label, SchemaBudget &budget,
         require_member(alternative, "tag_value", alternative_label),
         alternative_label + ".tag_value");
     if (!seen.insert(tag).second) {
-      fail(label + ".alternatives", "duplicate tag_value " + tag);
+      fail(label + ".alternatives", core::ProblemKind::duplicate);
     }
     result->alternatives.push_back(
         {std::move(tag),
@@ -732,8 +732,8 @@ resolve_node(const SchemaNode &authored,
     return authored;
   }
   if (authored.resolved_target == nullptr) {
-    throw ClosedSchemaError(
-        "definitions: unresolved local_ref reached qualified use");
+    throw core::ProblemError("definitions.local_ref",
+                             core::ProblemKind::unknown_reference);
   }
   return *authored.resolved_target;
 }
@@ -826,14 +826,14 @@ canonical_key_tuple_less(const std::vector<std::string> &left,
   switch (schema.scalar_type) {
   case ScalarType::kNull:
     if (!std::holds_alternative<std::nullptr_t>(value.storage())) {
-      fail(label, "expected null");
+      fail(label, core::ProblemKind::wrong_type);
     }
     normalized = CanonicalValue(nullptr);
     break;
   case ScalarType::kBoolean: {
     const auto *boolean = std::get_if<bool>(&value.storage());
     if (boolean == nullptr) {
-      fail(label, "expected boolean");
+      fail(label, core::ProblemKind::wrong_type);
     }
     normalized = CanonicalValue(*boolean);
     break;
@@ -847,9 +847,7 @@ canonical_key_tuple_less(const std::vector<std::string> &left,
   case ScalarType::kString: {
     const auto &text = require_string(value, label);
     if (utf8_code_points(text) > kMaxClosedSchemaStringCodePoints) {
-      fail(label, "string exceeds " +
-                      std::to_string(kMaxClosedSchemaStringCodePoints) +
-                      " code points");
+      fail(label, core::ProblemKind::too_large);
     }
     normalized = CanonicalValue(text);
     break;
@@ -866,25 +864,25 @@ canonical_key_tuple_less(const std::vector<std::string> &left,
       require_number(normalized, label,
                      schema.scalar_type == ScalarType::kInteger) <
           std::get<double>(minimum->value.storage())) {
-    fail(label, "below minimum");
+    fail(label, core::ProblemKind::out_of_range);
   }
   if (maximum != nullptr &&
       require_number(normalized, label,
                      schema.scalar_type == ScalarType::kInteger) >
           std::get<double>(maximum->value.storage())) {
-    fail(label, "above maximum");
+    fail(label, core::ProblemKind::out_of_range);
   }
   if (exclusive_minimum != nullptr &&
       require_number(normalized, label,
                      schema.scalar_type == ScalarType::kInteger) <=
           std::get<double>(exclusive_minimum->value.storage())) {
-    fail(label, "not above exclusive_minimum");
+    fail(label, core::ProblemKind::invalid_value);
   }
   if (exclusive_maximum != nullptr &&
       require_number(normalized, label,
                      schema.scalar_type == ScalarType::kInteger) >=
           std::get<double>(exclusive_maximum->value.storage())) {
-    fail(label, "not below exclusive_maximum");
+    fail(label, core::ProblemKind::invalid_value);
   }
 
   const auto *min_length = find_constraint(schema, ConstraintKind::kMinLength);
@@ -895,12 +893,12 @@ canonical_key_tuple_less(const std::vector<std::string> &left,
     if (min_length != nullptr &&
         length < static_cast<std::size_t>(
                      std::get<double>(min_length->value.storage()))) {
-      fail(label, "shorter than min_length");
+      fail(label, core::ProblemKind::invalid_value);
     }
     if (max_length != nullptr &&
         length > static_cast<std::size_t>(
                      std::get<double>(max_length->value.storage()))) {
-      fail(label, "longer than max_length");
+      fail(label, core::ProblemKind::invalid_value);
     }
   }
 
@@ -910,13 +908,13 @@ canonical_key_tuple_less(const std::vector<std::string> &left,
     const auto &format = std::get<std::string>(string_format->value.storage());
     const auto &text = std::get<std::string>(normalized.storage());
     if (format == "portable_id" && !is_portable_id(text)) {
-      fail(label, "expected portable_id");
+      fail(label, core::ProblemKind::invalid_identifier);
     }
     if (format == "sha256_digest" && !is_sha256_digest(text)) {
-      fail(label, "expected sha256_digest");
+      fail(label, core::ProblemKind::invalid_identifier);
     }
     if (format == "api_version" && !is_api_version(text)) {
-      fail(label, "expected api_version");
+      fail(label, core::ProblemKind::version_unsupported);
     }
   }
 
@@ -930,7 +928,7 @@ canonical_key_tuple_less(const std::vector<std::string> &left,
           return canonical_bytes_less(allowed, candidate);
         });
     if (found == enumeration->canonical_values.end() || *found != key) {
-      fail(label, "value is outside enum");
+      fail(label, core::ProblemKind::out_of_range);
     }
   }
   return normalized;
@@ -945,10 +943,10 @@ void validate_constraint_consistency(const SchemaNode &node,
   const auto *exclusive_maximum =
       find_constraint(node, ConstraintKind::kExclusiveMaximum);
   if (minimum != nullptr && exclusive_minimum != nullptr) {
-    fail(label, "minimum and exclusive_minimum are mutually exclusive");
+    fail(label, core::ProblemKind::cardinality);
   }
   if (maximum != nullptr && exclusive_maximum != nullptr) {
-    fail(label, "maximum and exclusive_maximum are mutually exclusive");
+    fail(label, core::ProblemKind::cardinality);
   }
   const Constraint *lower = minimum != nullptr ? minimum : exclusive_minimum;
   const Constraint *upper = maximum != nullptr ? maximum : exclusive_maximum;
@@ -956,12 +954,12 @@ void validate_constraint_consistency(const SchemaNode &node,
     const auto lower_value = std::get<double>(lower->value.storage());
     const auto upper_value = std::get<double>(upper->value.storage());
     if (lower_value > upper_value) {
-      fail(label, "numeric lower bound exceeds upper bound");
+      fail(label, core::ProblemKind::too_large);
     }
     if (lower_value == upper_value &&
         (lower->kind == ConstraintKind::kExclusiveMinimum ||
          upper->kind == ConstraintKind::kExclusiveMaximum)) {
-      fail(label, "exclusive numeric bounds admit no value");
+      fail(label, core::ProblemKind::too_large);
     }
   }
   const auto *min_length = find_constraint(node, ConstraintKind::kMinLength);
@@ -969,7 +967,7 @@ void validate_constraint_consistency(const SchemaNode &node,
   if (min_length != nullptr && max_length != nullptr &&
       std::get<double>(min_length->value.storage()) >
           std::get<double>(max_length->value.storage())) {
-    fail(label, "min_length exceeds max_length");
+    fail(label, core::ProblemKind::too_large);
   }
 
   const auto *enumeration = find_constraint(node, ConstraintKind::kEnum);
@@ -1029,8 +1027,7 @@ validate_definition_graph(const ConstDefinitionMap &definitions,
     const auto refs = node_refs(*node);
     for (const auto &reference : refs) {
       if (!definitions.contains(reference)) {
-        fail("definitions." + definition_id,
-             "unknown local definition " + reference);
+        fail("definitions." + definition_id, core::ProblemKind::unknown_reference);
       }
     }
     edges.emplace(definition_id,
@@ -1085,7 +1082,7 @@ validate_definition_graph(const ConstDefinitionMap &definitions,
         }
         cycle.append(" -> ");
         cycle.append(dependency);
-        fail("definitions", "local_ref cycle is forbidden: " + cycle);
+        fail("definitions", core::ProblemKind::graph_shape);
       }
       state[dependency] = 1U;
       positions[dependency] = path.size();
@@ -1179,9 +1176,7 @@ void validate_expanded_depths(
     const auto depth =
         expanded_node_depth(*definitions.at(definition_id), depths);
     if (depth > kMaxArtifactNestingDepth) {
-      fail("definitions." + definition_id,
-           "ref-expanded collection depth " + std::to_string(depth) +
-               " exceeds " + std::to_string(kMaxArtifactNestingDepth));
+      fail("definitions." + definition_id, core::ProblemKind::too_large);
     }
     depths.emplace(definition_id, depth);
   }
@@ -1193,19 +1188,21 @@ const SchemaNode &validate_key_path(const SchemaNode &authored,
                                     std::string_view label) {
   const SchemaNode *current = &resolve_node(authored, definitions);
   for (std::size_t index = 0U; index < path.size(); ++index) {
+    const auto segment_label =
+        std::string(label) + "[" + std::to_string(index) + "]";
     if (current->kind != NodeKind::kObject) {
-      fail(label, "segment " + path[index] + " traverses a non-object schema");
+      fail(segment_label, core::ProblemKind::invalid_value);
     }
     const auto *found = find_schema_field(current->fields, path[index]);
     if (found == nullptr) {
-      fail(label, "field " + path[index] + " is not declared");
+      fail(segment_label, core::ProblemKind::unknown_reference);
     }
     if (!found->required) {
-      fail(label, "key-path fields must be required");
+      fail(segment_label, core::ProblemKind::cardinality);
     }
     current = &resolve_node(*found->value_schema, definitions);
     if (index + 1U == path.size() && current->kind != NodeKind::kScalar) {
-      fail(label, "key path must terminate at scalar");
+      fail(label, core::ProblemKind::cardinality);
     }
   }
   return *current;
@@ -1227,14 +1224,12 @@ void validate_collection_shapes(const ConstDefinitionMap &definitions) {
         const auto &item = resolve_node(*node->item_schema, definitions);
         if (node->collection_kind == CollectionKind::kScalarSet &&
             item.kind != NodeKind::kScalar) {
-          fail("definitions." + definition_id,
-               "scalar_set item must resolve to scalar");
+          fail("definitions." + definition_id, core::ProblemKind::cardinality);
         }
         if (node->collection_kind == CollectionKind::kKeyedRecordSet &&
             item.kind != NodeKind::kObject &&
             item.kind != NodeKind::kTaggedUnion) {
-          fail("definitions." + definition_id,
-               "keyed_record_set item must resolve to object");
+          fail("definitions." + definition_id, core::ProblemKind::cardinality);
         }
         for (std::size_t index = 0U; index < node->key_paths.size(); ++index) {
           const auto label = "definitions." + definition_id + ".key_paths[" +
@@ -1245,12 +1240,11 @@ void validate_collection_shapes(const ConstDefinitionMap &definitions) {
               const auto &branch =
                   resolve_node(*alternative.value_schema, definitions);
               if (branch.kind != NodeKind::kObject)
-                fail(label, "keyed tagged-union branch must resolve to object");
+                fail(label, core::ProblemKind::cardinality);
               const auto &key = validate_key_path(
                   branch, node->key_paths[index], definitions, label);
               if (key_type && *key_type != key.scalar_type)
-                fail(label, "key-path scalar type differs across tagged-union "
-                            "branches");
+                fail(label, core::ProblemKind::mismatch);
               key_type = key.scalar_type;
             }
           } else {
@@ -1263,14 +1257,11 @@ void validate_collection_shapes(const ConstDefinitionMap &definitions) {
           const auto &branch =
               resolve_node(*alternative.value_schema, definitions);
           if (branch.kind != NodeKind::kObject) {
-            fail("definitions." + definition_id,
-                 "tagged-union branch must resolve to object");
+            fail("definitions." + definition_id, core::ProblemKind::cardinality);
           }
           const auto *tag = find_schema_field(branch.fields, node->tag_field);
           if (tag == nullptr || !tag->required) {
-            fail("definitions." + definition_id,
-                 "tagged-union branch must require tag field " +
-                     node->tag_field);
+            fail("definitions." + definition_id, core::ProblemKind::cardinality);
           }
           const auto &tag_schema =
               resolve_node(*tag->value_schema, definitions);
@@ -1281,9 +1272,7 @@ void validate_collection_shapes(const ConstDefinitionMap &definitions) {
               enumeration == nullptr || enumeration->values.size() != 1U ||
               !scalar_equal(enumeration->values.front(),
                             CanonicalValue(alternative.tag_value))) {
-            fail("definitions." + definition_id,
-                 "branch tag field must be a single-value string enum matching "
-                 "tag_value");
+            fail("definitions." + definition_id, core::ProblemKind::cardinality);
           }
           pending.push_back(alternative.value_schema.get());
         }
@@ -1301,8 +1290,7 @@ struct ValueBudget final {
 
   void consume_node(std::string_view label) {
     if (cumulative_budget.nodes == kMaxArtifactNodeCount) {
-      fail(label, "normalized value exceeds " +
-                      std::to_string(kMaxArtifactNodeCount) + " total nodes");
+      fail(label, core::ProblemKind::too_large);
     }
     ++cumulative_budget.nodes;
   }
@@ -1311,14 +1299,12 @@ struct ValueBudget final {
     consume_node(label);
     if (const auto *text = std::get_if<std::string>(&value.storage());
         text != nullptr && text->size() > kMaxArtifactScalarBytes) {
-      fail(label, "UTF-8 scalar exceeds " +
-                      std::to_string(kMaxArtifactScalarBytes) + " bytes");
+      fail(label, core::ProblemKind::too_large);
     }
     const auto encoded_size = canonical_json(value).size();
     if (encoded_size >
         kMaxNormalizedAggregateScalarBytes - cumulative_budget.scalar_bytes) {
-      fail(label, "normalized scalar bytes exceed " +
-                      std::to_string(kMaxNormalizedAggregateScalarBytes));
+      fail(label, core::ProblemKind::too_large);
     }
     cumulative_budget.scalar_bytes += encoded_size;
   }
@@ -1332,16 +1318,16 @@ extract_key_path(const CanonicalValue &value,
     const auto *object_value =
         std::get_if<CanonicalValue::Object>(&current->storage());
     if (object_value == nullptr) {
-      fail(label, "keyed-record path traverses non-object");
+      fail(label, core::ProblemKind::invalid_value);
     }
     current = find_portable_object_member(*object_value, segment);
     if (current == nullptr) {
-      fail(label, "keyed-record path field is absent: " + segment);
+      fail(label, core::ProblemKind::missing);
     }
   }
   if (std::holds_alternative<CanonicalValue::Object>(current->storage()) ||
       std::holds_alternative<CanonicalValue::Array>(current->storage())) {
-    fail(label, "keyed-record path must resolve to scalar");
+    fail(label, core::ProblemKind::cardinality);
   }
   return *current;
 }
@@ -1359,8 +1345,7 @@ normalize_instance(const SchemaNode &authored, const CanonicalValue &value,
   if (node.kind == NodeKind::kObject) {
     const auto collection_depth = depth + 1U;
     if (collection_depth > kMaxArtifactNestingDepth) {
-      fail(label, "instance collection nesting exceeds " +
-                      std::to_string(kMaxArtifactNestingDepth));
+      fail(label, core::ProblemKind::too_large);
     }
     const auto &source = require_object(value, label);
     budget.consume_node(label);
@@ -1371,7 +1356,7 @@ normalize_instance(const SchemaNode &authored, const CanonicalValue &value,
     for (const auto &member : source) {
       const auto *found = find_schema_field(node.fields, member.first);
       if (found == nullptr) {
-        fail(label, "unknown field " + member.first);
+        fail(label + "." + member.first, core::ProblemKind::unknown_member);
       }
       if (found->required_or_default_index !=
           std::numeric_limits<std::size_t>::max()) {
@@ -1390,7 +1375,7 @@ normalize_instance(const SchemaNode &authored, const CanonicalValue &value,
         continue;
       }
       if (field.required) {
-        fail(label, "missing required field " + field.field_id);
+        fail(label + "." + field.field_id, core::ProblemKind::missing);
       }
       budget.consume_scalar(CanonicalValue(field.field_id), label + ".<key>");
       normalized.emplace_back(
@@ -1405,8 +1390,7 @@ normalize_instance(const SchemaNode &authored, const CanonicalValue &value,
   if (node.kind == NodeKind::kArray) {
     const auto collection_depth = depth + 1U;
     if (collection_depth > kMaxArtifactNestingDepth) {
-      fail(label, "instance collection nesting exceeds " +
-                      std::to_string(kMaxArtifactNestingDepth));
+      fail(label, core::ProblemKind::too_large);
     }
     const auto &source =
         require_array(value, label, node.min_items, node.max_items);
@@ -1428,7 +1412,7 @@ normalize_instance(const SchemaNode &authored, const CanonicalValue &value,
       for (auto &item : normalized) {
         auto key = canonical_json(item);
         if (!seen.insert(key).second) {
-          fail(label, "duplicate scalar-set value");
+          fail(label, core::ProblemKind::duplicate);
         }
         keyed.emplace_back(std::move(key), std::move(item));
       }
@@ -1455,7 +1439,7 @@ normalize_instance(const SchemaNode &authored, const CanonicalValue &value,
         key.push_back(canonical_json(extract_key_path(item, path, label)));
       }
       if (!seen.insert(key).second) {
-        fail(label, "duplicate keyed-record identity");
+        fail(label, core::ProblemKind::duplicate);
       }
       keyed.emplace_back(std::move(key), std::move(item));
     }
@@ -1481,14 +1465,13 @@ normalize_instance(const SchemaNode &authored, const CanonicalValue &value,
           return alternative.tag_value < tag_value;
         });
     if (found == node.alternatives.end() || found->tag_value != discriminator) {
-      fail(label + "." + node.tag_field,
-           "unknown discriminator " + discriminator);
+      fail(label + "." + node.tag_field, core::ProblemKind::unknown_member);
     }
     return normalize_instance(*found->value_schema, value, definitions,
                               std::move(label), depth, budget);
   }
-  throw ClosedSchemaError(
-      "unresolved local_ref reached instance normalization");
+  throw core::ProblemError("definitions.local_ref",
+                           core::ProblemKind::unknown_reference);
 }
 
 [[nodiscard]] CanonicalValue
@@ -1509,8 +1492,7 @@ void validate_value_output_budget(const CanonicalValue &value,
       object_value != nullptr) {
     const auto collection_depth = depth + 1U;
     if (collection_depth > kMaxArtifactNestingDepth) {
-      fail(label, "value collection nesting exceeds " +
-                      std::to_string(kMaxArtifactNestingDepth));
+      fail(label, core::ProblemKind::too_large);
     }
     budget.consume_node(label);
     for (std::size_t index = 0U; index < object_value->size(); ++index) {
@@ -1529,8 +1511,7 @@ void validate_value_output_budget(const CanonicalValue &value,
       array_value != nullptr) {
     const auto collection_depth = depth + 1U;
     if (collection_depth > kMaxArtifactNestingDepth) {
-      fail(label, "value collection nesting exceeds " +
-                      std::to_string(kMaxArtifactNestingDepth));
+      fail(label, core::ProblemKind::too_large);
     }
     budget.consume_node(label);
     for (std::size_t index = 0U; index < array_value->size(); ++index) {
@@ -1588,14 +1569,14 @@ void validate_root_api_version(const SchemaNode &authored,
   }
   for (const auto *branch : roots) {
     if (branch->kind != NodeKind::kObject) {
-      throw ClosedSchemaError("root definition and every root tagged-union "
-                              "branch must resolve to object");
+      throw core::ProblemError("schema.root_definition_id",
+                               core::ProblemKind::graph_shape);
     }
     const auto found = std::find_if(
         branch->fields.begin(), branch->fields.end(),
         [](const Field &field) { return field.field_id == "api_version"; });
     if (found == branch->fields.end() || !found->required) {
-      throw ClosedSchemaError("every root object must require api_version");
+      throw core::ProblemError("schema.root.api_version", core::ProblemKind::missing);
     }
     const auto &api_schema = resolve_node(*found->value_schema, definitions);
     const auto *enumeration =
@@ -1605,8 +1586,8 @@ void validate_root_api_version(const SchemaNode &authored,
         enumeration == nullptr || enumeration->values.size() != 1U ||
         !scalar_equal(enumeration->values.front(),
                       CanonicalValue(std::string(schema_id)))) {
-      throw ClosedSchemaError("root api_version must be a required single-value "
-                              "string enum equal to schema_id");
+      throw core::ProblemError("schema.root.api_version",
+                               core::ProblemKind::invalid_value);
     }
   }
 }
@@ -1770,19 +1751,18 @@ compile_closed_schema_descriptor(const ParsedArtifactCandidate &candidate) {
   const auto &api_version = require_string(
       require_member(root, "api_version", "schema"), "schema.api_version");
   if (api_version != kClosedSchemaApiVersion) {
-    fail("schema.api_version",
-         "expected " + std::string(kClosedSchemaApiVersion));
+    fail("schema.api_version", core::ProblemKind::invalid_value);
   }
   const auto &schema_id_text = require_string(
       require_member(root, "schema_id", "schema"), "schema.schema_id");
   if (schema_id_text.size() > 128U || !is_api_version(schema_id_text)) {
-    fail("schema.schema_id", "expected versioned ManyForge API family");
+    fail("schema.schema_id", core::ProblemKind::version_unsupported);
   }
   const auto &schema_revision_text =
       require_string(require_member(root, "schema_revision", "schema"),
                      "schema.schema_revision");
   if (!is_sha256_digest(schema_revision_text)) {
-    fail("schema.schema_revision", "expected sha256:<64 lowercase hex>");
+    fail("schema.schema_revision", core::ProblemKind::invalid_identifier);
   }
   auto data = std::make_shared<detail::CompiledClosedSchemaData>();
   data->schema_id = core::SchemaId(schema_id_text);
@@ -1795,7 +1775,7 @@ compile_closed_schema_descriptor(const ParsedArtifactCandidate &candidate) {
   } else if (schema_purpose == "value") {
     data->schema_purpose = ClosedSchemaPurpose::kValue;
   } else {
-    fail("schema.schema_purpose", "expected artifact_document or value");
+    fail("schema.schema_purpose", core::ProblemKind::invalid_value);
   }
   data->root_definition_id =
       require_portable_id(require_member(root, "root_definition_id", "schema"),
@@ -1815,7 +1795,7 @@ compile_closed_schema_descriptor(const ParsedArtifactCandidate &candidate) {
         require_portable_id(require_member(definition, "definition_id", label),
                             label + ".definition_id");
     if (!seen.insert(definition_id).second) {
-      fail("schema.definitions", "duplicate definition_id " + definition_id);
+      fail("schema.definitions", core::ProblemKind::duplicate);
     }
     data->definitions.push_back(
         {std::move(definition_id),
@@ -1832,8 +1812,7 @@ compile_closed_schema_descriptor(const ParsedArtifactCandidate &candidate) {
                                     definition.value_schema.get());
   }
   if (!data->definitions_by_id.contains(data->root_definition_id)) {
-    fail("schema.root_definition_id",
-         "unknown definition " + data->root_definition_id);
+    fail("schema.root_definition_id", core::ProblemKind::unknown_reference);
   }
   const auto dependency_first = validate_definition_graph(
       data->definitions_by_id, data->root_definition_id);
@@ -1859,8 +1838,8 @@ compile_closed_schema_descriptor(const ParsedArtifactCandidate &candidate) {
     data->root_shape = ClosedSchemaRootShape::kTaggedUnion;
     break;
   case NodeKind::kLocalRef:
-    throw ClosedSchemaError(
-        "unresolved local_ref reached root-shape qualification");
+    throw core::ProblemError("schema.definitions.local_ref",
+                             core::ProblemKind::unknown_reference);
   }
   if (data->schema_purpose == ClosedSchemaPurpose::kArtifactDocument) {
     validate_root_api_version(
@@ -1877,11 +1856,11 @@ compile_closed_schema_descriptor(const ParsedArtifactCandidate &candidate) {
     verified = detail::verify_content_identity(data->normalized_descriptor,
                                                identity_spec);
   } catch (const CanonicalValueError &error) {
-    throw ClosedSchemaError(std::string("schema.schema_revision: ") +
-                            error.what());
+    throw core::ProblemError("schema.schema_revision",
+                             core::ProblemKind::integrity_failed);
   }
   if (!verified) {
-    fail("schema.schema_revision", "digest mismatch");
+    fail("schema.schema_revision", core::ProblemKind::stale);
   }
   return CompiledClosedSchema(std::move(data));
 }

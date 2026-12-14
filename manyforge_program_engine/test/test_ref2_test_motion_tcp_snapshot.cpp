@@ -99,13 +99,27 @@ TEST(MotionTcpSnapshot, UnboundOrAmbiguousCapturedReferencesAreRefused) {
   ASSERT_TRUE(std::holds_alternative<std::unique_ptr<ProgramBindingView>>(absent));
   const auto missing = std::get<std::unique_ptr<ProgramBindingView>>(absent)->RequireCapturedFrame(frame, "frame");
   ASSERT_TRUE(missing.has_value());
-  EXPECT_NE(missing->message().find("absent from the Program Binding"), std::string::npos) << missing->message();
+  EXPECT_EQ(missing->code(), "owner_request_failed");
+  EXPECT_EQ(missing->reason(), std::optional<ErrorReason>(ErrorReason::binding_invalid));
+  const auto *missing_details = missing->error().details_as_owner_state();
+  ASSERT_NE(missing_details, nullptr);
+  const auto *missing_problem = missing_details->problem();
+  ASSERT_NE(missing_problem, nullptr);
+  EXPECT_EQ(missing_problem->path()->string_view(), "frame");
+  EXPECT_EQ(missing_problem->problem(), link::ProblemKind::missing);
 
   auto twice = ProgramBindingView::Read(binding_with({row, row}), nullptr, 0U);
   ASSERT_TRUE(std::holds_alternative<std::unique_ptr<ProgramBindingView>>(twice));
   const auto ambiguous = std::get<std::unique_ptr<ProgramBindingView>>(twice)->RequireCapturedFrame(frame, "frame");
   ASSERT_TRUE(ambiguous.has_value());
-  EXPECT_NE(ambiguous->message().find("ambiguous in the Program Binding"), std::string::npos) << ambiguous->message();
+  EXPECT_EQ(ambiguous->code(), "owner_request_failed");
+  EXPECT_EQ(ambiguous->reason(), std::optional<ErrorReason>(ErrorReason::binding_invalid));
+  const auto *ambiguous_details = ambiguous->error().details_as_owner_state();
+  ASSERT_NE(ambiguous_details, nullptr);
+  const auto *ambiguous_problem = ambiguous_details->problem();
+  ASSERT_NE(ambiguous_problem, nullptr);
+  EXPECT_EQ(ambiguous_problem->path()->string_view(), "frame");
+  EXPECT_EQ(ambiguous_problem->problem(), link::ProblemKind::ambiguous_reference);
 
   auto once = ProgramBindingView::Read(binding_with({row}), nullptr, 0U);
   ASSERT_TRUE(std::holds_alternative<std::unique_ptr<ProgramBindingView>>(once));

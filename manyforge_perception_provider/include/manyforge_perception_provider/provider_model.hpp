@@ -34,6 +34,20 @@ enum class ReusePolicy : std::uint8_t { None, Refine, ReuseAndRefine };
 enum class RegionKind : std::uint8_t { None, ImageBox, SpaceBox };
 enum class RegionMembership : std::uint8_t { Whole, Centre };
 enum class Outcome : std::uint8_t { Complete, ValidEmpty, Partial, Cancelled, Failed };
+// The closed result reason of EstimateInstances.action (OD-518 D4); the
+// values are the interface's REASON_* constants, append-only.
+enum class FailureReason : std::uint8_t
+{
+  kNone = 0,
+  kBudgetExhausted = 1,
+  kRegionFrameMismatch = 2,
+  kInvalidNativeDetection = 3,
+  kNativePublicationFailed = 4,
+  kNoFreshCapture = 5,
+  kDetectionTimeout = 6,
+  kCompletionGraceExhausted = 7,
+  kPreempted = 8,
+};
 enum class InstanceStatus : std::uint8_t { Posed, Failed, NotAttempted };
 enum class Method : std::uint8_t { Estimated, Refined, Reused };
 enum class NativeWork : std::uint8_t { Detect, Estimate, Refine };
@@ -131,7 +145,7 @@ struct Result
   std::uint32_t attempt{};
   std::string provider_session;
   Outcome outcome{Outcome::Failed};
-  std::string reason;
+  FailureReason reason{FailureReason::kNone};
   std::shared_ptr<const Capture> capture;
   std::vector<Detection> detections;
   std::vector<Instance> instances;
@@ -271,7 +285,7 @@ public:
   // accepted=true confirms the same admission; otherwise process the update.
   Update ConfirmAdmission(Nanoseconds processing_stamp, Nanoseconds now);
   Update FailNative(
-    Nanoseconds processing_stamp, std::string reason, bool publication_started, Nanoseconds now);
+    Nanoseconds processing_stamp, FailureReason reason, bool publication_started, Nanoseconds now);
   Update DiscardNativeOutput(Nanoseconds now);
   Update Tick(Nanoseconds now);
   Update Cancel(Nanoseconds now);
@@ -306,7 +320,7 @@ private:
   void StoreCache(Nanoseconds now);
   void ClearCache();
   Feedback FeedbackFor(bool detections, std::optional<Instance> instance = std::nullopt) const;
-  void Finish(Outcome outcome, std::string reason, Nanoseconds now, Update & update);
+  void Finish(Outcome outcome, FailureReason reason, Nanoseconds now, Update & update);
   Config config_;
   std::function<Nanoseconds()> monotonic_now_;
   Nanoseconds next_stamp_;

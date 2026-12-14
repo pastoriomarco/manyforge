@@ -76,7 +76,9 @@ TEST_F(PersistentKeyWriterReference, NoChangeTouchesTheDiskOnTheChangingThread) 
       {"reset_to_initial",
        [&](PersistentRegister &r) { EXPECT_EQ(r.ResetToInitial(kScenario, *program, Operator()).size(), 1U); }},
       {"run_start_drop",
-       [&](PersistentRegister &r) { r.Drop(kScenario, "index", kReasonValueInvalid, std::nullopt, run_start); }},
+       [&](PersistentRegister &r) {
+         r.Drop(kScenario, "index", kReasonValueInvalid, TypedError::Make("persistent_key_value_invalid"), run_start);
+       }},
   };
   for (const auto &[name, change] : changes) {
     SCOPED_TRACE(name);

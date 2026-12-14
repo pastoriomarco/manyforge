@@ -2,7 +2,7 @@
 // schemas; one definition each). Abbreviations as in execution_command.fbs
 // (ECH) and execution_reply.fbs (S, R).
 include "common.fbs";
-include "execution_error_details.fbs";
+include "error_details.fbs";
 
 namespace manyforge.link;
 
@@ -677,40 +677,6 @@ table TextEntry {
   value:string (required);
 }
 
-/// The execution host's error object. ErrorValue(error) R:21 writes
-/// {code, details, message} WITHOUT producer; ErrorValue(error, producer)
-/// R:34 (ErrorResponse R:42: "kernel") and the cell-admission codec
-/// cell_admission_command_codec.cpp:542 write producer. Consumers default a
-/// missing producer: manyforge_headless_api/execution.py:676 ("kernel"),
-/// cell_admission.py:313 ("kernel"), execution_host_engine_elements.cpp:351
-/// (the execution host receiver's producer). Differs from LinkError
-/// (producer required): several refusals write no producer (reported defect).
-/// OD-491 (157): `details` typed per code (ExecutionErrorDetails,
-/// execution_error_details.fbs, generated from
-/// data/execution_error_details.yaml; each typed member is still the JSON
-/// string the owner's string -> string details hold), every field bounded.
-/// A producer that cuts a text at its capacity or leaves out details entries
-/// beyond the rest count sets `truncated` (absent when nothing was cut, so
-/// today's JSON is unchanged); the full content stays in the problem's
-/// durable History record (OD-491 condition).
-/// An I/O rule row's, sample's or evaluation's error: its code and reason only
-/// (OD-511 (a)). The whole error stays once in the participant's
-/// `terminal_error` or `terminal_fact.error`; the text is the catalog's,
-/// rendered at presentation (C19).
-table ErrorCodeReason {
-  code:string (required, capacity: "identity");
-  /// The error's `reason` detail (ExecutionError fallback `reason`, "text").
-  reason:string (omittable, capacity: "text");
-}
-
-table ExecutionError {
-  code:string (required, capacity: "identity");
-  details:ExecutionErrorDetails (required, json_tag: "", json_discriminator: "code");
-  message:string (required, capacity: "message");
-  producer:string (omittable, capacity: "identity");
-  truncated:bool = null (omittable);
-}
-
 /// {component_id, command_target_id} (ProgramTargetReferenceDTO).
 table TargetReference {
   component_id:string (required, capacity: "identity");  // OD-491 (160), OD-487 item 27: identity
@@ -721,12 +687,6 @@ table TargetReference {
 table FrameReference {
   component_id:string (required, capacity: "identity");  // OD-491 (160), OD-487 item 27: identity
   frame_id:string (required, capacity: "identity");  // OD-491 (160), OD-487 item 27: identity
-}
-
-/// {component_id, signal_name} (ProgramSignalReferenceDTO).
-table SignalReference {
-  component_id:string (required, capacity: "identity");  // OD-491 (160), OD-487 item 27: identity
-  signal_name:string (required, capacity: "identity");  // OD-491 (160), OD-487 item 27: identity
 }
 
 // --- Mock I/O script (engine MockScript node_actions.cpp:163-202; strict
@@ -852,7 +812,7 @@ table TargetCommandDescriptor {
   // unavailable. Present (maybe null) for motion, absent for gripper (T2).
   stop_response:Value (omittable);
   /// Only beside a null stop_response (S:1897).
-  stop_response_error:ExecutionError (omittable);
+  stop_response_error:LinkError (omittable);
   // gripper only
   command_schema_id:string (omittable, capacity: "identity");  // OD-491 (160), OD-487 item 27: identity
   command_schema_revision:string (omittable, capacity: "identity");  // OD-491 (160), OD-487 item 27: identity
@@ -987,7 +947,7 @@ table ParticipantStopObservation {
 table ParticipantTerminalFact {
   kind:ParticipantExecutionFactKind;
   effect:ParticipantEffectKnowledge;
-  error:ExecutionError (nullable);
+  error:LinkError (nullable);
 }
 
 /// EncodeOperationState R:1727.
@@ -1006,7 +966,7 @@ table OperationParticipant {
   payload_kind:ParticipantPayloadKind;
   resources:[string] (required, capacity: "runtime:participant_resources", string_capacity: "identity");  // the participant's resource ids (EncodeOperationState R:1727); each identity
   state:OperationStateName;
-  terminal_error:ExecutionError (nullable);
+  terminal_error:LinkError (nullable);
   stop:ParticipantStopObservation (nullable);
   /// Absent in the event stream's operations table form (R:1778); always
   /// present in every reply typed here.
@@ -1023,13 +983,6 @@ table OperationParticipant {
   io_rule_outcomes:[IoRuleOutcome] (omittable, capacity: "1");
 }
 
-/// EncodeOperationState R:1820.
-table OperationPreemptionActor {
-  operation_id:ulong;
-  node_instance_id:string (required, capacity: "identity");  // OD-491 (160), OD-487 item 27: identity
-  node_attempt_id:ulong;
-}
-
 table OperationPreemption {
   kind:OperationPreemptionKind;
   by:OperationPreemptionActor (required);
@@ -1039,7 +992,7 @@ table OperationPreemption {
 table MotionTakeover {
   incumbent_operation_id:ulong;
   path:MotionTakeoverPath;
-  cause:ExecutionError (nullable);
+  cause:LinkError (nullable);
   decided_at_ns:ulong;
   elapsed_since_acceptance_ns:ulong;
   preparation_budget_ns:ulong;
@@ -1067,40 +1020,38 @@ table OperationState {
 table ComponentFault {
   clearable:bool;
   code:FaultCode;
-  message:string (required, capacity: "message");  // OD-491 (160): message
   operator_action:FaultOperatorAction;
   since_ns:ulong;
   since_utc_ns:ulong;
   vendor_code:string (omittable, capacity: "identity");  // OD-491 (160), OD-487 item 27: identity
-  vendor_text:string (omittable, capacity: "message");  // OD-491 (160): message
   concerns:[string] (omittable, capacity: "runtime:components", string_capacity: "identity");  // the owner's member components (component_state.hpp:95-97); each identity
-  // PROPOSED (behaviour row): 16 entries; producers write output_tail, task, ... (no declared bound)
-  details:[ComponentFaultDetail] (omittable, json_map, capacity: 16);
-}
-
-/// One fact of a component fault (core::Fault::details, a string -> string
-/// map: component_state.hpp:102-105), e.g. `output_tail`.
-table ComponentFaultDetail {
-  key:string (key, required, capacity: "identity");  // OD-491 (160), OD-487 item 27: identity
-  value:string (required, capacity: 4096);  // the longest producer: output_tail, kLaunchOutputTailBytes (controller_launch_process.hpp:180-182)
+  /// The fault's reason (OD-518 D-C4: replaces the former `details {task}`).
+  reason:ErrorReason = null (omittable);
+  /// Controller text (256 B) or a process output tail (1 KiB), exclusive by code (OD-518 C-5).
+  external_text:ExternalText (omittable);
+  /// The fault's typed details, its code's arm (C19; HOST D-H10: fault_process_exited's component_fault arm
+  /// carries pid, core_dumped and the two sha256 values): core::Fault::details.
+  details:ErrorDetails (omittable, json_tag: "", json_discriminator: "code");
 }
 
 /// ComponentStopValue R:2354.
 table ComponentStop {
   code:ComponentStopCode;
-  message:string (required, capacity: "message");  // OD-491 (160): message
   since_ns:ulong;
   since_utc_ns:ulong;
   vendor_code:string (omittable, capacity: "identity");  // OD-491 (160), OD-487 item 27: identity
-  vendor_text:string (omittable, capacity: "message");  // OD-491 (160): message
+  external_text:ExternalText (omittable);  // the controller's own text (OD-518 D-C4)
 }
 
 /// ActionResultValue R:2326.
 table ComponentActionError {
   code:string (required, capacity: "identity");  // OD-491 (160), OD-487 item 27: identity
-  message:string (required, capacity: "message");  // OD-491 (160): message
   vendor_code:string (omittable, capacity: "identity");  // OD-491 (160), OD-487 item 27: identity
-  vendor_text:string (omittable, capacity: "message");  // OD-491 (160): message
+  reason:ErrorReason = null (omittable);  // OD-518 D-C4
+  external_text:ExternalText (omittable);  // the controller's own text (OD-518 D-C4)
+  /// The inner typed error the action failed on (C18, one level deep; HOST
+  /// D-H6): core::ActionError::cause.
+  cause:ErrorCause (omittable);
 }
 
 table ComponentActionPhase {
@@ -1143,7 +1094,6 @@ table ComponentRunningAction {
 
 table ComponentReason {
   code:string (required, capacity: "identity");  // OD-491 (160), OD-487 item 27: identity
-  message:string (required, capacity: "message");  // OD-491 (160): message
 }
 
 /// ComponentStateValue R:2363. Consumer run_readiness.cpp:254-300.
@@ -1190,7 +1140,7 @@ table ActiveTcpRobot {
 /// RuntimeFaultsValue R:1867.
 table OperationJournalWriteFault {
   write_kind:string (required, capacity: "identity");  // OD-491 (160), OD-487 item 27: identity
-  error:ExecutionError (required);
+  error:LinkError (required);
   operation_id:ulong = null (nullable);
   operation_revision:ulong = null (nullable);
   request_key:string (nullable, capacity: "identity");  // OD-491 (160), OD-487 item 27: identity
@@ -1214,13 +1164,21 @@ table EstablishedCycle {
 table ProgramRunnerLoss {
   application_start_id:string (required, capacity: "identity");  // OD-491 (160), OD-487 item 27: identity
   failure_predicate:string (required, capacity: "identity");  // OD-491 (160), OD-487 item 27: identity
-  message:string (required, capacity: "message");  // OD-491 (160): message
-  fault_code:string (nullable, capacity: "identity");  // OD-491 (160), OD-487 item 27: identity
   established_cycle:EstablishedCycle (required);
+  /// The loss's typed error, CORE's ProgramRunnerContactLossDTO.error
+  /// (cell_admission.hpp:343-347): the Runner fault's own error for
+  /// program_runner_fault, else `program_runner_contact_lost`. Replaces the
+  /// copied `message` and `fault_code` (OD-516 (3.2), OD-518 D-C4; relayed by
+  /// manager_liveness_rpc_internal.cpp:728, written
+  /// execution_host_typed_values.cpp:2394-2397).
+  error:LinkError (required);
 }
 
 table KernelInternalFault {
-  reason_code:string (required, capacity: "identity");  // OD-491 (160), OD-487 item 27: identity
+  /// The Kernel's internal-fault reason token (CORE; written
+  /// execution_host_typed_values.cpp:2401), formerly the text `reason_code`
+  /// (OD-516 (3.3)).
+  reason:ErrorReason;
   later_count:ulong;
 }
 
@@ -1496,7 +1454,7 @@ table RecoveryParticipant {
 table RecoveryActionResult {
   accepted:bool;
   action:RecoveryAction;
-  error:ExecutionError (nullable);
+  error:LinkError (nullable);
   request_key:string (required);
   resulting_assessment:RecoveryAssessment (required);
 }
@@ -1599,7 +1557,7 @@ table ReadManualHandoverReply {
 
 /// PickPlacePlanningResultValue (execution_host_responses.cpp:540-547).
 table PickCandidateStageReport {
-  error:ExecutionError (nullable);
+  error:LinkError (nullable);
   stage:PickCandidateStage;
   succeeded:bool;
   trajectory_duration_s:double;
@@ -1656,7 +1614,7 @@ table PickPlacePlanningResult {
 /// ErrorResponse's with producer "kernel" (execution_host_surface.cpp:4195,
 /// 5167). Consumer PlanningAction::OnResult (node_actions.cpp:3464-3490).
 table PlanningJob {
-  error:ExecutionError (nullable);
+  error:LinkError (nullable);
   job_id:string (required);
   kind:PickPlaceKind;
   planning_result:PickPlacePlanningResult (nullable);
@@ -1699,7 +1657,7 @@ table IoSignalObservation {
   receipt_age_ns:ulong = null (nullable);
   /// uint64 decimal text.
   continuity_loss_generation:string (required, capacity: 20);  // 64-bit integer as decimal text: at most 20 bytes (std::to_string)
-  error:ExecutionError (nullable);
+  error:LinkError (nullable);
 }
 
 /// IoWatchRegistrationValue (execution_host_responses.cpp:2071); consumer
@@ -1764,18 +1722,15 @@ table ProgramExecutionScope {
   all_groups_held:bool;
 }
 
-/// The output write's error (IoOutputWriteResponseValue,
-/// execution_host_responses.cpp:1009): code and message only.
-table IoOutputWriteError {
-  code:string (required);
-  message:string (required);
-}
-
 /// SetOutputResult (execution_host_responses.cpp:1005); consumers
 /// manyforge_program_engine/src/node_actions.cpp:733-739 and :778-786,
 /// manyforge_headless_api/service.py:1368.
 table IoOutputWriteResult {
-  error:IoOutputWriteError (omittable);
+  /// The output write's typed error (HOST writes it,
+  /// execution_host_typed_values.cpp:1796-1800; the engine copies it typed,
+  /// node_actions.cpp:944). Replaces IoOutputWriteError {code, message}
+  /// (OD-516 (3.2)).
+  error:LinkError (omittable);
   outcome:ActionOutcome;
 }
 

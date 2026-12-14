@@ -289,7 +289,8 @@ TEST(ManagerLivenessRpcInternal,
         manyforge::link::HostLivenessRejectionReason::superseded_active_publication)));
     FAIL() << "expected typed Manager-liveness rejection";
   } catch (const ManagerLivenessRpcRejection &rejection) {
-    EXPECT_EQ(rejection.reason(), "superseded_active_publication");
+    EXPECT_EQ(rejection.reason(),
+              manyforge::link::HostLivenessRejectionReason::superseded_active_publication);
   }
 }
 

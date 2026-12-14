@@ -17,7 +17,10 @@
     "module": "ESNext",
     "moduleResolution": "bundler",
     "skipLibCheck": true,
-    "strict": true
+    "strict": true,
+    // The FlatBuffers TypeScript runtime's compiled output and declarations
+    // (scripts/frontend-check.sh --generate, OD-562 (3)).
+    "paths": { "flatbuffers": ["./src/generated/flatbuffers/flatbuffers"] }
   },
   "include": ["src/generated"]
 }

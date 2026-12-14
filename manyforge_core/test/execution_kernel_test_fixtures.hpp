@@ -26,6 +26,7 @@
 #include <manyforge_core/cache/trajectory_cache_intent.hpp>
 #include <manyforge_core/execution_interrupt_support.hpp>
 #include <manyforge_core/execution_kernel.hpp>
+#include <manyforge_core/types/typed_error.hpp>
 #include <manyforge_core/execution_port_participant.hpp>
 #include <manyforge_core/execution_stop_support.hpp>
 #include <manyforge_core/motion_interrupt/stop_profile_mapper.hpp>
@@ -67,6 +68,22 @@
 namespace manyforge::core {
 namespace {
 
+// The error's reason token, or "" without one (assertion text only).
+inline std::string reason_of(const ErrorDTO& error) {
+  return error.reason ? std::string(link::EnumNameErrorReason(*error.reason)) : std::string{};
+}
+
+// Whether the error carries the Cartesian collision-disabled diagnostic mark
+// (its only value is `failed`).
+inline bool cartesian_diagnostic_failed(const ErrorDTO& error) {
+  if (const auto* details = DetailsOf<link::ErrorDetailsCartesianPathT>(error)) {
+    return details->cartesian_collision_disabled_diagnostic.has_value();
+  }
+  if (const auto* details = DetailsOf<link::ErrorDetailsTrajectoryLimitsT>(error)) {
+    return details->cartesian_collision_disabled_diagnostic.has_value();
+  }
+  return false;
+}
 
 constexpr auto kTestDigestA =
     "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -185,9 +202,7 @@ class SlowMockPlanner : public IPlannerBackend {
                            [this]() { return released_ || cancel_requested_; });
       if (cancel_requested_) {
         PlanResultDTO cancelled;
-        cancelled.error = ErrorDTO{kErrorPlanningFailed,
-                                   "planning cancelled by interrupt",
-                                   {{"reason", "planning_cancelled_by_interrupt"}}};
+        cancelled.error = MakeError(kErrorPlanningFailed, ErrorReason::planning_cancelled_by_interrupt);
         return cancelled;
       }
     }
@@ -322,9 +337,7 @@ class MockFocusedPorts final : public IObservedRobotStateProvider,
   Result<RobotStateDTO> current_state(std::int64_t) const override {
     ++get_state_count;
     if (throw_get_state) {
-      return Result<RobotStateDTO>::Err(ErrorDTO{kErrorExecutionRejected,
-                                                 "state unavailable",
-                                                 {{"reason", "observed_state_unavailable"}}});
+      return Result<RobotStateDTO>::Err(MakeError(kErrorExecutionRejected, ErrorReason::observed_state_unavailable));
     }
     return Result<RobotStateDTO>::Ok(current_state_value);
   }
@@ -338,9 +351,7 @@ class MockFocusedPorts final : public IObservedRobotStateProvider,
         addressed_publication_value->control_binding_id != control_binding_id ||
         addressed_publication_value->control_binding_revision != control_binding_revision) {
       return Result<ObservedStatePublicationDTO>::Err(
-          ErrorDTO{kErrorStartStateMismatch,
-                   "test addressed publication is unavailable",
-                   {{"reason", "addressed_observed_state_unavailable"}}});
+          MakeError(kErrorStartStateMismatch, ErrorReason::addressed_observed_state_unavailable));
     }
     return Result<ObservedStatePublicationDTO>::Ok(*addressed_publication_value);
   }
@@ -362,9 +373,7 @@ class MockFocusedPorts final : public IObservedRobotStateProvider,
                                              capture.captured_at_ns};
     if (!context.valid()) {
       return Result<ProgramFrameResolutionContextDTO>::Err(
-          ErrorDTO{kErrorMissingReference,
-                   "test Program frame context is invalid",
-                   {{"reason", "test_program_frame_context_invalid"}}});
+          MakeError(kErrorMissingReference, ErrorReason::scene_frame_context_mismatch));
     }
     return Result<ProgramFrameResolutionContextDTO>::Ok(std::move(context));
   }
@@ -420,7 +429,7 @@ class MockFocusedPorts final : public IObservedRobotStateProvider,
     last_fk_request = request;
     if (throw_fk) {
       return Result<Pose3DTO>::Err(
-          ErrorDTO{kErrorInvalidRequest, "fk failed", {{"reason", "fk_failed"}}});
+          MakeError(kErrorInvalidRequest, ErrorReason::retained_fk_binding_mismatch));
     }
     if (!fk_sequence.empty()) {
       auto result = fk_sequence.front();
@@ -486,7 +495,7 @@ class MockFocusedPorts final : public IObservedRobotStateProvider,
     std::lock_guard<std::mutex> lock(gripper_mutex);
     if (gripper_admission_blocked.load(std::memory_order_acquire)) {
       return {false, 0, 0,
-              ErrorDTO{"gripper_command_not_authorized", "gripper command admission blocked", {}}};
+              MakeError("gripper_command_not_authorized")};
     }
     ++gripper_command_count;
     last_gripper_request = request;
@@ -510,19 +519,19 @@ class MockFocusedPorts final : public IObservedRobotStateProvider,
                                                   std::uint64_t expected_command_id,
                                                   std::uint64_t expected_generation,
                                                   const std::string& evidence_label,
-                                                  const std::string& message,
+                                                  const std::string& /*message*/,
                                                   const std::string& reason_code) override {
     std::lock_guard<std::mutex> lock(gripper_mutex);
     if (gripper_status.command_id != expected_command_id ||
         gripper_status.generation != expected_generation) {
       return {false, gripper_status.command_id, gripper_status.generation,
-              ErrorDTO{"stale_gripper_state", "gripper command identity changed", {}}};
+              MakeError("stale_gripper_state")};
     }
     ++gripper_mark_lost_count;
     gripper_status.state = GripperCommandState::kFailed;
     gripper_status.gripper_id = gripper_id;
     gripper_status.evidence.push_back(evidence_label);
-    gripper_status.error = ErrorDTO{reason_code, message, {}};
+    gripper_status.error = MakeError(reason_code);
     ++gripper_status.revision;
     return {true, gripper_status.command_id, gripper_status.generation, std::nullopt};
   }
@@ -687,15 +696,13 @@ class FakeCollisionApplyFenceAdmissionGate final : public IResourceOperationAdmi
 
   [[nodiscard]] Result<void> reserve(ResourceSlotTable&, const ResourceSlotOwnerDTO&,
                                      const std::vector<ResourceId>&) override {
-    return Result<void>::Err(ErrorDTO{std::string(to_string(ErrorCode::kInvalidRequest)),
-                                      "test gate does not admit operations", {}});
+    return Result<void>::Err(MakeError(ErrorCode::kInvalidRequest));
   }
 
   [[nodiscard]] Result<void> reserve_batch(
       ResourceSlotTable&,
       const std::vector<ResourceSlotReservationOwnerDTO>&) override {
-    return Result<void>::Err(ErrorDTO{std::string(to_string(ErrorCode::kInvalidRequest)),
-                                      "test gate does not admit operations", {}});
+    return Result<void>::Err(MakeError(ErrorCode::kInvalidRequest));
   }
 
   [[nodiscard]] std::vector<ResourceId> current_fenced_resources(
@@ -743,16 +750,12 @@ class BlockingCollisionApplyFenceAdmissionGate final : public IResourceOperation
 
   Result<void> reserve(ResourceSlotTable&, const ResourceSlotOwnerDTO&,
                        const std::vector<ResourceId>&) override {
-    return Result<void>::Err(ErrorDTO{std::string(to_string(ErrorCode::kInvalidRequest)),
-                                      "test gate does not admit operations",
-                                      {}});
+    return Result<void>::Err(MakeError(ErrorCode::kInvalidRequest));
   }
 
   Result<void> reserve_batch(ResourceSlotTable&,
                              const std::vector<ResourceSlotReservationOwnerDTO>&) override {
-    return Result<void>::Err(ErrorDTO{std::string(to_string(ErrorCode::kInvalidRequest)),
-                                      "test gate does not admit operations",
-                                      {}});
+    return Result<void>::Err(MakeError(ErrorCode::kInvalidRequest));
   }
 
   std::vector<ResourceId> current_fenced_resources(const std::vector<ResourceId>&) const override {
@@ -1085,10 +1088,8 @@ ExecutionKernelPorts test_execution_kernel_ports(
 }
 
 ParticipantStopStageResultDTO unsupported_stop_stage(const ResolvedParticipantStopStageDTO& stage) {
-  const ErrorDTO error{
-      std::string(kErrorMotionInterruptBackendStopFailed),
-      "historical ExecutionKernel test backend has no prepared Stop-stage membership",
-      {{"reason", "prepared_stop_stage_not_available_in_legacy_test_backend"}}};
+  // The historical test backend has no prepared Stop-stage membership.
+  const ErrorDTO error = MakeError(kErrorMotionInterruptBackendStopFailed);
   ParticipantStopStageResultDTO result{stage,
                                        StopStageAttemptDispositionDTO::kNotDispatched,
                                        ParticipantStopStageOutcomeDTO::kFailed,
@@ -1161,9 +1162,7 @@ class MockExecution : public IExecutionBackend {
             : PrepareParticipantResultStateDTO::kRejected,
         std::holds_alternative<PreparedMotionExecutionDTO>(participant.payload)
             ? std::nullopt
-            : std::optional(ErrorDTO{std::string(kErrorInvalidRequest),
-                                     "prepared payload tag mismatch",
-                                     {{"reason", "prepared_payload_tag_mismatch"}}}));
+            : std::optional(MakeError(kErrorInvalidRequest, ErrorReason::motion_payload_invalid)));
     return result.value();
   }
 
@@ -1354,9 +1353,7 @@ class ControlledExecution : public IExecutionBackend {
     ++retire_count;
     std::lock_guard<std::mutex> lock(mu_);
     if (winding_down_) {
-      return Result<void>::Err(ErrorDTO{kErrorExecutionRejected,
-                                        "Prepared execution still has active motion or Stop work",
-                                        {{"reason", "prepared_execution_not_quiescent"}}});
+      return Result<void>::Err(MakeError(kErrorExecutionRejected, ErrorReason::prepared_execution_not_quiescent));
     }
     return Result<void>::Ok();
   }
@@ -1405,9 +1402,7 @@ class ControlledExecution : public IExecutionBackend {
             : PrepareParticipantResultStateDTO::kRejected,
         std::holds_alternative<PreparedMotionExecutionDTO>(participant.payload)
             ? std::nullopt
-            : std::optional(ErrorDTO{std::string(kErrorInvalidRequest),
-                                     "prepared payload tag mismatch",
-                                     {{"reason", "prepared_payload_tag_mismatch"}}}));
+            : std::optional(MakeError(kErrorInvalidRequest, ErrorReason::motion_payload_invalid)));
     return result.value();
   }
 
@@ -1472,12 +1467,10 @@ class ControlledExecution : public IExecutionBackend {
       if (fail_next_legacy_stop) {
         fail_next_legacy_stop = false;
         ++stop_count;  // record the attempt
-        return StopResultDTO{false, ErrorDTO{kErrorStopFailed,
-                                             "injected legacy stop failure",
-                                             {{"reason", "test_injected_legacy_stop_failure"}}}};
+        return StopResultDTO{false, MakeError(kErrorStopFailed)};
       }
       if (!running_) {
-        return StopResultDTO{false, ErrorDTO{kErrorInvalidRequest, "No execution in flight", {}}, true};
+        return StopResultDTO{false, MakeError(ErrorCode::kExecutionNotInFlight)};
       }
       ++stop_count;
       running_ = false;
@@ -1638,11 +1631,8 @@ class ControlledExecution : public IExecutionBackend {
           snapshot.state = ExecutionState::kStopped;
           r.accepted = true;
           r.backend_stop_confirmed = false;
-          r.error =
-              ErrorDTO{std::string(kErrorMotionInterruptBackendStopFailed),
-                       "controlled stop cancelled by test",
-                       {{"reason", stop_token.stop_requested() ? "controlled_stop_cancelled"
-                                                               : "controlled_stop_test_timeout"}}};
+          // Cancelled by the test (stop token) or the test's two-second timeout.
+          r.error = MakeError(kErrorMotionInterruptBackendStopFailed);
           cv_.notify_all();
           return r;
         }
@@ -2535,8 +2525,8 @@ KernelRecoveryActionResultDTO apply_recovery_action_after_projection(
         bound_recovery_request(assessment, action, principal_id, reason,
                                "test-recovery-action-after-projection-" + std::to_string(attempt));
     auto result = kernel.apply_recovery_action(request);
-    if (result.accepted || !result.error.has_value() || !result.error->details.contains("reason") ||
-        result.error->details.at("reason") != reason_codes::kRecoveryStaleAssessment ||
+    if (result.accepted || !result.error.has_value() || !result.error->reason.has_value() ||
+        reason_of(*result.error) != reason_codes::kRecoveryStaleAssessment ||
         attempt == kMaxAssessmentRebinds) {
       return result;
     }
@@ -2556,7 +2546,7 @@ CollisionPipelineResourceOwners make_owned_collision_pipeline_resources() {
 
 // --- Test fixture ---
 
-// Records the details of the latest runtime collision fault; they are the
+// Records the error of the latest runtime collision fault; it is the
 // metadata of the participant's runtime-collision latch.
 class CollisionDetailsRecorder {
  public:
@@ -2564,13 +2554,13 @@ class CollisionDetailsRecorder {
       : kernel_(kernel), handle_(kernel.subscribe_events([this](const KernelEvent& event) {
           if (event.type != KernelEventType::kCollisionDetected) return;
           std::lock_guard<std::mutex> lock(mutex_);
-          latest_ = event.details;
+          latest_ = event.error;
         })) {}
   CollisionDetailsRecorder(const CollisionDetailsRecorder&) = delete;
   CollisionDetailsRecorder& operator=(const CollisionDetailsRecorder&) = delete;
   ~CollisionDetailsRecorder() { kernel_.unsubscribe_events(handle_); }
 
-  [[nodiscard]] std::optional<std::map<std::string, std::string>> latest() const {
+  [[nodiscard]] std::optional<ErrorDTO> latest() const {
     std::lock_guard<std::mutex> lock(mutex_);
     return latest_;
   }
@@ -2578,7 +2568,7 @@ class CollisionDetailsRecorder {
  private:
   ExecutionKernel& kernel_;
   mutable std::mutex mutex_;
-  std::optional<std::map<std::string, std::string>> latest_;
+  std::optional<ErrorDTO> latest_;
   SubscriptionHandle handle_;
 };
 
@@ -2825,7 +2815,7 @@ class ExecutionKernelTest : public ::testing::Test {
                     {"allow_natural_completion_on_short_path", JsonValueDTO{true}},
                     {"per_resource_limits", JsonValueDTO{std::move(limits)}}};
   auto current = MakeResolvedStopBasePlan(std::move(base));
-  if (!current.ok()) throw std::logic_error(current.error().message);
+  if (!current.ok()) throw std::logic_error(ErrorJson(current.error()));
   return std::move(current.value());
 }
 
@@ -2901,7 +2891,7 @@ class ExecutionKernelTest : public ::testing::Test {
       std::move(runtime_unit_epochs),
       {}};
   auto verified = verify_runtime_participant_binding(std::move(value));
-  if (!verified.ok()) throw std::logic_error(verified.error().message);
+  if (!verified.ok()) throw std::logic_error(ErrorJson(verified.error()));
   return std::move(verified.value());
 }
 
@@ -2958,7 +2948,7 @@ class ExecutionKernelTest : public ::testing::Test {
       {{path.control_binding_id, path.control_binding_revision, path.control_route_id,
         EndpointRoleId("endpoint.command"), "controller.command", true, false}}};
   auto verified = verify_controller_lifecycle_expected_domain(std::move(value));
-  if (!verified.ok()) throw std::logic_error(verified.error().message);
+  if (!verified.ok()) throw std::logic_error(ErrorJson(verified.error()));
   return std::move(verified.value());
 }
 
@@ -2971,7 +2961,7 @@ class ExecutionKernelTest : public ::testing::Test {
       {binding.value().controllable_component_id, ComponentLifecycleGeneration(1U),
        domain.value(), base},
       binding, domain);
-  if (!readiness.ok()) throw std::logic_error(readiness.error().message);
+  if (!readiness.ok()) throw std::logic_error(ErrorJson(readiness.error()));
   const auto& sealed = binding.value();
   auto& resolved = request.binding;
   resolved.operation_id = OperationNumber(1001U);
@@ -3035,7 +3025,7 @@ class ExecutionKernelTest : public ::testing::Test {
           std::nullopt, ParticipantStopProfilePurposeDTO::kOrdinary, std::nullopt,
           MotionInterruptNodeCategory::kGeneric},
       sealed.resources, limits);
-  if (!stop.ok()) throw std::logic_error(stop.error().details.at("reason"));
+  if (!stop.ok()) throw std::logic_error(ErrorJson(stop.error()));
   return ResolvedPreparedMotionExecutionRequestDTO{
       std::move(request),
       revision,
@@ -3352,11 +3342,11 @@ class PortParticipantKernelTest : public ExecutionKernelTest {
            binding.program_run_id, profile, ParticipantStopProfilePurposeDTO::kOperator,
            std::nullopt, authority.stop_node_category},
           authority.binding.value().resources, authority.retained_default_stop_limits);
-      if (!plan.ok()) throw std::logic_error(plan.error().message);
+      if (!plan.ok()) throw std::logic_error(ErrorJson(plan.error()));
       authority.ordinary_stop_plan = std::move(plan.value());
     }
     const auto preparing = pkernel->PrepareMotion(std::move(authority));
-    if (!preparing.ok()) throw std::logic_error(preparing.error().message);
+    if (!preparing.ok()) throw std::logic_error(ErrorJson(preparing.error()));
     std::shared_ptr<const PreparedOperationParticipantDTO> product;
     for (int attempt = 0; attempt < 2000 && !product; ++attempt) {
       const auto observed = pkernel->ObservePreparedMotion(preparing.value());
@@ -3387,7 +3377,7 @@ class PortParticipantKernelTest : public ExecutionKernelTest {
          participant.program_run_id, previous.participant_stop_profile,
          previous.participant_stop_profile_purpose, previous.motion_interrupt_scope_id, category},
         authority.binding.value().resources, authority.retained_default_stop_limits);
-    if (!plan.ok()) throw std::logic_error(plan.error().message);
+    if (!plan.ok()) throw std::logic_error(ErrorJson(plan.error()));
     return std::move(plan.value());
   }
 
@@ -3409,7 +3399,7 @@ class PortParticipantKernelTest : public ExecutionKernelTest {
     const auto old = motion.trajectory;
     const double cursor = static_cast<double>(source.progress.trajectory_time_ns) / 1e9;
     auto future = slice_future_trajectory(old, cursor);
-    if (!future.ok()) throw std::logic_error(future.error().message);
+    if (!future.ok()) throw std::logic_error(ErrorJson(future.error()));
     motion.trajectory = std::move(future.value());
     motion.trajectory.runtime_scale_bounds = old.runtime_scale_bounds;
     const auto& request = motion.plan_request;
@@ -3434,9 +3424,7 @@ class PortParticipantKernelTest : public ExecutionKernelTest {
       error = pkernel->get_status().fact->error;
     }
     if (!error.has_value()) return "none";
-    auto found = error->details.find("reason_code");
-    if (found == error->details.end()) found = error->details.find("reason");
-    return found == error->details.end() ? error->code : found->second;
+    return error->reason ? reason_of(*error) : error->code;
   }
 
   std::shared_ptr<testing::FakeExecutionPort> port = std::make_shared<testing::FakeExecutionPort>();
@@ -3539,7 +3527,7 @@ ResolvedPreparedMotionExecutionRequestDTO kernel_spring_authority(
        binding.program_run_id, profile, ParticipantStopProfilePurposeDTO::kOperator, std::nullopt,
        authority.stop_node_category},
       authority.binding.value().resources, authority.retained_default_stop_limits);
-  if (!plan.ok()) throw std::logic_error(plan.error().message);
+  if (!plan.ok()) throw std::logic_error(ErrorJson(plan.error()));
   authority.ordinary_stop_plan = std::move(plan.value());
   return authority;
 }
@@ -3580,7 +3568,7 @@ ResolvedParticipantStopStageDTO kernel_spring_stage(
   auto sealed = MakeResolvedParticipantStopStage(
       std::move(stage), {stop_event_id, 0, 1'500'000'000}, authority.stop_readiness,
       authority.binding, product.resources);
-  if (!sealed.ok()) throw std::logic_error(sealed.error().message);
+  if (!sealed.ok()) throw std::logic_error(ErrorJson(sealed.error()));
   return std::move(sealed.value());
 }
 

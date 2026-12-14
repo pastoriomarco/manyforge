@@ -106,14 +106,14 @@ class PublicationFaultLatch {
  public:
   virtual ~PublicationFaultLatch() = default;
   /// The latched fault's reference, or nullopt when another fault is held.
-  [[nodiscard]] virtual std::optional<std::string> LatchPublicationFault(std::string message) = 0;
+  [[nodiscard]] virtual std::optional<std::string> LatchPublicationFault(const TypedError &fault) = 0;
   virtual bool ClearPublicationFault(std::string_view reference) = 0;
   /// OD-470 (bd): an engine link was lost, a component fault (OD-405),
   /// latched with the link's connection-lost code and never cleared in this
   /// application start. Typed by the link (S2b D5: no code text to refuse).
-  virtual void LatchLinkFault(LinkId link, std::string message) {
+  virtual void LatchLinkFault(LinkId link, const TypedError &fault) {
     static_cast<void>(link);
-    static_cast<void>(message);
+    static_cast<void>(fault);
   }
 };
 
@@ -324,7 +324,7 @@ struct RecordedStop {
 
 /// A recovery offer (R11): one per held node, identity and revision, no
 /// expiry; freshness is checked at the press. `wire` is the offer exactly as
-/// the runner published it (`manyforge.cycle_recovery_offer.v6`,
+/// the runner published it (`manyforge.cycle_recovery_offer.v7`,
 /// runtime_controls.py `recovery_offer`): `offer_id` is the digest of its
 /// semantic material, `offer_revision` moves when that material changes.
 struct RecoveryOffer {
@@ -338,7 +338,9 @@ struct RecoveryOffer {
   /// `action_required`, or `waiting` while the Stop's cleanup is pending.
   std::string status;
   std::string reason_code;
-  std::string message;
+  /// The held failure's reason (or the Stop's cause's), none when neither
+  /// names one: the offer's typed reason where the old free text was.
+  std::optional<ErrorReason> reason;
   /// The owner's assessment the offer was judged with (the node's latest F4
   /// row's, else the one the Stop was recorded with); a view into the
   /// owner's node record, valid until its next fact or command.
@@ -348,64 +350,6 @@ struct RecoveryOffer {
   bool acknowledged_non_moving{false};
   /// The enabled action ids of `wire` (its `actions[].action_id`).
   std::vector<std::string> actions;
-};
-
-/// failure_details.py `bounded_failure_details` (79-133) of a typed failure,
-/// as P2FailureDetails carries it (OD-498 (a) A6): the 12 registered keys in
-/// their order, filled from the code's typed details shape: each text key the
-/// shape's text or enum member (a text over 256 bytes is left out),
-/// `reference` the shape's typed SignalReference beside `reference_type`
-/// "signal" (the io_input_unavailable and io_signal_* shapes; the only
-/// failure_details.py _DIRECT_MEMBERS kind any producer writes), `retryable`
-/// the owners' "true"/"false" as a bool; at most 2,048 canonical bytes in
-/// all. Its texts are reserved at run open (Reserve) and refilled in place at
-/// failure time (Fill): no allocation then (C2). The full details stay in the
-/// failure's History record (the TypedError).
-class BoundedFailureDetails {
- public:
-  static constexpr std::array<std::string_view, 12U> kKeys{
-      "reason", "reference_type", "reference", "reference_id", "input_problem", "path",
-      "source_kind", "source_reference", "rule_id", "component_id", "retryable", "required_action"};
-  /// kKeys' indexes of the two keys that are not text.
-  static constexpr std::size_t kReference = 2U;
-  static constexpr std::size_t kRetryable = 10U;
-  static constexpr std::size_t kTextBytes = 256U;
-  static constexpr std::size_t kCanonicalBytes = 2048U;
-
-  /// `reference`: the signal the failure names (P2FailureReference
-  /// {component_id, signal_name}).
-  struct SignalReference {
-    std::string_view component_id;
-    std::string_view signal_name;
-  };
-
-  void Reserve();
-  /// The details of `error` (none for an empty one).
-  void Fill(const TypedError &error);
-  void Clear() noexcept { present_.fill(false); }
-  /// Null when nothing remains.
-  [[nodiscard]] bool empty() const noexcept;
-  /// Text key `index` of kKeys (not kReference or kRetryable); null when
-  /// absent.
-  [[nodiscard]] const std::string *Text(std::size_t index) const noexcept {
-    return index != kReference && index != kRetryable && present_[index] ? &texts_[index] : nullptr;
-  }
-  [[nodiscard]] std::optional<SignalReference> Reference() const noexcept {
-    if (!present_[kReference])
-      return std::nullopt;
-    return SignalReference{texts_[kReference], signal_name_};
-  }
-  [[nodiscard]] std::optional<bool> Retryable() const noexcept {
-    return present_[kRetryable] ? std::optional<bool>(retryable_) : std::nullopt;
-  }
-
- private:
-  void Keep(std::size_t index, std::string_view text, std::size_t &bytes);
-  /// texts_[kReference] holds the reference's component_id.
-  std::array<std::string, kKeys.size()> texts_;
-  std::string signal_name_;
-  bool retryable_{false};
-  std::array<bool, kKeys.size()> present_{};
 };
 
 /// program_runtime.py `operation_failure` with v2_owner.py
@@ -418,9 +362,10 @@ struct OperationFailureRow {
   std::uint64_t operation_revision{};
   /// Distinct, sorted.
   std::vector<std::string> resource_ids;
-  std::string code;
-  /// Cut to 4,096 bytes.
-  std::string message;
+  /// The operation's typed failure (C18): its terminal cause whole, else
+  /// the state's own code (`operation_<state>`); reserved at run open
+  /// (RunOwner::ReserveRows) and refilled in place (SetCopy, SetMade).
+  TypedError failure;
   std::vector<TerminalFact> terminal_facts;
   link::RecoveryClass recovery_class{};
   std::uint64_t operator_facing_run_revision{};
@@ -549,7 +494,7 @@ class RunOwner final : public RunObserver,
   /// OD-510 (2): a node's result, F4 row or publication result past the
   /// run's declared capacities breaks the link's rule (the broken rule); an
   /// admitted row is kept from its admission copy (OnFrame).
-  [[nodiscard]] std::optional<std::string> Admit(const LinkFrame &frame) override;
+  [[nodiscard]] std::optional<LinkBreach> Admit(const LinkFrame &frame) override;
   void OnEvent(const RunEvent &event) override;
   /// Sends the round's one failure-pause Stop (PauseStop).
   void OnTickEnd() override;
@@ -640,7 +585,6 @@ class RunOwner final : public RunObserver,
     bool had_observed_state{false};
     /// The running failure's bounded details (R4 failure hold), filled at
     /// failure time.
-    BoundedFailureDetails failure_details;
     /// The Stop events already recorded for this attempt (E12: once).
     std::set<std::int64_t> recorded_events;
     bool recorded_without_event{false};
@@ -1038,9 +982,7 @@ class RunOwner final : public RunObserver,
   TypedCopy<link::L1ResultFrame> admitted_frame_;
   KeptFact previous_scope_;
   /// The run's own failure's bounded details (`reason_`, SetReason).
-  BoundedFailureDetails reason_details_;
   /// The run's last node failure's (`last_failure_`).
-  BoundedFailureDetails last_failure_details_;
   /// The failed run's own operation failure row (the last failure's node's),
   /// refilled with its node's facts (RefreshFailedRow).
   OperationFailureRow failed_row_;
@@ -1053,6 +995,9 @@ class RunOwner final : public RunObserver,
   /// changes (once per Changed()).
   std::uint64_t node_status_revision_{1U};
   std::optional<TypedError> reason_;
+  /// One typed error at the run's capacities (ReserveRows): the status
+  /// stream's copies are sized with it (StatusStreamCounts::error_bytes).
+  std::size_t error_bytes_{0U};
   bool stop_requested_{false};
   /// Any failure hold (R4).
   bool failure_paused_{false};

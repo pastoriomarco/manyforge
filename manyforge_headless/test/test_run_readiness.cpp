@@ -5,6 +5,8 @@
 #include "manyforge_headless/operator_alarm_owner.hpp"
 #include "manyforge_headless/run_readiness.hpp"
 
+#include <manyforge_core/types/typed_error.hpp>
+
 #include <gtest/gtest.h>
 
 #include <string>
@@ -36,10 +38,38 @@ CanonicalValue State(const std::string &id, const std::string &lifecycle = "enab
 
 CanonicalValue Fault() {
   return CanonicalValue(Object{{"clearable", CanonicalValue(true)},
-                               {"code", Text("robot_fault")},
-                               {"message", Text("Robot stopped itself")},
+                               {"code", Text("fault_vendor")},
+                               // The controller's own text (OD-518 D-C4).
+                               {"external_text", CanonicalValue(Object{
+                                                     {"cut", CanonicalValue(false)},
+                                                     {"text", Text("Robot stopped itself")}})},
                                {"operator_action", Text("recover")},
-                               {"since_ns", CanonicalValue(1.0)}});
+                               {"since_ns", CanonicalValue(1.0)},
+                               {"since_utc_ns", CanonicalValue(2.0)}});
+}
+
+/// The component state producer's Stop (execution_host_responses.cpp
+/// ComponentStopValue): no text but the controller's own.
+CanonicalValue Stop() {
+  return CanonicalValue(Object{{"code", Text("estop")},
+                               {"external_text", CanonicalValue(Object{
+                                                     {"cut", CanonicalValue(false)},
+                                                     {"text", Text("C2")}})},
+                               {"since_ns", CanonicalValue(1.0)},
+                               {"since_utc_ns", CanonicalValue(2.0)},
+                               {"vendor_code", Text("2")}});
+}
+
+/// Fault()'s typed cause: `component_fault` with the fault's facts and text.
+CanonicalValue FaultCause(const char *component_id) {
+  return CanonicalValue(Object{
+      {"code", Text("component_fault")},
+      {"reason", Text("component_fault")},
+      {"details", CanonicalValue(Object{{"component_id", Text(component_id)},
+                                        {"fault_code", Text("fault_vendor")}})},
+      {"producer", Text("component_manager")},
+      {"external_text", CanonicalValue(Object{{"cut", CanonicalValue(false)},
+                                              {"text", Text("Robot stopped itself")}})}});
 }
 
 struct Model {
@@ -82,12 +112,9 @@ bool Flag(const CanonicalValue &readiness, const char *name) {
   return readiness.find_object_member(name)->as_bool();
 }
 
-std::string Message(const CanonicalValue &readiness, const std::size_t index = 0U) {
-  return readiness.find_object_member("blocked_reasons")
-      ->as_array()
-      .at(index)
-      .find_object_member("message")
-      ->as_string();
+/// One blocked reason whole: typed, no text (l2.fbs ReadinessReason).
+const CanonicalValue &Row(const CanonicalValue &readiness, const std::size_t index = 0U) {
+  return readiness.find_object_member("blocked_reasons")->as_array().at(index);
 }
 
 TEST(RunReadiness, AllEnabledAndIdleCanExecute) {
@@ -108,7 +135,9 @@ TEST(RunReadiness, LatchedCellBlocksWithItsSummary) {
       {"latched", CanonicalValue(true)}});
   const auto readiness = Ready(model);
   EXPECT_EQ(Codes(readiness), std::vector<std::string>{"cell_latched"});
-  EXPECT_EQ(Message(readiness), "robot: Robot stopped itself");
+  EXPECT_EQ(Row(readiness), CanonicalValue(Object{{"component_id", Text("robot")},
+                                                  {"cause", FaultCause("robot")},
+                                                  {"code", Text("cell_latched")}}));
 }
 
 TEST(RunReadiness, LatchSummaryCountsEveryCause) {
@@ -122,8 +151,17 @@ TEST(RunReadiness, LatchSummaryCountsEveryCause) {
            CanonicalValue(Object{{"component_id", Text("io")},
                                  {"kind", Text("offline")}})})},
       {"latched", CanonicalValue(true)}});
-  EXPECT_EQ(Message(Ready(model)),
-            "2 errors require attention \xC2\xB7 robot: Robot stopped itself");
+  // The leading cause names the reason.
+  EXPECT_EQ(Row(Ready(model)), CanonicalValue(Object{{"component_id", Text("robot")},
+                                                     {"cause", FaultCause("robot")},
+                                                     {"code", Text("cell_latched")}}));
+}
+
+TEST(RunReadiness, UnexplainedLatchNamesNoCause) {
+  Model model;
+  model.latch = CanonicalValue(Object{{"causes", CanonicalValue(Array{})},
+                                      {"latched", CanonicalValue(true)}});
+  EXPECT_EQ(Row(Ready(model)), CanonicalValue(Object{{"code", Text("cell_latched")}}));
 }
 
 TEST(RunReadiness, PreparedComponentIsNotEnabledWithItsId) {
@@ -132,7 +170,8 @@ TEST(RunReadiness, PreparedComponentIsNotEnabledWithItsId) {
   const auto readiness = Ready(model);
   EXPECT_FALSE(Flag(readiness, "can_execute"));
   ASSERT_EQ(Codes(readiness), std::vector<std::string>{"component_not_enabled"});
-  EXPECT_EQ(Message(readiness), "robot is not enabled");
+  EXPECT_EQ(Row(readiness), CanonicalValue(Object{{"component_id", Text("robot")},
+                                                  {"code", Text("component_not_enabled")}}));
 }
 
 TEST(RunReadiness, SimulatorNeverBlocks) {
@@ -140,8 +179,7 @@ TEST(RunReadiness, SimulatorNeverBlocks) {
   model.states = {State("isaac_sim", "offline",
                         {{"capabilities", CanonicalValue(Array{Text("sim_reset")})},
                          {"reason", CanonicalValue(Object{
-                                        {"code", Text("simulator_unreachable")},
-                                        {"message", Text("down")}})}})};
+                                        {"code", Text("simulator_unreachable")}})}})};
   EXPECT_TRUE(Flag(Ready(model), "can_execute"));
 }
 
@@ -150,21 +188,79 @@ TEST(RunReadiness, UnhealthyComponentNamesItself) {
   model.states = {State("robot", "fault", {{"fault", Fault()}})};
   const auto readiness = Ready(model);
   ASSERT_EQ(Codes(readiness), std::vector<std::string>{"component_unhealthy"});
-  EXPECT_EQ(Message(readiness), "robot is fault: Robot stopped itself");
+  EXPECT_EQ(Row(readiness), CanonicalValue(Object{{"component_id", Text("robot")},
+                                                  {"cause", FaultCause("robot")},
+                                                  {"code", Text("component_unhealthy")}}));
+}
+
+TEST(RunReadiness, StoppedComponentCarriesItsStopAsCause) {
+  Model model;
+  model.states = {State("robot", "prepared", {{"stop", Stop()}})};
+  const auto readiness = Ready(model);
+  const CanonicalValue cause(Object{
+      {"code", Text("stopped_by_estop")},
+      {"details", CanonicalValue(Object{})},
+      {"producer", Text("component_manager")},
+      {"external_text", CanonicalValue(Object{{"cut", CanonicalValue(false)},
+                                              {"text", Text("C2")}})}});
+  EXPECT_EQ(Row(readiness), CanonicalValue(Object{{"component_id", Text("robot")},
+                                                  {"cause", cause},
+                                                  {"code", Text("component_unhealthy")}}));
+}
+
+TEST(RunReadiness, OfflineComponentWithoutFaultHasNoCause) {
+  Model model;
+  model.states = {State("robot", "offline",
+                        {{"reason", CanonicalValue(Object{{"code", Text("owner_unavailable")}})}})};
+  EXPECT_EQ(Row(Ready(model)), CanonicalValue(Object{{"component_id", Text("robot")},
+                                                     {"code", Text("component_unhealthy")}}));
+}
+
+// The cause is the schema's typed error (l2.fbs ReadinessReason.cause is an
+// ErrorCause): the strict LinkError reader takes it, the exited process's
+// own facts and reason included.
+TEST(RunReadiness, CauseIsATypedError) {
+  Object exited = Fault().as_object();
+  std::erase_if(exited, [](const auto &member) { return member.first == "code"; });
+  exited.emplace_back("code", Text("fault_process_exited"));
+  exited.emplace_back("reason", Text("component_fault"));
+  exited.emplace_back("details", CanonicalValue(Object{{"core_dumped", CanonicalValue(true)},
+                                                       {"pid", CanonicalValue(42.0)}}));
+  for (const auto &fault : {Fault(), CanonicalValue(std::move(exited))}) {
+    Model model;
+    model.states = {State("robot", "fault", {{"fault", fault}})};
+    const CanonicalValue readiness = Ready(model);
+    const auto &cause = *Row(readiness).find_object_member("cause");
+    const auto error = core::ErrorFromCanonicalValue(cause);
+    EXPECT_EQ(error.code, "component_fault");
+    ASSERT_EQ(error.details.type, link::ErrorDetails::component_fault);
+    EXPECT_EQ(error.details.Ascomponent_fault()->component_id, "robot");
+    ASSERT_NE(error.external_text, nullptr);
+  }
+  Model stopped;
+  stopped.states = {State("robot", "prepared", {{"stop", Stop()}})};
+  EXPECT_EQ(core::ErrorFromCanonicalValue(*Row(Ready(stopped)).find_object_member("cause")).code,
+            "stopped_by_estop");
 }
 
 TEST(RunReadiness, RuleHoldBlocksOnlyWhenItsScopeMeetsTheProgram) {
   Model model;
   model.holds = {CanonicalValue(Object{
       {"code", Text("rule_holds")},
-      {"details", CanonicalValue(Object{{"component_ids", Text("other")},
+      {"details", CanonicalValue(Object{{"component_ids", CanonicalValue(CanonicalValue::Array{Text("other")})},
                                         {"rule_id", Text("door")},
                                         {"scope", Text("execution_groups")}})},
-      {"message", Text("held")}})};
+      {"producer", Text("kernel")},
+      {"reason", CanonicalValue(nullptr)}})};
   model.motion = {Text("robot")};
   const auto readiness = Ready(model);
   EXPECT_TRUE(Flag(readiness, "can_execute"));
   ASSERT_EQ(Codes(readiness), std::vector<std::string>{"rule_holds"});
+  EXPECT_EQ(Row(readiness),
+            CanonicalValue(Object{{"rule_id", Text("door")},
+                                  {"scope", Text("execution_groups")},
+                                  {"component_ids", CanonicalValue(Array{Text("other")})},
+                                  {"code", Text("rule_holds")}}));
   model.motion = {Text("other")};
   EXPECT_FALSE(Flag(Ready(model), "can_execute"));
   // A hold gates only its own scope: motion stays clear.
@@ -176,7 +272,8 @@ TEST(RunReadiness, StaleRequiredInputNamesItsSignal) {
   model.required = {Text("door")};
   const auto readiness = Ready(model);
   ASSERT_EQ(Codes(readiness), std::vector<std::string>{"input_not_fresh"});
-  EXPECT_EQ(Message(readiness), "door has no fresh value");
+  EXPECT_EQ(Row(readiness), CanonicalValue(Object{{"signal_id", Text("door")},
+                                                  {"code", Text("input_not_fresh")}}));
 }
 
 TEST(RunReadiness, RunsAndResume) {
@@ -194,10 +291,15 @@ TEST(RunReadiness, UnknownCycleBlocksWithItsReason) {
                    CanonicalValue(nullptr), false);
   EXPECT_EQ(Codes(readiness),
             std::vector<std::string>{"program_control_source_unavailable"});
-  EXPECT_EQ(Message(readiness), "The Program state is unavailable");
+  EXPECT_EQ(Row(readiness),
+            CanonicalValue(Object{{"code", Text("program_control_source_unavailable")}}));
+  // A reason this build does not know is refused.
+  EXPECT_THROW(static_cast<void>(RunReadiness(Model{}.Value(), RunCycleUnknown{"other"},
+                                              CanonicalValue(nullptr), false)),
+               OperatorAlarmError);
 }
 
-TEST(RunReadiness, NonExecutableProgramNamesItsTargets) {
+TEST(RunReadiness, NonExecutableProgramBlocks) {
   const CanonicalValue status(Object{
       {"executable", CanonicalValue(false)},
       {"message", Text("The Program can't run in this Deployment")},
@@ -210,8 +312,7 @@ TEST(RunReadiness, NonExecutableProgramNamesItsTargets) {
       {"program_revision", Text("sha256:aa")}});
   const auto readiness = Ready(Model{}, "idle_after_reset", false, false, status);
   ASSERT_EQ(Codes(readiness), std::vector<std::string>{"program_not_executable"});
-  EXPECT_EQ(Message(readiness),
-            "The Program can't run in this Deployment (ur5e_robot / arm)");
+  EXPECT_EQ(Row(readiness), CanonicalValue(Object{{"code", Text("program_not_executable")}}));
 }
 
 TEST(RunReadiness, CycleFactsAndManualOperationFromTheirReplies) {

@@ -1,12 +1,15 @@
 #include "manyforge_deployment/prepared_activation_repository.hpp"
 
 #include <algorithm>
+#include <exception>
 #include <filesystem>
 #include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
 #include <vector>
+
+#include <manyforge_core/types/typed_error.hpp>
 
 #include "manyforge_deployment/artifact_codec.hpp"
 #include "manyforge_deployment/content_identity.hpp"
@@ -21,30 +24,15 @@ namespace {
 
 namespace posix = detail::posix_durability;
 
-[[noreturn]] void fail(const std::string &message) {
-  throw PreparedActivationInputError(message);
-}
-
-[[noreturn]] void fail_global_rule_qualification(const core::ErrorDTO &error) {
-  std::string message = error.details.at("reason");
-  // Preserve the existing refusal code and exception type. Key and group
-  // diagnostics retain their actual names in visible text.
-  const bool named_group =
-      (message == "global_interrupt_group_unbound" ||
-       message == "global_interrupt_program_binding_missing") &&
-      error.details.contains("rule_id") && error.details.contains("group_id");
-  const bool named_key = message == "global_rule_key_undeclared" &&
-      error.details.contains("rule_id") && error.details.contains("key");
-  if (named_group || named_key) message += " (" + error.message + ")";
-  fail(message);
-}
-
+/// The OS/durability layer's semantic-error factory (posix_durability_internal
+/// stays prose-based until its own slot converts it).
 [[nodiscard]] std::exception_ptr make_error(std::string_view message) {
   return std::make_exception_ptr(
       PreparedActivationInputError(std::string(message)));
 }
 
 const posix::ErrorPolicy kPosixErrors{make_error};
+
 constexpr posix::TrustedRootMessages kTrustedRootMessages{
     "prepared-activation trusted root must not be empty",
     "cannot resolve prepared-activation trusted root",
@@ -84,7 +72,8 @@ constexpr posix::PublicationMessages kPublicationMessages{
 prepared_path(const std::filesystem::path &root, const core::ContentDigest &id) {
   constexpr std::string_view kPrefix = "sha256:";
   if (!is_sha256_digest(id.value()) || !id.value().starts_with(kPrefix)) {
-    fail("prepared activation id is not a canonical SHA-256 identity");
+    throw core::ProblemError("prepared_activation_id",
+                             core::ProblemKind::invalid_identifier);
   }
   return root / (id.value().substr(kPrefix.size()) + ".json");
 }
@@ -181,7 +170,8 @@ prepared_activation_artifact_rows(std::vector<PreparedActivationArtifact> artifa
   rows.reserve(artifacts.size());
   for (const auto &artifact : artifacts) {
     if (artifact.bytes.empty()) {
-      fail("prepared activation contains an empty artifact");
+      throw core::ProblemError("activation_payload",
+                               core::ProblemKind::empty);
     }
     CanonicalValue::Array chunks;
     for (std::size_t offset = 0U; offset < artifact.bytes.size();
@@ -225,7 +215,9 @@ void embed_raw_artifacts(const std::vector<core::RetainedArtifactRefDTO> &refs,
     const auto bytes = raw_artifacts.get_verified(
         ref.content_addressed_store_key, ref.content_digest, ref.byte_size);
     if (!bytes)
-      fail("io_rule_stop_product_missing");
+      throw core::TypedError(
+          core::MakeError("invalid_request",
+                          core::ErrorReason::io_rule_stop_product_missing));
     const auto existing =
         std::find_if(rows.begin(), rows.end(), [&](const auto &row) {
           return row.content_addressed_store_key ==
@@ -236,7 +228,9 @@ void embed_raw_artifacts(const std::vector<core::RetainedArtifactRefDTO> &refs,
           {ref.content_addressed_store_key, ref.content_digest, *bytes});
     else if (existing->content_digest != ref.content_digest ||
              existing->bytes != *bytes)
-      fail("io_rule_stop_product_ambiguous");
+      throw core::TypedError(
+          core::MakeError("invalid_request",
+                          core::ErrorReason::io_rule_stop_product_ambiguous));
   }
 }
 
@@ -248,7 +242,8 @@ model_map_artifacts(const RetainedBundle &bundle,
                     const IRawArtifactStore &raw_artifacts) {
   const auto &maps = bundle.value().compiled_products.symbol_role_maps;
   if (maps.size() > 1U || maps.empty() != !model_map.has_value()) {
-    fail("prepared activation model map differs from candidate products");
+    throw core::ProblemError("compiled_products.symbol_role_maps",
+                             core::ProblemKind::mismatch);
   }
   std::vector<PreparedActivationArtifact> rows;
   if (model_map.has_value()) {
@@ -256,20 +251,23 @@ model_map_artifacts(const RetainedBundle &bundle,
     if (map_product.artifact_refs.size() != 1U ||
         model_map->query().retained_bundle_id != bundle.retained_bundle_id() ||
         model_map->query().product_id != map_product.product_id) {
-      fail("prepared activation model map is not the candidate's exact product");
+      throw core::ProblemError("compiled_products.symbol_role_maps",
+                               core::ProblemKind::mismatch);
     }
     const auto &map_ref = map_product.artifact_refs.front();
     auto map_bytes = raw_artifacts.get_verified(
         map_ref.content_addressed_store_key, map_ref.content_digest,
         map_ref.byte_size);
     if (!map_bytes.has_value()) {
-      fail("prepared activation model-map artifact is unavailable");
+      throw core::ProblemError("compiled_products.symbol_role_maps",
+                               core::ProblemKind::missing);
     }
     rows.push_back({map_ref.content_addressed_store_key, map_ref.content_digest,
                     std::move(*map_bytes)});
   } else if (!bundle.value().cell_graph.controllable_components.empty() ||
              !bundle.value().cell_graph.model_instances.empty()) {
-    fail("prepared activation cannot omit model data for a populated candidate");
+    throw core::ProblemError("activation_payload.raw_artifacts",
+                             core::ProblemKind::not_allowed);
   }
   return rows;
 }
@@ -285,16 +283,16 @@ void embed_global_io_stop_products(
     std::vector<PreparedActivationArtifact> &rows) {
   const auto globals = compile_retained_io_policies(program, binding, bundle);
   if (!globals.ok())
-    fail_global_rule_qualification(globals.error());
+    throw core::TypedError(globals.error());
   const auto global_refs =
       required_global_io_stop_artifacts(globals.value(), bundle);
   if (!global_refs.ok())
-    fail(global_refs.error().details.at("reason"));
+    throw core::TypedError(global_refs.error());
   embed_raw_artifacts(global_refs.value(), raw_artifacts, rows);
   const auto global_entries = validate_global_io_stop_entries(
       globals.value(), bundle, model_map ? &*model_map : nullptr, rows);
   if (!global_entries.ok())
-    fail(global_entries.error().details.at("reason"));
+    throw core::TypedError(global_entries.error());
 }
 
 /// The Program-dependent parts of one prepared value; all null for
@@ -374,16 +372,18 @@ PreparedActivationInput assemble_prepared_activation(
     const auto refs =
         required_program_io_stop_artifacts(program, *outcome.binding, bundle);
     if (!refs.ok())
-      fail(refs.error().details.at("reason"));
+      throw core::TypedError(refs.error());
     embed_raw_artifacts(refs.value(), raw_artifacts, raw_artifacts_to_embed);
     if (!refs.value().empty()) {
       if (!model_map)
-        fail("io_rule_stop_model_map_mismatch");
+        throw core::TypedError(
+            core::MakeError("invalid_request",
+                            core::ErrorReason::io_rule_stop_model_map_mismatch));
       const auto valid = validate_program_io_stop_responses(
           program, *outcome.binding, bundle, *model_map,
           raw_artifacts_to_embed);
       if (!valid.ok())
-        fail(valid.error().details.at("reason"));
+        throw core::TypedError(valid.error());
     }
     parts.program_binding = outcome.binding->normalized_root();
     parts.program_outcome = CanonicalValue(CanonicalValue::Object{
@@ -435,13 +435,13 @@ recompile_prepared_program_outcome(const PreparedActivationInput &prepared) {
     const auto globals = compile_retained_io_policies(nullptr, nullptr,
                                                       *closure.retained_bundle);
     if (!globals.ok())
-      fail_global_rule_qualification(globals.error());
+      throw core::TypedError(globals.error());
     const auto entries = validate_global_io_stop_entries(
         globals.value(), *closure.retained_bundle,
         closure.retained_model_map ? &*closure.retained_model_map : nullptr,
         closure.raw_artifacts);
     if (!entries.ok())
-      fail(entries.error().details.at("reason"));
+      throw core::TypedError(entries.error());
     return {};
   }
   const PreparedPayloadCatalogSource catalog(closure.catalog_artifacts);
@@ -450,41 +450,41 @@ recompile_prepared_program_outcome(const PreparedActivationInput &prepared) {
     recompiled = compile_program_binding_outcome(
         *closure.program, *closure.retained_bundle, closure.retained_model_map,
         catalog);
-  } catch (const ProgramBindingCompilerError &error) {
-    fail(std::string("prepared Program outcome does not recompile: ") +
-         error.what());
+  } catch (const core::ProblemError &error) {
+    throw error.Within("program");
   }
   const auto globals = compile_retained_io_policies(
       recompiled.binding ? closure.program.get() : nullptr,
       recompiled.binding.get(), *closure.retained_bundle);
   if (!globals.ok())
-    fail_global_rule_qualification(globals.error());
+    throw core::TypedError(globals.error());
   const auto global_entries = validate_global_io_stop_entries(
       globals.value(), *closure.retained_bundle,
       closure.retained_model_map ? &*closure.retained_model_map : nullptr,
       closure.raw_artifacts);
   if (!global_entries.ok())
-    fail(global_entries.error().details.at("reason"));
+    throw core::TypedError(global_entries.error());
   if (recompiled.binding) {
     // The preparer, durable readback and actual Apply share capture's exact
     // condition compiler. A failed check never becomes an empty projection.
     const auto conditions = compile_program_io_conditions(
         *closure.program, *recompiled.binding, *closure.retained_bundle);
     if (!conditions.ok())
-      fail(conditions.error().details.at("reason") + ": " +
-           conditions.error().message);
+      throw core::TypedError(conditions.error());
     const auto refs = required_program_io_stop_artifacts(
         *closure.program, *recompiled.binding, *closure.retained_bundle);
     if (!refs.ok())
-      fail(refs.error().details.at("reason"));
+      throw core::TypedError(refs.error());
     if (!refs.value().empty()) {
       if (!closure.retained_model_map)
-        fail("io_rule_stop_model_map_mismatch");
+        throw core::TypedError(
+            core::MakeError("invalid_request",
+                            core::ErrorReason::io_rule_stop_model_map_mismatch));
       const auto valid = validate_program_io_stop_responses(
           *closure.program, *recompiled.binding, *closure.retained_bundle,
           *closure.retained_model_map, closure.raw_artifacts);
       if (!valid.ok())
-        fail(valid.error().details.at("reason"));
+        throw core::TypedError(valid.error());
     }
   }
   const bool bound_matches = prepared.program_binding_id().has_value() &&
@@ -499,8 +499,7 @@ recompile_prepared_program_outcome(const PreparedActivationInput &prepared) {
       recompiled.non_executable.has_value() &&
       *recompiled.non_executable == *prepared.program_outcome();
   if (!bound_matches && !unbound_matches) {
-    fail("prepared Program outcome differs from its recompilation against the "
-         "carried candidate");
+    throw core::ProblemError("program_outcome", core::ProblemKind::mismatch);
   }
   return recompiled;
 }
@@ -530,7 +529,8 @@ bool FilesystemPreparedActivationRepository::publish(
                                       kDirectorySyncMessages);
   const auto bytes = canonical_json(prepared.normalized_root());
   if (bytes.size() > kMaxPreparedActivationBytes) {
-    fail("prepared activation exceeds its stored byte bound");
+    throw core::ProblemError("prepared_activation",
+                             core::ProblemKind::too_large);
   }
   const auto path = prepared_path(root_, prepared.prepared_activation_id());
   // An exact earlier preparation is adopted without rewriting and syncing
@@ -541,7 +541,8 @@ bool FilesystemPreparedActivationRepository::publish(
           kReadMessages);
       existing.has_value()) {
     if (*existing != bytes) {
-      fail("prepared activation identity collision");
+      throw core::ProblemError("prepared_activation_id",
+                               core::ProblemKind::integrity_failed);
     }
     posix::sync_directory(root_, kDirectorySyncMessages);
     return false;
@@ -552,7 +553,8 @@ bool FilesystemPreparedActivationRepository::publish(
       kDirectorySyncMessages, kPublicationMessages,
       [&bytes](const std::string_view existing) {
         if (existing != bytes) {
-          fail("prepared activation identity collision");
+          throw core::ProblemError("prepared_activation_id",
+                                   core::ProblemKind::integrity_failed);
         }
       });
 }
@@ -575,12 +577,14 @@ FilesystemPreparedActivationRepository::get_verified(
                         static_cast<std::size_t>(kMaxPreparedActivationBytes))
                         .root();
   if (canonical_json(root) != *bytes) {
-    fail("stored prepared activation is not canonical");
+    throw core::ProblemError("prepared_activation",
+                             core::ProblemKind::not_canonical);
   }
   auto prepared = std::make_shared<const PreparedActivationInput>(
       parse_prepared_activation_input(root));
   if (prepared->prepared_activation_id() != prepared_activation_id) {
-    fail("stored prepared activation has another identity");
+    throw core::ProblemError("prepared_activation_id",
+                             core::ProblemKind::mismatch);
   }
   verify_prepared_program_outcome(*prepared);
   return prepared;

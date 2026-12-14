@@ -6,6 +6,9 @@
 #include "manyforge_headless/operator_alarm_owner.hpp"
 #include "manyforge_headless/runtime_snapshot.hpp"
 
+#include <manyforge_link_schema/document_converter.hpp>
+#include <manyforge_link_schema/link_catalog.generated.hpp>
+
 #include <gtest/gtest.h>
 
 #include <array>
@@ -86,6 +89,77 @@ TEST(ManagerGraphProjection, PassesSimulatorDependenciesThrough) {
 //     S0e B3, OD-493) -------------------------------------------------------
 
 CanonicalValue Text(const char *value) { return CanonicalValue(value); }
+
+/// `value` as the Manager sends a run-start read on L2 (`{read, value}`,
+/// CommandReply::Send) through the link's strict reader; its refusal's
+/// account when refused.
+std::string RefusedOnL2(const std::string_view read, const CanonicalValue &value) {
+  link::Encoder encoder(link::catalog::kL2FrameAnswerBytes, link::catalog::kL2FrameAnswerOffsets, false);
+  const CanonicalValue answer(Object{{"read", CanonicalValue(std::string(read))},
+                                     {"value", L2RunStartValue(read, value, "sha256:installed")}});
+  const auto frame = link::document::EncodeL2Result(encoder, 1U, "manager", read, answer);
+  return frame.ok() ? std::string() : frame.refusal.where;
+}
+
+/// AppliedProgramProjection::Status without artifacts: `message` beside the
+/// typed outcome, as the one-shot socket's REST readers take it.
+CanonicalValue AppliedStatusValue(CanonicalValue message, CanonicalValue non_executable,
+                                  CanonicalValue program) {
+  return CanonicalValue(Object{
+      {"deployment_revision", Text("deployment.1")},
+      {"executable", CanonicalValue(false)},
+      {"graph_revision", Text("graph.1")},
+      {"message", std::move(message)},
+      {"non_executable", std::move(non_executable)},
+      {"program", std::move(program)},
+      {"program_binding_id", CanonicalValue(nullptr)},
+      {"program_revision", CanonicalValue(nullptr)},
+      {"record_digest", Text("sha256:record")},
+      {"retained_bundle_id", Text("bundle.1")},
+      {"origin", CanonicalValue(Object{{"kind", Text("scenario")},
+                                       {"project_path", Text("project")},
+                                       {"scenario_id", Text("scenario")},
+                                       {"source_document_digest", Text("sha256:document")}})},
+      {"schema_version", CanonicalValue(std::string(kAppliedProgramStatusSchemaVersion))}});
+}
+
+// The empty-scene clear of a Load reads applied_status on L2: the leftover
+// `message` member was refused by the strict reader, the Manager answered
+// `manager_command_rejected`, and every such Load ended `scene_clear_unknown`.
+// L2 carries no `message` (OD-516 (3.7)); the one-shot answer keeps it.
+TEST(L2RunStartValue, AppliedStatusWithoutAProgramPassesTheStrictReader) {
+  const auto value = AppliedStatusValue(Text("No Program is selected"), CanonicalValue(nullptr),
+                                        CanonicalValue(nullptr));
+  EXPECT_EQ(RefusedOnL2("applied_status", value), "");
+  EXPECT_EQ(L2RunStartValue("applied_status", value, "").find_object_member("message"), nullptr);
+  EXPECT_NE(value.find_object_member("message"), nullptr);
+}
+
+TEST(L2RunStartValue, AppliedStatusOfANonExecutableProgramPassesTheStrictReader) {
+  const CanonicalValue target(Object{{"detail", Text("no gripper")},
+                                     {"reason", Text("component_missing")},
+                                     {"target", CanonicalValue(Object{{"command_target_id", Text("tool")},
+                                                                      {"component_id", Text("gripper")}})}});
+  const CanonicalValue outcome(Object{
+      {"affected_execution_groups", CanonicalValue(CanonicalValue::Array{})},
+      {"affected_nodes", CanonicalValue(CanonicalValue::Array{Text("grip.1")})},
+      {"api_version", Text("manyforge.program-binding-outcome.v2")},
+      {"graph_revision", Text("graph.1")},
+      {"program_revision", Text("rev")},
+      {"retained_bundle_id", Text("bundle.1")},
+      {"unresolved_targets", CanonicalValue(CanonicalValue::Array{target})}});
+  auto value = AppliedStatusValue(Text("The Program can't run: a target is missing"), outcome, Text("rev"));
+  EXPECT_EQ(RefusedOnL2("applied_status", value), "");
+}
+
+// A read L2 carries unchanged, through the same reader.
+TEST(L2RunStartValue, RunReadinessPassesTheStrictReader) {
+  const CanonicalValue readiness(Object{{"blocked_reasons", CanonicalValue(CanonicalValue::Array{})},
+                                        {"can_execute", CanonicalValue(true)},
+                                        {"can_resume", CanonicalValue(false)},
+                                        {"motion_clear", CanonicalValue(true)}});
+  EXPECT_EQ(RefusedOnL2("run_readiness", readiness), "");
+}
 
 TEST(L2RunStartValue, AppliedProgramDropsNodeAndSceneMetadata) {
   const CanonicalValue child(Object{{"children", CanonicalValue(CanonicalValue::Array{})},
@@ -180,6 +254,23 @@ TEST(L2RunStartValue, ManagerStatusKeepsTheFourActiveMembers) {
                                        {"graph_revision", Text("graph.1")},
                                        {"retained_bundle_id", Text("bundle.1")}})}});
   EXPECT_EQ(*l2.find_object_member("status"), expected);
+}
+
+// RunReadiness already is l2.fbs RunReadiness (typed reasons, no `message`,
+// OD-516 (3.2)): L2 carries it unchanged, the typed cause included.
+TEST(L2RunStartValue, RunReadinessIsCarriedUnchanged) {
+  const CanonicalValue cause(Object{{"code", Text("stopped_by_estop")},
+                                    {"details", CanonicalValue(Object{})},
+                                    {"producer", Text("component_manager")}});
+  const CanonicalValue reason(Object{{"component_id", Text("robot")},
+                                     {"cause", cause},
+                                     {"code", Text("component_unhealthy")}});
+  const CanonicalValue value(Object{
+      {"blocked_reasons", CanonicalValue(CanonicalValue::Array{reason})},
+      {"can_execute", CanonicalValue(false)},
+      {"can_resume", CanonicalValue(false)},
+      {"motion_clear", CanonicalValue(false)}});
+  EXPECT_EQ(L2RunStartValue("run_readiness", value, ""), value);
 }
 
 TEST(L2RunStartValue, NodeEnvironmentCarriesNoCatalogOrManifest) {

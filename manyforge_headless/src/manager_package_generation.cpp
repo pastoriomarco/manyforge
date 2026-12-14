@@ -9,6 +9,7 @@
 #include <map>
 #include <system_error>
 #include <utility>
+#include <manyforge_core/types/typed_error.hpp>
 
 #include <manyforge_core/runtime_contract_manifest_codec.hpp>
 
@@ -24,18 +25,20 @@ CanonicalPlainDirectory(std::filesystem::path path) {
   const auto direct = std::filesystem::symlink_status(path, error);
   if (error || std::filesystem::is_symlink(direct) ||
       !std::filesystem::is_directory(direct)) {
-    throw std::invalid_argument(
-        "Manager package root must be an existing non-symlink directory");
+    throw manyforge::core::ProblemError("package_root",
+                                        manyforge::core::ProblemKind::not_allowed);
   }
   auto canonical = std::filesystem::canonical(path, error);
   if (error || !canonical.is_absolute()) {
-    throw std::invalid_argument("Manager package root is not canonical");
+    throw manyforge::core::ProblemError("package_root",
+                                        manyforge::core::ProblemKind::not_canonical);
   }
   const auto canonical_status =
       std::filesystem::symlink_status(canonical, error);
   if (error || std::filesystem::is_symlink(canonical_status) ||
       !std::filesystem::is_directory(canonical_status)) {
-    throw std::invalid_argument("canonical Manager package root is invalid");
+    throw manyforge::core::ProblemError("package_root",
+                                        manyforge::core::ProblemKind::invalid_value);
   }
   return canonical;
 }
@@ -51,7 +54,8 @@ CanonicalPlainDirectory(std::filesystem::path path) {
     throw std::system_error(errno, std::generic_category(), operation);
   }
   if (!S_ISDIR(status.st_mode)) {
-    throw std::invalid_argument("Manager package root is not a directory");
+    throw manyforge::core::ProblemError("package_root",
+                                        manyforge::core::ProblemKind::wrong_type);
   }
   return status;
 }
@@ -60,7 +64,8 @@ CanonicalPlainDirectory(std::filesystem::path path) {
 
 ManagerPackageGenerationRestartRequired::
     ManagerPackageGenerationRestartRequired(ErrorDTO error)
-    : std::runtime_error(error.message), error_(std::move(error)) {}
+    : std::runtime_error(manyforge::core::ErrorJson(error)),
+      error_(std::move(error)) {}
 
 const ErrorDTO &
 ManagerPackageGenerationRestartRequired::error() const noexcept {
@@ -75,9 +80,8 @@ ManagerPackageGeneration::ManagerPackageGeneration(
   const auto verified =
       manyforge::core::VerifyRuntimeContractManifestSet(manifest_set_);
   if (!verified.ok()) {
-    throw std::invalid_argument(
-        "Manager package manifest-set snapshot is invalid: " +
-        verified.error().message);
+    throw manyforge::core::ProblemError(
+        "manifest_set", manyforge::core::ProblemKind::invalid_value);
   }
   root_descriptor_ = OpenRoot(package_root_);
   if (root_descriptor_ < 0) {
@@ -109,11 +113,13 @@ ManagerPackageGeneration::package_root() const noexcept {
 
 std::filesystem::path ManagerPackageGeneration::descriptor_bound_root() const {
   if (root_descriptor_ < 0) {
-    throw std::logic_error("Manager package root descriptor is closed");
+    throw manyforge::core::ProblemError(
+        "package_root_descriptor", manyforge::core::ProblemKind::invalid_value);
   }
   struct stat status {};
   if (::fstat(root_descriptor_, &status) != 0 || !S_ISDIR(status.st_mode)) {
-    throw std::logic_error("Manager package root descriptor is not a directory");
+    throw manyforge::core::ProblemError(
+        "package_root_descriptor", manyforge::core::ProblemKind::wrong_type);
   }
   return std::filesystem::path("/proc/self/fd") /
          std::to_string(root_descriptor_);
@@ -134,7 +140,7 @@ void ManagerPackageGeneration::RequireCurrent() {
         Inspect(root_descriptor_, "inspect pinned Manager package root");
     const int current_descriptor = OpenRoot(package_root_);
     if (current_descriptor < 0) {
-      LatchAndThrow("snapshot_integrity_lost");
+      LatchAndThrow(manyforge::core::ErrorReason::snapshot_integrity_lost);
     }
     struct DescriptorCloser final {
       int value;
@@ -146,27 +152,23 @@ void ManagerPackageGeneration::RequireCurrent() {
         static_cast<std::uint64_t>(retained.st_ino) != root_inode_ ||
         static_cast<std::uint64_t>(current.st_dev) != root_device_ ||
         static_cast<std::uint64_t>(current.st_ino) != root_inode_) {
-      LatchAndThrow("snapshot_integrity_lost");
+      LatchAndThrow(manyforge::core::ErrorReason::snapshot_integrity_lost);
     }
   } catch (const ManagerPackageGenerationRestartRequired &) {
     throw;
   } catch (...) {
-    LatchAndThrow("snapshot_integrity_lost");
+    LatchAndThrow(manyforge::core::ErrorReason::snapshot_integrity_lost);
   }
 }
 
-[[noreturn]] void ManagerPackageGeneration::LatchAndThrow(std::string reason) {
-  std::map<std::string, std::string> details{
-      {"expected_manifest_set_digest",
-       manifest_set_.manifest_set_digest.value()},
-      {"reason", std::move(reason)},
-      {"required_action", "complete_stack_stop_start"},
-      {"retryable", "false"},
-  };
-  latched_error_ = ErrorDTO{
-      "full_stack_restart_required",
-      "Manager package generation changed; complete stack restart required",
-      std::move(details)};
+[[noreturn]] void ManagerPackageGeneration::LatchAndThrow(
+    const manyforge::core::ErrorReason reason) {
+  link::ErrorDetailsLinkVersionT details;
+  details.expected_manifest_set_digest =
+      manifest_set_.manifest_set_digest.value();
+  details.required_action = "complete_stack_stop_start";
+  latched_error_ = manyforge::core::MakeError(
+      "full_stack_restart_required", reason, std::move(details));
   throw ManagerPackageGenerationRestartRequired(*latched_error_);
 }
 

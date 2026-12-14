@@ -21,7 +21,7 @@ namespace manyforge::core {
 /// Canonical JSON (RFC 8785) of the `stop_event_accepted` row: the request,
 /// its attribution, the hold change and the covered participants (contract
 /// §5.11 "Accepted"). Throws `content_identity::CanonicalValueError` on text
-/// that is not NFC UTF-8 and `std::invalid_argument` on a record that is not
+/// that is not NFC UTF-8 and `ProblemError` (a std::invalid_argument) on a record that is not
 /// an accepted event; the journal turns either into its typed failure.
 [[nodiscard]] std::string EncodeStopEventAccepted(const StopEventRecord& record);
 

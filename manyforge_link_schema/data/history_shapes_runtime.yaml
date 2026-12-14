@@ -27,7 +27,7 @@ schema_version: manyforge.history_closed_shapes.v1
 shapes:
 
   # =========================================================================
-  # 1. journal_payload (ManagerHistoryOperationEventPayload.journal_payload;
+  # 1. journal_payload (ManagerHistoryOperationEventV3Payload.journal_payload;
   #    execution_reply.fbs OperationEvent.payload)
   # =========================================================================
 
@@ -383,7 +383,7 @@ shapes:
       resources: {type: array, presence: required, items: {type: string}}
       state: {type: string, presence: required, ref: OperationStateName}
       stop: {type: object, presence: nullable, ref: ParticipantStopObservation, note: "SOJ:978-994, same 9 members"}
-      terminal_error: {type: object, presence: nullable, ref: ExecutionError, note: "SOJ:434-448 {code, details (string map), message}; no producer"}
+      terminal_error: {type: object, presence: nullable, ref: LinkError, note: "SOJ:434-448 {code, details (string map), message}; no producer"}
       execution_scope: {type: object, presence: omittable, ref: NodeAddress}
       terminal_fact: {type: object, presence: omittable, ref: ParticipantTerminalFact, note: "SOJ:1032-1033, 450-457"}
       io_rule_outcomes: {type: array, presence: omittable, items: {type: object, ref: IoRuleOutcome}, note: "SOJ:1034-1042 only when non-empty; IRO:739-756; shared.fbs IoRuleOutcome (the same members as IRO:643-674 writes)"}
@@ -419,7 +419,7 @@ shapes:
             controllable_component_id: {type: string, presence: required}
             controller_goal_id: {type: object, presence: required, ref: ControllerGoalId}
             controller_topology_id: {type: string, presence: required}
-            error: {type: object, presence: nullable, ref: ExecutionError}
+            error: {type: object, presence: nullable, ref: LinkError}
             participant_id: {type: object, presence: required, ref: OperationParticipantId}
             resources: {type: array, presence: required, items: {type: string}}
             scaling_domain_id: {type: string, presence: required}
@@ -515,7 +515,7 @@ shapes:
       rule_id: {type: string, presence: required}
       state: {type: string, presence: required, ref: GlobalRuleStateKind, note: "inactive|clear|tripped|unknown (HAC:597-599)"}
       triggering_acquisition: {type: object, presence: nullable, ref: RuleTriggeringAcquisition, note: "SOJ:2399-2412"}
-      unavailable_reason: {type: object, presence: omittable, ref: ExecutionError, note: "SOJ:2421-2422, exactly when state == unknown (HAC:577-585)"}
+      unavailable_reason: {type: object, presence: omittable, ref: LinkError, note: "SOJ:2421-2422, exactly when state == unknown (HAC:577-585)"}
 
   active_tcp_change_v3:
     producers: ["SOJ:2449-2467 WriteActiveTcpChanged"]
@@ -531,7 +531,7 @@ shapes:
 
   # =========================================================================
   # 2. triggers (P4NodeAttempt.triggers, SubmitResult.triggers,
-  #    ManagerHistoryOperationEventPayload/attempt `triggers`)
+  #    ManagerHistoryOperationEventV3Payload/attempt `triggers`)
   # =========================================================================
 
   triggers:
@@ -581,10 +581,9 @@ shapes:
           declares kTriggerResult, execution_host_engine_facts.hpp:120), so the failure's type is the one the io line
           produces today for an output write: IoOutputWriteResponseValue's `error` {code, message}, exactly two
           strings (manyforge_roboplan/src/execution_host_responses.cpp:1005-1011). Null unless the write's outcome
-          carries an error.
-        members:
-          code: {type: string, presence: required, note: "execution_host_responses.cpp:1010 SetOutputResult error code"}
-          message: {type: string, presence: required, note: "execution_host_responses.cpp:1011"}
+          carries an error. From 0.5.0 that error is the one typed LinkError (shared.fbs IoOutputWriteResult.error,
+          OD-516 (3.2)): no `message`. No row holds a trigger (OD-508), so no stored shape is kept.
+        ref: LinkError
 
   # =========================================================================
   # 3. argument_values of model attempts (Program values of template arguments)

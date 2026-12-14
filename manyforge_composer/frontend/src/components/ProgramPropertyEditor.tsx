@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { typedErrorText } from '../state/componentPresentation';
 import { useCardPanelLayout } from '../hooks/useCardPanelLayout';
 
 import type {
@@ -1227,8 +1228,7 @@ export function ProgramPropertyEditor({
                   {stopResolution.reason && <p className="program-form-hint">{stopResolution.reason}</p>}
                   {stopResolution.routes.length > 1 || stopResolution.routes.some((route) => !route.available) ? <ul className="program-form-hint">
                     {stopResolution.routes.map((route) => <li key={`${route.control_binding_id}:${route.control_binding_revision}:${route.control_route_id}`}>
-                      {route.control_binding_id} · {route.control_binding_revision} · {route.control_route_id}: {route.available ? 'Available' : route.reason?.message ?? 'Unavailable'}
-                      {route.reason && <> ({route.reason.code}){Object.entries(route.reason.details).map(([key, value]) => <span key={key}> · {key}: {value}</span>)}</>}
+                      {route.control_binding_id} · {route.control_binding_revision} · {route.control_route_id}: {route.available ? 'Available' : route.reason === null ? 'Unavailable' : typedErrorText(route.reason)}
                     </li>)}
                   </ul> : null}
                   {interruptField === 'success_through_stage_id' && (

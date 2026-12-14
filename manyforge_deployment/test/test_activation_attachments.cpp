@@ -445,7 +445,7 @@ c::ComponentDefaultTcpDTO Tcp(std::string_view target, std::string_view role) {
   return {c::CommandTargetId(std::string(target)), c::FrameRoleId(std::string(role))};
 }
 
-// The typed refusal of `compiled_default_tcp`: its catalog code and message.
+// The typed refusal of `compiled_default_tcp`: its catalog code and rendering.
 std::pair<std::string, std::string> Refusal(const detail::ActivationDeploymentComponent &row,
                                             const c::ComponentTypeDTO &type) {
   try {
@@ -472,9 +472,7 @@ TEST(ActivationB5, TwoTargetToolWithTcpOnBothNeedsADefaultTcp) {
                                          Frame("tcp", true)}, "tcp"),
                           Target("gripper", {Frame("tcp", true)}, "tcp")});
   const auto [code, required] = Refusal(Row(), type);
-  EXPECT_EQ(code, "component_default_tcp_required");
-  EXPECT_NE(required.find("component_default_tcp_required: tool"), std::string::npos)
-      << required;
+  EXPECT_EQ(code, "component_default_tcp_required") << required;
   // Named, the pair is carried as that pair, target included.
   EXPECT_EQ(detail::compiled_default_tcp(Row(Tcp("gripper", "tcp")), type),
             Tcp("gripper", "tcp"));
@@ -489,8 +487,7 @@ TEST(ActivationB5, AnUnknownOrUntaggedPairIsRefused) {
   for (const auto &pair : {Tcp("wrist", "tcp"), Tcp("gripper", "side"), Tcp("arm", "base"),
                            Tcp("camera", "lens"), Tcp("gripper", "flange")}) {
     const auto [code, message] = Refusal(Row(pair), type);
-    EXPECT_EQ(code, "component_default_tcp_unknown") << message;
-    EXPECT_NE(message.find("component_default_tcp_unknown: tool"), std::string::npos)
+    EXPECT_EQ(code, "component_default_tcp_unknown")
         << pair.command_target_id.value() << "/" << pair.frame_role_id.value() << ": "
         << message;
   }

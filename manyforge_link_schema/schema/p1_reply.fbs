@@ -154,9 +154,9 @@ enum P1NodePreviewIntentSchema : ubyte {
 /// Why no preview can be made now (run_starter.cpp:3040-3052;
 /// cycle_owner.cpp:2747-2753 `execution_owner_unavailable`).
 table P1PreviewUnavailable {
-  code:string (required);
-  /// `message[:1024] or code`, cut on a character boundary.
-  message:string (required);
+  /// The refusal's typed error, whole (OD-516 (3.2); program_command_port.cpp:1815);
+  /// replaces {code, message} and its 1 KiB cut.
+  error:LinkError (required);
 }
 
 /// run_starter.cpp:3054-3072 (I-085). Consumer Headless (models.py preview
@@ -245,12 +245,22 @@ enum P1PersistentDropReason : ubyte {
 table P1PersistentEdit {
   action:P1PersistentEditAction;
   application_start_id:string (required);
-  /// <= 512 bytes (kMaximumRegisterDetailBytes persistent_register.hpp:65).
-  detail:string (nullable);
+  /// A `dropped` value's typed error {code, reason, details} (OD-517 E-3;
+  /// persistent_register.cpp:349-354, value_store.cpp:242); null otherwise.
+  /// Replaces the free-text `detail` (<= 512 B, cut unmarked,
+  /// persistent_register.cpp:82-90).
+  error:LinkError (nullable);
+  /// An edit migrated once from a 0.4.2 register: its old `detail`, kept as
+  /// marked outside text (OD-517 E-3, OD-518 U); absent on every edit
+  /// written from 0.5.0.
+  stored_detail:ExternalText (omittable);
   /// null for `clear`.
   key:string (nullable);
   node_attempt_id:ulong = null (nullable);
   node_instance_id:string (nullable);
+  /// A `reset` edit's replaced value (OD-521, D-E10; 0.4.2 kept it as
+  /// detail text); absent on every other edit.
+  previous_value:ProgramValue (omittable, json_bare);
   program_run_id:ulong = null (nullable);
   project_path:string (required);
   /// Set only for `dropped`.
@@ -301,36 +311,42 @@ table P1PreparedProgramScene {
 /// A refused carried-object detach (scene_preparation.cpp:392).
 table P1SceneClearRefusal {
   resource_id:string (required);
-  code:string (required);
-  message:string (required);
+  /// The scene owner's refusal, its typed error copied whole (OD-516 (3.2);
+  /// program_command_port.cpp:455); replaces {code, message}.
+  error:LinkError (required);
 }
 /// succeeded / partial (scene_preparation.cpp:749-751).
 table P1SceneClearDone {
   last_observed_remaining:[string] (required);
   refused:[P1SceneClearRefusal] (required);
 }
+/// Why a scene clear failed or has no known outcome (OD-516 (3.3);
+/// scene_preparation.cpp:376-378, 387-390, 402-404, 744-746).
+enum P1SceneClearReason : ubyte { apply_status_unavailable, owner_refused, scene_changed, scene_outcome_unknown }
+
 /// scene_preparation.cpp:376-378 (`apply_status_unavailable`), 402-404 (an
-/// owner refusal: `reason` is its code), 744-746 (`scene_changed`, no
-/// `refused`).
+/// owner refusal: `owner_refused`, the owner's error as `cause`), 744-746
+/// (`scene_changed`, no `refused`).
 table P1SceneClearFailed {
-  /// A fixed reason or the refusing owner's error code (open code set).
-  reason:string (required);
-  message:string (required);
+  /// apply_status_unavailable, owner_refused or scene_changed; formerly open
+  /// text holding the refusing owner's code (program_command_port.cpp:475).
+  reason:P1SceneClearReason;
   resource_id:string (omittable);
   owner_refused:bool = null (omittable);
   last_observed_remaining:[string] (required);
   refused:[P1SceneClearRefusal] (omittable);
+  /// The refusing owner's typed error for `owner_refused` (C18; replaces
+  /// its code as `reason` and the copied `message`).
+  cause:ErrorCause (omittable);
 }
 /// scene_preparation.cpp:387-390.
 table P1SceneClearUnknown {
   resource_id:string (required);
   /// Always `scene_outcome_unknown`.
-  reason:string (required);
-  message:string (required);
-  cause_code:string (required);
-  /// Value: the Manager's refusal details without `projection_status`
-  /// (open error details of another process).
-  cause_details:[Member] (required, json_map);
+  reason:P1SceneClearReason;
+  /// The Manager's refusal, typed (C18; program_command_port.cpp:489):
+  /// replaces `message`, `cause_code` and the open `cause_details` map.
+  cause:ErrorCause (required);
   last_observed_remaining:[string] (required);
   refused:[P1SceneClearRefusal] (required);
 }
@@ -386,8 +402,9 @@ table P1ScenePreparationEnd {
   /// ns representation).
   finished_at_ns:long;
   outcome:P1ScenePreparationEndOutcome;
-  /// ErrorObject (cycle_owner.cpp:62-67); never has a prior failure.
-  error:P2CycleError (nullable);
+  /// The typed error (formerly ErrorObject cycle_owner.cpp:62-67 with its
+  /// message, OD-516 (3.2)); never has a prior failure.
+  error:LinkError (nullable);
 }
 
 /// The scene preparation's own row (View cycle_owner.cpp:2080-2100, I-081).
@@ -416,10 +433,10 @@ table P1CapacityExcessValue {
 enum P1CapacityExcessProblem : ubyte { stored_value_exceeds_capacity }
 /// StoredValuesBeyondCapacity's error (program_values.cpp:914-932), typed:
 /// code `program_value_capacity_exceeded` (the run-start backstop's code,
-/// OD-470 (o)), its message, details {problem, values}.
+/// OD-470 (o)), details {problem, values}; no `message` (OD-516 (3.2),
+/// program_command_port.cpp:436, cycle_owner.cpp:3175-3180).
 table P1CapacityExcess {
   code:string (required);
-  message:string (required);
   problem:P1CapacityExcessProblem;
   values:[P1CapacityExcessValue] (required);
 }

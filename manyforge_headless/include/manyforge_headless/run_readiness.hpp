@@ -7,7 +7,9 @@
 // `run_readiness` (manager-command.sock and the engine link L2); Headless
 // calls it through the Python binding for its REST read and the control
 // stream's `run_readiness` event. It was `component_model.run_readiness`
-// (Python) before; its reasons, messages and order are unchanged.
+// (Python) before; its reasons and order are unchanged. A reason is typed
+// (l2.fbs ReadinessReason: code, the ids it names, the typed cause), without
+// text: the presentation renders it from the catalog (OD-516 (3.2)).
 //
 // Pure: no I/O, no lock, no state. A malformed component model is refused
 // with `execution_command_response_invalid` (OperatorAlarmError), as the

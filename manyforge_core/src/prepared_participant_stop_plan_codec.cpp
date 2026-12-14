@@ -1,13 +1,14 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
-#include <memory>
 #include <manyforge_content_identity/content_identity.hpp>
 #include <manyforge_core/motion_interrupt/stop_profile_mapper.hpp>
 #include <manyforge_core/prepared_participant_stop_plan_codec.hpp>
 #include <manyforge_core/resolved_stop_base_plan_codec.hpp>
 #include <manyforge_core/stop_timing.hpp>
 #include <manyforge_core/types/operation_member_id_json.hpp>
+#include <manyforge_core/types/typed_error.hpp>
+#include <memory>
 #include <stdexcept>
 #include <string>
 #include <type_traits>
@@ -23,21 +24,18 @@ using content_identity::CanonicalValue;
 constexpr std::uint64_t kMaximumSafeUnsignedInteger = 9'007'199'254'740'991ULL;
 constexpr std::size_t kMaximumIdentityBytes = 128U;
 
-class ValidationError final : public std::invalid_argument {
- public:
-  using std::invalid_argument::invalid_argument;
-};
+constexpr std::string_view kPlanInvalid = "prepared_participant_stop_plan_invalid";
 
-[[noreturn]] void fail(std::string reason) {
-  throw ValidationError(std::move(reason));
+/// A plan or context field that breaks the closed Prepare product.
+[[noreturn]] void fail(std::string path, const ProblemKind kind) {
+  throw ProblemError(std::move(path), kind);
 }
 
-template <typename Value>
-[[nodiscard]] Result<Value> reject(std::string reason) {
-  return Result<Value>::Err(
-      ErrorDTO{"prepared_participant_stop_plan_invalid",
-               "the prepared participant Stop plan is not an exact closed Prepare product",
-               {{"reason", std::move(reason)}}});
+/// A mapper's refusal: the plan is invalid because of `cause`.
+[[noreturn]] void fail_with(ErrorDTO cause) {
+  auto error = MakeError(kPlanInvalid, link::ErrorDetailsValidationProblemT{});
+  SetCause(error, std::move(cause));
+  throw TypedError(std::move(error));
 }
 
 [[nodiscard]] bool portable_identifier(std::string_view value) noexcept {
@@ -72,15 +70,20 @@ template <typename Value>
   return {};
 }
 
-void require_identifier(std::string_view value, std::string reason) {
+/// The path of prepared stage `index`'s contract parameters.
+[[nodiscard]] std::string stage_path(const std::size_t index) {
+  return "stage_commands[" + std::to_string(index) + "].validated_contract_parameters";
+}
+
+void require_identifier(std::string_view value, std::string path) {
   if (!portable_identifier(value)) {
-    fail(std::move(reason));
+    fail(std::move(path), ProblemKind::invalid_identifier);
   }
 }
 
 [[nodiscard]] CanonicalValue safe_unsigned(std::uint64_t value) {
   if (value > kMaximumSafeUnsignedInteger) {
-    fail("operation revision exceeds the I-JSON safe range");
+    fail("operation_revision", ProblemKind::out_of_range);
   }
   return CanonicalValue(static_cast<double>(value));
 }
@@ -273,12 +276,12 @@ struct BaseWireRows final {
 [[nodiscard]] BaseWireRows base_wire_rows(const ResolvedStopBasePlanDTO& base_plan) {
   const auto encoded = EncodeResolvedStopBasePlan(base_plan);
   if (!encoded.ok()) {
-    fail("resolved Stop base plan is not verified");
+    fail("resolved_stop_base_plan", ProblemKind::integrity_failed);
   }
   const auto root = content_identity::parse_canonical_json(encoded.value());
   const auto* stages = root.find_object_member("escalation_stages");
   if (stages == nullptr || !stages->is_array()) {
-    fail("resolved Stop base plan lost canonical wire rows");
+    fail("resolved_stop_base_plan.escalation_stages", ProblemKind::missing);
   }
   return {stages->as_array()};
 }
@@ -288,7 +291,7 @@ struct BaseWireRows final {
 [[nodiscard]] CanonicalValue plan_value(const PreparedParticipantStopPlanDTO& plan,
                                         const BaseWireRows& base_wire, bool include_digest) {
   if (base_wire.escalation_stages.size() != plan.stage_commands.size()) {
-    fail("prepared stage count differs from the base plan");
+    fail("stage_commands", ProblemKind::mismatch);
   }
   CanonicalValue::Array stages;
   stages.reserve(plan.stage_commands.size());
@@ -341,28 +344,28 @@ struct BaseWireRows final {
 void validate_context(const PreparedParticipantStopPlanContextDTO& context) {
   if (!context.operation_id.nonzero() ||
       context.operation_id.value() > kMaximumSafeUnsignedInteger) {
-    fail("operation ID is invalid");
+    fail("operation_id", ProblemKind::invalid_identifier);
   }
   if (!context.operation_revision.nonzero() ||
       context.operation_revision.value() > kMaximumSafeUnsignedInteger) {
-    fail("operation revision is invalid");
+    fail("operation_revision", ProblemKind::invalid_identifier);
   }
   if (!context.participant_id.nonzero() ||
       context.participant_id.operation_id.value() > kMaximumSafeUnsignedInteger) {
-    fail("participant ID is invalid");
+    fail("participant_id", ProblemKind::invalid_identifier);
   }
   if (!content_identity::is_sha256_digest(context.program_revision.value())) {
-    fail("program revision is invalid");
+    fail("program_revision", ProblemKind::invalid_identifier);
   }
   if (!content_identity::is_sha256_digest(context.program_binding_id.value())) {
-    fail("Program Binding ID is invalid");
+    fail("program_binding_id", ProblemKind::invalid_identifier);
   }
   if (context.program_run_id && (!context.program_run_id->nonzero() ||
                                  context.program_run_id->value() > 9'007'199'254'740'991ULL)) {
-    fail("program run ID is invalid");
+    fail("program_run_id", ProblemKind::invalid_identifier);
   }
   if (to_string(context.participant_stop_profile_purpose).empty()) {
-    fail("participant Stop profile purpose is invalid");
+    fail("participant_stop_profile_purpose", ProblemKind::invalid_value);
   }
   const bool profile_present = context.participant_stop_profile.has_value();
   const bool ordinary =
@@ -370,10 +373,10 @@ void validate_context(const PreparedParticipantStopPlanContextDTO& context) {
   const bool scope = context.participant_stop_profile_purpose ==
                      ParticipantStopProfilePurposeDTO::kMotionInterruptScope;
   if (profile_present == ordinary || context.motion_interrupt_scope_id.has_value() != scope) {
-    fail("participant Stop profile purpose fields are inconsistent");
+    fail("participant_stop_profile_purpose", ProblemKind::mismatch);
   }
   if (scope) {
-    require_identifier(*context.motion_interrupt_scope_id, "motion interrupt scope ID is invalid");
+    require_identifier(*context.motion_interrupt_scope_id, "motion_interrupt_scope_id");
   }
 }
 
@@ -408,7 +411,7 @@ Result<VerifiedParticipantStopPlan> MakePreparedParticipantStopPlan(
     std::optional<JsonObjectDTO> mapped_parameters;
     if (context.participant_stop_profile.has_value()) {
       auto frozen = resolve_motion_interrupt_stop_jerk_limits(*context.participant_stop_profile);
-      if (!frozen.ok()) fail(frozen.error().message);
+      if (!frozen.ok()) fail_with(std::move(frozen.error()));
       context.participant_stop_profile = std::move(frozen.value());
       const auto& nominal = verified_base_plan.escalation_stages.front();
       if (nominal.containment_command.command_kind !=
@@ -418,25 +421,25 @@ Result<VerifiedParticipantStopPlan> MakePreparedParticipantStopPlan(
               kMotionControlledStopContractSchemaId ||
           nominal.containment_command.provider_contract_ref->contract_schema_revision.value() !=
               kMotionControlledStopContractSchemaRevision) {
-        fail("participant profile does not select the qualified motion contract");
+        fail("participant_stop_profile", ProblemKind::mismatch);
       }
       if (!context.participant_stop_profile->fallback_stop_modes.empty()) {
         const auto& qualification = nominal.command_qualification.controlled_substitution_contract;
         if (!qualification)
-          fail("participant profile requests an unsupported fallback");
+          fail("participant_stop_profile.fallback_stop_modes", ProblemKind::unsupported);
         for (const auto mode : context.participant_stop_profile->fallback_stop_modes) {
           if (std::none_of(qualification->fallback_stop_modes.begin(),
                            qualification->fallback_stop_modes.end(), [&](const auto allowed) {
                              return interrupt_mode_string(mode) == to_string(allowed);
                            }))
-            fail("participant profile requests an unsupported fallback");
+            fail("participant_stop_profile.fallback_stop_modes", ProblemKind::unsupported);
         }
       }
       auto mapped = map_motion_interrupt_stop_profile_to_contract_parameters(
           *context.participant_stop_profile, context.node_category, resources,
           retained_default_limits);
       if (!mapped.ok()) {
-        fail(mapped.error().details.at("reason"));
+        fail_with(std::move(mapped.error()));
       }
       mapped_parameters = contract_parameters_value(mapped.value());
     }
@@ -464,7 +467,7 @@ Result<VerifiedParticipantStopPlan> MakePreparedParticipantStopPlan(
           prepared.parameter_source = StopStageParameterSourceDTO::kParticipantProfileMapping;
         } else {
           if (!resolved.default_contract_parameters.has_value()) {
-            fail("provider-contract stage has no deployment parameters");
+            fail(stage_path(index), ProblemKind::missing);
           }
           prepared.validated_contract_parameters = resolved.default_contract_parameters;
           prepared.parameter_source = StopStageParameterSourceDTO::kDeploymentDefault;
@@ -474,13 +477,13 @@ Result<VerifiedParticipantStopPlan> MakePreparedParticipantStopPlan(
             if (contract.contract_schema_id.value() != kMotionControlledStopContractSchemaId ||
                 contract.contract_schema_revision.value() !=
                     kMotionControlledStopContractSchemaRevision)
-              fail("controlled default does not select the qualified motion contract");
+              fail(stage_path(index), ProblemKind::mismatch);
             const auto profile = map_motion_controlled_stop_contract_parameters_to_profile(
                 *resolved.default_contract_parameters, resources, "deployment_default");
-            if (!profile.ok()) fail(profile.error().message);
+            if (!profile.ok()) fail_with(profile.error());
             const auto mapped = map_motion_interrupt_stop_profile_to_contract_parameters(
                 profile.value(), context.node_category, resources, retained_default_limits);
-            if (!mapped.ok()) fail(mapped.error().message);
+            if (!mapped.ok()) fail_with(mapped.error());
             prepared.validated_contract_parameters = contract_parameters_value(mapped.value());
           }
         }
@@ -490,15 +493,19 @@ Result<VerifiedParticipantStopPlan> MakePreparedParticipantStopPlan(
     plan.participant_stop_invocation_plan_digest = computed_digest(plan, base_wire);
     auto bytes = content_identity::canonical_json(plan_value(plan, base_wire, true));
     if (bytes.size() > content_identity::kMaximumCanonicalJsonBytes) {
-      fail("prepared participant Stop plan exceeds the canonical byte bound");
+      fail("", ProblemKind::too_large);
     }
     static_cast<void>(content_identity::parse_canonical_json(bytes));
     return Result<VerifiedParticipantStopPlan>::Ok(
         detail::VerifiedParticipantStopPlanMint::Mint(std::move(plan), std::move(bytes)));
-  } catch (const ValidationError& error) {
-    return reject<VerifiedParticipantStopPlan>(error.what());
+  } catch (const ProblemError& problem) {
+    return Result<VerifiedParticipantStopPlan>::Err(problem.AsError(kPlanInvalid));
+  } catch (const TypedError& refused) {
+    return Result<VerifiedParticipantStopPlan>::Err(refused.error());
   } catch (const std::exception&) {
-    return reject<VerifiedParticipantStopPlan>("canonicalization_failed");
+    return Result<VerifiedParticipantStopPlan>::Err(
+        MakeError(kPlanInvalid, ErrorReason::canonicalization_failed,
+                  link::ErrorDetailsValidationProblemT{}));
   }
 }
 

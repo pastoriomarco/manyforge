@@ -74,8 +74,9 @@ using Object = CanonicalValue::Object;
   return Sourced(node_id, path, SourceKind::kProgramParameter, std::move(parameter), type);
 }
 
-[[nodiscard]] HeldEvent RefusedWith(const RequestRef ref, std::string code, Object details) {
-  return RefusalFrame(ref.link, ref.request_id, std::move(code), std::move(details));
+[[nodiscard]] HeldEvent RefusedWith(const RequestRef ref, std::string code, Object details,
+                                    const std::optional<ErrorReason> reason = std::nullopt) {
+  return RefusalFrame(ref.link, ref.request_id, std::move(code), std::move(details), reason);
 }
 
 /// The settled Stop assessment of request 1 (the real producer's sample, C13).
@@ -110,12 +111,12 @@ class RecordingRegister final : public PersistentValues {
   std::optional<TypedError> Commit(const KeyDeclaration &declaration, const CanonicalValue &value,
                                    const WriteOrigin &origin) override {
     if (fail)
-      return TypedError::Plain("persistent_key_store_failed", "could not be stored: disk full");
+      return TypedError::Make(codes::kPersistentKeyStorageUnavailable);
     commits.push_back(Change{declaration.key, value, origin});
     return std::nullopt;
   }
   std::optional<TypedError> Forget(const KeyDeclaration &, const WriteOrigin &) override { return std::nullopt; }
-  void Drop(const KeyDeclaration &, std::string_view, std::string) override {}
+  void Drop(const KeyDeclaration &, std::string_view, const TypedError &) override {}
   std::vector<Change> commits;
   bool fail{false};
 };
@@ -302,7 +303,7 @@ TEST(RefOwnerTask, AFailedTaskFailsTheNodeWithoutACancel) {
   const LeafStep failed = JudgeAct(*action,
       context, CompleteResultOf(context, context.LastRef(), {{"outcome", Text("failed")},
                                             {"terminal_error", Obj({{"code", Text("refused")},
-                                                                    {"message", Text("refused")}, {"details", Obj({})}})}}));
+                                                                    {"details", Obj({})}})}}));
   ASSERT_TRUE(failed.failed());
   EXPECT_EQ(failed.failure()->code(), "refused");
   EXPECT_EQ(context.sent.size(), 1U);
@@ -337,10 +338,7 @@ TEST(RefWaitForValue, ALogicalGripperFlagWaitObservesUpdatesWithoutAPhysicalOwne
                            {{"key", Text("gripper_flag")}, {"value", Flag(expected)}}, "wait_for_gripper_flag");
     auto context = rig.Context("wait_for_gripper_flag");
     const LeafStep entered = action->Enter(context);
-    ASSERT_TRUE(entered.running()) << (entered.failure().has_value()
-                                           ? std::string(entered.failure()->code()) + ": " +
-                                                 std::string(entered.failure()->message())
-                                           : std::string());
+    ASSERT_TRUE(entered.running()) << ErrorJson(*entered.failure());
     ASSERT_TRUE(std::holds_alternative<InputWrite>(
         rig.store->WriteInput("gripper_flag", Flag(!expected), OperatorOrigin())));
     EXPECT_TRUE(rig.events.Met().empty());
@@ -367,7 +365,11 @@ TEST(RefKeyValues, AKeysInitialValueIsTyped) {
                                    nullptr, {}, nullptr, nullptr);
     ASSERT_TRUE(std::holds_alternative<TypedError>(opened)) << type;
     EXPECT_EQ(std::get<TypedError>(opened).code(), codes::kProgramCaptureResolutionFailed);
-    EXPECT_EQ(Member(PresentedDetails(std::get<TypedError>(opened)), "key"), Text("value"));
+    EXPECT_EQ(std::get<TypedError>(opened).reason(), std::optional<ErrorReason>(ErrorReason::initial_value_invalid));
+    const auto *detail = std::get<TypedError>(opened).error().details_as_program_node();
+    ASSERT_NE(detail, nullptr) << type;
+    ASSERT_NE(detail->key(), nullptr) << type;
+    EXPECT_EQ(detail->key()->string_view(), "value");
   }
 }
 
@@ -388,7 +390,11 @@ TEST(RefKeyValues, InitialValuesLoadBeforeAnyNodeEvenForReadOnlyKeys) {
   EXPECT_EQ(std::get<ReadFailure>(empty).problem, ReadProblem::kNoValue);
   const auto refused = store->WriteInput("limit", Num(1.0), OperatorOrigin());
   ASSERT_TRUE(std::holds_alternative<TypedError>(refused));
-  EXPECT_NE(std::get<TypedError>(refused).message().find("not writable"), std::string_view::npos);
+  EXPECT_EQ(std::get<TypedError>(refused).reason(), std::optional<ErrorReason>(ErrorReason::key_not_writable));
+  const auto *write = std::get<TypedError>(refused).error().details_as_blackboard();
+  ASSERT_NE(write, nullptr);
+  ASSERT_NE(write->key(), nullptr);
+  EXPECT_EQ(write->key()->string_view(), "limit");
   ASSERT_TRUE(std::holds_alternative<InputWrite>(store->WriteInput("count", Int(4), OperatorOrigin())));
   EXPECT_EQ(ValueOf(*OpenStore(program), "count"), Int(3));
 }
@@ -418,7 +424,7 @@ TEST(RefKeyValues, APersistentKeyRestoresThenCommitsOnlyChangesBeforeVisibility)
   reg.fail = true;
   const auto failed = write(8);
   ASSERT_TRUE(failed.has_value());
-  EXPECT_NE(failed->message().find("could not be stored: disk full"), std::string_view::npos);
+  EXPECT_EQ(failed->code(), codes::kPersistentKeyStorageUnavailable);
   EXPECT_EQ(ValueOf(*store, "index"), Int(6));
 }
 
@@ -463,7 +469,6 @@ TEST(RefKeyValues, PersistentKeysRequireTheRegister) {
   auto opened = ValueStore::Open(Program({Persistent("index", "int64")}), RunId{7}, nullptr, {}, nullptr, nullptr);
   ASSERT_TRUE(std::holds_alternative<TypedError>(opened));
   EXPECT_EQ(std::get<TypedError>(opened).code(), codes::kPersistentKeyRegisterUnavailable);
-  EXPECT_NE(std::get<TypedError>(opened).message().find("persistent-key register"), std::string_view::npos);
 }
 
 // --- Runs: Stop, Retry, presentation of ended leaves. ---
@@ -511,7 +516,7 @@ TEST(RefStoppedRun, RetryIssuesAFreshAttemptIdentityAndStopCancelsActiveWork) {
     tree.engine.Settle();
     ASSERT_EQ(tree.engine.host.sent.size(), 1U);
     tree.Answer(1U, {{"outcome", Text("failed")},
-                     {"terminal_error", Obj({{"code", Text("planning_failed")}, {"message", Text("no plan")}, {"details", Obj({})}})}});
+                     {"terminal_error", Obj({{"code", Text("planning_failed")}, {"details", Obj({})}})}});
     tree.engine.Settle();
     ASSERT_EQ(tree.Count("submit"), 2U);
     tree.Answer(tree.engine.host.sent.back().request_id, {{"outcome", Text("succeeded")}});
@@ -657,7 +662,7 @@ TEST(RefSetValue, WritesValuesTypedByTheKeyFromEverySource) {
     auto action = MakeLeaf(rig, "logic.set_value", std::move(parameters), id, std::move(options));
     auto context = rig.Context(id);
     const LeafStep step = action->Enter(context);
-    EXPECT_TRUE(step.succeeded()) << id << " " << (step.failure().has_value() ? std::string(step.failure()->message()) : std::string());
+    EXPECT_TRUE(step.succeeded()) << id << " " << ErrorJson(*step.failure());
   };
   run("set_ready", {{"key", Text("ready")}, {"value", Flag(true)}});
   run("set_speed", {{"key", Text("speed")}, {"value", Int(2)}});
@@ -696,11 +701,16 @@ TEST(RefSetValue, AKeyTypedValueIsCheckedAgainAtNodeAttemptTime) {
   auto set_context = rig.Context("set_count");
   const LeafStep invalid = set_count->Enter(set_context);
   ASSERT_TRUE(invalid.failed());
-  EXPECT_EQ(invalid.failure()->code(), codes::kNodeInputUnavailable) << invalid.failure()->message();
-  EXPECT_EQ(Member(PresentedDetails(*invalid.failure()), "input_problem"), Text("invalid"));
-  EXPECT_EQ(Member(PresentedDetails(*invalid.failure()), "path"), Text("value"));
-  EXPECT_EQ(Member(PresentedDetails(*invalid.failure()), "source_kind"), Text("blackboard_key"));
-  EXPECT_EQ(Member(PresentedDetails(*invalid.failure()), "source_reference"), Text("ratio"));
+  EXPECT_EQ(invalid.failure()->code(), codes::kNodeInputUnavailable) << ErrorJson(*invalid.failure());
+  const auto *invalid_details = invalid.failure()->error().details_as_program_node();
+  ASSERT_NE(invalid_details, nullptr);
+  EXPECT_EQ(invalid_details->input_problem(), link::ErrorDetailsProgramNodeInputProblem::invalid);
+  ASSERT_NE(invalid_details->path(), nullptr);
+  EXPECT_EQ(invalid_details->path()->value()->string_view(), "value");
+  ASSERT_NE(invalid_details->source_kind(), nullptr);
+  EXPECT_EQ(invalid_details->source_kind()->string_view(), "blackboard_key");
+  ASSERT_NE(invalid_details->source_reference(), nullptr);
+  EXPECT_EQ(invalid_details->source_reference()->value()->string_view(), "ratio");
   LeafOptions options;
   options.sources.push_back(FromKey("logic.set_value", "value", "place", link::ProgramValueType::stored_pose));
   auto copy = MakeLeaf(rig, "logic.set_value", {{"key", Text("copy")}}, "copy_place", options);
@@ -708,12 +718,15 @@ TEST(RefSetValue, AKeyTypedValueIsCheckedAgainAtNodeAttemptTime) {
   const LeafStep missing = copy->Enter(copy_context);
   ASSERT_TRUE(missing.failed());
   EXPECT_EQ(missing.failure()->code(), codes::kNodeInputUnavailable);
-  EXPECT_EQ(missing.failure()->message(),
-            "missing input value from blackboard_key 'place': blackboard key 'place' has no value");
-  EXPECT_EQ(Member(PresentedDetails(*missing.failure()), "input_problem"), Text("missing"));
-  EXPECT_EQ(Member(PresentedDetails(*missing.failure()), "path"), Text("value"));
-  EXPECT_EQ(Member(PresentedDetails(*missing.failure()), "source_kind"), Text("blackboard_key"));
-  EXPECT_EQ(Member(PresentedDetails(*missing.failure()), "source_reference"), Text("place"));
+  const auto *missing_details = missing.failure()->error().details_as_program_node();
+  ASSERT_NE(missing_details, nullptr);
+  EXPECT_EQ(missing_details->input_problem(), link::ErrorDetailsProgramNodeInputProblem::missing);
+  ASSERT_NE(missing_details->path(), nullptr);
+  EXPECT_EQ(missing_details->path()->value()->string_view(), "value");
+  ASSERT_NE(missing_details->source_kind(), nullptr);
+  EXPECT_EQ(missing_details->source_kind()->string_view(), "blackboard_key");
+  ASSERT_NE(missing_details->source_reference(), nullptr);
+  EXPECT_EQ(missing_details->source_reference()->value()->string_view(), "place");
 }
 
 // KEEP-AS-REFERENCE test_executable_node_runtime.py::test_check_value_fails_on_an_empty_key.
@@ -727,6 +740,19 @@ TEST(RefCheckValue, FailsOnAnEmptyKey) {
 }
 
 // --- Wait for value: timeouts on the Program clock and held time. ---
+/// A wait's timeout: `program_node_failed` with reason `wait_timed_out`,
+/// naming the key and the timeout it waited.
+void ExpectWaitTimedOut(const LeafStep &step) {
+  ASSERT_TRUE(step.failed());
+  EXPECT_EQ(step.failure()->code(), codes::kProgramNodeFailed);
+  EXPECT_EQ(step.failure()->reason(), std::optional<ErrorReason>(ErrorReason::wait_timed_out));
+  const auto *details = step.failure()->error().details_as_program_node();
+  ASSERT_NE(details, nullptr);
+  ASSERT_NE(details->key(), nullptr);
+  EXPECT_EQ(details->key()->string_view(), "count");
+  ASSERT_TRUE(details->timeout_s().has_value());
+  EXPECT_EQ(*details->timeout_s(), 2.0);
+}
 
 // KEEP-AS-REFERENCE test_executable_node_runtime.py::test_wait_for_value_times_out_on_the_program_clock_and_retry_is_fresh:
 // the timeout counts Program time; a retry resolves its threshold again and
@@ -745,7 +771,7 @@ TEST(RefWaitForValue, TimesOutOnTheProgramClockAndARetryIsFresh) {
   context.now = ProgramAt(102);
   const LeafStep timed_out = JudgeAct(*action, context, DeadlineReached{context.now});
   ASSERT_TRUE(timed_out.failed());
-  EXPECT_EQ(timed_out.failure()->message().rfind("wait_timed_out", 0), 0U);
+  ExpectWaitTimedOut(timed_out);
   ASSERT_TRUE(std::holds_alternative<InputWrite>(rig.store->WriteInput("target", Int(0), OperatorOrigin())));
   auto retry = rig.Again("wait");
   auto fresh = rig.Context("wait");
@@ -815,7 +841,7 @@ TEST(RefWaitForValue, PauseExcludesHeldTimeAndResumesTheRemainder) {
     EXPECT_TRUE(wait.Wake(ProgramAt(106, 400)).running());
     const LeafStep timed_out = wait.Wake(ProgramAt(106, 500));
     ASSERT_TRUE(timed_out.failed());
-    EXPECT_EQ(timed_out.failure()->message().rfind("wait_timed_out", 0), 0U);
+    ExpectWaitTimedOut(timed_out);
   }
 }
 
@@ -862,7 +888,7 @@ TEST(RefWaitForValue, KeptRunningByContinuePolicyItKeepsCounting) {
     EXPECT_TRUE(wait.Wake(ProgramAt(101, 900)).running());
     const LeafStep timed_out = wait.Wake(ProgramAt(102));
     ASSERT_TRUE(timed_out.failed());
-    EXPECT_EQ(timed_out.failure()->message().rfind("wait_timed_out", 0), 0U);
+    ExpectWaitTimedOut(timed_out);
   }
 }
 
@@ -874,11 +900,12 @@ TEST(RefSetTcp, APreAdmissionRefusalPreservesTheOwnerCodeAndReason) {
   auto action = rig.Make("motion.set_tcp", SetTcp(), "first");
   auto context = rig.Context("first");
   ASSERT_TRUE(action->Enter(context).running());
-  const LeafStep failed = JudgeAct(*action,
-      context, RefusedWith(context.LastRef(), "execution_rejected", {{"reason", Text("tcp_tool_not_mounted")}}));
+  const LeafStep failed = JudgeAct(
+      *action, context,
+      RefusedWith(context.LastRef(), "execution_rejected", {}, ErrorReason::tcp_tool_not_mounted));
   ASSERT_TRUE(failed.failed());
   EXPECT_EQ(failed.failure()->code(), "execution_rejected");
-  EXPECT_EQ(Member(PresentedDetails(*failed.failure()), "reason"), Text("tcp_tool_not_mounted"));
+  EXPECT_EQ(failed.failure()->reason(), std::optional<ErrorReason>(ErrorReason::tcp_tool_not_mounted));
 }
 
 // KEEP-AS-REFERENCE test_executable_node_runtime.py::test_set_tcp_rule_holds_refusal_preserves_the_kernel_code.
@@ -903,11 +930,15 @@ TEST(RefSetTcp, AnAdmittedFailurePreservesTheOwnerCodeAndReason) {
       context, CompleteResultOf(context, context.LastRef(),
                         {{"outcome", Text("failed")},
                          {"terminal_error", Obj({{"code", Text("execution_rejected")},
-                                                 {"message", Text("controller refused")},
-                                                 {"details", Obj({{"reason", Text("tcp_offset_not_applied")}})}})}}));
+                                                 {"details", Obj({})},
+                                                 {"cause", Obj({{"code", Text("tcp_offset_not_applied")},
+                                                                {"producer", Text("owner")}})}})}}));
   ASSERT_TRUE(failed.failed());
   EXPECT_EQ(failed.failure()->code(), "execution_rejected");
-  EXPECT_EQ(Member(PresentedDetails(*failed.failure()), "reason"), Text("tcp_offset_not_applied"));
+  // The offset the controller did not apply is the owner's typed code, the
+  // rejection's one-level cause.
+  ASSERT_NE(failed.failure()->cause(), nullptr);
+  EXPECT_EQ(failed.failure()->cause()->code()->string_view(), "tcp_offset_not_applied");
 }
 
 [[nodiscard]] TreeRig &TwoSetTcp(TreeRig &tree) {

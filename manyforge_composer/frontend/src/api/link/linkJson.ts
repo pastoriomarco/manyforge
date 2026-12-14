@@ -48,9 +48,10 @@ const BOOL = 0, I8 = 1, U8 = 2, I16 = 3, U16 = 4, I32 = 5, U32 = 6, I64 = 7, U64
   F32 = 9, F64 = 10, STRING = 11, TABLE = 12, ENUM = 13, UNION = 14;
 // Presence.
 const REQUIRED = 0, NULLABLE = 1, OMITTABLE = 2;
-// FieldFlag.
+// FieldFlag. kLeanCut (128) only shapes the C++ JSON reader; the writer
+// ignores it, as here.
 const INLINE = 1, MAP = 2, OPTIONAL_SCALAR = 4, VECTOR = 8, BARE = 16, JSON_TEXT = 32,
-  OUTER_TAG = 64, REST = 128;
+  OUTER_TAG = 64;
 const SCALAR_BYTES: Record<number, number> = {
   [BOOL]: 1, [I8]: 1, [U8]: 1, [I16]: 2, [U16]: 2, [I32]: 4, [U32]: 4,
   [I64]: 8, [U64]: 8, [F32]: 4, [F64]: 8,
@@ -288,7 +289,7 @@ function toJsonAt(bb: ByteBuffer, pos: number, table: number): JsonObject {
       continue;
     }
     const value = readReference(bb, pos, f);
-    if ((f.flags & INLINE) !== 0 || (f.flags & REST) !== 0) {
+    if ((f.flags & INLINE) !== 0) {
       putAll(out, value);
       continue;
     }

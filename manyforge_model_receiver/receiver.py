@@ -11,9 +11,11 @@ transport that returned late.
 
 Answers (the engine's ModelAction, model_requests.hpp):
 - ``result`` ok {output, metadata}: the node succeeded;
-- ``result`` ok {outcome: "interrupted", reason_code, message}: cancelled;
-- ``result`` ok:false {code, message, details: the authored failure
-  policy, producer: model_receiver}: the node's typed failure.
+- ``result`` ok {outcome: "interrupted", reason_code}: cancelled (the reader
+  renders ``reason_code`` from the catalog);
+- ``result`` ok:false, the typed error {code, reason, details, producer:
+  model_receiver, external_text}: the node's failure. Text enters only as
+  ``external_text`` (the model provider's or a library's own text, C19).
 """
 
 from __future__ import annotations
@@ -29,7 +31,6 @@ from .service import (
     ModelCall,
     ModelNodeFailure,
     ModelNodeService,
-    authored_failure_policy,
 )
 
 
@@ -52,13 +53,16 @@ class ReceiverLink(Protocol):
         request_id: int,
         command: str,
         code: str,
-        message: str,
+        reason: str | None,
         details: dict[str, Any],
-        history_event_id: str | None = None,
+        external_text: dict[str, Any] | None = None,
+        cause: dict[str, Any] | None = None,
     ) -> bool:
-        """A typed refusal of the request's ``command``; a cut text names
-        ``history_event_id`` (the record keeping it whole), or the link keeps
-        it in its own History record (OD-501 (3), OD-506 (77) S2)."""
+        """A typed refusal of the request's ``command``: ``external_text`` is
+        ``{text, history_event_id?}``; a cut text names ``history_event_id``
+        (the record keeping it whole), or the link keeps it in its own History
+        record (OD-501 (3), OD-506 (77) S2). ``cause`` is the peer's typed
+        error (code, reason, producer, external_text, reference; C18)."""
         ...
 
     def close(self) -> None: ...
@@ -124,8 +128,8 @@ class ModelReceiver:
                 request_id,
                 str(command),
                 "model_receiver_request_invalid",
-                "the model receiver serves the assistant nodes' requests and their cancel",
-                {"command": str(command)},
+                "model_element_only",
+                {},
             )
             return
         call = ModelCall(
@@ -184,11 +188,7 @@ class ModelReceiver:
                 lambda: self._link.send_result(
                     entry.request_id,
                     call.node_id,
-                    {
-                        "message": "assistant task was cancelled",
-                        "outcome": "interrupted",
-                        "reason_code": "assistant_task_cancelled",
-                    },
+                    {"outcome": "interrupted", "reason_code": "assistant_task_cancelled"},
                 ),
             )
         elif call.deadline_s is not None and completed_at is not None and completed_at > call.deadline_s:
@@ -210,8 +210,7 @@ class ModelReceiver:
                 self._service.commit_active_model_attempt(
                     call,
                     outcome="cancelled",
-                    error_code="model_request_cancelled",
-                    error_message="model request was cancelled",
+                    failure=ModelNodeFailure("model_request_cancelled", "model request was cancelled"),
                 )
             except ModelNodeFailure as failure:
                 self._answer_failure(entry, failure)
@@ -221,11 +220,7 @@ class ModelReceiver:
                     lambda: self._link.send_result(
                         entry.request_id,
                         call.node_id,
-                        {
-                            "message": "assistant task was cancelled",
-                            "outcome": "interrupted",
-                            "reason_code": "assistant_task_cancelled",
-                        },
+                        {"outcome": "interrupted", "reason_code": "assistant_task_cancelled"},
                     ),
                 )
         # A cancel of a call already answered completes with nothing to do.
@@ -237,12 +232,10 @@ class ModelReceiver:
         if entry.answered:
             return
         call = entry.call
+        timed_out = ModelNodeFailure("model_request_timeout", "model request timed out")
         try:
             state = self._service.commit_active_model_attempt(
-                call,
-                outcome="timeout",
-                error_code="model_request_timeout",
-                error_message="model request timed out",
+                call, outcome="timeout", failure=timed_out
             )
         except ModelNodeFailure as failure:
             call.cancel_event.set()
@@ -251,9 +244,7 @@ class ModelReceiver:
         if state is False:
             return
         call.cancel_event.set()
-        self._answer_failure(
-            entry, ModelNodeFailure("model_request_timeout", "model request timed out")
-        )
+        self._answer_failure(entry, timed_out)
 
     # -- Answers ------------------------------------------------------------
 
@@ -269,16 +260,21 @@ class ModelReceiver:
         send()
 
     def _answer_failure(self, entry: _Open, failure: ModelNodeFailure) -> None:
-        details = {**authored_failure_policy(entry.call, failure.reason_code), **failure.details}
+        external_text = None
+        if failure.outside_text:
+            external_text = {"text": str(failure)}
+            if failure.history_event_id is not None:
+                external_text["history_event_id"] = failure.history_event_id
         self._answer(
             entry,
             lambda: self._link.send_refusal(
                 entry.request_id,
                 entry.call.node_id,
                 failure.reason_code,
-                str(failure),
-                details,
-                failure.history_event_id,
+                None,
+                failure.details,
+                external_text,
+                failure.cause,
             ),
         )
 

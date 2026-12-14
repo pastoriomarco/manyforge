@@ -8,6 +8,7 @@
 
 #include <manyforge_core/runtime_contract_manifest_codec.hpp>
 #include <manyforge_core/types/capability_definition.hpp>
+#include <manyforge_core/types/error_code.hpp>
 #include <manyforge_deployment/ros2_control_execution_runtime_contract.hpp>
 #include <manyforge_deployment/runtime_contract_capability_declarations.hpp>
 #include <manyforge_deployment/runtime_contract_registry.hpp>
@@ -177,9 +178,13 @@ TEST(RuntimeContractRegistry,
   const auto refused =
       core::CheckRuntimeContractCompatibility(incomplete.value(), required.value());
   ASSERT_FALSE(refused.ok());
-  EXPECT_EQ(refused.error().details.at("reason"), "required_capability_missing");
-  EXPECT_EQ(refused.error().details.at("capability_id"),
-            services.front().capability_id.value());
+  EXPECT_EQ(refused.error().code, "runtime_contract_incompatible");
+  EXPECT_TRUE(core::HasReason(refused.error(),
+                              core::ErrorReason::required_capability_missing));
+  const auto *details =
+      core::DetailsOf<link::ErrorDetailsLinkVersionT>(refused.error());
+  ASSERT_NE(details, nullptr);
+  EXPECT_EQ(details->capability_id, services.front().capability_id.value());
 }
 
 TEST(RuntimeContractRegistry,

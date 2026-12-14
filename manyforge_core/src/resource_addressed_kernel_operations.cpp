@@ -48,8 +48,7 @@ void reseed_runtime_scale_status(std::optional<RuntimeScaleStatusDTO>& status,
       return value.policy_id.value() == scope.policy_id;
     });
     if (policy == policies.end() || !policy->semantics)
-      return reject<void>("prepared motion lost its admitted interrupt action",
-                          "motion_interrupt_action_not_admitted", ErrorCode::kInvalidRequest);
+      return reject<void>(ErrorReason::motion_interrupt_action_not_admitted, ErrorCode::kInvalidRequest);
     request.interrupt_scope_actions.push_back(
         {MotionInterruptScopeId(scope.scope_id), policy->semantics->preemption_action,
          policy->stop_entry_stage_id, policy->success_through_stage_id});
@@ -64,9 +63,7 @@ ResourceAddressedExecutionKernel::resolve_runtime_scale_control_target_locked(
     const RuntimeScaleControlSelectorDTO& selector) const {
   if (selector.program_binding_id.empty() || selector.component_id.empty() ||
       selector.command_target_id.empty()) {
-    return reject<RuntimeScaleControlResolution>("runtime-scale control selector is incomplete",
-                                                 "runtime_scale_control_selector_invalid",
-                                                 ErrorCode::kInvalidRequest);
+    return reject<RuntimeScaleControlResolution>(ErrorReason::runtime_scale_control_selector_invalid, ErrorCode::kInvalidRequest);
   }
 
   std::optional<RuntimeScaleControlResolution> selected;
@@ -108,9 +105,7 @@ ResourceAddressedExecutionKernel::resolve_runtime_scale_control_target_locked(
                                             control.active_control_configuration_id,
                                             control.active_control_configuration_generation};
     if (selected.has_value() && *selected != candidate) {
-      return reject<RuntimeScaleControlResolution>(
-          "runtime-scale target resolves to more than one control scope",
-          "runtime_scale_control_scope_ambiguous", ErrorCode::kInvalidStateTransition);
+      return reject<RuntimeScaleControlResolution>(ErrorReason::runtime_scale_control_scope_ambiguous, ErrorCode::kInvalidStateTransition);
     }
     selected = std::move(candidate);
   }
@@ -149,24 +144,20 @@ ResourceAddressedExecutionKernel::resolve_runtime_scale_control_target_locked(
                                                 control.active_control_configuration_id,
                                                 control.active_control_configuration_generation};
         if (selected && *selected != candidate) {
-          return reject<RuntimeScaleControlResolution>(
-              "captured runtime-scale target resolves to more than one control scope",
-              "runtime_scale_control_scope_ambiguous", ErrorCode::kInvalidStateTransition);
+          return reject<RuntimeScaleControlResolution>(ErrorReason::runtime_scale_control_scope_ambiguous, ErrorCode::kInvalidStateTransition);
         }
         selected = std::move(candidate);
       }
     }
   }
   if (!selected.has_value() && not_listening) {
-    return reject<RuntimeScaleControlResolution>(
-        "the runtime-scale target's controller is not listening for scale input",
-        kRuntimeScaleControllerNotListening, ErrorCode::kUnsupportedCapability);
+    return reject<RuntimeScaleControlResolution>(ErrorReason::runtime_scale_controller_not_listening,
+                                  ErrorCode::kUnsupportedCapability);
   }
   if (!selected.has_value()) {
     return reject<RuntimeScaleControlResolution>(
-        target_found ? "runtime-scale target has no qualified control binding"
-                     : "runtime-scale target is absent from the current Program Binding",
-        target_found ? "runtime_scale_control_unsupported" : "runtime_scale_control_target_missing",
+        target_found ? ErrorReason::runtime_scale_control_unsupported
+                     : ErrorReason::runtime_scale_control_target_missing,
         target_found ? ErrorCode::kUnsupportedCapability : ErrorCode::kMissingReference);
   }
   return Result<RuntimeScaleControlResolution>::Ok(std::move(*selected));
@@ -184,9 +175,7 @@ ResourceAddressedExecutionKernel::resolve_runtime_scale_control_locked(
     if (!selector.component_id.empty() || !selector.command_target_id.empty() ||
         selector.group_targets.size() < 2U ||
         selector.group_targets.size() > kMaxOperationParticipants) {
-      return reject<RuntimeScaleControlScope>(
-          "group velocity requires one complete bounded target set",
-          "runtime_scale_control_selector_invalid", ErrorCode::kInvalidRequest);
+      return reject<RuntimeScaleControlScope>(ErrorReason::runtime_scale_control_selector_invalid, ErrorCode::kInvalidRequest);
     }
     scope.members.reserve(selector.group_targets.size());
     for (const auto& target : selector.group_targets) {
@@ -200,9 +189,7 @@ ResourceAddressedExecutionKernel::resolve_runtime_scale_control_locked(
     if (std::adjacent_find(scope.members.begin(), scope.members.end(),
                            [](const auto& a, const auto& b) { return a.same_control_scope(b); }) !=
         scope.members.end()) {
-      return reject<RuntimeScaleControlScope>("group velocity targets alias the same control scope",
-                                              "runtime_scale_group_member_duplicate",
-                                              ErrorCode::kInvalidRequest);
+      return reject<RuntimeScaleControlScope>(ErrorReason::runtime_scale_group_member_duplicate, ErrorCode::kInvalidRequest);
     }
   }
   return Result<RuntimeScaleControlScope>::Ok(std::move(scope));
@@ -458,9 +445,7 @@ Result<RuntimeScaleControlStatusDTO> ResourceAddressedExecutionKernel::runtime_s
   }
   if (!group && active.size() > 1U) {
     status.frozen = true;
-    status.reason = error(std::string(to_string(ErrorCode::kInvalidStateTransition)),
-                          "more than one active motion matches the runtime-scale control scope",
-                          "runtime_scale_control_active_ambiguous");
+    status.reason = MakeError(ErrorCode::kInvalidStateTransition, ErrorReason::runtime_scale_control_active_ambiguous);
     return Result<RuntimeScaleControlStatusDTO>::Ok(std::move(status));
   }
   if (active.size() == 1U) {
@@ -519,9 +504,7 @@ Result<RuntimeScaleControlStatusDTO> ResourceAddressedExecutionKernel::runtime_s
       });
   if (route_closed) {
     status.frozen = true;
-    status.reason = error(std::string(to_string(ErrorCode::kInvalidStateTransition)),
-                          "runtime-scale control requires a current reconciled route",
-                          "runtime_route_configuration_not_ready");
+    status.reason = MakeError(ErrorCode::kInvalidStateTransition, ErrorReason::runtime_route_configuration_not_ready);
     return Result<RuntimeScaleControlStatusDTO>::Ok(std::move(status));
   }
   if (active.empty()) {
@@ -532,9 +515,7 @@ Result<RuntimeScaleControlStatusDTO> ResourceAddressedExecutionKernel::runtime_s
                operation->state.stop_event_id.has_value();
       })) {
     status.frozen = true;
-    status.reason = error(std::string(to_string(ErrorCode::kInvalidStateTransition)),
-                          "runtime-scale control is frozen while Stop is active",
-                          "runtime_scale_control_stop_active");
+    status.reason = MakeError(ErrorCode::kInvalidStateTransition, ErrorReason::runtime_scale_control_stop_active);
   } else if (group && std::any_of(active.begin(), active.end(), [&](const auto* operation) {
                return std::any_of(operation->participants.begin(), operation->participants.end(),
                                   [&](const auto& participant) {
@@ -544,9 +525,7 @@ Result<RuntimeScaleControlStatusDTO> ResourceAddressedExecutionKernel::runtime_s
                                   });
              })) {
     status.frozen = true;
-    status.reason = error(std::string(to_string(ErrorCode::kInvalidStateTransition)),
-                          "velocity group overlaps a different active execution scope",
-                          "runtime_scale_group_scope_busy");
+    status.reason = MakeError(ErrorCode::kInvalidStateTransition, ErrorReason::runtime_scale_group_scope_busy);
   } else if (group && std::any_of(active.begin(), active.end(), [](const auto* operation) {
                return operation->state.state != OperationStateKind::kPlanning &&
                       operation->state.state != OperationStateKind::kValidating &&
@@ -555,9 +534,7 @@ Result<RuntimeScaleControlStatusDTO> ResourceAddressedExecutionKernel::runtime_s
                       operation->state.state != OperationStateKind::kExecuting;
              })) {
     status.frozen = true;
-    status.reason = error(std::string(to_string(ErrorCode::kInvalidStateTransition)),
-                          "a group motion is not in a velocity-scalable state",
-                          "runtime_scale_group_state_invalid");
+    status.reason = MakeError(ErrorCode::kInvalidStateTransition, ErrorReason::runtime_scale_group_state_invalid);
   }
   return Result<RuntimeScaleControlStatusDTO>::Ok(std::move(status));
 }
@@ -626,8 +603,7 @@ Result<OperationAcceptedDTO> ResourceAddressedExecutionKernel::execute(
     if (replay != replay_ledger_.end()) {
       if (replay->intent != intent) {
         return Result<OperationAcceptedDTO>::Err(
-            error("request_id_conflict", "operation request ID was reused with different intent",
-                  "request_id_conflict"));
+            MakeError("request_id_conflict", ErrorReason::request_id_conflict));
       }
       auto accepted = replay->accepted;
       accepted.replay_status = RequestReplayStatusDTO::kReplayedExact;
@@ -637,9 +613,7 @@ Result<OperationAcceptedDTO> ResourceAddressedExecutionKernel::execute(
     // motion admission. Keep it readable while Stop/fault fences reject every
     // request absent from the replay ledger.
     if (motion_admission_closed_locked()) {
-      return reject<OperationAcceptedDTO>(
-          "new motion admission is closed until the execution host restarts",
-          "motion_admission_closed", ErrorCode::kInvalidStateTransition);
+      return reject<OperationAcceptedDTO>(ErrorReason::motion_admission_closed, ErrorCode::kInvalidStateTransition);
     }
     // A cell latch refuses every node command, manual motion and manual I/O.
     if (auto refusal = cell_latch_refusal_locked()) {
@@ -647,16 +621,13 @@ Result<OperationAcceptedDTO> ResourceAddressedExecutionKernel::execute(
     }
     if (!make_operation_admission_capacity_locked()) {
       return Result<OperationAcceptedDTO>::Err(
-          error("operation_capacity_full", "active operation capacity reached its fixed bound",
-                "operation_capacity_full"));
+          MakeError("operation_capacity_full", ErrorReason::operation_capacity_full));
     }
     if (const auto scope = validate_program_execution_scope_locked(intent); !scope.ok()) {
       return Result<OperationAcceptedDTO>::Err(scope.error());
     }
     if (pending_program_run_admission_.has_value()) {
-      return reject<OperationAcceptedDTO>("another Program-run admission is already being prepared",
-                                          "program_run_admission_invariant",
-                                          ErrorCode::kInvariantViolation);
+      return reject<OperationAcceptedDTO>(ErrorReason::program_run_admission_invariant, ErrorCode::kInvariantViolation);
     }
     if (intent.program_run_id) {
       pending_program_run_admission_ = intent.program_run_id;
@@ -684,25 +655,18 @@ Result<OperationAcceptedDTO> ResourceAddressedExecutionKernel::execute(
   {
     std::lock_guard state_lock(state_mutex_);
     if (motion_admission_closed_locked())
-      return reject<OperationAcceptedDTO>(
-          "new motion admission is closed until the execution host restarts",
-          "motion_admission_closed", ErrorCode::kInvalidStateTransition);
+      return reject<OperationAcceptedDTO>(ErrorReason::motion_admission_closed, ErrorCode::kInvalidStateTransition);
   }
   if (!resolved.ok()) {
     return Result<OperationAcceptedDTO>::Err(resolved.error());
   }
   // Manual work has no run; Program work names the run the Kernel holds.
   if (resolved.value().intrinsic_direct_control == intent.program_run_id.has_value()) {
-    return reject<OperationAcceptedDTO>(resolved.value().intrinsic_direct_control
-                                            ? "manual work cannot name a Program run"
-                                            : "Program work requires its Program run",
-                                        "direct_control_product_mismatch");
+    return reject<OperationAcceptedDTO>(ErrorReason::direct_control_product_mismatch);
   }
   auto* engine = resolved.value().engine;
   if (engine == nullptr) {
-    return reject<OperationAcceptedDTO>("resolved participant has no registered subordinate engine",
-                                        "runtime_participant_engine_missing",
-                                        ErrorCode::kInvariantViolation);
+    return reject<OperationAcceptedDTO>(ErrorReason::runtime_participant_engine_missing, ErrorCode::kInvariantViolation);
   }
   bool engine_already_in_use{};
   {
@@ -714,27 +678,20 @@ Result<OperationAcceptedDTO> ResourceAddressedExecutionKernel::execute(
                                   !intent.participants.front().execution_scope ||
                                   !std::holds_alternative<MotionParticipantIntentDTO>(
                                       intent.participants.front().payload))) {
-      return reject<OperationAcceptedDTO>(
-          "the resolved single-participant engine already owns an unsettled operation",
-          "participant_engine_busy");
+      return reject<OperationAcceptedDTO>(ErrorReason::participant_engine_busy);
     }
   }
   if (next_operation_id_ == 0U || next_operation_id_ == std::numeric_limits<std::uint64_t>::max()) {
-    return reject<OperationAcceptedDTO>("operation identity space is exhausted",
-                                        "operation_id_exhausted", ErrorCode::kInternalError);
+    return reject<OperationAcceptedDTO>(ErrorReason::operation_id_exhausted, ErrorCode::kInternalError);
   }
 
   const auto& binding = resolved.value().binding.value();
   if (!binding.control_path.has_value()) {
-    return reject<OperationAcceptedDTO>("resolved participant has no active control path",
-                                        "runtime_participant_control_path_missing",
-                                        ErrorCode::kMissingReference);
+    return reject<OperationAcceptedDTO>(ErrorReason::runtime_participant_control_path_missing, ErrorCode::kMissingReference);
   }
   const auto* control = &*binding.control_path;
   if (runtime_route_configuration_publication_required_.contains(control->control_domain_id)) {
-    return reject<OperationAcceptedDTO>(
-        "runtime route configuration has not been published after reconfiguration",
-        "runtime_route_publication_required", ErrorCode::kInvalidStateTransition);
+    return reject<OperationAcceptedDTO>(ErrorReason::runtime_route_publication_required, ErrorCode::kInvalidStateTransition);
   }
   const auto route_readback =
       runtime_route_configuration_readbacks_.find(control->control_domain_id);
@@ -744,17 +701,13 @@ Result<OperationAcceptedDTO> ResourceAddressedExecutionKernel::execute(
            control->active_control_configuration_id ||
        route_readback->second.active_configuration.active_control_configuration_generation !=
            control->active_control_configuration_generation)) {
-    return reject<OperationAcceptedDTO>("runtime route configuration is unreconciled or stale",
-                                        "runtime_route_configuration_not_ready",
-                                        ErrorCode::kInvalidStateTransition);
+    return reject<OperationAcceptedDTO>(ErrorReason::runtime_route_configuration_not_ready, ErrorCode::kInvalidStateTransition);
   }
   if (auto refusal = component_command_refusal_locked(resolved.value()); refusal.has_value()) {
     return Result<OperationAcceptedDTO>::Err(std::move(*refusal));
   }
   if (!resolved.value().stop_readiness.has_value()) {
-    return reject<OperationAcceptedDTO>("resolved participant has no verified Stop readiness",
-                                        "runtime_participant_stop_readiness_missing",
-                                        ErrorCode::kMissingReference);
+    return reject<OperationAcceptedDTO>(ErrorReason::runtime_participant_stop_readiness_missing, ErrorCode::kMissingReference);
   }
   std::vector<ResourceId> resources;
   resources.reserve(binding.resources.size());
@@ -767,30 +720,26 @@ Result<OperationAcceptedDTO> ResourceAddressedExecutionKernel::execute(
   std::shared_ptr<const ResolvedManualProgramHandover> manual_handover;
   if (intent.manual_handover) {
     if (!resolved.value().intrinsic_direct_control) {
-      return reject<OperationAcceptedDTO>("only intrinsic manual work can name a held Program",
-                                          "direct_control_product_mismatch");
+      return reject<OperationAcceptedDTO>(ErrorReason::direct_control_product_mismatch);
     }
     auto held = resolve_manual_program_handover(intent);
     if (!held.ok()) return Result<OperationAcceptedDTO>::Err(held.error());
     if (!held.value()) {
-      return reject<OperationAcceptedDTO>("manual handover has no current Program",
-                                          "manual_handover_scope_stale");
+      return reject<OperationAcceptedDTO>(ErrorReason::manual_handover_scope_stale);
     }
     const auto& capture = held.value()->capture;
     const ManualProgramHandoverContextDTO current_context{
         capture.program_run_id, capture.claim_generation,
         held.value()->hold_revision};
     if (current_context != *intent.manual_handover) {
-      return reject<OperationAcceptedDTO>("manual handover differs from its current hold",
-                                          "manual_handover_scope_stale");
+      return reject<OperationAcceptedDTO>(ErrorReason::manual_handover_scope_stale);
     }
     manual_handover =
         std::make_shared<const ResolvedManualProgramHandover>(std::move(*held.value()));
   }
   if (resolved.value().intrinsic_direct_control) {
     if (intent.participants.front().execution_scope.has_value()) {
-      return reject<OperationAcceptedDTO>("manual work cannot carry Program-node authority",
-                                          "direct_control_product_mismatch");
+      return reject<OperationAcceptedDTO>(ErrorReason::direct_control_product_mismatch);
     }
     auto claim_resources = resources;
     std::sort(claim_resources.begin(), claim_resources.end());
@@ -840,7 +789,7 @@ Result<OperationAcceptedDTO> ResourceAddressedExecutionKernel::execute(
                   [&](const auto&, const auto& parent) -> Result<void> {
                     if (!parent ||
                         parent->claim_generation != manual_handover->capture.claim_generation)
-                      return reject<void>("manual parent changed", "manual_handover_scope_stale");
+                      return reject<void>(ErrorReason::manual_handover_scope_stale);
                     std::lock_guard state_lock(state_mutex_);
                     return validate_manual_program_handover_locked(*manual_handover);
                   })
@@ -859,14 +808,10 @@ Result<OperationAcceptedDTO> ResourceAddressedExecutionKernel::execute(
           : OperationParticipantPayloadKind::kCapabilityCommand;
   if (payload_kind == OperationParticipantPayloadKind::kMotion &&
       !resolved.value().participant_policy.has_value()) {
-    return reject<OperationAcceptedDTO>("resolved participant has no sealed motion policy",
-                                        "runtime_participant_policy_missing",
-                                        ErrorCode::kMissingReference);
+    return reject<OperationAcceptedDTO>(ErrorReason::runtime_participant_policy_missing, ErrorCode::kMissingReference);
   }
   if (resolved.value().prepared_motion_engine == nullptr) {
-    return reject<OperationAcceptedDTO>("resolved participant has no prepared execution engine",
-                                        "runtime_participant_prepared_engine_missing",
-                                        ErrorCode::kMissingReference);
+    return reject<OperationAcceptedDTO>(ErrorReason::runtime_participant_prepared_engine_missing, ErrorCode::kMissingReference);
   }
   ResourceSlotOwnerDTO slot_owner{operation_id,
                                   operation_revision,
@@ -892,9 +837,8 @@ Result<OperationAcceptedDTO> ResourceAddressedExecutionKernel::execute(
     if (control->runtime_scale_qualification.has_value() &&
         runtime_scale_availability_of(engine) ==
             RuntimeScaleMechanismAvailability::kControllerNotListening) {
-      return reject<OperationAcceptedDTO>(
-          "the motion's controller is not listening for runtime scale input",
-          kRuntimeScaleControllerNotListening, ErrorCode::kUnsupportedCapability);
+      return reject<OperationAcceptedDTO>(ErrorReason::runtime_scale_controller_not_listening,
+                                  ErrorCode::kUnsupportedCapability);
     }
     // A placeholder: the seed and its order are read in the section that
     // inserts the operation (reseed_runtime_scale), so a speed change either
@@ -1004,9 +948,7 @@ Result<OperationAcceptedDTO> ResourceAddressedExecutionKernel::execute(
       !resolved.value().default_fault_stop_profile.has_value() &&
       controller_goal_cancel_stage_index(*made_ordinary_stop_plan.value()) ==
           made_ordinary_stop_plan.value()->stage_commands.size()) {
-    return reject<OperationAcceptedDTO>(
-        "motion without a fault Stop profile requires a qualified controller-goal cancel",
-        "runtime_collision_cancel_unqualified", ErrorCode::kUnsupportedCapability);
+    return reject<OperationAcceptedDTO>(ErrorReason::runtime_collision_cancel_unqualified, ErrorCode::kUnsupportedCapability);
   }
   auto made_fault_stop_plan = make_runtime_fault_stop_plan(
       *resolved.value().stop_readiness,
@@ -1119,9 +1061,7 @@ Result<OperationAcceptedDTO> ResourceAddressedExecutionKernel::execute(
     }
     prepared_operation = staging.extract(operation_id);
   } catch (...) {
-    return reject<OperationAcceptedDTO>(
-        "the bounded operation admission state could not be allocated before reservation",
-        "operation_admission_capacity_unavailable", ErrorCode::kInternalError);
+    return reject<OperationAcceptedDTO>(ErrorReason::operation_admission_capacity_unavailable, ErrorCode::kInternalError);
   }
 
   const auto takeover = try_accept_motion_takeover(prepared_operation, prepared_replay,
@@ -1145,9 +1085,7 @@ Result<OperationAcceptedDTO> ResourceAddressedExecutionKernel::execute(
       return Result<OperationAcceptedDTO>::Err(std::move(*refusal));
     }
     if (motion_admission_closed_locked()) {
-      return reject<OperationAcceptedDTO>(
-          "new motion admission closed while the operation was being prepared",
-          "motion_admission_closed", ErrorCode::kInvalidStateTransition);
+      return reject<OperationAcceptedDTO>(ErrorReason::motion_admission_closed, ErrorCode::kInvalidStateTransition);
     }
     if (const auto scope = validate_program_execution_scope_locked(
             intent, prepared_operation.mapped()->participants.front().non_motion_transaction(),
@@ -1162,8 +1100,7 @@ Result<OperationAcceptedDTO> ResourceAddressedExecutionKernel::execute(
         return Result<OperationAcceptedDTO>::Err(std::move(*refusal));
       }
     } else if (auto refusal = disk_cannot_keep_records_refusal_locked(
-                   kManualMoveDiskCannotKeepRecordsReason,
-                   "a manual move is refused while the disk cannot keep ManyForge's records")) {
+                   ErrorReason::manual_move_disk_cannot_keep_records)) {
       return Result<OperationAcceptedDTO>::Err(std::move(*refusal));
     }
     if (manual_handover) {
@@ -1177,18 +1114,14 @@ Result<OperationAcceptedDTO> ResourceAddressedExecutionKernel::execute(
                     [&](const auto& item) { return item.second->participant_for(engine) != nullptr; });
     if (replay_ledger_.contains(intent.request_context.request_key)) {
       return Result<OperationAcceptedDTO>::Err(
-          error("request_id_conflict", "operation request ID was used during admission",
-                "request_id_conflict"));
+          MakeError("request_id_conflict", ErrorReason::request_id_conflict));
     }
     if (engine_in_use) {
-      return reject<OperationAcceptedDTO>(
-          "the resolved single-participant engine became busy during admission",
-          "participant_engine_busy");
+      return reject<OperationAcceptedDTO>(ErrorReason::participant_engine_busy);
     }
     if (!make_operation_admission_capacity_locked()) {
       return Result<OperationAcceptedDTO>::Err(
-          error("operation_capacity_full", "active operation capacity reached its fixed bound",
-                "operation_capacity_full"));
+          MakeError("operation_capacity_full", ErrorReason::operation_capacity_full));
     }
     if (program_cycle_claim_run_ && program_cycle_claim_run_->capture &&
         program_cycle_claim_run_->program_run_id == intent.program_run_id &&
@@ -1214,9 +1147,7 @@ Result<OperationAcceptedDTO> ResourceAddressedExecutionKernel::execute(
               pending->tcp_frame != motion_request->binding.tcp_frame ||
               pending->planner_capability != motion_request->binding.planner_capability_binding ||
               pending->authored_motion_kind != motion_request->motion.index())
-            return reject<OperationAcceptedDTO>(
-                "new attempt differs from its retained motion continuation",
-                "program_motion_continuation_mismatch", ErrorCode::kInvalidRequest);
+            return reject<OperationAcceptedDTO>(ErrorReason::program_motion_continuation_mismatch, ErrorCode::kInvalidRequest);
           continuation = pending->intent;
           auto& participant = prepared_operation.mapped()->participants.front();
           participant.continuation = continuation;
@@ -1247,8 +1178,7 @@ Result<OperationAcceptedDTO> ResourceAddressedExecutionKernel::execute(
       if (!released.ok()) {
         return Result<OperationAcceptedDTO>::Err(released.error());
       }
-      return reject<OperationAcceptedDTO>("operation identity is already resident",
-                                          "operation_id_conflict", ErrorCode::kInvariantViolation);
+      return reject<OperationAcceptedDTO>(ErrorReason::operation_id_conflict, ErrorCode::kInvariantViolation);
     }
     // Accepted in this section: recorded, replayable, then dispatched.
     post_journal_record_locked(
@@ -1307,9 +1237,7 @@ Result<OperationAcceptedDTO> ResourceAddressedExecutionKernel::execute(
       if (!posted) {
         finish_subordinate_admission(
             operation_id,
-            Result<void>::Err(error(std::string(to_string(ErrorCode::kExecutionRejected)),
-                                    "the execution host's planning pool is closed",
-                                    "planning_pool_closed")));
+            Result<void>::Err(MakeError(ErrorCode::kExecutionRejected, ErrorReason::planning_pool_closed)));
       }
       return Result<OperationAcceptedDTO>::Ok(accepted);
     }
@@ -1336,9 +1264,7 @@ Result<OperationAcceptedDTO> ResourceAddressedExecutionKernel::execute(
         auto* active_operation = find_active_operation_locked(operation_id);
         if (active_operation == nullptr) {
           cancel_preparation = true;
-          dispatch_result = Result<void>::Err(error(
-              std::string(to_string(ErrorCode::kInvariantViolation)),
-              "active command disappeared during subordinate admission", "active_operation_lost"));
+          dispatch_result = Result<void>::Err(MakeError(ErrorCode::kInvariantViolation, ErrorReason::active_operation_lost));
         } else {
           auto& participant = active_operation->participants.front();
           cancel_preparation = participant.stop_owns_reconciliation() &&
@@ -1349,9 +1275,7 @@ Result<OperationAcceptedDTO> ResourceAddressedExecutionKernel::execute(
           if (participant.subordinate_id != 0U &&
               participant.subordinate_id != prepared_execution.value()) {
             dispatch_result =
-                Result<void>::Err(error(std::string(to_string(ErrorCode::kInvariantViolation)),
-                                        "prepared command identity disagrees with resident state",
-                                        "prepared_command_identity_mismatch"));
+                Result<void>::Err(MakeError(ErrorCode::kInvariantViolation, ErrorReason::prepared_command_identity_mismatch));
           } else {
             participant.subordinate_id = prepared_execution.value();
             participant.preparation_id = prepared_execution.value();
@@ -1446,9 +1370,7 @@ void ResourceAddressedExecutionKernel::prepare_admitted_motion(
         if (active_operation == nullptr) {
           cancel_preparation = true;
           dispatch_result =
-              Result<void>::Err(error(std::string(to_string(ErrorCode::kInvariantViolation)),
-                                      "active operation disappeared during subordinate admission",
-                                      "active_operation_lost"));
+              Result<void>::Err(MakeError(ErrorCode::kInvariantViolation, ErrorReason::active_operation_lost));
         } else {
           cancel_preparation = active_operation->terminal_stop_result().has_value();
           // A timed-out Stop keeps this call's borrow until its late product
@@ -1462,9 +1384,7 @@ void ResourceAddressedExecutionKernel::prepare_admitted_motion(
         if (participant != nullptr && participant->subordinate_id != 0U &&
             participant->subordinate_id != prepared_execution.value()) {
           dispatch_result =
-              Result<void>::Err(error(std::string(to_string(ErrorCode::kInvariantViolation)),
-                                      "subordinate event and execute result identities disagree",
-                                      "subordinate_execution_id_mismatch"));
+              Result<void>::Err(MakeError(ErrorCode::kInvariantViolation, ErrorReason::subordinate_execution_id_mismatch));
         } else if (participant != nullptr) {
           participant->subordinate_id = prepared_execution.value();
           participant->preparation_id = prepared_execution.value();
@@ -1580,9 +1500,7 @@ Result<OperationControlAcceptedDTO> ResourceAddressedExecutionKernel::apply_cont
     std::uint64_t subordinate_generation{};
   };
   if (operation_control_request_field_error(request).has_value()) {
-    return reject<OperationControlAcceptedDTO>("operation control request is malformed",
-                                               "operation_control_request_invalid",
-                                               ErrorCode::kInvalidRequest);
+    return reject<OperationControlAcceptedDTO>(ErrorReason::operation_control_request_invalid, ErrorCode::kInvalidRequest);
   }
 
   // OD-450: the Kernel's own settlement never waits for the commit gate; a
@@ -1600,8 +1518,7 @@ Result<OperationControlAcceptedDTO> ResourceAddressedExecutionKernel::apply_cont
     std::lock_guard state_lock(state_mutex_);
     if (auto* operation = find_active_operation_locked(request.operation_id))
       operation->owe_reconcile_at_commit_release();
-    return reject<OperationControlAcceptedDTO>("the operation's commit gate is held",
-                                               "operation_control_busy");
+    return reject<OperationControlAcceptedDTO>(ErrorReason::operation_control_busy);
   }
   std::vector<ControlTarget> targets;
   bool reset_already_terminal = false;
@@ -1620,16 +1537,12 @@ Result<OperationControlAcceptedDTO> ResourceAddressedExecutionKernel::apply_cont
   {
     std::lock_guard state_lock(state_mutex_);
     if (operation_control_reconfiguration_in_progress_) {
-      return reject<OperationControlAcceptedDTO>(
-          "operation-control lanes are being atomically reconfigured",
-          "operation_control_reconfiguration_in_progress", ErrorCode::kInvalidStateTransition);
+      return reject<OperationControlAcceptedDTO>(ErrorReason::operation_control_reconfiguration_in_progress, ErrorCode::kInvalidStateTransition);
     }
     const auto replay = control_replay_ledger_.find(request.request_context.request_key);
     if (replay != control_replay_ledger_.end()) {
       if (replay->request != request || replay->accepted.control != control) {
-        return Result<OperationControlAcceptedDTO>::Err(error(
-            "request_id_conflict", "operation control request ID was reused with different intent",
-            "request_id_conflict"));
+        return Result<OperationControlAcceptedDTO>::Err(MakeError("request_id_conflict", ErrorReason::request_id_conflict));
       }
       auto accepted = replay->accepted;
       accepted.replay_status = RequestReplayStatusDTO::kReplayedExact;
@@ -1637,9 +1550,7 @@ Result<OperationControlAcceptedDTO> ResourceAddressedExecutionKernel::apply_cont
     }
     auto* active_operation = find_active_operation_locked(request.operation_id);
     if (active_operation == nullptr) {
-      return reject<OperationControlAcceptedDTO>("operation control names a non-resident operation",
-                                                 "operation_not_resident",
-                                                 ErrorCode::kMissingReference);
+      return reject<OperationControlAcceptedDTO>(ErrorReason::operation_not_resident, ErrorCode::kMissingReference);
     }
     if (automatic_manual_retirement &&
         (!manual_operation_claim_.has_value() ||
@@ -1653,9 +1564,7 @@ Result<OperationControlAcceptedDTO> ResourceAddressedExecutionKernel::apply_cont
           std::any_of(active_operation->state.participants.begin(),
                       active_operation->state.participants.end(),
                       [](const auto& row) { return row.terminal_error.has_value(); })))) {
-      return reject<OperationControlAcceptedDTO>(
-          "automatic retirement requires current clean manual settlement",
-          "manual_operation_not_clean_terminal");
+      return reject<OperationControlAcceptedDTO>(ErrorReason::manual_operation_not_clean_terminal);
     }
     // Like Stop, control resolves to the operation's current revision; the
     // caller's expected revision is informational.
@@ -1663,15 +1572,13 @@ Result<OperationControlAcceptedDTO> ResourceAddressedExecutionKernel::apply_cont
     if (!control_admissible(control, active_operation->state.state) &&
         !(control == OperationControlKind::kAcknowledgeCompleted &&
           active_operation->pneumatic_final_failure())) {
-      return reject<OperationControlAcceptedDTO>(
-          std::string(control_name(control)) + " is invalid for the current operation state",
-          "operation_control_state_invalid", ErrorCode::kInvalidStateTransition);
+      return reject<OperationControlAcceptedDTO>(ErrorReason::operation_control_state_invalid,
+                                                 ErrorCode::kInvalidStateTransition);
     }
     if (active_operation->pending_control.has_value() ||
         active_operation->recovery_effect_in_flight ||
         active_operation->pre_dispatch_cancellation_in_flight) {
-      return reject<OperationControlAcceptedDTO>(
-          "another operation control is already being admitted", "operation_control_busy");
+      return reject<OperationControlAcceptedDTO>(ErrorReason::operation_control_busy);
     }
     if ((control == OperationControlKind::kAcknowledgeCompleted ||
          control == OperationControlKind::kReset) &&
@@ -1684,9 +1591,7 @@ Result<OperationControlAcceptedDTO> ResourceAddressedExecutionKernel::apply_cont
                       [](const auto& participant) {
                         return participant.preparation_borrow_in_flight();
                       })))) {
-      return reject<OperationControlAcceptedDTO>(
-          "operation settlement cannot overtake an in-flight subordinate effect",
-          "operation_effect_in_flight");
+      return reject<OperationControlAcceptedDTO>(ErrorReason::operation_effect_in_flight);
     }
     if ((control == OperationControlKind::kAcknowledgeCompleted ||
          control == OperationControlKind::kReset) &&
@@ -1696,27 +1601,23 @@ Result<OperationControlAcceptedDTO> ResourceAddressedExecutionKernel::apply_cont
       // still settling another participant. The end of every participant's
       // Stop attempt, not that early local observation, is the cleanup
       // authority.
-      return reject<OperationControlAcceptedDTO>(
-          "operation settlement awaits the end of its Stop", "operation_effect_in_flight");
+      return reject<OperationControlAcceptedDTO>(ErrorReason::operation_effect_in_flight);
     }
     if (control == OperationControlKind::kReset &&
         active_operation->cancelled_pneumatic_preparation_shape()) {
       if (!active_operation->permanent_preparation_no_effect())
-        return reject<OperationControlAcceptedDTO>(
-            "cancelled preparation still lacks exact returned-owner no-effect proof", "operation_effect_in_flight");
+        return reject<OperationControlAcceptedDTO>(ErrorReason::operation_effect_in_flight);
       const auto retained = retained_owner_rows(active_operation->participants, resource_slots_->coherent_snapshot());
       if (!retained.ok()) return Result<OperationControlAcceptedDTO>::Err(retained.error());
       if (retained.value().size() != active_operation->participants.size())
-        return reject<OperationControlAcceptedDTO>("cancelled preparation lost its exact resources", "resource_owner_mismatch");
+        return reject<OperationControlAcceptedDTO>(ErrorReason::resource_owner_mismatch);
       no_effect_preparation_retirement = true;
     }
     if (control == OperationControlKind::kReset) {
       for (const auto& participant : active_operation->participants)
         if (participant.non_motion_transaction() && participant.stop_cancelled_pre_dispatch &&
             !participant.permanent_preparation_no_effect())
-          return reject<OperationControlAcceptedDTO>(
-              "cancelled command still lacks permanent returned-owner no-effect proof",
-              "operation_effect_in_flight");
+          return reject<OperationControlAcceptedDTO>(ErrorReason::operation_effect_in_flight);
     }
     reset_already_terminal = terminal(active_operation->state.state);
     // OD-370 (A): a held failure that never crossed the dispatch barrier
@@ -1726,9 +1627,7 @@ Result<OperationControlAcceptedDTO> ResourceAddressedExecutionKernel::apply_cont
     const bool failed_preparation_retirement =
         control == OperationControlKind::kReset && active_operation->held_without_physical_effect();
     if (current_revision.value() >= kMaximumKernelJsonInteger) {
-      return reject<OperationControlAcceptedDTO>("operation revision space is exhausted",
-                                                 "operation_revision_exhausted",
-                                                 ErrorCode::kInternalError);
+      return reject<OperationControlAcceptedDTO>(ErrorReason::operation_revision_exhausted, ErrorCode::kInternalError);
     }
     const OperationRevision next_revision(current_revision.value() + 1U);
     targets.reserve(active_operation->participants.size());
@@ -1761,8 +1660,7 @@ Result<OperationControlAcceptedDTO> ResourceAddressedExecutionKernel::apply_cont
       }
     }
     if (no_effect_preparation_retirement && !targets.empty())
-      return reject<OperationControlAcceptedDTO>("no-effect retirement cannot contain provider targets",
-                                                "operation_effect_in_flight");
+      return reject<OperationControlAcceptedDTO>(ErrorReason::operation_effect_in_flight);
     const auto accepted_at_ns = clock_.now();
     accepted = OperationControlAcceptedDTO{request.request_context.request_key,
                                            RequestReplayStatusDTO::kAcceptedNew,
@@ -1871,9 +1769,7 @@ Result<OperationControlAcceptedDTO> ResourceAddressedExecutionKernel::apply_cont
     CompleteOperationControlEffect(OperationControlEffectResult{
         request.operation_id, target.participant_id, accepted.operation_revision_after_acceptance,
         control, false,
-        error(std::string(to_string(ErrorCode::kInvariantViolation)),
-              "prequalified operation-control lane rejected accepted work",
-              "operation_control_effect_handoff_failed")});
+        MakeError(ErrorCode::kInvariantViolation, ErrorReason::operation_control_effect_handoff_failed)});
   }
   return Result<OperationControlAcceptedDTO>::Ok(accepted);
 }
@@ -2025,8 +1921,7 @@ Result<void> ResourceAddressedExecutionKernel::settle_control_operation_locked(
   auto* operation = find_active_operation_locked(operation_id);
   if (operation == nullptr || !operation->pending_control.has_value() ||
       operation->pending_control->accepted.control != control) {
-    return reject<void>("operation control settlement has no durable resident claim",
-                        "operation_control_settlement_missing", ErrorCode::kInvariantViolation);
+    return reject<void>(ErrorReason::operation_control_settlement_missing, ErrorCode::kInvariantViolation);
   }
   if (operation->has_pending_io_rule_response() ||
       operation->takeover_advance_in_flight || !operation->pending_motion_takeover.empty() ||
@@ -2042,14 +1937,11 @@ Result<void> ResourceAddressedExecutionKernel::settle_control_operation_locked(
   if (control == OperationControlKind::kAcknowledgeCompleted &&
       operation->state.state != OperationStateKind::kCompleted &&
       !operation->pneumatic_final_failure()) {
-    return reject<void>("completion acknowledgement lost its terminal state",
-                        "operation_acknowledgement_state_changed",
-                        ErrorCode::kInvalidStateTransition);
+    return reject<void>(ErrorReason::operation_acknowledgement_state_changed, ErrorCode::kInvalidStateTransition);
   }
   if (control != OperationControlKind::kAcknowledgeCompleted &&
       control != OperationControlKind::kReset) {
-    return reject<void>("nonterminal operation control cannot settle an operation",
-                        "operation_control_settlement_kind_invalid", ErrorCode::kInvalidRequest);
+    return reject<void>(ErrorReason::operation_control_settlement_kind_invalid, ErrorCode::kInvalidRequest);
   }
   if (operation->state.stop_event_id.has_value()) {
     const auto terminal_stop = operation->terminal_stop_result();
@@ -2078,13 +1970,11 @@ Result<void> ResourceAddressedExecutionKernel::retire_operation_ownership_locked
     const bool discard_node_continuations) {
   auto* operation = find_active_operation_locked(operation_id);
   if (!operation)
-    return reject<void>("operation retirement has no resident owner", "operation_not_resident",
-                        ErrorCode::kMissingReference);
+    return reject<void>(ErrorReason::operation_not_resident, ErrorCode::kMissingReference);
   if (operation->has_pending_io_rule_response() ||
       operation->takeover_advance_in_flight || !operation->pending_motion_takeover.empty() ||
       !operation->next_motion_takeover.empty())
-    return reject<void>("accepted motion takeover ownership has not drained",
-                        "operation_effect_in_flight", ErrorCode::kInvalidStateTransition);
+    return reject<void>(ErrorReason::operation_effect_in_flight, ErrorCode::kInvalidStateTransition);
   const auto rules_retired = retire_io_rules_locked(*operation);
   if (!rules_retired.ok()) return rules_retired;
   auto owner_rows =
@@ -2217,14 +2107,12 @@ void ResourceAddressedExecutionKernel::CompleteOperationControlEffect(
       }
       // OD-450 (2): a cleanup refused only for now is started again on the
       // operation's next state change, never turned into a fault.
+      // Retryable for now: a pneumatic command not yet final, or the
+      // engine's completed evidence still being published.
       const auto retryable = [&] {
         if (result.control != OperationControlKind::kAcknowledgeCompleted || !result.error) return false;
-        const auto& details = result.error->details;
-        const auto reason = details.find("reason");
-        const auto reason_code = details.find("reason_code");
-        const auto retry = details.find("retryable");
-        return (reason != details.end() && reason->second == "pneumatic_command_not_final") ||
-               (reason_code != details.end() && retry != details.end() && retry->second == "true");
+        return HasReason(*result.error, ErrorReason::pneumatic_command_not_final) ||
+               HasReason(*result.error, ErrorReason::terminal_publication_in_progress);
       };
       if (result.accepted && result.control == OperationControlKind::kAcknowledgeCompleted)
         participant->completion_cleaned = true;
@@ -2232,9 +2120,7 @@ void ResourceAddressedExecutionKernel::CompleteOperationControlEffect(
         pending.retry_refused = true;
       } else if (!result.accepted) {
         const auto failure = result.error.value_or(
-            error(std::string(to_string(ErrorCode::kExecutionRejected)),
-                  std::string("subordinate rejected accepted ") + control_name(result.control),
-                  "subordinate_control_rejected"));
+            MakeError(ErrorCode::kExecutionRejected, ErrorReason::subordinate_control_rejected));
         participant->last_subordinate_error = failure;
         const auto public_participant = std::find_if(
             operation->state.participants.begin(), operation->state.participants.end(),
@@ -2319,18 +2205,15 @@ ResourceAddressedExecutionKernel::get_manual_control_availability(
   const auto valid = validate_operation_intent(intent);
   if (!valid.ok()) return Reply::Err(valid.error());
   if (intent.participants.front().execution_scope)
-    return reject<ResolvedManualControlAvailability>(
-        "manual availability requires a current direct target", "manual_handover_intent_invalid");
+    return reject<ResolvedManualControlAvailability>(ErrorReason::manual_handover_intent_invalid);
   const auto found = resolve_registration(intent, 0U);
   if (!found.ok()) return Reply::Err(found.error());
   if (!found.value().intrinsic_direct_control)
-    return reject<ResolvedManualControlAvailability>(
-        "manual availability requires an intrinsic direct target",
-        "direct_control_product_mismatch");
+    return reject<ResolvedManualControlAvailability>(ErrorReason::direct_control_product_mismatch);
   ResolvedManualControlAvailability result;
   const auto unavailable = [&](const ErrorDTO& error) {
-    const auto reason = error.details.find("reason");
-    result.unavailable_reason = reason == error.details.end() ? error.code : reason->second;
+    result.unavailable_reason =
+        error.reason ? std::string(link::EnumNameErrorReason(*error.reason)) : error.code;
     result.cleanup_required = false;
     return Reply::Ok(std::move(result));
   };
@@ -2347,8 +2230,7 @@ ResourceAddressedExecutionKernel::get_manual_control_availability(
   if (!ready.ok()) return unavailable(ready.error());
   const auto& binding = found.value().binding.value();
   if (!binding.control_path || !found.value().stop_readiness)
-    return unavailable(
-        {"manual_control_not_ready", "target has no current route/Stop readiness", {}});
+    return unavailable(MakeError("manual_control_not_ready"));
   const auto& control = *binding.control_path;
   const auto route = runtime_route_configuration_readbacks_.find(control.control_domain_id);
   if (runtime_route_configuration_publication_required_.contains(control.control_domain_id) ||
@@ -2358,8 +2240,7 @@ ResourceAddressedExecutionKernel::get_manual_control_availability(
             control.active_control_configuration_id ||
         route->second.active_configuration.active_control_configuration_generation !=
             control.active_control_configuration_generation)))
-    return unavailable(
-        {"runtime_route_configuration_not_ready", "target route is not current", {}});
+    return unavailable(MakeError("runtime_route_configuration_not_ready"));
   if (auto refusal = component_command_refusal_locked(found.value()); refusal.has_value())
     return unavailable(*refusal);
   std::vector<ResourceId> resources;
@@ -2368,12 +2249,12 @@ ResourceAddressedExecutionKernel::get_manual_control_availability(
   std::sort(resources.begin(), resources.end());
   std::lock_guard state_lock(state_mutex_);
   if (motion_admission_closed_locked())
-    return unavailable({"motion_admission_closed", "motion admission is closed", {}});
+    return unavailable(MakeError("motion_admission_closed"));
   if (handover) {
     const auto held = validate_manual_program_handover_locked(*handover);
     if (!held.ok()) return unavailable(held.error());
   } else if (program_cycle_claim_run_) {
-    return unavailable({"manual_handover_scope_stale", "a Program acquired the target", {}});
+    return unavailable(MakeError("manual_handover_scope_stale"));
   }
   for (const auto& [id, operation] : active_operations_) {
     (void)id;
@@ -2398,7 +2279,7 @@ ResourceAddressedExecutionKernel::get_manual_control_availability(
         !settled || operation->dispatch_effect_in_flight() ||
         operation->recovery_effect_in_flight || operation->pending_control ||
         operation->stop_effect_in_flight)
-      return unavailable({"manual_control_target_busy", "target operation is not settled", {}});
+      return unavailable(MakeError("manual_control_target_busy"));
     result.cleanup_required = true;
   }
   result.available = true;
@@ -2412,16 +2293,12 @@ ResourceAddressedExecutionKernel::resolve_manual_program_handover(
   const auto valid = validate_operation_intent(intent);
   if (!valid.ok()) return Reply::Err(valid.error());
   if (intent.participants.front().execution_scope) {
-    return reject<std::optional<ResolvedManualProgramHandover>>(
-        "manual handover requires one current direct-control target",
-        "manual_handover_intent_invalid");
+    return reject<std::optional<ResolvedManualProgramHandover>>(ErrorReason::manual_handover_intent_invalid);
   }
   auto manual = resolve_registration(intent, 0U);
   if (!manual.ok()) return Reply::Err(manual.error());
   if (!manual.value().intrinsic_direct_control) {
-    return reject<std::optional<ResolvedManualProgramHandover>>(
-        "manual handover requires an intrinsic direct-control binding",
-        "direct_control_product_mismatch");
+    return reject<std::optional<ResolvedManualProgramHandover>>(ErrorReason::direct_control_product_mismatch);
   }
   return resolve_manual_program_handover(manual.value());
 }
@@ -2434,21 +2311,17 @@ ResourceAddressedExecutionKernel::resolve_manual_program_handover(
   {
     std::lock_guard lock(state_mutex_);
     if (motion_admission_closed_locked()) {
-      return reject<std::optional<ResolvedManualProgramHandover>>(
-          "motion admission is closed", "motion_admission_closed");
+      return reject<std::optional<ResolvedManualProgramHandover>>(ErrorReason::motion_admission_closed);
     }
     if (!program_cycle_claim_run_) return Reply::Ok(std::nullopt);
     const auto& parent = *program_cycle_claim_run_;
     if (!parent.capture || !parent.capture->binding) {
-      return reject<std::optional<ResolvedManualProgramHandover>>(
-          "Program target mapping or hold is unavailable", "manual_handover_capture_unavailable");
+      return reject<std::optional<ResolvedManualProgramHandover>>(ErrorReason::manual_handover_capture_unavailable);
     }
     // L8: no manual handover while the claimed run is frozen (Halt, runner
     // loss, Forced Program End) until Execute or Reset.
     if (!manual_handover_allowed_locked()) {
-      return reject<std::optional<ResolvedManualProgramHandover>>(
-          "the Program is halted; manual handover waits for Execute or Reset",
-          "manual_handover_program_halted");
+      return reject<std::optional<ResolvedManualProgramHandover>>(ErrorReason::manual_handover_program_halted);
     }
     captured.emplace(ResolvedManualProgramHandover{*parent.capture, hold_revision_, {}});
   }
@@ -2468,8 +2341,7 @@ ResourceAddressedExecutionKernel::resolve_manual_program_handover(
             targets.begin(), targets.end(), effect.target,
             [](const auto& row, const auto& id) { return row.target < id; });
         if (target == targets.end() || target->target != effect.target) {
-          return reject<std::optional<ResolvedManualProgramHandover>>(
-              "captured producer has no exact Program target", "manual_handover_target_unresolved");
+          return reject<std::optional<ResolvedManualProgramHandover>>(ErrorReason::manual_handover_target_unresolved);
         }
         bool found = false;
         bool overlap = false;
@@ -2490,9 +2362,7 @@ ResourceAddressedExecutionKernel::resolve_manual_program_handover(
                   });
         }
         if (!found) {
-          return reject<std::optional<ResolvedManualProgramHandover>>(
-              "captured producer has no current physical target",
-              "manual_handover_target_unresolved");
+          return reject<std::optional<ResolvedManualProgramHandover>>(ErrorReason::manual_handover_target_unresolved);
         }
         cached = conflicts.emplace(effect.target, overlap).first;
       }
@@ -2517,29 +2387,25 @@ Result<void> ResourceAddressedExecutionKernel::validate_manual_program_handover_
       !program_cycle_claim_run_->capture ||
       program_cycle_claim_run_->capture->table != result.capture.table ||
       program_cycle_claim_run_->capture->binding != result.capture.binding) {
-    return reject<void>("Program hold changed or is not settled", "manual_handover_scope_stale");
+    return reject<void>(ErrorReason::manual_handover_scope_stale);
   }
   // L8 (APPROVED O2): refused while the claimed run is frozen.
   if (!manual_handover_allowed_locked()) {
-    return reject<void>("the Program is halted; manual handover waits for Execute or Reset",
-                        "manual_handover_program_halted");
+    return reject<void>(ErrorReason::manual_handover_program_halted);
   }
   if (hold_revision_ != result.hold_revision) {
-    return reject<void>("Program hold changed or is not settled", "manual_handover_scope_stale");
+    return reject<void>(ErrorReason::manual_handover_scope_stale);
   }
   const auto& run = *program_cycle_claim_run_;
   for (const auto index : result.producer_node_indices) {
     if (index >= run.hold.node_hold.size())
-      return reject<void>("a conflicting Program producer is running, stopping or faulted",
-                          "manual_handover_producer_not_held");
+      return reject<void>(ErrorReason::manual_handover_producer_not_held);
     // Ready producers never started, so they are as quiet as Held ones.
     const auto state = node_display_state_locked(run, index);
     if (state == ProgramNodeHoldStateDTO::kStopping)
-      return reject<void>("selected Stop effects have not settled",
-                          "manual_handover_stop_unsettled");
+      return reject<void>(ErrorReason::manual_handover_stop_unsettled);
     if (state != ProgramNodeHoldStateDTO::kHeld && state != ProgramNodeHoldStateDTO::kReady)
-      return reject<void>("a conflicting Program producer is running, stopping or faulted",
-                          "manual_handover_producer_not_held");
+      return reject<void>(ErrorReason::manual_handover_producer_not_held);
   }
   return Result<void>::Ok();
 }
@@ -2555,15 +2421,13 @@ Result<void> ResourceAddressedExecutionKernel::register_program_run_capture(
       !capture.claim_generation.nonzero() || capture.table == nullptr || !capture.binding ||
       capture.table->nodes.empty() || capture.table->nodes.size() > kMaxProgramTreeNodes ||
       capture.table->named_selections.size() > kMaxProgramExecutionGroups) {
-    return reject<void>("Program execution capture is incomplete or exceeds its finite bound",
-                        "program_execution_capture_invalid", ErrorCode::kInvalidRequest);
+    return reject<void>(ErrorReason::program_execution_capture_invalid, ErrorCode::kInvalidRequest);
   }
   if (capture.binding->program_binding_id != capture.program_binding_id ||
       capture.binding->program_revision != capture.program_revision ||
       capture.binding->retained_bundle_id != capture.retained_bundle_id ||
       capture.binding->graph_revision != capture.graph_revision) {
-    return reject<void>("Program capture Binding differs from its exact product",
-                        "program_execution_capture_binding_mismatch", ErrorCode::kInvalidRequest);
+    return reject<void>(ErrorReason::program_execution_capture_binding_mismatch, ErrorCode::kInvalidRequest);
   }
   // This validates a trusted composition input once, outside Stop/admission
   // ordering. Artifact provenance remains the sealed Program/Binding owner's
@@ -2575,14 +2439,12 @@ Result<void> ResourceAddressedExecutionKernel::register_program_run_capture(
         node.preemption_priority > 100U ||
         (index > 0U && !(capture.table->nodes[index - 1U].instance_id < node.instance_id)) ||
         node.target_effects.size() > kMaxProgramTargetEffects - effect_count) {
-      return reject<void>("Program execution nodes are not canonical and bounded",
-                          "program_execution_capture_nodes_invalid", ErrorCode::kInvalidRequest);
+      return reject<void>(ErrorReason::program_execution_capture_nodes_invalid, ErrorCode::kInvalidRequest);
     }
     if ((node.effective_operator_stop_policy != ProgramOperatorStopPolicy::kHold &&
          node.effective_operator_stop_policy != ProgramOperatorStopPolicy::kContinue) ||
         (node.parent_node_index && *node.parent_node_index >= capture.table->nodes.size()))
-      return reject<void>("Program Stop policy/topology is invalid",
-                          "program_execution_capture_nodes_invalid", ErrorCode::kInvalidRequest);
+      return reject<void>(ErrorReason::program_execution_capture_nodes_invalid, ErrorCode::kInvalidRequest);
     effect_count += node.target_effects.size();
     for (std::size_t effect = 0U; effect < node.target_effects.size(); ++effect) {
       const auto& value = node.target_effects[effect];
@@ -2590,9 +2452,7 @@ Result<void> ResourceAddressedExecutionKernel::register_program_run_capture(
           (effect > 0U && !(std::tie(node.target_effects[effect - 1U].target,
                                      node.target_effects[effect - 1U].capability_id) <
                             std::tie(value.target, value.capability_id)))) {
-        return reject<void>("Program execution effects are not canonical",
-                            "program_execution_capture_effects_invalid",
-                            ErrorCode::kInvalidRequest);
+        return reject<void>(ErrorReason::program_execution_capture_effects_invalid, ErrorCode::kInvalidRequest);
       }
     }
   }
@@ -2607,8 +2467,7 @@ Result<void> ResourceAddressedExecutionKernel::register_program_run_capture(
     if (const auto parent = capture.table->nodes[leaves[cursor]].parent_node_index)
       if (--child_counts[*parent] == 0U) leaves.push_back(*parent);
   if (leaves.size() != capture.table->nodes.size())
-    return reject<void>("Program parent topology is cyclic",
-                        "program_execution_capture_nodes_invalid", ErrorCode::kInvalidRequest);
+    return reject<void>(ErrorReason::program_execution_capture_nodes_invalid, ErrorCode::kInvalidRequest);
   std::size_t membership_count = 0U;
   for (std::size_t index = 0U; index < capture.table->named_selections.size(); ++index) {
     const auto& selection = capture.table->named_selections[index];
@@ -2621,9 +2480,7 @@ Result<void> ResourceAddressedExecutionKernel::register_program_run_capture(
         std::adjacent_find(selection.node_indices.begin(), selection.node_indices.end()) !=
             selection.node_indices.end() ||
         selection.node_indices.back() >= capture.table->nodes.size()) {
-      return reject<void>("Program execution selections are not canonical and bounded",
-                          "program_execution_capture_selections_invalid",
-                          ErrorCode::kInvalidRequest);
+      return reject<void>(ErrorReason::program_execution_capture_selections_invalid, ErrorCode::kInvalidRequest);
     }
     membership_count += selection.node_indices.size();
   }
@@ -2664,9 +2521,7 @@ Result<void> ResourceAddressedExecutionKernel::register_program_run_capture(
   {
     std::lock_guard state_lock(state_mutex_);
     if (!coordinates_current(*shared_capture)) {
-      return reject<void>(
-          "Program execution capture does not match the current owner/claim/product",
-          "program_execution_capture_stale", ErrorCode::kInvalidStateTransition);
+      return reject<void>(ErrorReason::program_execution_capture_stale, ErrorCode::kInvalidStateTransition);
     }
     auto& run = *program_cycle_claim_run_;
     if (!run.capture) {
@@ -2674,8 +2529,7 @@ Result<void> ResourceAddressedExecutionKernel::register_program_run_capture(
           std::any_of(active_operations_.begin(), active_operations_.end(), [&](const auto& item) {
             return item.second->state.program_run_id == shared_capture->program_run_id;
           })) {
-        return reject<void>("Program execution capture must precede all effects",
-                            "program_execution_capture_late", ErrorCode::kInvalidStateTransition);
+        return reject<void>(ErrorReason::program_execution_capture_late, ErrorCode::kInvalidStateTransition);
       }
       // L6: a Stop that arrived after the claim and before the capture set
       // the all-groups flag. It acts as a Stop just after the capture does
@@ -2706,14 +2560,12 @@ Result<void> ResourceAddressedExecutionKernel::register_program_run_capture(
       (previous->binding != candidate.binding &&
        (!previous->binding || !candidate.binding || *previous->binding != *candidate.binding)) ||
       (previous->table != candidate.table && *previous->table != *candidate.table)) {
-    return reject<void>("Program-run identity cannot be rebound to a different capture",
-                        "program_execution_capture_rebound", ErrorCode::kInvalidStateTransition);
+    return reject<void>(ErrorReason::program_execution_capture_rebound, ErrorCode::kInvalidStateTransition);
   }
   std::lock_guard state_lock(state_mutex_);
   if (!coordinates_current(candidate) || !program_cycle_claim_run_->capture ||
       program_cycle_claim_run_->capture->table != previous->table) {
-    return reject<void>("Program execution capture does not match the current owner/claim/product",
-                        "program_execution_capture_stale", ErrorCode::kInvalidStateTransition);
+    return reject<void>(ErrorReason::program_execution_capture_stale, ErrorCode::kInvalidStateTransition);
   }
   return Result<void>::Ok();
 }
@@ -2726,8 +2578,7 @@ Result<void> ResourceAddressedExecutionKernel::validate_program_node_claim(
       program_cycle_claim_run_->program_run_id != evidence.program_run_id ||
       program_cycle_claim_run_->claim_generation !=
           evidence.parent_program_cycle_claim_generation) {
-    return reject<void>("node transaction has no current Program capture",
-                        "program_node_parent_not_current", ErrorCode::kInvalidStateTransition);
+    return reject<void>(ErrorReason::program_node_parent_not_current, ErrorCode::kInvalidStateTransition);
   }
   const auto& nodes = program_cycle_claim_run_->capture->table->nodes;
   const auto node = std::lower_bound(
@@ -2735,14 +2586,12 @@ Result<void> ResourceAddressedExecutionKernel::validate_program_node_claim(
       [](const auto& row, const auto& id) { return row.instance_id.value() < id; });
   if (node == nodes.end() || node->instance_id.value() != evidence.node_instance_id ||
       node->owner_api != evidence.owner_api) {
-    return reject<void>("node transaction does not match its sealed owner API",
-                        "program_execution_scope_unknown", ErrorCode::kInvalidRequest);
+    return reject<void>(ErrorReason::program_execution_scope_unknown, ErrorCode::kInvalidRequest);
   }
   const auto& hold = program_cycle_claim_run_->hold;
   const auto index = static_cast<std::size_t>(node - nodes.begin());
   if (index >= hold.node_hold.size()) {
-    return reject<void>("node transaction has no current execution scope",
-                        "program_execution_scope_unknown", ErrorCode::kInvalidStateTransition);
+    return reject<void>(ErrorReason::program_execution_scope_unknown, ErrorCode::kInvalidStateTransition);
   }
   if (!program_node_effectively_running_locked(evidence.program_run_id, index) ||
       ((hold.frozen != RunFrozenLevel::kNone ||
@@ -2750,9 +2599,10 @@ Result<void> ResourceAddressedExecutionKernel::validate_program_node_claim(
             ProgramNodeHoldStateDTO::kRunning) &&
        !program_node_non_motion_locked(evidence.program_run_id, index))) {
     // OD-448: the fence's own typed code.
-    return Result<void>::Err({std::string(error_codes::kProgramNodeStopFenceActive),
-                              "node transaction is held by an accepted Program Stop",
-                              {{"hold_revision", std::to_string(hold_revision_)}}});
+    link::ErrorDetailsPreemptionT details;
+    details.hold_revision = static_cast<std::int64_t>(hold_revision_);
+    return Result<void>::Err(
+        MakeError(error_codes::kProgramNodeStopFenceActive, std::move(details)));
   }
   return Result<void>::Ok();
 }
@@ -2929,15 +2779,13 @@ Result<void> ResourceAddressedExecutionKernel::validate_program_execution_scope_
   // the run the Kernel holds, for every Program-binding operation, scoped or
   // not. Manual work has no run, so no run hold applies to it.
   if (intent.program_run_id && claim == nullptr)
-    return reject<void>("operation names a Program run the Kernel does not hold",
-                        "program_execution_capture_stale", ErrorCode::kInvalidStateTransition);
+    return reject<void>(ErrorReason::program_execution_capture_stale, ErrorCode::kInvalidStateTransition);
   // L9: the frozen run admits no motion. The first pass precedes product
   // resolution; the reservation pass repeats this check with independently
   // resolved kind/readiness for every participant.
   const bool run_frozen = claim != nullptr && claim->hold.frozen != RunFrozenLevel::kNone;
   if (run_frozen && non_motion_only.has_value() && !*non_motion_only)
-    return Result<void>::Err({std::string(error_codes::kProgramRunStopFenceActive),
-                              "the Program run is closed by an accepted Stop", {}});
+    return Result<void>::Err(MakeError(error_codes::kProgramRunStopFenceActive));
   const bool scoped = std::any_of(intent.participants.begin(), intent.participants.end(),
                                   [](const auto& row) { return row.execution_scope.has_value(); });
   if (!scoped && claim == nullptr) {
@@ -2947,23 +2795,20 @@ Result<void> ResourceAddressedExecutionKernel::validate_program_execution_scope_
     return Result<void>::Ok();
   }
   if (claim == nullptr || !claim->capture) {
-    return reject<void>("Program execution has no exact registered capture",
-                        "program_execution_capture_missing", ErrorCode::kInvalidStateTransition);
+    return reject<void>(ErrorReason::program_execution_capture_missing, ErrorCode::kInvalidStateTransition);
   }
   const auto& capture = *claim->capture;
   if (capture.program_revision != intent.program_revision ||
       capture.program_binding_id != intent.program_binding_id ||
       capture.graph_revision != intent.expected_graph_revision ||
       capture.retained_bundle_id != intent.expected_retained_bundle_id) {
-    return reject<void>("operation differs from its captured Program/Binding",
-                        "program_execution_capture_mismatch", ErrorCode::kInvalidRequest);
+    return reject<void>(ErrorReason::program_execution_capture_mismatch, ErrorCode::kInvalidRequest);
   }
   std::vector<std::uint32_t> scoped_node_indices;
   scoped_node_indices.reserve(intent.participants.size());
   for (const auto& participant : intent.participants) {
     if (!participant.execution_scope.has_value()) {
-      return reject<void>("captured Program effects require their original authored scope",
-                          "program_execution_scope_missing", ErrorCode::kInvalidRequest);
+      return reject<void>(ErrorReason::program_execution_scope_missing, ErrorCode::kInvalidRequest);
     }
     const auto& scope = *participant.execution_scope;
     const auto node = std::lower_bound(
@@ -2971,8 +2816,7 @@ Result<void> ResourceAddressedExecutionKernel::validate_program_execution_scope_
         [](const auto& row, const auto& id) { return row.instance_id < id; });
     if (node == capture.table->nodes.end() || node->instance_id != scope.node_instance_id ||
         (node->owner_api != "kernel.operation" && node->owner_api != "kernel.command_target")) {
-      return reject<void>("operation has no captured effectful node scope",
-                          "program_execution_scope_unknown", ErrorCode::kInvalidRequest);
+      return reject<void>(ErrorReason::program_execution_scope_unknown, ErrorCode::kInvalidRequest);
     }
     const auto index = static_cast<std::size_t>(node - capture.table->nodes.begin());
     scoped_node_indices.push_back(static_cast<std::uint32_t>(index));
@@ -2985,8 +2829,7 @@ Result<void> ResourceAddressedExecutionKernel::validate_program_execution_scope_
           (node_display_state_locked(*claim, static_cast<std::uint32_t>(index)) !=
                ProgramNodeHoldStateDTO::kRunning &&
            non_motion_only.has_value() && !*non_motion_only)))) {
-      return Result<void>::Err({std::string(error_codes::kProgramNodeStopFenceActive),
-                                "the authored node is held by an accepted Program Stop", {}});
+      return Result<void>::Err(MakeError(error_codes::kProgramNodeStopFenceActive));
     }
     const auto key = std::tie(participant.target, participant.required_capability_id);
     const auto effect =
@@ -2996,15 +2839,13 @@ Result<void> ResourceAddressedExecutionKernel::validate_program_execution_scope_
                          });
     if (effect == node->target_effects.end() ||
         std::tie(effect->target, effect->capability_id) != key || !effect->effectful) {
-      return reject<void>("operation target/capability is not a captured effectful association",
-                          "program_execution_scope_effect_mismatch", ErrorCode::kInvalidRequest);
+      return reject<void>(ErrorReason::program_execution_scope_effect_mismatch, ErrorCode::kInvalidRequest);
     }
   }
   std::sort(scoped_node_indices.begin(), scoped_node_indices.end());
   if (std::adjacent_find(scoped_node_indices.begin(), scoped_node_indices.end()) !=
       scoped_node_indices.end()) {
-    return reject<void>("operation repeats an authored node scope",
-                        "program_execution_scope_duplicate", ErrorCode::kInvalidRequest);
+    return reject<void>(ErrorReason::program_execution_scope_duplicate, ErrorCode::kInvalidRequest);
   }
   return Result<void>::Ok();
 }
@@ -3016,27 +2857,23 @@ ResourceAddressedExecutionKernel::resolve_program_selection_locked(
   if (!program_cycle_claim_run_.has_value() || !program_cycle_claim_run_->capture ||
       !program_cycle_claim_run_->capture->table ||
       request.program_run_id != program_cycle_claim_run_->program_run_id) {
-    return reject<Indices>("Program selection does not name the current captured owner/claim",
-                           "program_selection_stale", ErrorCode::kInvalidStateTransition);
+    return reject<Indices>(ErrorReason::program_selection_stale, ErrorCode::kInvalidStateTransition);
   }
   const auto& table = *program_cycle_claim_run_->capture->table;
   if (request.node_instance_id.has_value()) {
     if (!allow_node_release || !request.group_ids.empty()) {
-      return reject<Indices>("Exact node selection is exclusive to individual hold release",
-                             "program_selection_invalid", ErrorCode::kInvalidRequest);
+      return reject<Indices>(ErrorReason::program_selection_invalid, ErrorCode::kInvalidRequest);
     }
     const auto node = std::lower_bound(
         table.nodes.begin(), table.nodes.end(), *request.node_instance_id,
         [](const auto& row, const auto& id) { return row.instance_id < id; });
     if (node == table.nodes.end() || node->instance_id != *request.node_instance_id) {
-      return reject<Indices>("Program node is not present in the captured Program",
-                             "program_selection_unknown", ErrorCode::kInvalidRequest);
+      return reject<Indices>(ErrorReason::program_selection_unknown, ErrorCode::kInvalidRequest);
     }
     return Result<Indices>::Ok({static_cast<std::uint32_t>(node - table.nodes.begin())});
   }
   if (request.group_ids.empty() || request.group_ids.size() > kMaxProgramExecutionGroups) {
-    return reject<Indices>("Program selection must name a bounded nonempty group list",
-                           "program_selection_invalid", ErrorCode::kInvalidRequest);
+    return reject<Indices>(ErrorReason::program_selection_invalid, ErrorCode::kInvalidRequest);
   }
   std::vector<bool> selected(table.nodes.size(), false);
   for (const auto& group : request.group_ids) {
@@ -3048,8 +2885,7 @@ ResourceAddressedExecutionKernel::resolve_program_selection_locked(
         std::lower_bound(table.named_selections.begin(), table.named_selections.end(), group,
                          [](const auto& row, const auto& id) { return row.group_id < id; });
     if (found == table.named_selections.end() || found->group_id != group) {
-      return reject<Indices>("Program selection is not present in the captured Program",
-                             "program_selection_unknown", ErrorCode::kInvalidRequest);
+      return reject<Indices>(ErrorReason::program_selection_unknown, ErrorCode::kInvalidRequest);
     }
     for (const auto index : found->node_indices) selected[index] = true;
   }
@@ -3107,29 +2943,33 @@ void set_node_bit(std::vector<std::uint64_t>& bits, const std::size_t index) noe
 }
 
 [[nodiscard]] ErrorDTO release_block_error(const ProgramSelectionReleaseBlockReasonDTO blocker) {
-  std::string message;
+  using Typed = link::ErrorDetailsStateMismatchSelectionReleaseBlockReason;
+  link::ErrorDetailsStateMismatchT details;
   switch (blocker) {
     case ProgramSelectionReleaseBlockReasonDTO::kCellMotionAdmissionClosed:
-      message = "Cell motion admission is closed; Program Run or Resume remains blocked";
+      details.selection_release_block_reason = Typed::cell_motion_admission_closed;
       break;
     case ProgramSelectionReleaseBlockReasonDTO::kProgramRunAdmissionPending:
-      message = "A Program-run admission is pending; Program Run or Resume remains blocked";
+      details.selection_release_block_reason = Typed::program_run_admission_pending;
       break;
     case ProgramSelectionReleaseBlockReasonDTO::kProgramHaltActive:
-      message = "Program Halt is still active; Execute before Run or Resume";
+      details.selection_release_block_reason = Typed::program_halt_active;
       break;
     case ProgramSelectionReleaseBlockReasonDTO::kStopping:
-      message = "A Stop in the selected scope is still stopping";
+      details.selection_release_block_reason = Typed::stopping;
       break;
     case ProgramSelectionReleaseBlockReasonDTO::kStopUncontained:
+      details.selection_release_block_reason = Typed::stop_uncontained;
+      break;
     case ProgramSelectionReleaseBlockReasonDTO::kOperationResident:
+      details.selection_release_block_reason = Typed::operation_resident;
+      break;
     case ProgramSelectionReleaseBlockReasonDTO::kManualOperationActive:
-      break;  // Their own refusals (`program_release_refusal_locked`).
+      details.selection_release_block_reason = Typed::manual_operation_active;
+      break;
   }
-  return ErrorDTO{std::string(to_string(ErrorCode::kInvalidStateTransition)), std::move(message),
-                  {{"reason", "program_selection_not_releasable"},
-                   {"selection_release_block_reason",
-                    std::string(program_selection_release_block_reason_token(blocker))}}};
+  return MakeError(ErrorCode::kInvalidStateTransition,
+                   ErrorReason::program_selection_not_releasable, std::move(details));
 }
 
 }  // namespace
@@ -3273,12 +3113,8 @@ std::optional<ErrorDTO> ResourceAddressedExecutionKernel::program_release_refusa
   // C1 Revision.
   if (expected_hold_revision != hold_revision_) {
     if (halt_release)
-      return error(std::string(error_codes::kProgramHaltReleaseStale),
-                   "the Program hold changed after Execute was prepared",
-                   "program_halt_release_stale");
-    return error(std::string(error_codes::kProgramSelectionRevisionStale),
-                 "Program selection changed after Resume was prepared",
-                 "program_selection_revision_stale");
+      return MakeError(error_codes::kProgramHaltReleaseStale, ErrorReason::program_halt_release_stale);
+    return MakeError(error_codes::kProgramSelectionRevisionStale, ErrorReason::program_selection_revision_stale);
   }
   const auto blocker = program_release_blocker_locked(run, scope_nodes, halt_release);
   if (!blocker.has_value()) return std::nullopt;
@@ -3287,19 +3123,14 @@ std::optional<ErrorDTO> ResourceAddressedExecutionKernel::program_release_refusa
   switch (*blocker) {
     case ProgramSelectionReleaseBlockReasonDTO::kProgramRunAdmissionPending:
       if (halt_release)
-        return error(invalid, "a pre-Stop Program-run admission is still draining",
-                     "program_run_admission_in_flight");
+        return MakeError(invalid, ErrorReason::program_run_admission_in_flight);
       break;
     case ProgramSelectionReleaseBlockReasonDTO::kStopUncontained:
-      return error(invalid,
-                   "a Stop in the selected scope ended uncontained; Recover or Reset first",
-                   "program_selection_recovery_required");
+      return MakeError(invalid, ErrorReason::program_selection_recovery_required);
     case ProgramSelectionReleaseBlockReasonDTO::kOperationResident:
-      return error(invalid, "Selected operation requires exact recovery/retirement before release",
-                   "program_selection_recovery_required");
+      return MakeError(invalid, ErrorReason::program_selection_recovery_required);
     case ProgramSelectionReleaseBlockReasonDTO::kManualOperationActive:
-      return error(invalid, "a manual operation is on a robot of the released scope",
-                   "program_selection_manual_operation_active");
+      return MakeError(invalid, ErrorReason::program_selection_manual_operation_active);
     default:
       break;
   }
@@ -3440,9 +3271,7 @@ Result<ProgramExecutionScopeStateDTO> ResourceAddressedExecutionKernel::get_prog
   std::lock_guard state_lock(state_mutex_);
   if (!program_cycle_claim_run_.has_value() || !program_cycle_claim_run_->capture ||
       program_cycle_claim_run_->program_run_id != program_run_id) {
-    return reject<ProgramExecutionScopeStateDTO>("Program execution scope is not current",
-                                                 "program_execution_scope_unavailable",
-                                                 ErrorCode::kInvalidStateTransition);
+    return reject<ProgramExecutionScopeStateDTO>(ErrorReason::program_execution_scope_unavailable, ErrorCode::kInvalidStateTransition);
   }
   return Result<ProgramExecutionScopeStateDTO>::Ok(
       program_execution_scope_locked(*program_cycle_claim_run_));
@@ -3532,9 +3361,7 @@ Result<ProgramExecutionScopeStateDTO> ResourceAddressedExecutionKernel::start_pr
     const ProgramExecutionSelectionRequestDTO& request,
     const std::uint64_t expected_hold_revision) {
   if (request.node_instance_id.has_value()) {
-    return reject<ProgramExecutionScopeStateDTO>(
-        "Exact node selection is exclusive to individual hold release",
-        "program_selection_invalid", ErrorCode::kInvalidRequest);
+    return reject<ProgramExecutionScopeStateDTO>(ErrorReason::program_selection_invalid, ErrorCode::kInvalidRequest);
   }
   // L2: Run is the same release as Resume (see release_program_selection).
   return release_program_selection(request, expected_hold_revision);
@@ -3620,9 +3447,7 @@ Result<ProgramExecutionScopeStateDTO> ResourceAddressedExecutionKernel::release_
     if (child.empty() || node == nodes.end() || node->instance_id.value() != child ||
         std::binary_search(selection.value().begin(), selection.value().end(),
                            static_cast<std::uint32_t>(node - nodes.begin()))) {
-      return reject<ProgramExecutionScopeStateDTO>(
-          "selected Program transactions are still unresolved", "program_children_unsettled",
-          ErrorCode::kInvalidStateTransition);
+      return reject<ProgramExecutionScopeStateDTO>(ErrorReason::program_children_unsettled, ErrorCode::kInvalidStateTransition);
     }
   }
   // §4.1 C1-C4 (with the existing block reasons; frozen refuses Resume).
@@ -3631,9 +3456,7 @@ Result<ProgramExecutionScopeStateDTO> ResourceAddressedExecutionKernel::release_
     return Result<ProgramExecutionScopeStateDTO>::Err(std::move(*refusal));
   if (all_running) return Result<ProgramExecutionScopeStateDTO>::Ok(program_execution_scope_locked(run));
   if (selection.value().empty()) {
-    return reject<ProgramExecutionScopeStateDTO>("Selected scope is not held",
-                                                 "program_selection_not_releasable",
-                                                 ErrorCode::kInvalidStateTransition);
+    return reject<ProgramExecutionScopeStateDTO>(ErrorReason::program_selection_not_releasable, ErrorCode::kInvalidStateTransition);
   }
   // Ordinary Run/Resume: the released nodes' bound resources are the
   // candidate scope; each later operation is rechecked at its own admission.
@@ -3666,9 +3489,7 @@ Result<std::optional<ProgramExecutionScopeStateDTO>> ResourceAddressedExecutionK
   // takes this lock, so waiting here cannot delay it.
   std::lock_guard admission_lock(admission_lock_);
   if (!unsettled_children_of_run(*cell_admission_owner_, program_run_id).empty()) {
-    return reject<std::optional<ProgramExecutionScopeStateDTO>>("Program transactions are still unresolved",
-                                                 "program_children_unsettled",
-                                                 ErrorCode::kInvalidStateTransition);
+    return reject<std::optional<ProgramExecutionScopeStateDTO>>(ErrorReason::program_children_unsettled, ErrorCode::kInvalidStateTransition);
   }
   std::lock_guard state_lock(state_mutex_);
   // A cell latch refuses Program resume.
@@ -3704,9 +3525,7 @@ Result<RuntimeScaleAcceptedDTO> ResourceAddressedExecutionKernel::set_runtime_sc
   if (request.request_context.source_label.empty() || !request.operation_id.nonzero() ||
       !request.expected_operation_revision.nonzero() || !std::isfinite(request.scale) ||
       request.scale < 0.0 || request.scale > 1.0 || !request.attribution.locally_valid()) {
-    return reject<RuntimeScaleAcceptedDTO>("runtime-scale request is malformed",
-                                           "runtime_scale_request_invalid",
-                                           ErrorCode::kInvalidRequest);
+    return reject<RuntimeScaleAcceptedDTO>(ErrorReason::runtime_scale_request_invalid, ErrorCode::kInvalidRequest);
   }
 
   struct ScaleEffectTarget final {
@@ -3735,9 +3554,7 @@ Result<RuntimeScaleAcceptedDTO> ResourceAddressedExecutionKernel::set_runtime_sc
     }
     auto* active_operation = find_active_operation_locked(request.operation_id);
     if (active_operation == nullptr) {
-      return reject<RuntimeScaleAcceptedDTO>("runtime scale names a non-resident operation",
-                                             "operation_not_resident",
-                                             ErrorCode::kMissingReference);
+      return reject<RuntimeScaleAcceptedDTO>(ErrorReason::operation_not_resident, ErrorCode::kMissingReference);
     }
     // Like Stop, runtime scale resolves to the operation's current revision;
     // the caller's expected revision is informational.
@@ -3748,21 +3565,16 @@ Result<RuntimeScaleAcceptedDTO> ResourceAddressedExecutionKernel::set_runtime_sc
                              !participant.binding.value().control_path ||
                              !participant.binding.value().control_path->runtime_scale_qualification;
                     })) {
-      return reject<RuntimeScaleAcceptedDTO>(
-          "the exact operation binding has no qualified runtime scaling",
-          "runtime_scale_unsupported", ErrorCode::kUnsupportedCapability);
+      return reject<RuntimeScaleAcceptedDTO>(ErrorReason::runtime_scale_unsupported, ErrorCode::kUnsupportedCapability);
     }
     for (const auto& participant : active_operation->participants) {
       const auto availability = runtime_scale_availability_of(participant.engine);
       if (availability == RuntimeScaleMechanismAvailability::kLaneUnsupported) {
-        return reject<RuntimeScaleAcceptedDTO>(
-            "the participant's controller cannot apply a runtime scale",
-            "runtime_scale_unsupported", ErrorCode::kUnsupportedCapability);
+        return reject<RuntimeScaleAcceptedDTO>(ErrorReason::runtime_scale_unsupported, ErrorCode::kUnsupportedCapability);
       }
       if (availability == RuntimeScaleMechanismAvailability::kControllerNotListening) {
-        return reject<RuntimeScaleAcceptedDTO>(
-            "the participant's controller is not listening for runtime scale input",
-            kRuntimeScaleControllerNotListening, ErrorCode::kUnsupportedCapability);
+        return reject<RuntimeScaleAcceptedDTO>(ErrorReason::runtime_scale_controller_not_listening,
+                                  ErrorCode::kUnsupportedCapability);
       }
     }
     // OD-72: latest value wins. A speed change is never refused as busy or
@@ -3776,14 +3588,10 @@ Result<RuntimeScaleAcceptedDTO> ResourceAddressedExecutionKernel::set_runtime_sc
     if (state != OperationStateKind::kPlanning && state != OperationStateKind::kValidating &&
         state != OperationStateKind::kPrepared && state != OperationStateKind::kDispatching &&
         state != OperationStateKind::kExecuting) {
-      return reject<RuntimeScaleAcceptedDTO>(
-          "runtime scale is invalid for the current operation state", "runtime_scale_state_invalid",
-          ErrorCode::kInvalidStateTransition);
+      return reject<RuntimeScaleAcceptedDTO>(ErrorReason::runtime_scale_state_invalid, ErrorCode::kInvalidStateTransition);
     }
     if (current_generation.value() == std::numeric_limits<std::uint64_t>::max()) {
-      return reject<RuntimeScaleAcceptedDTO>("runtime-scale generation space is exhausted",
-                                             "runtime_scale_generation_exhausted",
-                                             ErrorCode::kInternalError);
+      return reject<RuntimeScaleAcceptedDTO>(ErrorReason::runtime_scale_generation_exhausted, ErrorCode::kInternalError);
     }
 
     const RuntimeScaleGeneration next_generation(current_generation.value() + 1U);
@@ -3899,9 +3707,7 @@ Result<RuntimeScaleAcceptedDTO> ResourceAddressedExecutionKernel::set_runtime_sc
         return target.engine->set_runtime_scale(target.command);
       } catch (...) {
         return Result<ResolvedRuntimeScaleAcceptedDTO>::Err(
-            error(std::string(to_string(ErrorCode::kInvariantViolation)),
-                  "participant runtime-scale outcome is unknown",
-                  "runtime_scale_effect_outcome_unknown"));
+            MakeError(ErrorCode::kInvariantViolation, ErrorReason::runtime_scale_effect_outcome_unknown));
       }
     }();
     if (!commanded.ok()) {
@@ -3934,9 +3740,7 @@ Result<RuntimeScaleAcceptedDTO> ResourceAddressedExecutionKernel::set_runtime_sc
         std::abs(exact.commanded_scale - resolved_command.requested_scale) <= 1e-12;
     if (!acceptance_matches) {
       mark_failed(target.engine,
-                  error(std::string(to_string(ErrorCode::kInvariantViolation)),
-                        "participant engine returned mismatched runtime-scale acceptance",
-                        "runtime_scale_acceptance_mismatch"),
+                  MakeError(ErrorCode::kInvariantViolation, ErrorReason::runtime_scale_acceptance_mismatch),
                   "runtime_scale_acceptance_mismatch");
     }
     // Status follows from the reconcile poll (apply_runtime_scale_status).
@@ -3951,9 +3755,7 @@ Result<RuntimeScaleControlAcceptedDTO> ResourceAddressedExecutionKernel::set_run
        (request.selector.component_id.empty() || request.selector.command_target_id.empty())) ||
       !std::isfinite(request.scale) || request.scale < 0.0 || request.scale > 1.0 ||
       !request.attribution.locally_valid()) {
-    return reject<RuntimeScaleControlAcceptedDTO>("runtime-scale control request is malformed",
-                                                  "runtime_scale_control_request_invalid",
-                                                  ErrorCode::kInvalidRequest);
+    return reject<RuntimeScaleControlAcceptedDTO>(ErrorReason::runtime_scale_control_request_invalid, ErrorCode::kInvalidRequest);
   }
 
   // Lock scope: state_mutex_ only, one section. Execute reads the setting
@@ -3987,9 +3789,7 @@ Result<RuntimeScaleControlAcceptedDTO> ResourceAddressedExecutionKernel::set_run
     if (replay != runtime_scale_control_replay_ledger_.end()) {
       if (replay->request != request) {
         return Result<RuntimeScaleControlAcceptedDTO>::Err(
-            error("request_id_conflict",
-                  "runtime-scale control request ID was reused with different intent",
-                  "request_id_conflict"));
+            MakeError("request_id_conflict", ErrorReason::request_id_conflict));
       }
       auto accepted = replay->accepted;
       accepted.replay_status = RequestReplayStatusDTO::kReplayedExact;
@@ -4010,9 +3810,7 @@ Result<RuntimeScaleControlAcceptedDTO> ResourceAddressedExecutionKernel::set_run
                                         ? RuntimeScaleControlGeneration(0U)
                                         : setting->generation;
     if (current_generation.value() == std::numeric_limits<std::uint64_t>::max()) {
-      return reject<RuntimeScaleControlAcceptedDTO>(
-          "runtime-scale control generation space is exhausted",
-          "runtime_scale_control_generation_exhausted", ErrorCode::kInternalError);
+      return reject<RuntimeScaleControlAcceptedDTO>(ErrorReason::runtime_scale_control_generation_exhausted, ErrorCode::kInternalError);
     }
 
     // Validate the exact scope setting plus the per-member effective settings
@@ -4042,9 +3840,7 @@ Result<RuntimeScaleControlAcceptedDTO> ResourceAddressedExecutionKernel::set_run
       if (same_scope != runtime_scale_control_settings_.end()) {
         if (target.members.size() == 1U &&
             same_scope->generation.value() == std::numeric_limits<std::uint64_t>::max()) {
-          return reject<RuntimeScaleControlAcceptedDTO>(
-              "runtime-scale member generation space is exhausted",
-              "runtime_scale_control_generation_exhausted", ErrorCode::kInternalError);
+          return reject<RuntimeScaleControlAcceptedDTO>(ErrorReason::runtime_scale_control_generation_exhausted, ErrorCode::kInternalError);
         }
         continue;
       }
@@ -4062,18 +3858,14 @@ Result<RuntimeScaleControlAcceptedDTO> ResourceAddressedExecutionKernel::set_run
     }
     if (projected_setting_count > registrations_.size() + kMaxProgramExecutionGroups ||
         projected_memberships > kMaxProgramExecutionMemberships) {
-      return reject<RuntimeScaleControlAcceptedDTO>(
-          "runtime-scale control setting capacity is exhausted",
-          "runtime_scale_control_capacity_exhausted", ErrorCode::kInvalidStateTransition);
+      return reject<RuntimeScaleControlAcceptedDTO>(ErrorReason::runtime_scale_control_capacity_exhausted, ErrorCode::kInvalidStateTransition);
     }
     const auto projected = runtime_scale_control_locked(request.selector, false);
     if (!projected.ok()) {
       return Result<RuntimeScaleControlAcceptedDTO>::Err(projected.error());
     }
     if (!projected.value().supported || projected.value().frozen) {
-      return Result<RuntimeScaleControlAcceptedDTO>::Err(projected.value().reason.value_or(error(
-          std::string(to_string(ErrorCode::kInvalidStateTransition)),
-          "runtime-scale control is not currently available", "runtime_scale_control_unavailable")));
+      return Result<RuntimeScaleControlAcceptedDTO>::Err(projected.value().reason.value_or(MakeError(ErrorCode::kInvalidStateTransition, ErrorReason::runtime_scale_control_unavailable)));
     }
     accepted.accepted_at_ns = clock_.now();
     accepted.control_generation = RuntimeScaleControlGeneration(current_generation.value() + 1U);
@@ -4349,9 +4141,7 @@ Result<void> ResourceAddressedExecutionKernel::apply_runtime_scale_status(
     participant.state = RuntimeScaleApplicationState::kFailed;
     status.state = RuntimeScaleApplicationState::kFailed;
     participant.error =
-        error(std::string(to_string(ErrorCode::kInvariantViolation)),
-              "participant engine returned runtime-scale status for another binding",
-              "runtime_scale_status_identity_mismatch");
+        MakeError(ErrorCode::kInvariantViolation, ErrorReason::runtime_scale_status_identity_mismatch);
     status.updated_at_ns = clock_.now();
     return retain_runtime_scale_observation_locked(*active_operation, std::move(status),
                                                    "runtime_scale_status_identity_mismatch");
@@ -4362,9 +4152,7 @@ Result<void> ResourceAddressedExecutionKernel::apply_runtime_scale_status(
   if (resolved_status.accepted_generation != status.runtime_scale_generation) {
     participant.state = RuntimeScaleApplicationState::kFailed;
     status.state = RuntimeScaleApplicationState::kFailed;
-    participant.error = error(std::string(to_string(ErrorCode::kInvariantViolation)),
-                              "participant engine advanced an unrequested runtime-scale generation",
-                              "runtime_scale_status_generation_mismatch");
+    participant.error = MakeError(ErrorCode::kInvariantViolation, ErrorReason::runtime_scale_status_generation_mismatch);
     status.updated_at_ns = clock_.now();
     return retain_runtime_scale_observation_locked(*active_operation, std::move(status),
                                                    "runtime_scale_status_generation_mismatch");
@@ -4387,9 +4175,7 @@ Result<void> ResourceAddressedExecutionKernel::apply_runtime_scale_status(
     // invalid provider scalars into the live owner projection.
     participant.state = RuntimeScaleApplicationState::kFailed;
     status.state = RuntimeScaleApplicationState::kFailed;
-    participant.error = error(std::string(to_string(ErrorCode::kInvariantViolation)),
-                              "participant engine returned invalid runtime-scale values",
-                              "runtime_scale_status_invalid");
+    participant.error = MakeError(ErrorCode::kInvariantViolation, ErrorReason::runtime_scale_status_invalid);
     status.updated_at_ns = clock_.now();
     return retain_runtime_scale_observation_locked(*active_operation, std::move(status),
                                                    "runtime_scale_status_invalid");
@@ -4412,9 +4198,7 @@ Result<void> ResourceAddressedExecutionKernel::apply_runtime_scale_status(
     participant.state = RuntimeScaleApplicationState::kFailed;
     status.state = RuntimeScaleApplicationState::kFailed;
     if (stale && !participant.error.has_value()) {
-      participant.error = error(std::string(to_string(ErrorCode::kExecutionRejected)),
-                                "runtime-scale applied-state acknowledgement is stale",
-                                "runtime_scale_acknowledgement_stale");
+      participant.error = MakeError(ErrorCode::kExecutionRejected, ErrorReason::runtime_scale_acknowledgement_stale);
     }
   } else {
     participant.state = resolved_status.state;
@@ -4443,19 +4227,15 @@ Result<void> ResourceAddressedExecutionKernel::apply_runtime_scale_status(
 Result<RuntimeScaleStatusDTO> ResourceAddressedExecutionKernel::get_runtime_scale(
     const OperationNumber& operation_id) const {
   if (!operation_id.nonzero()) {
-    return reject<RuntimeScaleStatusDTO>("operation identity is empty", "operation_id_empty",
-                                         ErrorCode::kInvalidRequest);
+    return reject<RuntimeScaleStatusDTO>(ErrorReason::operation_id_empty, ErrorCode::kInvalidRequest);
   }
   std::lock_guard state_lock(state_mutex_);
   const auto* active_operation = find_active_operation_locked(operation_id);
   if (active_operation == nullptr) {
-    return reject<RuntimeScaleStatusDTO>("operation is not resident", "operation_not_resident",
-                                         ErrorCode::kMissingReference);
+    return reject<RuntimeScaleStatusDTO>(ErrorReason::operation_not_resident, ErrorCode::kMissingReference);
   }
   if (!active_operation->runtime_scale_status.has_value()) {
-    return reject<RuntimeScaleStatusDTO>("operation binding has no qualified runtime scaling",
-                                         "runtime_scale_unsupported",
-                                         ErrorCode::kUnsupportedCapability);
+    return reject<RuntimeScaleStatusDTO>(ErrorReason::runtime_scale_unsupported, ErrorCode::kUnsupportedCapability);
   }
   return Result<RuntimeScaleStatusDTO>::Ok(*active_operation->runtime_scale_status);
 }

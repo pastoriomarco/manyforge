@@ -5,6 +5,7 @@
 #include <manyforge_core/types/error_code.hpp>
 #include <manyforge_core/types/motion_spec.hpp>
 #include <manyforge_core/types/trajectory_dto.hpp>
+#include <manyforge_core/types/typed_error.hpp>
 #include <optional>
 #include <stdexcept>
 
@@ -33,9 +34,7 @@ inline Result<MotionResumeIntent> capture_motion_resume_intent(
       !std::all_of(milestones.begin(), milestones.end(),
                    [](double time) { return std::isfinite(time) && time >= 0.0; })) {
     return Result<MotionResumeIntent>::Err(
-        ErrorDTO{kErrorExecutionRejected,
-                 "Cartesian continuation lacks exact original-path progress",
-                 {{"reason", "cartesian_resume_progress_unavailable"}}});
+        MakeError(kErrorExecutionRejected, ErrorReason::cartesian_resume_progress_unavailable));
   }
   // Consume reached intermediate visits, but an interrupted node retains its
   // final target until normal execution reports success. Repositioning after
@@ -52,7 +51,7 @@ inline ResolvedMotionSpecDTO resume_motion_from_current_tcp(const MotionResumeIn
   if (auto* path = std::get_if<CartesianPathDTO>(&motion)) {
     if (intent.next_cartesian_waypoint == 0U ||
         intent.next_cartesian_waypoint >= path->waypoints.size())
-      throw std::invalid_argument("Cartesian continuation was not captured from a valid source");
+      throw ProblemError("next_cartesian_waypoint", ProblemKind::out_of_range);
     path->waypoints.erase(path->waypoints.begin(),
                           path->waypoints.begin() + intent.next_cartesian_waypoint);
     path->waypoints.insert(path->waypoints.begin(), current_tcp);

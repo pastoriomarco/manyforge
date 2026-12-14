@@ -31,7 +31,8 @@ caches and diagnosis. Despite its name, operating this workbench requires no
 private development docs.
 
 **Prerequisites.** A Linux host, amd64 or arm64 (Jetson AGX Thor and Orin
-with JetPack 7.2.1 included), with Docker Engine and Python 3, network access
+with JetPack 7.2.1 included), with Docker Engine and bash (no host Python
+needed — launcher helpers run from the ManyForge image), network access
 and at least 10 GB of free disk. Options 2 and 3 also need Git and 16 GB of
 RAM for the C++ build; option 3 also needs the Compose v2 plugin and BuildKit.
 

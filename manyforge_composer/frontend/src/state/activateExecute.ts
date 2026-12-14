@@ -152,7 +152,7 @@ export function stepProgress(
       failures.push({ componentId, text: actionResultText(last), ...(last.error ? { code: last.error.code } : {}) });
     } else if (!reached(state)) {
       if (stopped && groupFinished && !ran(state)) {
-        failures.push({ componentId, text: codedErrorText({ code: 'component_action_interrupted_by_stop', message: '' }) });
+        failures.push({ componentId, text: codedErrorText({ code: 'component_action_interrupted_by_stop' }) });
       } else done = false;
     }
   }

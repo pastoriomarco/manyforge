@@ -15,26 +15,24 @@ namespace {
 
 namespace core = manyforge::core;
 
-[[noreturn]] void Fail(const std::string &detail) {
-  throw ManagerApplyFenceCoordinatorError(detail);
-}
-
-[[nodiscard]] std::string ExceptionDetail(const std::string &prefix,
-                                          const std::exception &error) {
-  return prefix + ": " + error.what();
+[[noreturn]] void Fail(std::string path, const core::ProblemKind kind) {
+  throw ManagerApplyFenceCoordinatorError(std::move(path), kind);
 }
 
 [[noreturn]] void FailUncertain(
-    std::string detail, const ManagerApplyFenceUncertaintyPhase phase,
+    std::string path, const core::ProblemKind kind,
+    const ManagerApplyFenceUncertaintyPhase phase,
     const bool acquire_invoked_in_this_call,
     const core::ApplyFenceAcquireAttemptQueryDTO &query,
     std::optional<core::ConfigurationFenceAcceptedDTO> observed_acceptance =
         std::nullopt,
     std::optional<core::ApplyFenceAcquireAttemptReconcileResultDTO>
-        observed_reconciliation = std::nullopt) {
+        observed_reconciliation = std::nullopt,
+    std::optional<core::ErrorDTO> cause = std::nullopt) {
   throw ManagerApplyFenceEffectUncertainError(
-      std::move(detail), phase, acquire_invoked_in_this_call, query,
-      std::move(observed_acceptance), std::move(observed_reconciliation));
+      std::move(path), kind, phase, acquire_invoked_in_this_call, query,
+      std::move(observed_acceptance), std::move(observed_reconciliation),
+      std::move(cause));
 }
 
 struct PreparedFence final {
@@ -50,32 +48,33 @@ PrepareFence(const SqliteManagerApplyJournal &apply_journal,
              const ManagerApplyFenceExpectationDTO &expectation,
              const manyforge::deployment::SiteFacts &site_facts) {
   if (!apply_intent.valid()) {
-    Fail("initial Apply intent is invalid");
+    Fail("apply_intent", core::ProblemKind::invalid_value);
   }
   if (expectation.expected_fence_generation.value() ==
       std::numeric_limits<std::uint64_t>::max()) {
-    Fail("Apply-fence predecessor generation has no valid successor");
+    Fail("expectation.expected_fence_generation",
+         core::ProblemKind::out_of_range);
   }
   if (apply_intent.cell_id != apply_journal.cell_id()) {
-    Fail("initial Apply intent belongs to a different journal cell");
+    Fail("apply_intent.cell_id", core::ProblemKind::mismatch);
   }
   const auto &old_value = predecessor.value();
   const auto &new_value = candidate.value();
   if (old_value.cell_graph.cell_id != apply_intent.cell_id ||
       new_value.cell_graph.cell_id != apply_intent.cell_id) {
-    Fail("sealed Apply bundles do not match the durable intent cell");
+    Fail("retained_bundle.cell_graph.cell_id", core::ProblemKind::mismatch);
   }
   if (predecessor.retained_bundle_id() !=
           apply_intent.expected_active_projection_revision.retained_bundle_id ||
       old_value.cell_graph.graph_revision !=
           apply_intent.expected_active_projection_revision.graph_revision) {
-    Fail("sealed predecessor does not match the durable Apply intent");
+    Fail("predecessor_bundle", core::ProblemKind::mismatch);
   }
   if (candidate.retained_bundle_id() !=
           apply_intent.candidate_retained_bundle_id ||
       new_value.cell_graph.graph_revision !=
           apply_intent.candidate_graph_revision) {
-    Fail("sealed candidate does not match the durable Apply intent");
+    Fail("candidate_bundle", core::ProblemKind::mismatch);
   }
 
   const auto authored_scope =
@@ -99,8 +98,7 @@ PrepareFence(const SqliteManagerApplyJournal &apply_journal,
       !contains(scope.domains, authored_scope.domains) ||
       !contains(scope.bindings, authored_scope.bindings) ||
       !contains(scope.resources, authored_scope.resources)) {
-    Fail(
-        "actual Apply fence scope omits the immutable authored change closure");
+    Fail("fence_scope", core::ProblemKind::incomplete);
   }
   // The per-component decision is fixed with the scope, before any fence or
   // runtime effect: later phases execute it, they never re-derive it.
@@ -109,15 +107,15 @@ PrepareFence(const SqliteManagerApplyJournal &apply_journal,
                                                           site_facts);
   if (!manyforge::deployment::apply_component_delta_is_fenced(component_delta,
                                                               scope)) {
-    Fail("Apply changes a component runtime outside its derived fence scope");
+    Fail("component_delta", core::ProblemKind::not_allowed);
   }
   // A child detached from a removed or changed parent must stay placed at a
   // verified candidate pose; this refuses before any fence or effect.
   try {
     static_cast<void>(manyforge::deployment::detached_attachment_children(
         old_value.cell_graph, new_value.cell_graph));
-  } catch (const manyforge::deployment::ApplyComponentDeltaError &error) {
-    Fail(error.what());
+  } catch (const manyforge::deployment::ApplyComponentDeltaError &) {
+    Fail("component_delta", core::ProblemKind::graph_shape);
   }
   ManagerApplyAffectedScopeDTO affected_scope{
       apply_intent.apply_id,
@@ -140,8 +138,7 @@ PrepareFence(const SqliteManagerApplyJournal &apply_journal,
       "component-manager named Apply affected-scope admission",
   };
   if (!affected_scope.valid() || !fence_intent.valid()) {
-    Fail("Manager-owned Apply-fence expectation is incoherent with the "
-         "derived scope");
+    Fail("fence_expectation", core::ProblemKind::invalid_value);
   }
   return {std::move(affected_scope), std::move(fence_intent)};
 }
@@ -153,7 +150,7 @@ RecoveryQuery(const PersistedManagerApplyFenceAttempt &attempt) {
       attempt.fence_attempt_digest,
   };
   if (!query.valid()) {
-    Fail("durable Apply-fence attempt cannot form a valid recovery query");
+    Fail("apply_fence_attempt", core::ProblemKind::invalid_value);
   }
   return query;
 }
@@ -172,21 +169,19 @@ RecoveryQuery(const PersistedManagerApplyFenceAttempt &attempt) {
         attempt.fence_intent.owner_transaction.apply_generation,
         attempt.fence_attempt_digest, accepted_fence);
   } catch (const std::exception &error) {
-    FailUncertain(
-        ExceptionDetail(
-            "Kernel fence may be held but its acceptance could not be "
-            "persisted",
-            error),
-        ManagerApplyFenceUncertaintyPhase::kAcceptancePersistence,
-        acquire_invoked_in_this_call, query, accepted_fence,
-        observed_reconciliation);
+    FailUncertain("journal.fence_acceptance",
+                  core::ProblemKind::integrity_failed,
+                  ManagerApplyFenceUncertaintyPhase::kAcceptancePersistence,
+                  acquire_invoked_in_this_call, query, accepted_fence,
+                  observed_reconciliation,
+                  ManagerCauseOf(error, "apply_fence_effect_unknown",
+                                 "component_manager"));
   } catch (...) {
-    FailUncertain(
-        "Kernel fence may be held but acceptance persistence raised a "
-        "non-standard exception",
-        ManagerApplyFenceUncertaintyPhase::kAcceptancePersistence,
-        acquire_invoked_in_this_call, query, accepted_fence,
-        observed_reconciliation);
+    FailUncertain("journal.fence_acceptance",
+                  core::ProblemKind::integrity_failed,
+                  ManagerApplyFenceUncertaintyPhase::kAcceptancePersistence,
+                  acquire_invoked_in_this_call, query, accepted_fence,
+                  observed_reconciliation);
   }
 }
 
@@ -201,23 +196,21 @@ RecoveryQuery(const PersistedManagerApplyFenceAttempt &attempt) {
   try {
     accepted_fence = kernel_fence.Acquire(attempt.fence_intent);
   } catch (const std::exception &error) {
-    FailUncertain(
-        ExceptionDetail("Kernel Apply-fence Acquire outcome is unknown", error),
-        ManagerApplyFenceUncertaintyPhase::kAcquireCall, true, query,
-        std::nullopt, observed_reconciliation);
+    FailUncertain("kernel.acquire", core::ProblemKind::integrity_failed,
+                  ManagerApplyFenceUncertaintyPhase::kAcquireCall, true, query,
+                  std::nullopt, observed_reconciliation,
+                  ManagerCauseOf(error, "apply_fence_effect_unknown",
+                                 "component_manager"));
   } catch (...) {
-    FailUncertain(
-        "Kernel Apply-fence Acquire raised a non-standard exception; its "
-        "outcome is unknown",
-        ManagerApplyFenceUncertaintyPhase::kAcquireCall, true, query,
-        std::nullopt, observed_reconciliation);
+    FailUncertain("kernel.acquire", core::ProblemKind::integrity_failed,
+                  ManagerApplyFenceUncertaintyPhase::kAcquireCall, true, query,
+                  std::nullopt, observed_reconciliation);
   }
 
   if (!accepted_fence->matches(attempt.fence_intent)) {
-    FailUncertain(
-        "Kernel returned an invalid or mismatched Apply-fence acceptance",
-        ManagerApplyFenceUncertaintyPhase::kAcquireResponse, true, query,
-        *accepted_fence, observed_reconciliation);
+    FailUncertain("kernel.acquire", core::ProblemKind::mismatch,
+                  ManagerApplyFenceUncertaintyPhase::kAcquireResponse, true,
+                  query, *accepted_fence, observed_reconciliation);
   }
 
   return PersistAcceptance(journal, attempt, *accepted_fence, query, true,
@@ -227,13 +220,17 @@ RecoveryQuery(const PersistedManagerApplyFenceAttempt &attempt) {
 } // namespace
 
 ManagerApplyFenceEffectUncertainError::ManagerApplyFenceEffectUncertainError(
-    std::string detail, const ManagerApplyFenceUncertaintyPhase phase,
+    std::string path, const core::ProblemKind kind,
+    const ManagerApplyFenceUncertaintyPhase phase,
     const bool acquire_invoked_in_this_call,
     core::ApplyFenceAcquireAttemptQueryDTO recovery_query,
     std::optional<core::ConfigurationFenceAcceptedDTO> observed_acceptance,
     std::optional<core::ApplyFenceAcquireAttemptReconcileResultDTO>
-        observed_reconciliation)
-    : ManagerApplyFenceCoordinatorError(std::move(detail)), phase_(phase),
+        observed_reconciliation,
+    std::optional<core::ErrorDTO> cause)
+    : ManagerApplyFenceCoordinatorError(std::move(path), kind, std::nullopt, {},
+                                        std::move(cause)),
+      phase_(phase),
       acquire_invoked_in_this_call_(acquire_invoked_in_this_call),
       recovery_query_(std::move(recovery_query)),
       observed_acceptance_(std::move(observed_acceptance)),
@@ -302,21 +299,20 @@ ManagerApplyFenceCoordinator::AcquireOrRecoverFence(
     if (durable_attempt.inserted) {
       throw;
     }
-    FailUncertain(
-        ExceptionDetail(
-            "durable attempt exists but its acceptance could not be read",
-            error),
-        ManagerApplyFenceUncertaintyPhase::kAcceptancePersistence, false,
-        query);
+    FailUncertain("journal.fence_acceptance",
+                  core::ProblemKind::integrity_failed,
+                  ManagerApplyFenceUncertaintyPhase::kAcceptancePersistence,
+                  false, query, std::nullopt, std::nullopt,
+                  ManagerCauseOf(error, "apply_fence_effect_unknown",
+                                 "component_manager"));
   } catch (...) {
     if (durable_attempt.inserted) {
       throw;
     }
-    FailUncertain(
-        "durable attempt exists but acceptance read raised a non-standard "
-        "exception",
-        ManagerApplyFenceUncertaintyPhase::kAcceptancePersistence, false,
-        query);
+    FailUncertain("journal.fence_acceptance",
+                  core::ProblemKind::integrity_failed,
+                  ManagerApplyFenceUncertaintyPhase::kAcceptancePersistence,
+                  false, query);
   }
 
   if (existing_acceptance.has_value()) {
@@ -324,10 +320,9 @@ ManagerApplyFenceCoordinator::AcquireOrRecoverFence(
             durable_attempt.record.fence_attempt_digest ||
         !existing_acceptance->accepted_fence.matches(
             durable_attempt.record.fence_intent)) {
-      FailUncertain(
-          "durable Apply-fence acceptance contradicts its exact attempt",
-          ManagerApplyFenceUncertaintyPhase::kAcceptancePersistence, false,
-          query, existing_acceptance->accepted_fence);
+      FailUncertain("journal.fence_acceptance", core::ProblemKind::mismatch,
+                    ManagerApplyFenceUncertaintyPhase::kAcceptancePersistence,
+                    false, query, existing_acceptance->accepted_fence);
     }
     return {std::move(durable_intent), std::move(durable_affected_scope),
             std::move(durable_attempt),
@@ -350,25 +345,24 @@ ManagerApplyFenceCoordinator::AcquireOrRecoverFence(
   try {
     reconciliation = kernel_fence_.ReconcileAcquireAttempt(query);
   } catch (const std::exception &error) {
-    FailUncertain(
-        ExceptionDetail("durable Apply-fence attempt reconciliation failed",
-                        error),
-        ManagerApplyFenceUncertaintyPhase::kAttemptReconciliationCall, false,
-        query);
+    FailUncertain("kernel.reconcile_acquire_attempt",
+                  core::ProblemKind::integrity_failed,
+                  ManagerApplyFenceUncertaintyPhase::kAttemptReconciliationCall,
+                  false, query, std::nullopt, std::nullopt,
+                  ManagerCauseOf(error, "apply_fence_effect_unknown",
+                                 "component_manager"));
   } catch (...) {
-    FailUncertain(
-        "durable Apply-fence attempt reconciliation raised a non-standard "
-        "exception",
-        ManagerApplyFenceUncertaintyPhase::kAttemptReconciliationCall, false,
-        query);
+    FailUncertain("kernel.reconcile_acquire_attempt",
+                  core::ProblemKind::integrity_failed,
+                  ManagerApplyFenceUncertaintyPhase::kAttemptReconciliationCall,
+                  false, query);
   }
 
   if (!reconciliation->matches(query)) {
-    FailUncertain(
-        "Kernel returned invalid or mismatched attempt-reconciliation "
-        "evidence",
-        ManagerApplyFenceUncertaintyPhase::kAttemptReconciliationResponse,
-        false, query, std::nullopt, *reconciliation);
+    FailUncertain("kernel.reconcile_acquire_attempt",
+                  core::ProblemKind::mismatch,
+                  ManagerApplyFenceUncertaintyPhase::kAttemptReconciliationResponse,
+                  false, query, std::nullopt, *reconciliation);
   }
 
   switch (reconciliation->state) {
@@ -389,21 +383,21 @@ ManagerApplyFenceCoordinator::AcquireOrRecoverFence(
             ManagerApplyFenceAcquirePath::kRetriedAfterAuthoritativeNotSeen};
   }
   case core::ApplyFenceAcquireAttemptReconcileState::kConflicting:
-    FailUncertain(
-        "Kernel reports a conflicting durable Acquire attempt",
-        ManagerApplyFenceUncertaintyPhase::kAttemptReconciliationResponse,
-        false, query, std::nullopt, *reconciliation);
+    FailUncertain("kernel.reconcile_acquire_attempt",
+                  core::ProblemKind::mismatch,
+                  ManagerApplyFenceUncertaintyPhase::kAttemptReconciliationResponse,
+                  false, query, std::nullopt, *reconciliation);
   case core::ApplyFenceAcquireAttemptReconcileState::kUncertain:
-    FailUncertain(
-        "Kernel cannot prove the durable Acquire attempt outcome",
-        ManagerApplyFenceUncertaintyPhase::kAttemptReconciliationResponse,
-        false, query, std::nullopt, *reconciliation);
+    FailUncertain("kernel.reconcile_acquire_attempt",
+                  core::ProblemKind::incomplete,
+                  ManagerApplyFenceUncertaintyPhase::kAttemptReconciliationResponse,
+                  false, query, std::nullopt, *reconciliation);
   }
 
-  FailUncertain(
-      "Kernel returned an unknown attempt-reconciliation state",
-      ManagerApplyFenceUncertaintyPhase::kAttemptReconciliationResponse, false,
-      query, std::nullopt, *reconciliation);
+  FailUncertain("kernel.reconcile_acquire_attempt",
+                core::ProblemKind::invalid_value,
+                ManagerApplyFenceUncertaintyPhase::kAttemptReconciliationResponse,
+                false, query, std::nullopt, *reconciliation);
 }
 
 } // namespace manyforge::component_manager

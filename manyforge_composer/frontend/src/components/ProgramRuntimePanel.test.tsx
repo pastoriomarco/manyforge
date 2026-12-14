@@ -1,5 +1,6 @@
 import { readFileSync } from 'node:fs';
 import type { ReactElement } from 'react';
+import { flushSync } from 'react-dom';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
@@ -47,19 +48,21 @@ import {
   selectManualRecoveryTarget,
 } from './ProgramRuntimePanel';
 import { readStyleSource } from '../styles/readStyleSource';
-import { formatStructuredError } from '../state/structuredError';
+import { formatStructuredError, runReason } from '../state/structuredError';
 import { api } from '../api/client';
 import { initialSceneNotice } from '../state/initialSceneNotice';
 import type { ActivateExecuteController } from '../hooks/useActivateExecute';
 import { ActivateExecuteDialog } from './ActivateExecuteDialog';
 
 // Lets a test turn Halt confirmation off; null keeps the installation value.
-const composerSettingsOverride = vi.hoisted(() => ({ confirmHalt: null as boolean | null }));
+// `reads` counts the settings reads: one per render of a panel that reads them.
+const composerSettingsOverride = vi.hoisted(() => ({ confirmHalt: null as boolean | null, reads: 0 }));
 vi.mock('../hooks/useComposerSettings', async (original) => {
   const actual = await original<typeof import('../hooks/useComposerSettings')>();
   return {
     ...actual,
     useComposerSettings: () => {
+      composerSettingsOverride.reads += 1;
       const controller = actual.useComposerSettings();
       const { confirmHalt } = composerSettingsOverride;
       return confirmHalt === null ? controller : {
@@ -87,7 +90,7 @@ function targetBinding(
 
 function ordinaryMotionStopOffer(): CycleRecoveryOffer {
   return {
-    schemaVersion: 'manyforge.cycle_recovery_offer.v6',
+    schemaVersion: 'manyforge.cycle_recovery_offer.v7',
     offerId: `sha256:${'e'.repeat(64)}`,
     offerRevision: 1,
     generatedAtNs: 1,
@@ -128,7 +131,6 @@ function ordinaryMotionStopOffer(): CycleRecoveryOffer {
     },
     reason: {
       code: 'ordinary_operator_stop',
-      message: 'Stopped by the operator.',
       details: null,
       origin: null,
     },
@@ -231,7 +233,7 @@ function controller(
       : { can_execute: false,
         can_resume: ['running', 'intervention_required', 'halted'].includes(state),
         motion_clear: true,
-        blocked_reasons: [{ code: 'run_in_progress', message: 'A run is in progress.' }] },
+        blocked_reasons: [{ code: 'run_in_progress' }] },
     cellLatch: null,
     composerRefusalReason: null,
     runnerBusyReason: null,
@@ -334,8 +336,9 @@ function controller(
         valuesRevision: 0,
         activeOperationCount: 1,
         operationFailures: [],
-        reason: null,
-        message: '',
+        error: null,
+        reasonCode: null,
+        origin: null,
         runEnd: null,
         halt: ['halting', 'halted'].includes(state) ? { kind: 'halt', sourceLabel: null } : null,
         lookAhead: [],
@@ -721,13 +724,9 @@ describe('Program runtime projection', () => {
 
     const settledMotionStop = controller('intervention_required');
     settledMotionStop.state.controls = ordinaryMotionStopControls();
-    settledMotionStop.state.run!.reason = {
-      code: 'operation_stopped',
-      message: 'native operation was interrupted',
-      details: null,
-      origin: null,
+    settledMotionStop.state.run!.error = {
+      code: 'operation_stopped', details: {}, producer: 'kernel',
     };
-    settledMotionStop.state.run!.message = 'native operation was interrupted';
     const settledMotionMarkup = renderToStaticMarkup(
       <ProgramRuntimePanel enabled controller={settledMotionStop} />,
     );
@@ -774,23 +773,21 @@ describe('Program runtime projection', () => {
 
   it('shows a run failure with its labelled details and failed node', () => {
     const failed = controller('failed', 'terminal_awaiting_reset');
-    failed.state.run!.reason = {
+    failed.state.run!.error = {
       code: 'node_input_unavailable',
-      message: "missing input duration_s from blackboard_key 'delay'",
       details: {
         input_problem: 'missing',
         path: 'duration_s',
         source_kind: 'blackboard_key',
         source_reference: 'delay',
       },
-      origin: { kind: 'program_node', nodeInstanceId: 'wait', ownerApi: null },
+      producer: 'program_runner',
     };
+    failed.state.run!.origin = { kind: 'program_node', nodeInstanceId: 'wait', ownerApi: null };
     const markup = renderToStaticMarkup(
       <ProgramRuntimePanel enabled controller={failed} />,
     );
-    expect(markup).toContain(
-      'node input unavailable: missing input duration_s from blackboard_key &#x27;delay&#x27;',
-    );
+    expect(markup).toContain('node input unavailable: Node input unavailable');
     expect(markup).toContain(
       '<small> · Input: duration_s from blackboard key &#x27;delay&#x27; (missing)</small>',
     );
@@ -799,13 +796,10 @@ describe('Program runtime projection', () => {
 
   it('shows a Close without grasp evidence as a failure naming its node', () => {
     const failed = controller('failed', 'terminal_awaiting_reset');
-    const reason: StructuredError = {
-      code: 'grasp_not_confirmed',
-      message: 'Close completed without grasp evidence from the workpiece_grasped input.',
-      details: null,
-      origin: { kind: 'program_node', nodeInstanceId: 'close', ownerApi: null },
-    };
-    failed.state.run!.reason = reason;
+    const run = failed.state.run!;
+    run.error = { code: 'grasp_not_confirmed', details: {}, producer: 'program_runner' };
+    run.origin = { kind: 'program_node', nodeInstanceId: 'close', ownerApi: null };
+    const reason = runReason(run)!;
     const markup = renderToStaticMarkup(
       <ProgramRuntimePanel enabled controller={failed} />,
     );
@@ -813,12 +807,12 @@ describe('Program runtime projection', () => {
     expect(markup).toContain(
       `<div class="program-feedback error-state" role="status"><span><strong>${formatStructuredError(reason).title}</strong>`,
     );
-    expect(markup).toContain(': Close completed without grasp evidence from the workpiece_grasped input.');
+    expect(markup).toContain(': Grasp not confirmed');
     expect(markup).toContain('<small> · Origin: node &#x27;close&#x27;</small>');
 
     // Any other failed run keeps its plain presentation.
-    const other: StructuredError = { ...reason, code: 'io_wait_timeout' };
-    failed.state.run!.reason = other;
+    run.error = { code: 'io_wait_timeout', details: {}, producer: 'program_runner' };
+    const other = runReason(run)!;
     expect(renderToStaticMarkup(<ProgramRuntimePanel enabled controller={failed} />)).toContain(
       `<div class="program-feedback" role="status"><span>${formatStructuredError(other).title}: `,
     );
@@ -826,16 +820,11 @@ describe('Program runtime projection', () => {
 
   it('shows a retained failed run that carries no details or origin', () => {
     const failed = controller('failed', 'terminal_awaiting_reset');
-    failed.state.run!.reason = {
-      code: 'program_tree_failed',
-      message: 'Program failed.',
-      details: null,
-      origin: null,
-    };
+    failed.state.run!.error = { code: 'program_tree_failed', details: {}, producer: 'program_runner' };
     const markup = renderToStaticMarkup(
       <ProgramRuntimePanel enabled controller={failed} />,
     );
-    expect(markup).toContain('<span>program tree failed: Program failed.</span>');
+    expect(markup).toContain('<span>program tree failed: Program failed</span>');
     expect(markup).not.toContain('Origin:');
   });
 
@@ -1443,7 +1432,7 @@ describe('Program runtime projection', () => {
     // A resident manual operation is the backend's blocked reason; the GUI
     // keeps no gate of its own.
     program.readiness = { can_execute: false, can_resume: false, motion_clear: false, blocked_reasons: [
-      { code: 'manual_operation_in_progress', message: 'A manual operation is in progress.' }] };
+      { code: 'manual_operation_in_progress' }] };
     const blocked = renderToStaticMarkup(<ProgramTransportControls enabled program={program} robot={robot} />);
     expect(blocked).toMatch(/class="transport-group-resume"[^>]*disabled=""/);
     program.readiness = { can_execute: false, can_resume: true, motion_clear: true, blocked_reasons: [] };
@@ -1451,12 +1440,12 @@ describe('Program runtime projection', () => {
     expect(released).toMatch(/class="transport-group-resume"(?![^>]*disabled)/);
     // A rule hold gates the groups its scope meets, with its message.
     program.readiness = { can_execute: false, can_resume: false, motion_clear: true, blocked_reasons: [
-      { code: 'rule_holds', message: 'Rule door holds its scope (its condition holds)', rule_id: 'door',
+      { code: 'rule_holds', rule_id: 'door',
         scope: 'everything' }] };
     expect(renderToStaticMarkup(<ProgramTransportControls enabled program={program} robot={robot} />))
-      .toMatch(/class="transport-group-resume"[^>]*disabled=""[^>]*title="Rule door holds its scope \(its condition holds\)"/);
+      .toMatch(/class="transport-group-resume"[^>]*disabled=""[^>]*title="Global interrupt rule door holds this scope/);
     program.readiness = { can_execute: false, can_resume: true, motion_clear: true, blocked_reasons: [
-      { code: 'rule_holds', message: 'Rule door holds its scope', rule_id: 'door',
+      { code: 'rule_holds', rule_id: 'door',
         scope: 'execution_groups', component_ids: ['other_robot'] }] };
     expect(renderToStaticMarkup(<ProgramTransportControls enabled program={program} robot={robot} />))
       .toMatch(/class="transport-group-resume"(?![^>]*disabled)/);
@@ -1660,7 +1649,7 @@ describe('Program runtime projection', () => {
       payloadKind: 'capability_command' as const,
       operationId: 41, operationRevision: 2, resident: true,
       state: 'intervention_required' as const, progress: 0.78,
-      terminalError: 'Execution timeout exceeded', stopEventId: null,
+      terminalError: { code: 'execution_timeout', details: {}, producer: 'kernel' }, stopEventId: null,
     };
     robot.state.status.manualOperations = [operation];
     const idle = controller('succeeded', 'idle_after_reset');
@@ -1677,7 +1666,7 @@ describe('Program runtime projection', () => {
       domain: 'recovery',
       title: 'Manual gripper recovery required',
     });
-    expect(manual.message).toContain('Execution timeout exceeded');
+    expect(manual.message).toContain('Motion timed out');
     expect(manual.message).toContain('Robot control → Reset operation');
     // The existing guarded action travels with its message; there is no
     // acknowledgement and no second copy beside the transport controls.
@@ -1720,7 +1709,7 @@ describe('Program runtime projection', () => {
       payloadKind: command === 'gripper' ? 'capability_command' as const : 'motion' as const,
       operationId: 42, operationRevision: 1,
       resident: true, state: 'intervention_required' as const, progress: 0.5,
-      terminalError: 'Execution timeout exceeded', stopEventId: null,
+      terminalError: { code: 'execution_timeout', details: {}, producer: 'kernel' }, stopEventId: null,
       controllableComponentId: target, commandTargetId: command,
     });
     selectManualRecoveryTarget(robot, operation('lite_gripper', 'gripper'));
@@ -1751,8 +1740,8 @@ describe('Program runtime projection', () => {
     program.runnerRefusal = vi.fn(() => null);
     // A run's motion running is shown by the run, not as a blocked reason.
     program.readiness = { can_execute: false, can_resume: false, motion_clear: true, blocked_reasons: [
-      { code: 'run_in_progress', message: 'A run is in progress.' },
-      { code: 'program_motion_running', message: 'The run is not stopped.' },
+      { code: 'run_in_progress' },
+      { code: 'program_motion_running' },
     ] };
     expect(renderToStaticMarkup(<ProgramRuntimePanel enabled controller={program} />))
       .not.toContain('Execute and Resume are blocked:');
@@ -1761,8 +1750,8 @@ describe('Program runtime projection', () => {
       can_resume: false,
       motion_clear: false,
       blocked_reasons: [
-        { code: 'component_not_enabled', message: 'not enabled', component_id: 'lite6_robot' },
-        { code: 'rule_holds', message: 'holds', rule_id: 'door' },
+        { code: 'component_not_enabled', component_id: 'lite6_robot' },
+        { code: 'rule_holds', rule_id: 'door' },
       ],
     };
     const markup = render();
@@ -1801,7 +1790,7 @@ describe('Program runtime projection', () => {
     program.state.run = null;
     program.state.controls = null;
     program.readiness = { can_execute: false, can_resume: false, motion_clear: false, blocked_reasons: [
-      { code: 'component_not_enabled', message: 'not enabled', component_id: 'lite6_robot' },
+      { code: 'component_not_enabled', component_id: 'lite6_robot' },
     ] };
     const robot = robotController();
     const render = () => renderToStaticMarkup(<ProgramTransportControls enabled program={program} robot={robot} />);
@@ -1825,7 +1814,6 @@ describe('Program runtime projection', () => {
         recoveryClass: 'node_failure_pause',
         reason: {
           code: 'owner_request_failed',
-          message: 'Move to pick was refused.',
           details: null,
           origin: null,
         },
@@ -1843,7 +1831,7 @@ describe('Program runtime projection', () => {
     const [recovery] = guidance();
     expect(recovery).toMatchObject({
       id: 'recovery.program', severity: 'error', title: 'Program recovery required',
-      message: 'Move to pick was refused.',
+      message: 'Node request failed',
     });
     // A held Program fault offers its owner recovery actions.
     expect(recovery.actions?.map((action) => action.label)).toEqual(['Review Program recovery']);
@@ -1865,14 +1853,14 @@ describe('Program runtime projection', () => {
     expect(ended({ end_reason: 'completed', details: {} }))
       .toMatchObject({ id: 'program.reset-required', severity: 'info', title: 'Completed' });
     expect(ended({ end_reason: 'failed', details: { node_instance_id: 'move',
-      error: { code: 'rule_holds', message: 'held' } } }))
+      error: { code: 'rule_holds', details: {}, producer: 'program_runner' } } }))
       .toMatchObject({ severity: 'warning', title: 'Ended by failure at move: A rule holds this motion' });
     expect(ended({ end_reason: 'stopped', details: { stopped_by: 'rule', rule_id: 'door' } }))
       .toMatchObject({ severity: 'warning', title: 'Stopped by rule door' });
     expect(ended({ end_reason: 'stopped', details: { stopped_by: 'operator' } }))
       .toMatchObject({ severity: 'warning', title: 'Stopped by the operator' });
     expect(ended({ end_reason: 'cell_fault', details: { component_id: 'lite6_robot',
-      error: { code: 'fault_protective_stop', message: 'protective stop' } } }))
+      error: { code: 'fault_protective_stop', details: {}, producer: 'execution_host' } } }))
       .toMatchObject({ severity: 'error', title: 'Ended by a cell fault: lite6_robot (Robot stopped itself)' });
   });
 
@@ -1897,19 +1885,14 @@ describe('Program runtime projection', () => {
         recoveryClass: 'node_failure_pause',
         reason: {
           code: 'owner_request_failed',
-          message: 'Move to pick was refused.',
           details: { reference_type: 'component_frame', reference_id: 'tool0', component_id: 'arm' },
           origin: { kind: 'owner', nodeInstanceId: 'move', ownerApi: 'kernel.operation' },
         },
       },
     };
     // Another branch's failure in the run status does not replace the held node's own.
-    program.state.run!.reason = {
-      code: 'program_tree_failed',
-      message: 'The Program paused on a failed node.',
-      details: null,
-      origin: { kind: 'program_runner', nodeInstanceId: null, ownerApi: null },
-    };
+    program.state.run!.error = { code: 'program_tree_failed', details: {}, producer: 'program_runner' };
+    program.state.run!.origin = { kind: 'program_runner', nodeInstanceId: null, ownerApi: null };
     const robot = robotController();
     robot.currentStatus = statusFixture();
     const [recovery] = deriveTransportGuidance({
@@ -1917,7 +1900,7 @@ describe('Program runtime projection', () => {
     });
     expect(recovery).toMatchObject({
       id: 'recovery.program',
-      message: "Move to pick was refused. (Reference: component_frame 'tool0' of component 'arm'; "
+      message: "Node request failed (Reference: component_frame 'tool0' of component 'arm'; "
         + "Origin: kernel.operation for node 'move')",
     });
   });
@@ -1935,7 +1918,7 @@ describe('Program runtime projection', () => {
       latched: true,
       causes: [
         { component_id: 'lite6_robot', kind: 'fault', fault: {
-          code: 'fault_protective_stop', message: 'protective stop', clearable: true, operator_action: 'enable', since_ns: 1 } },
+          code: 'fault_protective_stop', clearable: true, operator_action: 'enable', since_ns: 1 } },
         { component_id: 'plc_io', kind: 'offline' },
         { component_id: 'gripper', kind: 'activity_unknown' },
       ],
@@ -2145,10 +2128,15 @@ async function mountTransport(
   element: ReactElement = <ProgramTransportControls enabled program={program} robot={robot} />,
 ) {
   const created: Record<string, unknown>[] = [];
+  const texts: { nodeValue: string }[] = [];
   const document: Record<string, unknown> = {
     nodeType: 9, activeElement: null, defaultView: {},
     addEventListener: () => undefined, removeEventListener: () => undefined,
-    createTextNode: (text: string) => ({ nodeType: 3, nodeValue: text, ownerDocument: document }),
+    createTextNode: (text: string) => {
+      const node = { nodeType: 3, nodeValue: text, ownerDocument: document };
+      texts.push(node);
+      return node;
+    },
   };
   const node = (tag: string): Record<string, unknown> => {
     const element: Record<string, unknown> = {
@@ -2182,7 +2170,9 @@ async function mountTransport(
   const root = createRoot(node('div') as unknown as Element);
   await act(() => { root.render(element); });
   return {
-    rerender: async (resetReloadRequest = 0) => { await act(() => { root.render(<ProgramTransportControls enabled program={program} robot={robot} resetReloadRequest={resetReloadRequest} />); }); },
+    // The controllers are edited in place here; the hooks publish a new
+    // controller object on each change, which re-renders the memoized panel.
+    rerender: async (resetReloadRequest = 0) => { await act(() => { root.render(<ProgramTransportControls enabled program={{ ...program }} robot={{ ...robot }} resetReloadRequest={resetReloadRequest} />); }); },
     press: async (match: (props: Props) => boolean) => {
       const found = created.map(propsOf).filter((candidate): candidate is Props => (
         candidate !== undefined && match(candidate)
@@ -2197,6 +2187,15 @@ async function mountTransport(
       if (found === undefined) throw new Error('Mounted control not found');
       await act(() => { (found.onChange as (value: unknown) => void)(event); });
     },
+    texts,
+    renderUrgent: async (next: ReactElement, check: () => void) => {
+      await act(() => {
+        flushSync(() => root.render(next));
+        check();
+      });
+    },
+    /** Renders exactly this element, as a parent render does. */
+    render: async (next: ReactElement) => { await act(() => { root.render(next); }); },
     /** Whether a control whose props match was ever mounted. */
     mounted: (match: (props: Props) => boolean) => created.map(propsOf).some((candidate) => (
       candidate !== undefined && match(candidate)
@@ -2207,6 +2206,27 @@ async function mountTransport(
     },
   };
 }
+
+describe('Transport render boundary', () => {
+  it('renders again only when one of its own inputs changes', async () => {
+    const program = controller('running');
+    const robot = robotController();
+    const transport = (value: ProgramRuntimeController) => (
+      <ProgramTransportControls enabled program={value} robot={robot} />
+    );
+    const open = await mountTransport(program, robot, transport(program));
+    try {
+      const before = composerSettingsOverride.reads;
+      // Parent renders with the same inputs (an unrelated App update).
+      await open.render(transport(program));
+      await open.render(transport(program));
+      expect(composerSettingsOverride.reads - before).toBe(0);
+      // The runtime hook publishes a new controller when its state changes.
+      await open.render(transport({ ...program }));
+      expect(composerSettingsOverride.reads - before).toBeGreaterThan(0);
+    } finally { await open.unmount(); }
+  });
+});
 
 describe('Reset confirmation and persistent keys', () => {
   it('notice opens Reset with reload selected without sending Reset', async () => {
@@ -2788,6 +2808,38 @@ describe('Per-hold Retry and Continue', () => {
     return program;
   }
 
+  it('publishes the held failure and controls before the deferred progress count', async () => {
+    const running = controller();
+    const held = heldWithAlarms();
+    held.state.run!.nodeStatuses = { root: 'held' };
+    const offer = held.state.controls!.recoveryOffer!;
+    offer.recoveryClass = 'failed_validation';
+    offer.reason = { code: 'ik_failed', reason: 'native_ik_no_solution', details: null, origin: null };
+    const robot = robotController();
+    const view = (program: ProgramRuntimeController) => (
+      <>
+        <ProgramTransportControls enabled program={program} robot={robot} />
+        <ProgramRuntimePanel enabled controller={program} recovery={{
+          retry: { label: 'Retry', enabled: true, reason: null, run: vi.fn() },
+          continue: null, reset: { label: 'Reset', enabled: true, reason: null, run: vi.fn() },
+        }} />
+      </>
+    );
+    const panel = await mountTransport(running, robot, view(running));
+    try {
+      const count = panel.texts.find((text) => text.nodeValue === '1 node running · 0 stopped');
+      expect(count).toBeDefined();
+      await panel.renderUrgent(view(held), () => {
+        expect(panel.mounted((props) => props.className === 'program-recovery-cause'
+          && props.children === 'Target unreachable: No IK solution found')).toBe(true);
+        expect(panel.mounted((props) => props['aria-label'] === 'Continue left: fail held node left.move'
+          && !props.disabled)).toBe(true);
+        expect(count!.nodeValue).toBe('1 node running · 0 stopped');
+      });
+      expect(count!.nodeValue).toBe('0 nodes running · 1 stopped');
+    } finally { await panel.unmount(); }
+  });
+
   it('never gates Continue or Retry on alarm acknowledgement', () => {
     const markup = renderToStaticMarkup(
       <ProgramTransportControls enabled program={heldWithAlarms()} robot={robotController()} />,
@@ -2801,7 +2853,7 @@ describe('Per-hold Retry and Continue', () => {
     const program = heldWithAlarms();
     const offer = program.state.controls!.recoveryOffer!;
     offer.recoveryClass = 'failed_validation' as typeof offer.recoveryClass;
-    offer.reason = { code: 'ik_failed', message: 'RoboPlan could not resolve the pose goal', details: null, origin: null };
+    offer.reason = { code: 'ik_failed', details: null, origin: null };
     const command = (label: string, reason: string | null = null) => ({
       label, enabled: reason === null, reason, run: vi.fn(),
     });
@@ -2817,7 +2869,7 @@ describe('Per-hold Retry and Continue', () => {
       />,
     );
     expect(markup).toContain('class="runtime-control-section program-recovery-failed"');
-    expect(markup).toMatch(/<h3 id="runtime-recovery-title">Recovery<\/h3>.*<p class="program-recovery-cause">RoboPlan could not resolve the pose goal<\/p>/);
+    expect(markup).toMatch(/<h3 id="runtime-recovery-title">Recovery<\/h3>.*<p class="program-recovery-cause">Target unreachable<\/p>/);
     const order = [
       'Fix the cause.',
       'Apply then Resets the run',
@@ -2842,7 +2894,7 @@ describe('Per-hold Retry and Continue', () => {
       offer.recoveryClass = recoveryClass;
       offer.reason = {
         code: 'ik_failed',
-        message: 'RoboPlan could not resolve the pose goal (native_ik_no_solution)',
+        reason: 'native_ik_no_solution',
         details: null,
         origin: null,
       };
@@ -2854,7 +2906,7 @@ describe('Per-hold Retry and Continue', () => {
     const failed = render('failed_validation');
     expect(failed).toContain('class="runtime-control-section program-recovery-failed"');
     expect(failed).toContain(
-      '<p class="program-recovery-cause">RoboPlan could not resolve the pose goal (native_ik_no_solution)</p>',
+      '<p class="program-recovery-cause">Target unreachable: No IK solution found</p>',
     );
     const stopped = render('ordinary_operator_stop');
     expect(stopped).toContain('class="runtime-control-section" aria-labelledby="runtime-recovery-title"');
@@ -2902,8 +2954,8 @@ describe('Recovery class label', () => {
     recoveryClass,
     reason: {
       code,
-      message: 'stopped',
-      details: reason === null ? null : { reason },
+      ...(reason === null ? {} : { reason }),
+      details: null,
       origin: null,
     },
   });

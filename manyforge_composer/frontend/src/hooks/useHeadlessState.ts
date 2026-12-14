@@ -17,7 +17,7 @@ import {
   parseSignalSamples,
 } from '../api/parsers/components';
 import type { CellState } from '../types/components';
-import type { CommandRow, RunnerCommandRowKind } from '../types/api';
+import type { RunnerCommandRow } from '../types/api';
 import {
   parseApiErrorDto,
   parseAuthoringWorkspaceContainment,
@@ -302,7 +302,7 @@ const HTTP_ADMITTED_COMMANDS = new Set<ExecutionControlCommandKind>([
   'program_resume_halt', 'operation_start', 'execution_recovery',
 ]);
 /** A receipt's runner row (OD-214), or null for a command the runner does not own. */
-function receiptCommandRow(value: unknown): CommandRow<RunnerCommandRowKind> | null {
+function receiptCommandRow(value: unknown): RunnerCommandRow | null {
   if (value === undefined) throw new Error('Execution command receipt omitted its command row.');
   return value === null ? null : parseRunnerCommandRow(value, 'receipt.command');
 }
@@ -449,7 +449,7 @@ export interface ExecutionCommandReceipt {
    * A runner command's row as it stood at acceptance (OD-214): its end is
    * read from `runner_commands` in the cycle status. Null for other kinds.
    */
-  command: CommandRow<RunnerCommandRowKind> | null;
+  command: RunnerCommandRow | null;
 }
 
 export interface RuntimeFrameIdentity {
@@ -911,7 +911,6 @@ export class HeadlessStateSource implements ExecutionObservationReader {
   private observationReceivedOnSocket = false;
   private shellTimer: ReturnType<typeof setTimeout> | null = null;
   private viewerFrame: number | ReturnType<typeof setTimeout> | null = null;
-  private observationFrame: number | ReturnType<typeof setTimeout> | null = null;
   private latest: ComposerHeadlessState | null = null;
   private latestExecutionObservation: ExecutionObservationFrame | null = null;
   private appliedExecutionObservation: ExecutionObservationFrame | null = null;
@@ -1021,7 +1020,6 @@ export class HeadlessStateSource implements ExecutionObservationReader {
       'synchronizing',
       'Updating the live robot view for the current model.',
     );
-    this.cancelObservationFrame();
     this.appliedExecutionObservation = frame;
     this.sendObservationCredit(frame);
   };
@@ -2199,9 +2197,11 @@ export class HeadlessStateSource implements ExecutionObservationReader {
         }
         if (globalRulesPresent || kind === 'snapshot') this.globalRules = globalRules;
         if (cellFactsPresent || kind === 'snapshot') {
-          this.cellState = kind === 'snapshot'
+          const nextCellState: CellState = kind === 'snapshot'
             ? { ...EMPTY_CELL_STATE, ...cellFacts }
             : { ...this.cellState, ...cellFacts };
+          // Unchanged facts keep the previous object, so consumers don't re-render.
+          if (!sameCellState(this.cellState, nextCellState)) this.cellState = nextCellState;
         }
         for (const listener of this.operationProgressListeners) listener();
       }
@@ -2443,14 +2443,15 @@ export class HeadlessStateSource implements ExecutionObservationReader {
         this.latestExecutionObservation = delivered;
         this.scheduleOutsideExpiry(delivered, receivedAt);
         this.publishObservationTransportStatus('live', null);
-        this.scheduleExecutionObservation();
       } catch {
         this.publishObservationTransportStatus(
           'reconnecting',
           'The live measured-state viewer received an invalid sample and is reconnecting.',
         );
         socket.close(4002, 'invalid execution observation');
+        return;
       }
+      for (const listener of this.executionObservationListeners) listener();
     };
     socket.onerror = () => {
       if (
@@ -2699,28 +2700,11 @@ export class HeadlessStateSource implements ExecutionObservationReader {
     }
   }
 
-  private scheduleExecutionObservation(): void {
-    if (this.observationFrame !== null) return;
-    if (typeof window !== 'undefined' && typeof window.requestAnimationFrame === 'function') {
-      this.observationFrame = window.requestAnimationFrame(
-        () => this.flushExecutionObservation(),
-      );
-    } else {
-      this.observationFrame = setTimeout(() => this.flushExecutionObservation(), 16);
-    }
-  }
-
-  private flushExecutionObservation(): void {
-    this.observationFrame = null;
-    for (const listener of this.executionObservationListeners) listener();
-  }
-
   private clearExecutionObservation(): void {
     this.invalidateOutsideObservation();
     if (this.latestExecutionObservation === null) return;
     this.latestExecutionObservation = null;
     this.appliedExecutionObservation = null;
-    this.cancelObservationFrame();
     for (const listener of this.executionObservationListeners) listener();
   }
 
@@ -2797,7 +2781,6 @@ export class HeadlessStateSource implements ExecutionObservationReader {
   }
 
   private discardUnappliedExecutionObservation(): void {
-    this.cancelObservationFrame();
     if (this.latestExecutionObservation === this.appliedExecutionObservation) return;
     this.latestExecutionObservation = this.appliedExecutionObservation;
     for (const listener of this.executionObservationListeners) listener();
@@ -2833,18 +2816,6 @@ export class HeadlessStateSource implements ExecutionObservationReader {
     this.viewerFrame = null;
   }
 
-  private cancelObservationFrame(): void {
-    if (this.observationFrame === null) return;
-    if (typeof this.observationFrame === 'number'
-      && typeof window !== 'undefined'
-      && typeof window.cancelAnimationFrame === 'function') {
-      window.cancelAnimationFrame(this.observationFrame);
-    } else {
-      clearTimeout(this.observationFrame as ReturnType<typeof setTimeout>);
-    }
-    this.observationFrame = null;
-  }
-
   private cancelStatePublications(): void {
     if (this.shellTimer !== null) clearTimeout(this.shellTimer);
     this.shellTimer = null;
@@ -2855,6 +2826,26 @@ export class HeadlessStateSource implements ExecutionObservationReader {
 }
 
 const EMPTY_CELL_STATE: CellState = { components: null, latch: null, io: null, readiness: null };
+/** Value equality of parsed (plain JSON-shaped) cell facts. */
+function sameCellFact(a: unknown, b: unknown): boolean {
+  if (a === b) return true;
+  if (typeof a !== 'object' || typeof b !== 'object' || a === null || b === null) return false;
+  if (Array.isArray(a) !== Array.isArray(b)) return false;
+  if (Array.isArray(a) && Array.isArray(b)) {
+    return a.length === b.length && a.every((item, index) => sameCellFact(item, b[index]));
+  }
+  const left = a as Record<string, unknown>;
+  const right = b as Record<string, unknown>;
+  const keys = Object.keys(left);
+  return keys.length === Object.keys(right).length
+    && keys.every((key) => key in right && sameCellFact(left[key], right[key]));
+}
+
+function sameCellState(a: CellState, b: CellState): boolean {
+  return sameCellFact(a.components, b.components) && sameCellFact(a.latch, b.latch)
+    && sameCellFact(a.io, b.io) && sameCellFact(a.readiness, b.readiness);
+}
+
 /** `/ws/control` event names, carried as shell facts. */
 const CELL_FACT_KEYS = ['component_state', 'cell_latch', 'io_signals', 'run_readiness'] as const;
 

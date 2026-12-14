@@ -77,8 +77,7 @@ TEST(CoordinateState, PreservesAngularAndLinearUnitsInOneAggregate) {
 
   const auto legacy = angular_position_projection(state);
   ASSERT_FALSE(legacy.ok());
-  EXPECT_EQ(legacy.error().details.at("reason"),
-            "angular_projection_requires_all_angular_resources");
+  EXPECT_TRUE(HasReason(legacy.error(), ErrorReason::angular_projection_requires_all_angular_resources));
 }
 
 TEST(CoordinateState, AngularCompatibilityProjectionIsExactAndOrdered) {
@@ -90,24 +89,20 @@ TEST(CoordinateState, AngularCompatibilityProjectionIsExactAndOrdered) {
 TEST(CoordinateState, RejectsDimensionDuplicateUnitAndFiniteFailures) {
   auto dimension = angular_state();
   dimension.joint_names.pop_back();
-  EXPECT_EQ(validate_controlled_state(dimension).error().details.at("reason"),
-            "coordinate_dimension_mismatch");
+  EXPECT_TRUE(HasReason(validate_controlled_state(dimension).error(), ErrorReason::coordinate_dimension_mismatch));
 
   auto duplicate = angular_state();
   duplicate.resources[1] = duplicate.resources[0];
-  EXPECT_EQ(validate_controlled_state(duplicate).error().details.at("reason"),
-            "coordinate_identity_missing_or_duplicate");
+  EXPECT_TRUE(HasReason(validate_controlled_state(duplicate).error(), ErrorReason::coordinate_identity_missing_or_duplicate));
 
   auto unit = angular_state();
   (*unit.velocities)[1] = LinearVelocityDTO{0.0};
-  EXPECT_EQ(validate_controlled_state(unit).error().details.at("reason"),
-            "coordinate_unit_mismatch");
+  EXPECT_TRUE(HasReason(validate_controlled_state(unit).error(), ErrorReason::coordinate_unit_mismatch));
 
   auto nonfinite = angular_state();
   nonfinite.positions[0] =
       AngularPositionDTO{std::numeric_limits<double>::infinity()};
-  EXPECT_EQ(validate_controlled_state(nonfinite).error().details.at("reason"),
-            "coordinate_position_nonfinite");
+  EXPECT_TRUE(HasReason(validate_controlled_state(nonfinite).error(), ErrorReason::coordinate_position_nonfinite));
 }
 
 TEST(CoordinateState, ObservedStateEnforcesAuthorityAndFreshness) {
@@ -117,25 +112,22 @@ TEST(CoordinateState, ObservedStateEnforcesAuthorityAndFreshness) {
   auto measured = predicted;
   measured.source_kind = ObservedStateSourceKind::kJointState;
   measured.state_authority_class = StateAuthorityClass::kMeasured;
-  EXPECT_EQ(validate_observed_state_snapshot(measured, 500)
+  EXPECT_TRUE(HasReason(validate_observed_state_snapshot(measured, 500)
                 .error()
-                .details.at("reason"),
-            "measured_freshness_budget_required");
+                , ErrorReason::measured_freshness_budget_required));
 
   measured.freshness_budget_ns = 100;
   measured.received_timestamp_ns = 450;
   EXPECT_TRUE(validate_observed_state_snapshot(measured, 500).ok());
-  EXPECT_EQ(validate_observed_state_snapshot(measured, 551)
+  EXPECT_TRUE(HasReason(validate_observed_state_snapshot(measured, 551)
                 .error()
-                .details.at("reason"),
-            "observation_stale");
+                , ErrorReason::observation_stale));
 
   auto mismatched = predicted;
   mismatched.source_kind = ObservedStateSourceKind::kJointState;
-  EXPECT_EQ(validate_observed_state_snapshot(mismatched, 500)
+  EXPECT_TRUE(HasReason(validate_observed_state_snapshot(mismatched, 500)
                 .error()
-                .details.at("reason"),
-            "source_authority_class_mismatch");
+                , ErrorReason::source_authority_class_mismatch));
 }
 
 TEST(CoordinateState, SampleReceivedAfterTheBoundaryIsCurrent) {
@@ -147,15 +139,12 @@ TEST(CoordinateState, SampleReceivedAfterTheBoundaryIsCurrent) {
   // A boundary taken a few ns before the receipt: current, not invalid.
   EXPECT_TRUE(validate_observed_state_snapshot(measured, 500).ok());
   EXPECT_TRUE(validate_observed_state_snapshot(measured, 605).ok());
-  EXPECT_EQ(validate_observed_state_snapshot(measured, 606).error().details.at("reason"),
-            "observation_stale");
+  EXPECT_TRUE(HasReason(validate_observed_state_snapshot(measured, 606).error(), ErrorReason::observation_stale));
   measured.received_timestamp_ns = -1;
-  EXPECT_EQ(validate_observed_state_snapshot(measured, 500).error().details.at("reason"),
-            "observation_metadata_invalid");
+  EXPECT_TRUE(HasReason(validate_observed_state_snapshot(measured, 500).error(), ErrorReason::observation_metadata_invalid));
   // A negative boundary stays invalid, even with an extreme receipt.
   measured.received_timestamp_ns = std::numeric_limits<std::int64_t>::max();
-  EXPECT_EQ(validate_observed_state_snapshot(measured, -2).error().details.at("reason"),
-            "observation_metadata_invalid");
+  EXPECT_TRUE(HasReason(validate_observed_state_snapshot(measured, -2).error(), ErrorReason::observation_metadata_invalid));
 }
 
 TEST(CoordinateState, ReceivedSampleAgeComparesBeforeSubtracting) {

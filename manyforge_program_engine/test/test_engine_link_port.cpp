@@ -212,6 +212,7 @@ TEST(EngineLinkPort, AReceiverThatStopsReadingIsALinkFault) {
   }
   ASSERT_TRUE(refused.has_value());
   EXPECT_EQ(refused->code(), "execution_owner_connection_lost");
+  EXPECT_EQ(refused->reason(), std::optional<ErrorReason>(ErrorReason::peer_stopped_reading));
   ASSERT_GT(sent, 0U);
   // The loop's next read reports the fault, typed; every request is unknown.
   port.OnReadable(loop);
@@ -222,6 +223,7 @@ TEST(EngineLinkPort, AReceiverThatStopsReadingIsALinkFault) {
   auto after = loop.SendOwnerRequest(std::nullopt, Probe(), sink);
   ASSERT_TRUE(std::holds_alternative<TypedError>(after));
   EXPECT_EQ(std::get<TypedError>(after).code(), "execution_owner_connection_lost");
+  EXPECT_EQ(std::get<TypedError>(after).reason(), std::optional<ErrorReason>(ErrorReason::link_closed));
 }
 
 TEST(EngineLinkPort, AnAnswerReadFromTheSocketIsActedOnInItsTurn_N1) {

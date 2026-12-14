@@ -11,6 +11,7 @@
 #include <gtest/gtest.h>
 #include <manyforge_link_schema/l1_generated.h>
 #include <manyforge_link_schema/l1_values_generated.h>
+#include <manyforge_core/types/typed_error.hpp>
 
 #include <array>
 #include <cmath>
@@ -18,6 +19,7 @@
 #include <optional>
 #include <stop_token>
 #include <string>
+#include <tuple>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -110,10 +112,16 @@ std::function<Offset<void>(Fbb &)> EntityPose(Pose pose) {
   return end != nullptr ? std::string(link::EnumNameSimulationOutcome(end->outcome)) : std::string();
 }
 
-[[nodiscard]] std::pair<std::string, std::string> Error(const Answer &answer) {
+/// The terminal error, typed: its code, its reason's name and its outside
+/// text (each empty when absent).
+using Terminal = std::tuple<std::string, std::string, std::string>;
+[[nodiscard]] Terminal Error(const Answer &answer) {
   const auto *end = End(answer);
   if (end == nullptr || !end->terminal_error) return {};
-  return {end->terminal_error->code, end->terminal_error->message};
+  const auto &error = *end->terminal_error;
+  return {error.code,
+          error.reason ? std::string(link::EnumNameErrorReason(*error.reason)) : std::string(),
+          error.external_text ? error.external_text->text : std::string()};
 }
 
 // KEEP-AS-REFERENCE test_program_simulation_port.py::test_program_tasks_translate_all_four_nodes_without_blocking_ticks
@@ -142,10 +150,11 @@ TEST(ProgramSimulationPort, AClientFailureIsSimulationControlFailedWithItsText) 
     requests.answer = {false, text};
     const auto answer = Serve(&requests, Row::simulator_simulation_reset);
     EXPECT_EQ(Outcome(answer), "failed");
-    EXPECT_EQ(Error(answer), (std::pair<std::string, std::string>{"simulation_control_failed", text}));
+    EXPECT_EQ(Error(answer), (Terminal{"simulation_control_failed", "", text}));
   }
   requests.answer = {false, ""};
-  EXPECT_EQ(Error(Serve(&requests, Row::simulator_simulation_reset)).second, "simulator owner rejected the request");
+  EXPECT_EQ(Error(Serve(&requests, Row::simulator_simulation_reset)),
+            (Terminal{"simulation_control_failed", "simulator_owner_rejected_without_text", ""}));
 }
 
 // KEEP-AS-REFERENCE test_program_simulation_port.py::test_cancel_fences_late_results_and_context_cleanup_waits_for_settlement
@@ -157,9 +166,7 @@ TEST(ProgramSimulationPort, ACancelLetsTheCallSettleThenReportsInterrupted) {
   const auto answer = Serve(&requests, Row::simulator_simulation_reset, {}, cancel.get_token());
   EXPECT_EQ(requests.calls, std::vector<std::string>{"reset"});
   EXPECT_EQ(Outcome(answer), "interrupted");
-  EXPECT_EQ(Error(answer), (std::pair<std::string, std::string>{
-                               "simulation_request_cancelled",
-                               "request result was fenced after Program cancellation"}));
+  EXPECT_EQ(Error(answer), (Terminal{"simulation_request_cancelled", "", ""}));
 }
 
 // CHANGED-BY C7 (shared.fbs:2466 `enum SimulationStateRequest : ubyte { play, pause }`)
@@ -187,9 +194,8 @@ TEST(ProgramSimulationPort, AStepCountOutsideItsBoundIsTheClientsRefusal) {
   for (const std::uint64_t steps : {std::uint64_t{0U}, std::uint64_t{1'000'001U}}) {
     const auto answer = Serve(&requests, Row::simulator_simulation_step, Steps(steps));
     EXPECT_EQ(Outcome(answer), "failed");
-    EXPECT_EQ(Error(answer), (std::pair<std::string, std::string>{
-                                 "simulation_control_exception",
-                                 "StepSimulation steps must be in [1, 1000000]"}));
+    EXPECT_EQ(Error(answer), (Terminal{"simulation_control_exception",
+                                       "simulation_steps_out_of_range", ""}));
   }
   EXPECT_TRUE(requests.calls.empty());
   // The bounds themselves are served.
@@ -227,16 +233,16 @@ TEST(ProgramSimulationPort, AnInvalidEntityPoseIsTheClientsRefusal) {
     const auto answer = Serve(&requests, Row::simulator_simulation_set_entity_pose, EntityPose(std::move(pose)));
     EXPECT_TRUE(requests.calls.empty());
     EXPECT_EQ(Outcome(answer), "failed");
-    const auto [code, message] = Error(answer);
+    const auto [code, reason, text] = Error(answer);
     EXPECT_EQ(code, "simulation_control_exception");
-    return message;
+    EXPECT_EQ(text, "");
+    return reason;
   };
-  EXPECT_EQ(refused({"", {}, {}, {}}), "SetEntityState pose.frame_id is required");
-  EXPECT_EQ(refused({"world", {1.0, 2.0}, {}, {}}), "SetEntityState pose.position_m must have length 3");
-  EXPECT_EQ(refused({"world", {1.0, 2.0, 3.0}, {}, {}}),
-            "SetEntityState pose must include orientation_xyzw or orientation_rpy_deg");
+  EXPECT_EQ(refused({"", {}, {}, {}}), "simulation_frame_id_missing");
+  EXPECT_EQ(refused({"world", {1.0, 2.0}, {}, {}}), "simulation_position_length_invalid");
+  EXPECT_EQ(refused({"world", {1.0, 2.0, 3.0}, {}, {}}), "simulation_orientation_missing");
   EXPECT_EQ(refused({"world", {0.0, 0.0, 0.0}, std::vector<double>{0.0, 0.0, 0.0, 0.0}, {}}),
-            "orientation quaternion must have finite nonzero norm");
+            "simulation_quaternion_invalid");
 }
 
 // OD-427: a Scenario without a simulator component has no clients; the

@@ -35,6 +35,7 @@
 
 #include <flatbuffers/flatbuffers.h>
 #include <manyforge_content_identity/canonical_value.hpp>
+#include <manyforge_core/types/error_code.hpp>
 #include <manyforge_link_schema/execution_command_generated.h>
 #include <manyforge_link_schema/execution_reply_generated.h>
 #include <manyforge_link_schema/link_catalog.generated.hpp>
@@ -189,9 +190,9 @@ std::string HostReply(Answer &&answer) {
 }
 
 /// The host's own refusal (producer "kernel").
-std::string HostRefusal(std::string code, std::string message) {
+std::string HostRefusal(std::string code) {
   return HostReply([&](flatbuffers::FlatBufferBuilder &) {
-    return hd::RefuseKernel(std::move(code), std::move(message));
+    return hd::RefuseKernel(mc::MakeError(std::move(code)));
   });
 }
 
@@ -232,7 +233,7 @@ TEST(GatewayOwnerLink, HostCodecRoundTrip) {
   const cm::KernelCellAdmissionRpcResponse admission =
       mc::AuthoringAdmissionDTO{true, mc::AdmissionGeneration{7U}};
   const cm::KernelCellAdmissionRpcResponse refusal =
-      mc::ErrorDTO{"cell_admission_owner_unavailable", "the owner is starting", {}};
+      mc::MakeError("cell_admission_owner_unavailable");
   for (const auto *response : {&admission, &refusal}) {
     std::filesystem::remove(root.path() / "execution-command.sock");
     FakeOwner owner(root.path(), "execution-command.sock");
@@ -252,10 +253,10 @@ TEST(GatewayOwnerLink, HostCodecRoundTrip) {
 TEST(GatewayOwnerLink, OwnerRefusalIsAReply) {
   RunRoot root;
   FakeOwner owner(root.path(), "execution-command.sock");
-  owner.Serve(HostRefusal("x", "m"));
+  owner.Serve(HostRefusal("x"));
   const auto gateway = MakeGateway(root, gw::AttributionTransport::kInternal);
   EXPECT_EQ(ci::canonical_json(gateway.Host("identity", {})),
-            R"({"api_version":"manyforge.execution_command_response.v7","error":{"code":"x","details":{},"message":"m","producer":"kernel"},"ok":false})");
+            R"({"api_version":"manyforge.execution_command_response.v7","error":{"code":"x","details":{},"producer":"kernel"},"ok":false})");
 }
 
 TEST(GatewayOwnerLink, AReplyThatIsNotTheHostsFrameIsRefused) {
@@ -276,7 +277,7 @@ TEST(GatewayOwnerLink, AReplyThatIsNotTheHostsFrameIsRefused) {
 
 TEST(GatewayOwnerLink, AnotherReplySchemaVersionIsRefused) {
   // C22: the version is checked at the link's first frame, here every reply.
-  auto json = gw::DecodeExecutionReply(HostRefusal("x", "m")).as_object();
+  auto json = gw::DecodeExecutionReply(HostRefusal("x")).as_object();
   json.emplace_back("schema_version",
                     CanonicalValue(static_cast<double>(link::catalog::kExecutionReplySchemaVersion + 1U)));
   flatbuffers::FlatBufferBuilder builder;
@@ -304,7 +305,7 @@ TEST(GatewayOwnerLink, WrongReplyVersionIsRefused) {
   {
     // A v7 refusal is not the cell-admission codec's answer.
     FakeOwner owner(root.path(), "execution-command.sock");
-    owner.Serve(HostRefusal("x", "m"));
+    owner.Serve(HostRefusal("x"));
     EXPECT_EQ(CodeOf([&] { (void)gateway.Host("cell_admission_get", {}); }),
               "execution_command_response_invalid");
   }
@@ -332,7 +333,7 @@ TEST(GatewayOwnerLink, CellAdmissionRepliesAreV5) {
   const auto gateway = MakeGateway(root, gw::AttributionTransport::kInternal);
   for (const cm::KernelCellAdmissionRpcResponse &response :
        {cm::KernelCellAdmissionRpcResponse(mc::AuthoringAdmissionDTO{false, mc::AdmissionGeneration{3U}}),
-        cm::KernelCellAdmissionRpcResponse(mc::ErrorDTO{"cell_admission_busy", "busy", {}})}) {
+        cm::KernelCellAdmissionRpcResponse(mc::MakeError("cell_admission_busy"))}) {
     std::filesystem::remove(root.path() / "execution-command.sock");
     FakeOwner owner(root.path(), "execution-command.sock");
     owner.Serve(CellAdmissionAnswer("cell_admission_get", response));
@@ -404,11 +405,9 @@ TEST(GatewayOwnerLink, ManagerCallLimitEndsAWaitForASilentManager) {
     ADD_FAILURE() << "a call to a silent Manager returned";
   } catch (const gw::GatewayError &error) {
     EXPECT_EQ(error.code(), "manager_command_unavailable");
-    EXPECT_NE(std::string(error.what()).find("recvmsg"), std::string::npos) << error.what();
     // The expiry names itself; the caller maps it to its own outcome.
-    ASSERT_EQ(error.details().size(), 1U);
-    EXPECT_EQ(error.details()[0].first, "reason");
-    EXPECT_EQ(error.details()[0].second.as_string(), "limit_expired");
+    ASSERT_TRUE(error.error().reason.has_value());
+    EXPECT_EQ(*error.error().reason, link::ErrorReason::limit_expired);
   }
   const auto elapsed = std::chrono::steady_clock::now() - started;
   EXPECT_GE(elapsed, limit);
@@ -435,8 +434,8 @@ TEST(GatewayOwnerLink, HostLimitEndsTheWaitBesideAStopPipe) {
     ADD_FAILURE() << "a call to a silent host returned";
   } catch (const gw::GatewayError &error) {
     EXPECT_EQ(error.code(), "execution_owner_unavailable");
-    ASSERT_EQ(error.details().size(), 1U);
-    EXPECT_EQ(error.details()[0].second.as_string(), "limit_expired");
+    ASSERT_TRUE(error.error().reason.has_value());
+    EXPECT_EQ(*error.error().reason, link::ErrorReason::limit_expired);
   }
   const auto elapsed = std::chrono::steady_clock::now() - started;
   EXPECT_GE(elapsed, limit);
@@ -534,7 +533,7 @@ TEST(GatewayCommandKind, SuccessMustNameTheCommand) {
   {
     // A refusal need not name it.
     FakeOwner owner(root.path(), "execution-command.sock");
-    owner.Serve(HostRefusal("x", "m"));
+    owner.Serve(HostRefusal("x"));
     EXPECT_FALSE(Member(gateway.Host("identity", {}), "ok")->as_bool());
   }
   std::filesystem::remove(root.path() / "execution-command.sock");
@@ -568,7 +567,7 @@ std::string AttributionSent(gw::AttributionTransport transport,
                             const std::string &leaf = "execution-command.sock") {
   RunRoot root;
   FakeOwner owner(root.path(), leaf);
-  owner.Serve(HostRefusal("x", "m"));
+  owner.Serve(HostRefusal("x"));
   const auto gateway = MakeGateway(root, transport);
   (void)gateway.Host(command, std::move(members), std::move(principal));
   const auto request = RequestView(owner.Request());

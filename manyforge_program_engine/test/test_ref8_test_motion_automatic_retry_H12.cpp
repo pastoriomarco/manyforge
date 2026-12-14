@@ -124,12 +124,14 @@ using Object = CanonicalValue::Object;
 [[nodiscard]] Object Failed() {
   return {{"ended_by", CanonicalValue(nullptr)},
           {"outcome", Text("failed")},
-          {"terminal_error", Obj({{"code", Text("planning_failed")}, {"message", Text("no feasible path")}, {"details", Obj({})}})}};
+          {"terminal_error",
+           Obj({{"code", Text("planning_failed")}, {"details", Obj({})}, {"producer", Text("kernel")}})}};
 }
 
-/// A link error answer with its code and message.
-[[nodiscard]] HeldEvent ErrorOf(const RequestRef ref, std::string code, std::string message) {
-  return RefusalFrame(ref.link, ref.request_id, std::move(code), {}, std::move(message), "kernel");
+/// A link error answer with its code, reason and the peer's own words.
+[[nodiscard]] HeldEvent ErrorOf(const RequestRef ref, std::string code, std::optional<ErrorReason> reason,
+                                std::string_view external_text = {}) {
+  return RefusalFrame(ref.link, ref.request_id, std::move(code), {}, reason, "kernel", external_text);
 }
 
 /// The close's accepted answer (v2_owner.py `_after_close`: the retry waits).
@@ -184,7 +186,7 @@ TEST(Ref8H12MotionAutomaticRetry, ExhaustedBudgetClosesEveryFailedAttemptAndRetu
 
 // KEEP-AS-REFERENCE test_motion_automatic_retry.py::test_attention_block_after_the_close_fails_without_a_fresh_execute
 // The retry's attention check is refused by the Kernel: the node fails with
-// motion_attention_blocked and sends no fresh submit.
+// the Kernel's refusal and sends no fresh submit.
 TEST(Ref8H12MotionAutomaticRetry, AnAttentionBlockAfterTheCloseFailsWithoutAFreshSubmit) {
   Rig rig({OutcomeKey()});
   auto action = rig.Make("motion.move_to_pose", MoveParameters());
@@ -198,10 +200,12 @@ TEST(Ref8H12MotionAutomaticRetry, AnAttentionBlockAfterTheCloseFailsWithoutAFres
   context.now = kSecond;
   ASSERT_TRUE(JudgeAct(*action, context, DeadlineReached{kSecond}).running());
   ASSERT_EQ(context.Last().command, "check_program_node_motion_attention");
-  // A refusal naming no code is the node's motion_attention_blocked.
-  const LeafStep failed = JudgeAct(*action, context, RefusalOf(context.LastRef(), ""));
+  // The Kernel's attention refusal (operator_alarm_attention.cpp) is the
+  // node's failure as it is.
+  const LeafStep failed =
+      JudgeAct(*action, context, RefusalOf(context.LastRef(), "operator_alarm_interlock_active"));
   ASSERT_TRUE(failed.failed());
-  EXPECT_EQ(failed.failure()->code(), "motion_attention_blocked");
+  EXPECT_EQ(failed.failure()->code(), "operator_alarm_interlock_active");
   EXPECT_EQ(SentCount(context, "submit"), 1U);  // the first attempt only
   EXPECT_EQ(OutcomeOf(*rig.store), "failed");
 }
@@ -215,7 +219,8 @@ TEST(Ref8H12MotionAutomaticRetry, AnUnknownAdmissionIsNeverClosedOrWaitedFor) {
   auto context = rig.Context();
   ASSERT_TRUE(action->Enter(context).running());
   const LeafStep failed = JudgeAct(*action,
-      context, ErrorOf(context.LastRef(), "execution_command_transport_failure", "the reply was lost"));
+      context, ErrorOf(context.LastRef(), "execution_command_transport_failure", ErrorReason::limit_expired,
+                       "the reply was lost"));
   ASSERT_TRUE(failed.failed());  // retained for Reset's reconciliation
   EXPECT_EQ(failed.failure()->code(), "operation_admission_outcome_unknown");
   EXPECT_EQ(context.sent.size(), 1U);  // nothing closed, nothing resubmitted

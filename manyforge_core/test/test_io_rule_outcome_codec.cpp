@@ -1,4 +1,5 @@
 #include <gtest/gtest.h>
+#include <manyforge_core/types/typed_error.hpp>
 
 #include <manyforge_content_identity/content_identity.hpp>
 #include <manyforge_core/io_rule_outcome_codec.hpp>
@@ -11,11 +12,11 @@ TEST(IoRuleOutcomeCodecTest, PreservesFullWidthUsedValuesAndIndependentStopFacts
   auto state = rule_codec_test::State();
   const auto& outcomes = state.participants.front().io_rule_outcomes;
   const auto encoded = EncodeIoRuleOutcomes(outcomes);
-  ASSERT_TRUE(encoded.ok()) << encoded.error().message;
+  ASSERT_TRUE(encoded.ok()) << ErrorJson(encoded.error());
   EXPECT_NE(encoded.value().find("18446744073709551615"), std::string::npos);
   EXPECT_NE(encoded.value().find("-9223372036854775808"), std::string::npos);
   const auto decoded = DecodeIoRuleOutcomes(encoded.value());
-  ASSERT_TRUE(decoded.ok()) << decoded.error().message;
+  ASSERT_TRUE(decoded.ok()) << ErrorJson(decoded.error());
   EXPECT_EQ(decoded.value(), outcomes);
   const auto& actual = decoded.value().front();
   EXPECT_EQ(actual.stop_result, StopEventResult::kStoppedEscalated);
@@ -61,14 +62,14 @@ TEST(IoRuleOutcomeCodecTest, CausalSignalAndSupportingBlackboardRemainDistinctWi
   trip.triggering_acquisition = IoRuleAcquisitionKeyDTO{physical, epoch, 123U, cursor};
   IoIngressLossBarrierDTO barrier{physical, epoch, INT64_MAX - 1, INT64_MAX, 123U,      true,
                                   true,     false, true,          true,      UINT64_MAX};
+  auto overflow = MakeError("overflow");
+  SetExternalText(overflow, "actual ingress rejected");
   outcome.evidence.source_losses.push_back(
       {outcome.registration, physical, epoch, cursor, IoRuleSourceFailureKind::kContinuityLoss,
-       IoSourceLossDTO{IoSourceLossReason::kIngressOverflow, 123U, 124U, 130U,
-                       ErrorDTO{"overflow", "actual ingress rejected", {{"transport", "ros"}}},
-                       barrier},
+       IoSourceLossDTO{IoSourceLossReason::kIngressOverflow, 123U, 124U, 130U, overflow, barrier},
        std::nullopt, INT64_MAX});
   auto encoded = EncodeIoRuleOutcomes(state.participants.front().io_rule_outcomes);
-  ASSERT_TRUE(encoded.ok()) << encoded.error().message;
+  ASSERT_TRUE(encoded.ok()) << ErrorJson(encoded.error());
   EXPECT_NE(encoded.value().find("\"controllable_component_id\":\"robot.1\""),
             std::string::npos);
   EXPECT_EQ(encoded.value().find("\"component_id\""), std::string::npos);
@@ -77,12 +78,19 @@ TEST(IoRuleOutcomeCodecTest, CausalSignalAndSupportingBlackboardRemainDistinctWi
   ASSERT_NE(key_at, std::string::npos);
   old_key.replace(key_at, std::string("\"controllable_component_id\"").size(),
                   "\"component_id\"");
-  EXPECT_FALSE(DecodeIoRuleOutcomes(old_key).ok());
+  const auto renamed = DecodeIoRuleOutcomes(old_key);
+  ASSERT_FALSE(renamed.ok());
+  EXPECT_EQ(renamed.error().code, "io_rule_outcome_invalid");
+  const auto* renamed_problem = DetailsOf<manyforge::link::ErrorDetailsValidationProblemT>(renamed.error());
+  ASSERT_NE(renamed_problem, nullptr);
+  ASSERT_TRUE(renamed_problem->problem);
+  EXPECT_EQ(renamed_problem->problem->problem, ProblemKind::missing);
+  EXPECT_EQ(renamed_problem->problem->path.rfind("[0].", 0), 0U) << renamed_problem->problem->path;
   const auto decoded = DecodeIoRuleOutcomes(encoded.value());
   ASSERT_TRUE(decoded.ok());
   // OD-511 (a): the source loss's error keeps its code (it has no reason).
   auto expected = state.participants.front().io_rule_outcomes;
-  expected.front().evidence.source_losses.back().source_loss->error = ErrorDTO{"overflow", {}, {}};
+  expected.front().evidence.source_losses.back().source_loss->error = MakeError("overflow");
   EXPECT_EQ(decoded.value(), expected);
   EXPECT_EQ(decoded.value().front().evidence.trip->triggering_acquisition->source_id, physical);
   EXPECT_EQ(decoded.value().front().evidence.trip->blackboard->message_sequence, UINT64_MAX);
@@ -94,36 +102,40 @@ TEST(IoRuleOutcomeCodecTest, CausalSignalAndSupportingBlackboardRemainDistinctWi
 }
 TEST(IoRuleOutcomeCodecTest, RowEvaluationAndSampleErrorsAreCodeAndReasonOnly) {
   // OD-511 (a): an error leaves the Kernel as {code, reason}; the whole error
-  // stays in the participant's terminal error. A row stored before OD-511
-  // ({code, message, details}) still decodes, keeping its code and reason.
+  // stays in the participant's terminal error.
+  // CHANGED-BY: error-text slice (OD-516/518): the pre-OD-511 stored form
+  // ({code, message, details}) is no longer read; it is refused.
   auto state = rule_codec_test::State();
   auto& outcome = state.participants.front().io_rule_outcomes.front();
-  outcome.error = ErrorDTO{"interrupt_fault", "Configured operation fault rule matched",
-                           {{"reason", "io_rule_fault_terminal"}, {"policy_id", "pick.complete"}}};
+  outcome.error = MakeError("interrupt_fault", ErrorReason::io_rule_fault_terminal);
+  SetExternalText(*outcome.error, "controller text");
   outcome.evidence.evaluation_error =
-      ErrorDTO{"invalid_request", "I/O condition is invalid", {{"reason", "io_condition_input_unknown"}}};
+      MakeError("invalid_request", ErrorReason::io_condition_input_unknown);
   const auto encoded = EncodeIoRuleOutcomes(state.participants.front().io_rule_outcomes);
-  ASSERT_TRUE(encoded.ok()) << encoded.error().message;
+  ASSERT_TRUE(encoded.ok()) << ErrorJson(encoded.error());
   EXPECT_NE(encoded.value().find(R"("error":{"code":"interrupt_fault","reason":"io_rule_fault_terminal"})"),
             std::string::npos);
   EXPECT_NE(encoded.value().find(
                 R"("evaluation_error":{"code":"invalid_request","reason":"io_condition_input_unknown"})"),
             std::string::npos);
-  EXPECT_EQ(encoded.value().find("Configured operation fault rule matched"), std::string::npos);
+  EXPECT_EQ(encoded.value().find("controller text"), std::string::npos);
   EXPECT_EQ(encoded.value().find(R"("details")"), std::string::npos);
   EXPECT_EQ(encoded.value().find(R"("message")"), std::string::npos);
   const auto decoded = DecodeIoRuleOutcomes(encoded.value());
-  ASSERT_TRUE(decoded.ok()) << decoded.error().message;
-  const ErrorDTO narrow{"interrupt_fault", {}, {{"reason", "io_rule_fault_terminal"}}};
+  ASSERT_TRUE(decoded.ok()) << ErrorJson(decoded.error());
+  const auto narrow = MakeError("interrupt_fault", ErrorReason::io_rule_fault_terminal);
   EXPECT_EQ(decoded.value().front().error, narrow);
   auto stored = encoded.value();
   const std::string now_form = R"({"code":"interrupt_fault","reason":"io_rule_fault_terminal"})";
   stored.replace(stored.find(now_form), now_form.size(),
                  R"({"code":"interrupt_fault","details":{"policy_id":"pick.complete","reason":"io_rule_fault_terminal"},"message":"Configured operation fault rule matched"})");
   const auto old = DecodeIoRuleOutcomes(stored);
-  ASSERT_TRUE(old.ok()) << old.error().message;
-  EXPECT_EQ(old.value().front().error, narrow);
-  EXPECT_EQ(EncodeIoRuleOutcomes(old.value()).value(), encoded.value());
+  ASSERT_FALSE(old.ok());
+  EXPECT_EQ(old.error().code, "io_rule_outcome_invalid");
+  auto unknown_reason = encoded.value();
+  unknown_reason.replace(unknown_reason.find(now_form), now_form.size(),
+                         R"({"code":"interrupt_fault","reason":"no_such_reason_token"})");
+  EXPECT_FALSE(DecodeIoRuleOutcomes(unknown_reason).ok());
 }
 TEST(IoRuleOutcomeCodecTest, RejectsRelabelingNullEntriesAndContradictoryFrames) {
   const auto original = rule_codec_test::State();

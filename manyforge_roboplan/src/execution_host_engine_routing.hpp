@@ -96,13 +96,13 @@ struct RoutedRequest {
 /// lives and is not moved.
 class Refusal final {
  public:
-  /// `execution_command_invalid`: no details shape of its own, the fallback
-  /// arm with today's text members {command, element} (none when empty).
-  static Refusal Invalid(std::string message, std::string_view command = {}, std::string_view element = {});
-  /// `engine_link_capacity_exceeded` {bound, element}.
-  static Refusal CapacityExceeded(std::string message, std::int64_t bound, ElementKind element);
+  /// `execution_command_invalid` (arm program_run): the typed problem at
+  /// `path` (the command and its element member, e.g. `submit_motion.robot`).
+  static Refusal Invalid(std::string path, link::ProblemKind problem);
+  /// `engine_link_capacity_exceeded` {bound, element} with its reason.
+  static Refusal CapacityExceeded(link::ErrorReason reason, std::int64_t bound, ElementKind element);
   /// `io_device_stalled` {component_id, outstanding}.
-  static Refusal DeviceStalled(std::string message, std::string component_id, std::int64_t outstanding);
+  static Refusal DeviceStalled(std::string component_id, std::int64_t outstanding);
 
   Refusal(Refusal &&) noexcept = default;
   Refusal &operator=(Refusal &&) noexcept = default;
@@ -115,18 +115,17 @@ class Refusal final {
   Refusal() = default;
 
   std::string_view code_;
-  std::string message_;
-  link::HistErrorDetails kind_{link::HistErrorDetails::fallback};
-  std::string command_;
-  std::string element_name_;
-  std::string component_id_;
+  std::optional<link::ErrorReason> reason_;
+  link::ErrorDetails arm_{link::ErrorDetails::program_run};
+  std::string text_;  // the problem's path, or the stalled device's id
+  link::ProblemKind problem_kind_{};
   std::int64_t number_{};
   ElementKind element_{ElementKind::kRun};
   // The view, built by in().
-  std::array<link::ExecutionErrorDetailEntryIn, 2> members_{};
-  link::HistErrorDetailsFallbackIn fallback_{};
-  link::HistErrorDetailsEngineLinkCapacityExceededIn capacity_{};
-  link::HistErrorDetailsIoDeviceStalledIn stalled_{};
+  link::ValidationProblemIn problem_{};
+  link::ErrorDetailsProgramRunIn invalid_{};
+  link::ErrorDetailsSizeLimitIn capacity_{};
+  link::ErrorDetailsIoSignalIn stalled_{};
   LinkErrorIn error_{};
 };
 

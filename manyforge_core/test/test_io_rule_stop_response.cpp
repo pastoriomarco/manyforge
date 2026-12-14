@@ -1,6 +1,7 @@
 #include <gtest/gtest.h>
 
 #include <manyforge_core/io_rule_stop_response.hpp>
+#include <manyforge_core/types/typed_error.hpp>
 
 namespace manyforge::core {
 namespace {
@@ -85,7 +86,7 @@ TEST(IoRuleStopResponse, SelectedModeKeepsSettingsAndOnlyConfiguredLowerFallback
                                  {"joint_2", AngularJerkDTO{9.0}}};
 
   const auto hold = SelectIoRuleStopProfile(defaults, MotionInterruptStopMode::kSpringBackHold);
-  ASSERT_TRUE(hold.ok()) << hold.error().message;
+  ASSERT_TRUE(hold.ok()) << ErrorJson(hold.error());
   EXPECT_EQ(hold.value().stop_mode, MotionInterruptStopMode::kSpringBackHold);
   EXPECT_EQ(hold.value().fallback_stop_modes,
             (std::vector{MotionInterruptStopMode::kSpringBackFast}));
@@ -100,7 +101,7 @@ TEST(IoRuleStopResponse, SelectedModeKeepsSettingsAndOnlyConfiguredLowerFallback
   EXPECT_EQ(hold.value().diagnostics, defaults.diagnostics);
 
   const auto fast = SelectIoRuleStopProfile(defaults, MotionInterruptStopMode::kSpringBackFast);
-  ASSERT_TRUE(fast.ok()) << fast.error().message;
+  ASSERT_TRUE(fast.ok()) << ErrorJson(fast.error());
   EXPECT_EQ(fast.value().stop_mode, MotionInterruptStopMode::kSpringBackFast);
   EXPECT_TRUE(fast.value().fallback_stop_modes.empty());
 }
@@ -121,7 +122,7 @@ TEST(IoRuleStopResponse, SelectedHardUsesRetainedSettleLimitsAndClearsControlled
 
   const auto selected =
       SelectIoRuleStopProfile(defaults, MotionInterruptStopMode::kHardDeceleration);
-  ASSERT_TRUE(selected.ok()) << selected.error().message;
+  ASSERT_TRUE(selected.ok()) << ErrorJson(selected.error());
   EXPECT_EQ(selected.value().stop_mode, MotionInterruptStopMode::kHardDeceleration);
   EXPECT_FALSE(selected.value().deceleration_time_s);
   EXPECT_FALSE(selected.value().max_stop_time_s);
@@ -143,11 +144,12 @@ TEST(IoRuleStopResponse, SelectedControlledModeNeedsControlledDeploymentParamete
       std::map<std::string, CoordinateVelocityDTO>{{"joint_1", AngularVelocityDTO{0.02}}};
   const auto unavailable = SelectIoRuleStopProfile(hard, MotionInterruptStopMode::kSoftOnPath);
   ASSERT_FALSE(unavailable.ok());
-  EXPECT_EQ(unavailable.error().details.at("reason"), "io_rule_stop_mode_parameters_unavailable");
+  EXPECT_TRUE(
+      HasReason(unavailable.error(), ErrorReason::io_rule_stop_mode_parameters_unavailable));
 
   const auto invalid = SelectIoRuleStopProfile(hard, static_cast<MotionInterruptStopMode>(255));
   ASSERT_FALSE(invalid.ok());
-  EXPECT_EQ(invalid.error().details.at("reason"), "io_rule_stop_mode_invalid");
+  EXPECT_TRUE(HasReason(invalid.error(), ErrorReason::io_rule_stop_mode_invalid));
 }
 }  // namespace
 }  // namespace manyforge::core

@@ -110,8 +110,7 @@ Result<void> ResourceAddressedExecutionKernel::record_late_cancel_uncertain(
     std::lock_guard lock(state_mutex_);
     operation_id = find_event_operation_locked(engine, execution_id);
     if (!operation_id)
-      return reject<void>("Late cancel does not name a unique active execution",
-                          "late_cancel_execution_unmapped", ErrorCode::kInvariantViolation);
+      return reject<void>(ErrorReason::late_cancel_execution_unmapped, ErrorCode::kInvariantViolation);
     const auto* operation = find_active_operation_locked(*operation_id);
     if (!operation) {
       operation = find_pending_motion_operation_locked(*operation_id);
@@ -121,26 +120,21 @@ Result<void> ResourceAddressedExecutionKernel::record_late_cancel_uncertain(
       }
     }
     if (!operation)
-      return reject<void>("Late cancel operation is no longer active",
-                          "late_cancel_execution_unmapped", ErrorCode::kInvariantViolation);
+      return reject<void>(ErrorReason::late_cancel_execution_unmapped, ErrorCode::kInvariantViolation);
     if (terminal(operation->state.state) &&
         operation->state.state != OperationStateKind::kInterventionRequired)
-      return reject<void>("Late cancel names a finalized operation",
-                          "late_cancel_operation_terminal", ErrorCode::kInvariantViolation);
+      return reject<void>(ErrorReason::late_cancel_operation_terminal, ErrorCode::kInvariantViolation);
     const auto* participant = operation->participant_for(engine);
     if (!participant || participant->payload_kind != OperationParticipantPayloadKind::kMotion)
-      return reject<void>("Late cancel does not name an active motion participant",
-                          "late_cancel_execution_unmapped", ErrorCode::kInvariantViolation);
+      return reject<void>(ErrorReason::late_cancel_execution_unmapped, ErrorCode::kInvariantViolation);
     const auto row = std::find_if(operation->state.participants.begin(),
                                   operation->state.participants.end(), [&](const auto& value) {
       return value.participant_id == participant->slot_owner.participant_id;
     });
     if (row == operation->state.participants.end())
-      return reject<void>("Late cancel participant row is unavailable",
-                          "late_cancel_execution_unmapped", ErrorCode::kInvariantViolation);
+      return reject<void>(ErrorReason::late_cancel_execution_unmapped, ErrorCode::kInvariantViolation);
     if (terminal(row->state) && row->state != OperationStateKind::kInterventionRequired)
-      return reject<void>("Late cancel names a finalized participant",
-                          "late_cancel_participant_terminal", ErrorCode::kInvariantViolation);
+      return reject<void>(ErrorReason::late_cancel_participant_terminal, ErrorCode::kInvariantViolation);
     progress = row->progress;
   }
   if (takeover_owner) {
@@ -158,8 +152,7 @@ Result<void> ResourceAddressedExecutionKernel::record_late_cancel_uncertain(
       return false;
     };
     if (!owned_by_original() || !exact_uncertain(*operation))
-      return reject<void>("Takeover uncertainty awaits durable reconciliation",
-                          "late_cancel_projection_pending", ErrorCode::kExecutionRejected);
+      return reject<void>(ErrorReason::late_cancel_projection_pending, ErrorCode::kExecutionRejected);
     auto capture = operation->state;
     stamp_operation_capture_locked(*operation, capture);
     operation->state.journal_capture_order = capture.journal_capture_order;
@@ -170,8 +163,7 @@ Result<void> ResourceAddressedExecutionKernel::record_late_cancel_uncertain(
         "late_cancel_uncertainty_confirmed");
     return Result<void>::Ok();
   }
-  const auto failure = error("execution_aborted", "Late goal cancellation outcome is uncertain",
-                             "late_cancel_outcome_unknown");
+  const auto failure = MakeError("execution_aborted", ErrorReason::late_cancel_outcome_unknown);
   const ParticipantExecutionFact fact{ParticipantExecutionFactKind::kLocalFailure,
                                       ParticipantEffectKnowledge::kEffectUncertain, failure};
   bool durable_applied = false;
@@ -180,13 +172,11 @@ Result<void> ResourceAddressedExecutionKernel::record_late_cancel_uncertain(
       &durable_applied);
   if (!applied.ok()) return applied;
   if (!durable_applied)
-    return reject<void>("Late cancel uncertainty awaits durable projection",
-                        "late_cancel_projection_pending", ErrorCode::kExecutionRejected);
+    return reject<void>(ErrorReason::late_cancel_projection_pending, ErrorCode::kExecutionRejected);
   std::lock_guard lock(state_mutex_);
   const auto* operation = find_active_operation_locked(*operation_id);
   if (!operation || !exact_uncertain(*operation))
-    return reject<void>("Late cancel uncertainty has not been durably projected",
-                        "late_cancel_projection_pending", ErrorCode::kExecutionRejected);
+    return reject<void>(ErrorReason::late_cancel_projection_pending, ErrorCode::kExecutionRejected);
   return Result<void>::Ok();
 }
 
@@ -194,8 +184,7 @@ Result<void> ResourceAddressedExecutionKernel::record_late_cancel_uncertain(
     IResolvedParticipantExecutionEngine* engine, const std::uint64_t preparation_id,
     const std::uint64_t command_id, const std::uint64_t generation, const CommandTargetId& target) {
   if (!engine || preparation_id == 0U || command_id == 0U || generation == 0U || target.empty())
-    return reject<void>("Late gripper cancel identity is incomplete",
-                        "late_cancel_execution_unmapped", ErrorCode::kInvariantViolation);
+    return reject<void>(ErrorReason::late_cancel_execution_unmapped, ErrorCode::kInvariantViolation);
   std::optional<OperationNumber> operation_id;
   double progress = 0.0;
   std::optional<ErrorDTO> prior_owner_loss;
@@ -209,36 +198,30 @@ Result<void> ResourceAddressedExecutionKernel::record_late_cancel_uncertain(
           participant->subordinate_generation != generation ||
           participant->binding.value().command_target_id != target) continue;
       if (operation_id)
-        return reject<void>("Late gripper cancel identity is ambiguous",
-                            "late_cancel_execution_unmapped", ErrorCode::kInvariantViolation);
+        return reject<void>(ErrorReason::late_cancel_execution_unmapped, ErrorCode::kInvariantViolation);
       operation_id = id;
       const auto row = std::find_if(operation->state.participants.begin(), operation->state.participants.end(),
           [&](const auto& value) { return value.participant_id == participant->slot_owner.participant_id; });
       if (row == operation->state.participants.end())
-        return reject<void>("Late gripper cancel participant is unavailable",
-                            "late_cancel_execution_unmapped", ErrorCode::kInvariantViolation);
+        return reject<void>(ErrorReason::late_cancel_execution_unmapped, ErrorCode::kInvariantViolation);
       if (terminal(operation->state.state) && operation->state.state != OperationStateKind::kInterventionRequired)
-        return reject<void>("Late gripper cancel names a finalized operation",
-                            "late_cancel_operation_terminal", ErrorCode::kInvariantViolation);
+        return reject<void>(ErrorReason::late_cancel_operation_terminal, ErrorCode::kInvariantViolation);
       if (terminal(row->state) && row->state != OperationStateKind::kInterventionRequired)
-        return reject<void>("Late gripper cancel names a finalized participant",
-                            "late_cancel_participant_terminal", ErrorCode::kInvariantViolation);
+        return reject<void>(ErrorReason::late_cancel_participant_terminal, ErrorCode::kInvariantViolation);
       progress = row->progress;
       if (row->state == OperationStateKind::kInterventionRequired && row->terminal_fact &&
           row->terminal_fact->effect == ParticipantEffectKnowledge::kEffectUncertain &&
-          row->terminal_error && row->terminal_error->details.contains("reason") &&
-          row->terminal_error->details.at("reason") == "gripper_owner_lost_outcome_unknown") {
+          row->terminal_error &&
+          HasReason(*row->terminal_error, ErrorReason::gripper_owner_lost_outcome_unknown)) {
         prior_owner_loss = row->terminal_error;
         prior_owner_loss_fact = row->terminal_fact;
       }
     }
   }
   if (!operation_id)
-    return reject<void>("Late gripper cancel does not name an active command",
-                        "late_cancel_projection_pending", ErrorCode::kExecutionRejected);
+    return reject<void>(ErrorReason::late_cancel_projection_pending, ErrorCode::kExecutionRejected);
   const auto failure = prior_owner_loss.value_or(
-      error("execution_aborted", "Late gripper cancellation outcome is uncertain",
-            "late_gripper_cancel_outcome_unknown"));
+      MakeError("execution_aborted", ErrorReason::late_gripper_cancel_outcome_unknown));
   const ParticipantExecutionFact fact = prior_owner_loss_fact.value_or(
       ParticipantExecutionFact{ParticipantExecutionFactKind::kLocalFailure,
                                ParticipantEffectKnowledge::kEffectUncertain, failure});
@@ -248,23 +231,20 @@ Result<void> ResourceAddressedExecutionKernel::record_late_cancel_uncertain(
       &durable_applied, preparation_id, generation, target);
   if (!applied.ok()) return applied;
   if (!durable_applied)
-    return reject<void>("Late gripper cancel awaits durable projection",
-                        "late_cancel_projection_pending", ErrorCode::kExecutionRejected);
+    return reject<void>(ErrorReason::late_cancel_projection_pending, ErrorCode::kExecutionRejected);
   std::lock_guard lock(state_mutex_);
   const auto* operation = find_active_operation_locked(*operation_id);
   const auto* participant = operation ? operation->participant_for(engine) : nullptr;
   if (!participant || participant->preparation_id != preparation_id ||
       participant->subordinate_id != command_id || participant->subordinate_generation != generation ||
       participant->binding.value().command_target_id != target)
-    return reject<void>("Late gripper cancel identity changed after projection",
-                        "late_cancel_projection_pending", ErrorCode::kExecutionRejected);
+    return reject<void>(ErrorReason::late_cancel_projection_pending, ErrorCode::kExecutionRejected);
   const auto row = std::find_if(operation->state.participants.begin(), operation->state.participants.end(),
       [&](const auto& value) { return value.participant_id == participant->slot_owner.participant_id; });
   if (operation->state.state != OperationStateKind::kInterventionRequired ||
       row == operation->state.participants.end() || row->state != OperationStateKind::kInterventionRequired ||
       !row->terminal_fact || row->terminal_fact->effect != ParticipantEffectKnowledge::kEffectUncertain)
-    return reject<void>("Late gripper cancel projection changed",
-                        "late_cancel_projection_pending", ErrorCode::kExecutionRejected);
+    return reject<void>(ErrorReason::late_cancel_projection_pending, ErrorCode::kExecutionRejected);
   return Result<void>::Ok();
 }
 
@@ -331,10 +311,9 @@ Result<bool> ResourceAddressedExecutionKernel::confirm_prepared_command_no_effec
     return Result<bool>::Ok(false);
   participant->prepared_engine_no_effect_confirmed = true;
   if (!snapshot.error && participant->last_subordinate_error) {
-    const auto reason = participant->last_subordinate_error->details.find("reason");
-    if (reason != participant->last_subordinate_error->details.end() &&
-        participant->last_subordinate_error->code == std::string(to_string(ErrorCode::kInvalidRequest)) &&
-        reason->second == "prepared_command_dispatch_mismatch") {
+    if (participant->last_subordinate_error->code == to_string(ErrorCode::kInvalidRequest) &&
+        HasReason(*participant->last_subordinate_error,
+                  ErrorReason::prepared_command_dispatch_mismatch)) {
       // The exact actual owner has now proved its irreversible, clean
       // precommit cancellation after the real dispatch call returned. Its
       // expected rejected late Dispatch is a diagnostic, not a failed output.
@@ -363,20 +342,17 @@ Result<void> ResourceAddressedExecutionKernel::discard_uncommitted_ordinary_prep
         operation->pre_dispatch_cancellation_in_flight)
       return Result<void>::Ok();
     if (operation->dispatch_barrier_released)
-      return reject<void>("preparation failure arrived after the dispatch release",
-                          "pre_dispatch_failure_after_release", ErrorCode::kInvariantViolation);
+      return reject<void>(ErrorReason::pre_dispatch_failure_after_release, ErrorCode::kInvariantViolation);
     for (auto& participant : operation->participants) {
       if (participant.stop_owns_reconciliation()) continue;
       participant.last_subordinate_error = failure;
       if (participant.prepared_dispatch_released || participant.dispatch_effect_in_flight)
-        return reject<void>("an unreleased dispatch barrier has a dispatched participant",
-                            "pre_dispatch_failure_after_release", ErrorCode::kInvariantViolation);
+        return reject<void>(ErrorReason::pre_dispatch_failure_after_release, ErrorCode::kInvariantViolation);
       participant.stop_cancelled_pre_dispatch = true;
       const auto row = std::find_if(operation->state.participants.begin(), operation->state.participants.end(),
           [&](const auto& value) { return value.participant_id == participant.slot_owner.participant_id; });
       if (row == operation->state.participants.end())
-        return reject<void>("ordinary cancellation has no participant row", "operation_participant_state_missing",
-                            ErrorCode::kInvariantViolation);
+        return reject<void>(ErrorReason::operation_participant_state_missing, ErrorCode::kInvariantViolation);
       if ((terminal(row->state) && participant.slot_state == ResourceSlotState::kTerminal) ||
           participant.prepare_in_flight || participant.prepared_advance_in_flight ||
           participant.reconciliation_in_flight) {
@@ -399,8 +375,7 @@ Result<void> ResourceAddressedExecutionKernel::discard_uncommitted_ordinary_prep
     auto cancelled = target.preparation_id == 0U ? Result<void>::Ok()
         : target.prepared_engine ? cancel_prepared_participant(*target.prepared_engine, target.kind,
                                                               target.preparation_id)
-        : reject<void>("ordinary prepared cancellation has no owner", "prepared_cancellation_target_missing",
-                       ErrorCode::kInvariantViolation);
+        : reject<void>(ErrorReason::prepared_cancellation_target_missing, ErrorCode::kInvariantViolation);
     {
       std::lock_guard lock(state_mutex_);
       auto* operation = find_active_operation_locked(operation_id);
@@ -479,8 +454,7 @@ Result<void> ResourceAddressedExecutionKernel::fail_pre_dispatch(
         std::any_of(
             operation->participants.begin(), operation->participants.end(),
             [](const auto& participant) { return participant.prepared_dispatch_released; })) {
-      return reject<void>("pre-dispatch failure raced the dispatch barrier",
-                          "pre_dispatch_failure_after_release", ErrorCode::kInvariantViolation);
+      return reject<void>(ErrorReason::pre_dispatch_failure_after_release, ErrorCode::kInvariantViolation);
     }
 
     cancellations.reserve(operation->participants.size());
@@ -661,9 +635,7 @@ Result<void> ResourceAddressedExecutionKernel::advance_prepared_motion(
   }
   if (snapshot.value().execution_id != target->subordinate_id) {
     release_claim();
-    return reject<void>("prepared execution observation changed identity",
-                        "prepared_motion_observation_identity_mismatch",
-                        ErrorCode::kInvariantViolation);
+    return reject<void>(ErrorReason::prepared_motion_observation_identity_mismatch, ErrorCode::kInvariantViolation);
   }
   if (snapshot.value().state == ResolvedPreparedMotionExecutionStateDTO::kPreparing) {
     release_claim();
@@ -674,12 +646,11 @@ Result<void> ResourceAddressedExecutionKernel::advance_prepared_motion(
       snapshot.value().state == ResolvedPreparedMotionExecutionStateDTO::kCancelledPreDispatch) {
     const bool cancelled =
         snapshot.value().state == ResolvedPreparedMotionExecutionStateDTO::kCancelledPreDispatch;
-    const auto failure = snapshot.value().error.value_or(error(
-        std::string(to_string(cancelled ? ErrorCode::kInvalidStateTransition
-                                        : ErrorCode::kExecutionRejected)),
-        cancelled ? "prepared execution was cancelled before dispatch"
-                  : "prepared execution failed before dispatch",
-        cancelled ? "prepared_motion_cancelled_pre_dispatch" : "prepared_motion_prepare_failed"));
+    const auto failure = snapshot.value().error.value_or(
+        cancelled ? MakeError(ErrorCode::kInvalidStateTransition,
+                              ErrorReason::prepared_motion_cancelled_pre_dispatch)
+                  : MakeError(ErrorCode::kExecutionRejected,
+                              ErrorReason::prepared_motion_prepare_failed));
     bool stop_owns_terminal = false;
     {
       std::lock_guard state_lock(state_mutex_);
@@ -709,8 +680,7 @@ Result<void> ResourceAddressedExecutionKernel::advance_prepared_motion(
   if (!snapshot.value().participant || !snapshot.value().backend_prepare_result ||
       snapshot.value().state != ResolvedPreparedMotionExecutionStateDTO::kPrepared) {
     release_claim();
-    return reject<void>("prepared execution observation has an invalid state shape",
-                        "prepared_motion_observation_invalid", ErrorCode::kInvariantViolation);
+    return reject<void>(ErrorReason::prepared_motion_observation_invalid, ErrorCode::kInvariantViolation);
   }
   if (snapshot.value().participant->controller().ordinary_stop_plan != target->ordinary_stop_plan ||
       !prepared_fault_stop_plan_matches(snapshot.value().participant->controller().fault_stop_plan,
@@ -719,8 +689,7 @@ Result<void> ResourceAddressedExecutionKernel::advance_prepared_motion(
                                              *snapshot.value().participant)
           .has_value()) {
     release_claim();
-    return reject<void>("prepared participant differs from owner authority",
-                        "prepared_motion_product_mismatch", ErrorCode::kInvariantViolation);
+    return reject<void>(ErrorReason::prepared_motion_product_mismatch, ErrorCode::kInvariantViolation);
   }
 
   return release_prepared_dispatch_barrier(operation_id, target->engine, target->subordinate_id,
@@ -735,9 +704,7 @@ void ResourceAddressedExecutionKernel::settle_deferred_capability_stop(
   // already returned (the Stop did not wait for it).
   std::optional<ErrorDTO> failure;
   if (settlement_engine == nullptr) {
-    failure = error(std::string(to_string(ErrorCode::kInvariantViolation)),
-                    "Stopped participant lost its local execution owner",
-                    "participant_stop_settlement_authority_missing");
+    failure = MakeError(ErrorCode::kInvariantViolation, ErrorReason::participant_stop_settlement_authority_missing);
   } else {
     try {
       const auto settled = settlement_engine->settle_addressed_participant_stop(request);
@@ -751,18 +718,14 @@ void ResourceAddressedExecutionKernel::settle_deferred_capability_stop(
             recovery.execution_id != request.execution_id ||
             (recovery.status != RecoveryAssessmentStatus::kRetryReady &&
              !stopped_awaiting_terminal_cleanup(recovery))) {
-          failure = error(std::string(to_string(ErrorCode::kInvariantViolation)),
-                          "participant returned a mismatched addressed Stop settlement",
-                          "participant_stop_settlement_mismatch");
+          failure = MakeError(ErrorCode::kInvariantViolation, ErrorReason::participant_stop_settlement_mismatch);
         }
       }
     } catch (const std::exception& exception) {
-      failure = error(std::string(to_string(ErrorCode::kInvariantViolation)),
-                      std::string("addressed Stop settlement threw: ") + exception.what(),
-                      "participant_stop_settlement_threw");
+      failure = caught_error(ErrorCode::kInvariantViolation,
+                             ErrorReason::participant_stop_settlement_threw, exception);
     } catch (...) {
-      failure = error(std::string(to_string(ErrorCode::kInvariantViolation)),
-                      "addressed Stop settlement threw", "participant_stop_settlement_threw");
+      failure = MakeError(ErrorCode::kInvariantViolation, ErrorReason::participant_stop_settlement_threw);
     }
   }
   if (!failure.has_value()) return;
@@ -808,9 +771,7 @@ void ResourceAddressedExecutionKernel::settle_deferred_pre_dispatch_cancellation
                                         cancellation.engine, cancellation.request);
       } else {
         failure = cancellation.error.value_or(
-            error(std::string(to_string(ErrorCode::kExecutionAborted)),
-                  "prepared participant failed while settling pre-dispatch cancellation",
-                  "prepared_cancel_terminal_failed"));
+            MakeError(ErrorCode::kExecutionAborted, ErrorReason::prepared_cancel_terminal_failed));
       }
       std::lock_guard state_lock(state_mutex_);
       auto* operation = find_active_operation_locked(cancellation.operation_id);
@@ -852,9 +813,8 @@ Result<void> ResourceAddressedExecutionKernel::release_prepared_dispatch_barrier
     std::uint64_t preparation_id{};
   };
 
-  // Obtained before any Kernel lock (it may allocate on the thread's first
-  // Stop); completed after every lock of this function is released.
-  StopHandoff& io_stop_handoff = thread_stop_handoff();
+  auto io_stop_scratch = acquire_stop_scratch();
+  StopHandoff& io_stop_handoff = io_stop_scratch.handoff();
   const ScopeExit publish_io_stop([&] { complete_stop_handoff(io_stop_handoff); });
   bool cancel_instead = false;
   bool non_motion_cancel = false;
@@ -913,8 +873,7 @@ Result<void> ResourceAddressedExecutionKernel::release_prepared_dispatch_barrier
                          return row.participant_id == participant->slot_owner.participant_id;
                        });
       if (state_row == prepared_state.participants.end()) {
-        return reject<void>("prepared participant has no public operation-state row",
-                            "operation_participant_state_missing", ErrorCode::kInvariantViolation);
+        return reject<void>(ErrorReason::operation_participant_state_missing, ErrorCode::kInvariantViolation);
       }
       state_row->state = OperationStateKind::kPrepared;
       prepared_state.state = OperationStateKind::kPrepared;
@@ -926,8 +885,7 @@ Result<void> ResourceAddressedExecutionKernel::release_prepared_dispatch_barrier
           continue;
         }
         if (!candidate.prepared_participant.has_value()) {
-          return reject<void>("prepared barrier lost one motion participant product",
-                              "prepared_motion_product_missing", ErrorCode::kInvariantViolation);
+          return reject<void>(ErrorReason::prepared_motion_product_missing, ErrorCode::kInvariantViolation);
         }
         auto diagnostic = prepared_motion_diagnostics(*candidate.prepared_participant);
         if (!diagnostic.ok()) {
@@ -1060,10 +1018,7 @@ Result<void> ResourceAddressedExecutionKernel::release_prepared_dispatch_barrier
                         return prepared.participant_id ==
                                current.participant_id;
                       })) {
-        return reject<void>(
-            "prepared rule outcomes lost their exact participant rows",
-            "io_rule_participant_state_mismatch",
-            ErrorCode::kInvariantViolation);
+        return reject<void>(ErrorReason::io_rule_participant_state_mismatch, ErrorCode::kInvariantViolation);
       }
       auto transitioned = resource_slots_->transition(operation->participants.front().slot_owner,
                                                       operation->participants.front().resources,
@@ -1080,9 +1035,7 @@ Result<void> ResourceAddressedExecutionKernel::release_prepared_dispatch_barrier
       for (auto& candidate : operation->participants) {
         if (!candidate.prepared_participant.has_value() ||
             candidate.prepared_motion_engine == nullptr || candidate.subordinate_id == 0U) {
-          return reject<void>("the released prepared participant lost its product",
-                              "released_prepared_product_missing",
-                              ErrorCode::kInvariantViolation);
+          return reject<void>(ErrorReason::released_prepared_product_missing, ErrorCode::kInvariantViolation);
         }
         const auto public_row =
             std::find_if(operation->state.participants.begin(),
@@ -1090,9 +1043,7 @@ Result<void> ResourceAddressedExecutionKernel::release_prepared_dispatch_barrier
                            return row.participant_id == candidate.slot_owner.participant_id;
                          });
         if (public_row == operation->state.participants.end()) {
-          return reject<void>("complete prepared barrier lost one public participant row",
-                              "operation_participant_state_missing",
-                              ErrorCode::kInvariantViolation);
+          return reject<void>(ErrorReason::operation_participant_state_missing, ErrorCode::kInvariantViolation);
         }
         candidate.slot_state = ResourceSlotState::kDispatched;
         dispatch_targets.push_back(DispatchTarget{
@@ -1118,8 +1069,7 @@ Result<void> ResourceAddressedExecutionKernel::release_prepared_dispatch_barrier
             ? cancel_prepared_participant(*cancellation_target->prepared_engine,
                                           cancellation_target->payload_kind,
                                           cancellation_target->preparation_id)
-            : reject<void>("prepared cancellation target is unavailable",
-                           "prepared_cancellation_target_missing", ErrorCode::kInvariantViolation);
+            : reject<void>(ErrorReason::prepared_cancellation_target_missing, ErrorCode::kInvariantViolation);
     {
       std::lock_guard state_lock(state_mutex_);
       auto* operation = find_active_operation_locked(operation_id);
@@ -1204,10 +1154,10 @@ Result<void> ResourceAddressedExecutionKernel::release_prepared_dispatch_barrier
         const bool admission_closed = motion_admission_closed_locked();
         if ((admission_closed || handover_stale) && participant->non_motion_transaction()) {
           participant->stop_cancelled_pre_dispatch = true;
-          participant->last_subordinate_error = error(
-              std::string(to_string(ErrorCode::kExecutionRejected)),
-              "prepared command lost final dispatch admission",
-              handover_stale ? "manual_handover_scope_stale" : "motion_admission_closed");
+          participant->last_subordinate_error =
+              MakeError(ErrorCode::kExecutionRejected,
+                        handover_stale ? ErrorReason::manual_handover_scope_stale
+                                       : ErrorReason::motion_admission_closed);
           cancelled_before_provider = true;
         } else if (admission_closed || handover_stale) {
           // Reuse exact Stop settlement for an admitted operation whose final
@@ -1300,9 +1250,7 @@ Result<void> ResourceAddressedExecutionKernel::release_prepared_dispatch_barrier
       } else if (!command.value().accepted || command.value().error.has_value() ||
                  command.value().command_id == 0U || command.value().generation == 0U) {
         dispatched = Result<void>::Err(command.value().error.value_or(
-            error(std::string(to_string(ErrorCode::kExecutionRejected)),
-                  "prepared capability command returned an invalid acceptance",
-                  "subordinate_command_result_invalid")));
+            MakeError(ErrorCode::kExecutionRejected, ErrorReason::subordinate_command_result_invalid)));
       } else {
         command_result = command.value();
       }
@@ -1362,8 +1310,7 @@ Result<void> ResourceAddressedExecutionKernel::release_prepared_dispatch_barrier
             [&](const auto& row) { return row.participant_id == dispatch_target.participant_id; });
         if (public_row == executing_state.participants.end()) {
           dispatched =
-              reject<void>("dispatched command lost its public participant row",
-                           "operation_participant_state_missing", ErrorCode::kInvariantViolation);
+              reject<void>(ErrorReason::operation_participant_state_missing, ErrorCode::kInvariantViolation);
         } else if (public_row->state == OperationStateKind::kPrepared ||
                    public_row->state == OperationStateKind::kDispatching) {
           // Reconciliation or Stop may already have advanced this participant
@@ -1577,8 +1524,7 @@ Result<void> ResourceAddressedExecutionKernel::advance_prepared_capability_comma
                        return row.participant_id == participant->slot_owner.participant_id;
                      });
     if (state_row == operation->state.participants.end()) {
-      return reject<void>("prepared command has no public participant row",
-                          "operation_participant_state_missing", ErrorCode::kInvariantViolation);
+      return reject<void>(ErrorReason::operation_participant_state_missing, ErrorCode::kInvariantViolation);
     }
     participant->prepared_advance_in_flight = true;
     target.emplace(Target{participant->prepared_motion_engine, participant->engine,
@@ -1606,20 +1552,17 @@ Result<void> ResourceAddressedExecutionKernel::advance_prepared_capability_comma
   }
   if (snapshot.value().preparation_id != target->preparation_id) {
     release_claim();
-    return reject<void>("prepared command observation changed identity",
-                        "prepared_command_observation_identity_mismatch",
-                        ErrorCode::kInvariantViolation);
+    return reject<void>(ErrorReason::prepared_command_observation_identity_mismatch, ErrorCode::kInvariantViolation);
   }
   if (snapshot.value().state == ResolvedPreparedCapabilityCommandStateDTO::kPreparationFailed ||
       snapshot.value().state == ResolvedPreparedCapabilityCommandStateDTO::kCancelledPreDispatch) {
     const bool cancelled =
         snapshot.value().state == ResolvedPreparedCapabilityCommandStateDTO::kCancelledPreDispatch;
-    const auto failure = snapshot.value().error.value_or(error(
-        std::string(to_string(cancelled ? ErrorCode::kInvalidStateTransition
-                                        : ErrorCode::kExecutionRejected)),
-        cancelled ? "prepared command was cancelled before dispatch"
-                  : "prepared command failed before dispatch",
-        cancelled ? "prepared_command_cancelled_pre_dispatch" : "prepared_command_prepare_failed"));
+    const auto failure = snapshot.value().error.value_or(
+        cancelled ? MakeError(ErrorCode::kInvalidStateTransition,
+                              ErrorReason::prepared_command_cancelled_pre_dispatch)
+                  : MakeError(ErrorCode::kExecutionRejected,
+                              ErrorReason::prepared_command_prepare_failed));
     bool stop_owns_terminal = false;
     {
       std::lock_guard state_lock(state_mutex_);
@@ -1660,8 +1603,7 @@ Result<void> ResourceAddressedExecutionKernel::advance_prepared_capability_comma
   if (snapshot.value().state != ResolvedPreparedCapabilityCommandStateDTO::kPrepared ||
       !snapshot.value().participant || !snapshot.value().backend_prepare_result.has_value()) {
     release_claim();
-    return reject<void>("prepared command observation has an invalid shape",
-                        "prepared_command_observation_invalid", ErrorCode::kInvariantViolation);
+    return reject<void>(ErrorReason::prepared_command_observation_invalid, ErrorCode::kInvariantViolation);
   }
   if (snapshot.value().participant->controller().ordinary_stop_plan !=
           target->ordinary_stop_plan ||
@@ -1669,8 +1611,7 @@ Result<void> ResourceAddressedExecutionKernel::advance_prepared_capability_comma
                                              *snapshot.value().participant)
           .has_value()) {
     release_claim();
-    return reject<void>("prepared command differs from owner authority",
-                        "prepared_command_product_mismatch", ErrorCode::kInvariantViolation);
+    return reject<void>(ErrorReason::prepared_command_product_mismatch, ErrorCode::kInvariantViolation);
   }
 
   return release_prepared_dispatch_barrier(operation_id, target->engine, target->preparation_id,
@@ -1736,17 +1677,13 @@ Result<void> ResourceAddressedExecutionKernel::apply_subordinate_state(
       switch (current.state) {
         case GripperCommandState::kIdle:
           state = OperationStateKind::kInterventionRequired;
-          terminal_error = error("invariant_violation",
-                                 "accepted gripper command became idle without terminal evidence",
-                                 "gripper_command_lost");
+          terminal_error = MakeError("invariant_violation", ErrorReason::gripper_command_lost);
           break;
         case GripperCommandState::kExecuting:
           if (engine->rebuilt_gripper_unknown_pending(command_target, subordinate_id,
                                                       expected_generation)) {
             state = OperationStateKind::kInterventionRequired;
-            terminal_error = error("execution_aborted",
-                                   "Gripper command outcome is unknown after owner loss",
-                                   "gripper_owner_lost_outcome_unknown");
+            terminal_error = MakeError("execution_aborted", ErrorReason::gripper_owner_lost_outcome_unknown);
             terminal_fact = ParticipantExecutionFact{ParticipantExecutionFactKind::kLocalFailure,
                                                        ParticipantEffectKnowledge::kEffectUncertain,
                                                        terminal_error};
@@ -1760,8 +1697,7 @@ Result<void> ResourceAddressedExecutionKernel::apply_subordinate_state(
         case GripperCommandState::kFailed:
           state = OperationStateKind::kFailed;
           terminal_error =
-              current.error.value_or(error("execution_aborted", "gripper command failed",
-                                           "gripper_command_failed_without_error"));
+              current.error.value_or(MakeError("execution_aborted", ErrorReason::gripper_command_failed_without_error));
           break;
       }
     } else {
@@ -1799,8 +1735,7 @@ Result<void> ResourceAddressedExecutionKernel::apply_subordinate_state(
        !exact_gripper_generation || active_participant->subordinate_generation != *exact_gripper_generation ||
        !exact_gripper_target ||
        active_participant->binding.value().command_target_id != *exact_gripper_target))
-    return reject<void>("Late gripper cancel identity changed before projection",
-                        "late_cancel_execution_unmapped", ErrorCode::kInvariantViolation);
+    return reject<void>(ErrorReason::late_cancel_execution_unmapped, ErrorCode::kInvariantViolation);
   if (sampled_command_generation.has_value() &&
       (active_participant->subordinate_id != subordinate_id ||
        active_participant->subordinate_generation != *sampled_command_generation ||
@@ -1823,8 +1758,7 @@ Result<void> ResourceAddressedExecutionKernel::apply_subordinate_state(
   }
   if (active_participant->payload_kind == OperationParticipantPayloadKind::kMotion) {
     if (subordinate_id == 0U) {
-      return reject<void>("subordinate execution identity is empty",
-                          "subordinate_execution_id_empty", ErrorCode::kInvariantViolation);
+      return reject<void>(ErrorReason::subordinate_execution_id_empty, ErrorCode::kInvariantViolation);
     }
     // The execute result establishes event ownership. Events observed before
     // that result are ignored rather than guessed from an engine-global slot;
@@ -1849,18 +1783,16 @@ Result<void> ResourceAddressedExecutionKernel::apply_subordinate_state(
         return participant.participant_id == active_participant->slot_owner.participant_id;
       });
   if (participant_iterator == active_operation->state.participants.end()) {
-    return reject<void>("active participant has no public operation-state row",
-                        "operation_participant_state_missing", ErrorCode::kInvariantViolation);
+    return reject<void>(ErrorReason::operation_participant_state_missing, ErrorCode::kInvariantViolation);
   }
   const auto& participant = *participant_iterator;
   if (require_unfinalized_motion && terminal(participant.state) &&
       participant.state != OperationStateKind::kInterventionRequired)
-    return reject<void>("Late cancel names a finalized participant",
-                        "late_cancel_participant_terminal", ErrorCode::kInvariantViolation);
+    return reject<void>(ErrorReason::late_cancel_participant_terminal, ErrorCode::kInvariantViolation);
   if (active_participant->payload_kind == OperationParticipantPayloadKind::kCapabilityCommand &&
       participant.terminal_fact && participant.terminal_fact->effect == ParticipantEffectKnowledge::kEffectUncertain &&
-      participant.terminal_error && participant.terminal_error->details.contains("reason") &&
-      participant.terminal_error->details.at("reason") == "gripper_owner_lost_outcome_unknown" &&
+      participant.terminal_error &&
+      HasReason(*participant.terminal_error, ErrorReason::gripper_owner_lost_outcome_unknown) &&
       !(durable_applied && state == participant.state && terminal_error == participant.terminal_error &&
         terminal_fact == participant.terminal_fact)) {
     // Rebuilt-owner retirement may make the backend idle, but cannot rewrite
@@ -1884,14 +1816,12 @@ Result<void> ResourceAddressedExecutionKernel::apply_subordinate_state(
     return Result<void>::Ok();
   if (active_participant->finishes_current_gripper_transaction() &&
       participant.state == OperationStateKind::kFailed && participant.terminal_error &&
-      participant.terminal_error->details.contains("pneumatic_transaction_final") &&
-      participant.terminal_error->details.at("pneumatic_transaction_final") == "true") {
+      participant.pneumatic_transaction_final) {
     // Late provider Success cannot rewrite the first terminal transaction.
     return Result<void>::Ok();
   }
   if (!std::isfinite(progress)) {
-    return reject<void>("subordinate progress is not finite", "subordinate_progress_invalid",
-                        ErrorCode::kInvariantViolation);
+    return reject<void>(ErrorReason::subordinate_progress_invalid, ErrorCode::kInvariantViolation);
   }
   const double bounded_progress = std::clamp(progress, 0.0, 1.0);
   const bool failure_terminal = state == OperationStateKind::kFailed ||
@@ -1900,8 +1830,8 @@ Result<void> ResourceAddressedExecutionKernel::apply_subordinate_state(
                                 state == OperationStateKind::kInterventionRequired;
   if (failure_terminal) {
     const bool generic_subordinate_error =
-        terminal_error.has_value() && terminal_error->details.contains("reason") &&
-        terminal_error->details.at("reason") == "subordinate_terminal_error";
+        terminal_error.has_value() &&
+        HasReason(*terminal_error, ErrorReason::subordinate_terminal_error);
     if (!active_participant->finishes_current_gripper_transaction() &&
         active_operation->state.stop_event_id.has_value() &&
         participant.terminal_error.has_value()) {
@@ -1913,17 +1843,15 @@ Result<void> ResourceAddressedExecutionKernel::apply_subordinate_state(
       terminal_error = active_participant->last_subordinate_error;
     }
   }
+  // The Kernel's own fact on the row (never supplied by a provider): the
+  // FINAL selected error after retained/provider fallbacks ends the pneumatic
+  // transaction. Only the captured typed target mode grants it.
+  bool pneumatic_transaction_final = false;
   if (state == OperationStateKind::kFailed &&
       active_participant->finishes_current_gripper_transaction()) {
     if (!terminal_error)
-      terminal_error = error("execution_aborted", "Pneumatic delivery failed",
-                             "pneumatic_delivery_not_confirmed");
-    // Normalize the FINAL selected error after retained/provider fallbacks.
-    // Only the captured typed target mode grants this Kernel owner fact.
-    terminal_error->details["pneumatic_transaction_final"] = "true";
-  } else if (terminal_error) {
-    // This is an owner fact, never authority supplied by another provider.
-    terminal_error->details.erase("pneumatic_transaction_final");
+      terminal_error = MakeError("execution_aborted", ErrorReason::pneumatic_delivery_not_confirmed);
+    pneumatic_transaction_final = true;
   }
   // Retain the participant's factual ending independently of the selected
   // cleanup/provider cause. Permissions qualify that association separately.
@@ -1932,9 +1860,8 @@ Result<void> ResourceAddressedExecutionKernel::apply_subordinate_state(
   const bool same_terminal_error =
       participant.terminal_error.has_value() == terminal_error.has_value() &&
       (!terminal_error.has_value() ||
-       (participant.terminal_error->code == terminal_error->code &&
-        participant.terminal_error->message == terminal_error->message &&
-        participant.terminal_error->details == terminal_error->details));
+       (*participant.terminal_error == *terminal_error &&
+        participant.pneumatic_transaction_final == pneumatic_transaction_final));
   if (!durable_applied && !slot_changed && participant.state == state && same_terminal_fact &&
       (!terminal(state) || same_terminal_error)) {
     // Progress is current presentation, not a durable lifecycle transition.
@@ -1972,8 +1899,7 @@ Result<void> ResourceAddressedExecutionKernel::apply_subordinate_state(
       if (outcome.terminal_cause) continue;
       if (!outcome.evidence.source_losses.empty()) {
         outcome.terminal_cause = MotionExecutionTerminalCause::kFailed;
-        outcome.error = error("interrupt_source_unavailable", "Required interrupt source failed",
-                              "io_rule_required_source_lost");
+        outcome.error = MakeError("interrupt_source_unavailable", ErrorReason::io_rule_required_source_lost);
         if (state == OperationStateKind::kCompleted) {
           state = OperationStateKind::kFailed;
           terminal_error = outcome.error;
@@ -1981,9 +1907,7 @@ Result<void> ResourceAddressedExecutionKernel::apply_subordinate_state(
       } else if (outcome.evidence.evaluation_error || outcome.evidence.trip) {
         outcome.terminal_cause = MotionExecutionTerminalCause::kFailed;
         outcome.error = outcome.evidence.evaluation_error.value_or(
-            error(kErrorMotionInterruptBackendStopFailed,
-                  "Matched interrupt has no nominal Stop response",
-                  "io_rule_terminal_without_response_certificate"));
+            MakeError(kErrorMotionInterruptBackendStopFailed, ErrorReason::io_rule_terminal_without_response_certificate));
         if (state == OperationStateKind::kCompleted) {
           state = OperationStateKind::kFailed;
           terminal_error = outcome.error;
@@ -2016,14 +1940,14 @@ Result<void> ResourceAddressedExecutionKernel::apply_subordinate_state(
               InterruptPostLatchDisposition::kFaultTerminal) {
         state = OperationStateKind::kFailed;
         terminal_error = outcome.error;
+        pneumatic_transaction_final = false;
       }
     }
   }
   const bool journaled_gripper_owner_loss = sampled_command_generation && sampled_command_target &&
       terminal_fact && terminal_fact->effect == ParticipantEffectKnowledge::kEffectUncertain &&
       terminal_error && terminal_fact->error == terminal_error &&
-      terminal_error->details.contains("reason") &&
-      terminal_error->details.at("reason") == "gripper_owner_lost_outcome_unknown";
+      HasReason(*terminal_error, ErrorReason::gripper_owner_lost_outcome_unknown);
   observed_participant.state = state;
   observed_participant.progress = bounded_progress;
   observed_participant.terminal_fact = std::move(terminal_fact);
@@ -2031,6 +1955,7 @@ Result<void> ResourceAddressedExecutionKernel::apply_subordinate_state(
   if (final_state) observed_participant.final_state = std::move(final_state);
   if (terminal(state)) {
     observed_participant.terminal_error = std::move(terminal_error);
+    observed_participant.pneumatic_transaction_final = pneumatic_transaction_final;
   }
   // An owed ordinary result changes its row, not an already latched
   // operation-level invariant fault which has no participant reducer cause.
@@ -2061,6 +1986,7 @@ Result<void> ResourceAddressedExecutionKernel::apply_subordinate_state(
           });
       failed_participant.state = OperationStateKind::kInterventionRequired;
       failed_participant.terminal_error = transition.error();
+      failed_participant.pneumatic_transaction_final = false;
       intervention.updated_at_ns = clock_.now();
       auto durable_failure =
           record_operation_state_locked(intervention,
@@ -2188,49 +2114,40 @@ void ResourceAddressedExecutionKernel::on_engine_event(IResolvedParticipantExecu
           operation_id.has_value() ? find_active_operation_locked(*operation_id) : nullptr;
       auto* participant = operation == nullptr ? nullptr : operation->participant_for(engine);
       if (operation != nullptr && participant != nullptr && !operation->ended()) {
-        auto collision_details = event.details;
+        // The participant's typed monitor/lookahead error (C-4): its reason
+        // becomes `runtime_collision_reason` under the containment's reason.
+        auto collision_error =
+            event.error.value_or(MakeError(ErrorCode::kExecutionAborted));
         // Lost or stale measured robot state, and (OD-217) collision checks
         // that did not run in time, stop motion through the same containment,
         // each under its own typed reason: nothing was found in contact.
-        const auto monitor_reason = event.details.find("reason");
         const bool checks_stopped =
-            monitor_reason != event.details.end() &&
-            monitor_reason->second == error_codes::kRuntimeMonitorChecksStopped;
+            HasReason(collision_error, ErrorReason::runtime_monitor_checks_stopped);
         const bool observation_lost =
-            !checks_stopped && runtime_monitor_observation_lost(event.details);
+            !checks_stopped && runtime_monitor_observation_lost(collision_error);
         const std::string_view stop_reason =
             checks_stopped     ? std::string_view(error_codes::kRuntimeMonitorChecksStopped)
             : observation_lost ? std::string_view(error_codes::kRuntimeMonitorObservationLost)
                                : std::string_view("runtime_collision_fault");
-        std::string collision_message =
-            checks_stopped
-                ? "Runtime monitor stopped the operation: its collision checks did not run in "
-                  "time"
-            : observation_lost
-                ? "Runtime monitor stopped the operation: measured robot state was lost"
-                : "Runtime collision containment stopped the operation";
-        if (const auto reason = collision_details.find("reason");
-            reason != collision_details.end()) {
-          collision_details["runtime_collision_reason"] = reason->second;
-        }
-        collision_details["reason"] = std::string(stop_reason);
-        ErrorDTO collision_error{
-            checks_stopped || observation_lost
-                ? std::string(stop_reason)
-                : std::string(to_string(ErrorCode::kExecutionAborted)),
-            std::move(collision_message), std::move(collision_details)};
+        if (DetailsOf<link::ErrorDetailsExecutionAbortT>(collision_error) == nullptr)
+          collision_error.details.Set(link::ErrorDetailsExecutionAbortT{});
+        auto* collision_facts = DetailsOf<link::ErrorDetailsExecutionAbortT>(collision_error);
+        collision_facts->runtime_collision_reason = collision_error.reason;
+        collision_error.code = checks_stopped || observation_lost
+                                   ? std::string(stop_reason)
+                                   : std::string(to_string(ErrorCode::kExecutionAborted));
+        collision_error.reason = checks_stopped     ? ErrorReason::runtime_monitor_checks_stopped
+                                 : observation_lost ? ErrorReason::runtime_monitor_observation_lost
+                                                    : ErrorReason::runtime_collision_fault;
         // A collision fact during an active Stop is escalation input for that
         // Stop's participant work, never dropped and never a second Stop.
         bool stop_owns_collision = false;
         if (operation->state.stop_event_id.has_value()) {
-          const auto contact = event.details.find("in_collision");
-          if (contact != event.details.end() && contact->second == "true") {
+          if (collision_facts->in_collision.value_or(false)) {
             auto stop_error = std::move(collision_error);
-            stop_error.message =
-                "Collision detected on the Stop path; strongest Stop stage engaged";
-            stop_error.details["reason"] = "stop_path_collision";
-            stop_error.details["stop_event_id"] =
-                std::to_string(operation->state.stop_event_id->value());
+            stop_error.reason = ErrorReason::stop_path_collision;
+            DetailsOf<link::ErrorDetailsExecutionAbortT>(stop_error)->stop_event_id =
+                operation->state.stop_event_id->value();
             // The participant's own Stop work consumes it as escalation input.
             auto& work = participant->stop_work;
             if (participant->stop.phase == StopPhase::kStopping && !work.terminal) {
@@ -2326,10 +2243,13 @@ void ResourceAddressedExecutionKernel::on_engine_event(IResolvedParticipantExecu
           auto* participant = active_operation->participant_for(engine);
           if (participant != nullptr) {
             participant->last_subordinate_error = event.error;
-            const auto reason = event.error->details.find("reason");
+            // The prepared handle's field errors
+            // (`prepared_execution_handle_field_error`).
             const bool invalid_prepared_dispatch =
-                reason != event.error->details.end() &&
-                reason->second.starts_with("prepared_execution_handle_");
+                HasReason(*event.error,
+                          ErrorReason::prepared_execution_handle_request_identity_invalid) ||
+                HasReason(*event.error, ErrorReason::prepared_execution_handle_observer_missing) ||
+                HasReason(*event.error, ErrorReason::prepared_execution_handle_membership_mismatch);
             if (invalid_prepared_dispatch && participant->prepared_dispatch_released &&
                 !active_operation->state.stop_event_id.has_value()) {
               containment = OperationStop{

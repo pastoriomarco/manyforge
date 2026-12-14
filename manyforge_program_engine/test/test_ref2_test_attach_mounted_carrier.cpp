@@ -172,7 +172,13 @@ TEST(AttachMountedCarrier, FrameAbsentFromTheBindingIsRefused) {
   SceneFacts(context);
   const LeafStep step = action->Enter(context);
   ASSERT_TRUE(step.failed());
-  EXPECT_NE(step.failure()->message().find("no exact carrier frame"), std::string::npos) << step.failure()->message();
+  EXPECT_EQ(step.failure()->code(), "owner_request_failed");
+  EXPECT_EQ(step.failure()->reason(), std::optional<ErrorReason>(ErrorReason::binding_invalid));
+  const auto *details = step.failure()->error().details_as_owner_state();
+  ASSERT_NE(details, nullptr);
+  ASSERT_NE(details->problem(), nullptr);
+  EXPECT_EQ(details->problem()->path()->string_view(), "carrier_frame_ref");
+  EXPECT_EQ(details->problem()->problem(), link::ProblemKind::unknown_reference);
   EXPECT_TRUE(context.sent.empty());
 }
 
@@ -191,8 +197,13 @@ TEST(AttachMountedCarrier, TouchBodiesBelongToTheCarrierFrameComponent) {
     SceneFacts(context);
     const LeafStep step = action->Enter(context);
     ASSERT_TRUE(step.failed());
-    EXPECT_NE(step.failure()->message().find("touch body belongs to another component"), std::string::npos)
-        << step.failure()->message();
+    EXPECT_EQ(step.failure()->code(), "owner_request_failed");
+    EXPECT_EQ(step.failure()->reason(), std::optional<ErrorReason>(ErrorReason::binding_invalid));
+    const auto *details = step.failure()->error().details_as_owner_state();
+    ASSERT_NE(details, nullptr);
+    ASSERT_NE(details->problem(), nullptr);
+    EXPECT_EQ(details->problem()->path()->string_view(), "touch_bodies.component_id");
+    EXPECT_EQ(details->problem()->problem(), link::ProblemKind::mismatch);
     EXPECT_TRUE(context.sent.empty());
   }
 }

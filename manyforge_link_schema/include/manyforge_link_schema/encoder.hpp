@@ -70,6 +70,9 @@ enum class EncodeError : std::uint8_t {
   /// The message may not fit the encoder's byte bound: the next write would
   /// pass it (each write is reserved with its largest padding).
   kOversized,
+  /// An `error_shape` table's reason is not one its code allows, or its
+  /// details arm is not its code's (common.fbs, OD-516 (3.3)).
+  kErrorShapeRefused,
 };
 
 /// The builder with its used bytes visible (its buffer and the scratch the

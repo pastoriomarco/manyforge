@@ -119,6 +119,13 @@ struct PublicationFrame {
   bool level{false};
 };
 
+/// One change the publisher cannot put in a row: its reason and the
+/// offending key, so the fault names the key (C19, OD-491).
+struct RowRefusal {
+  ErrorReason reason{};
+  std::string key;
+};
+
 /// The `values` `publish_program_bbkeys` request of a frame, built at send
 /// time into storage this object keeps: one per sender, reserved for its
 /// source's key union (`Reserve`), so building allocates nothing then (C2).
@@ -242,9 +249,10 @@ class ValuePublisher {
                                       const link::L1ResultFrame &result,
                                       std::vector<PublicationFrame> &to_send);
   /// The link closed before the answer: unknown, so source loss (the closed
-  /// link is a component fault in its own right, OD-405).
+  /// link is a component fault in its own right, OD-405); `failure` is the
+  /// link's typed error, kept as the fault's cause.
   [[nodiscard]] FrameOutcome OnUnknown(const PublicationFrame &frame,
-                                       std::string_view code,
+                                       const link::LinkError &failure,
                                        std::vector<PublicationFrame> &to_send);
 
   // --- Controls. ---
@@ -256,19 +264,20 @@ class ValuePublisher {
   /// Reset, a new run, a new Applied publication or shutdown: the engine
   /// retires the source itself; later answers are recorded only.
   void Retire();
-  /// A writer or the owner found the fault; returns the loss declaration to
-  /// send (empty when the source had already ended).
-  [[nodiscard]] std::vector<PublicationFrame> Fail(std::string message);
+  /// A writer or the owner found the fault (`refusal`, the typed error it
+  /// reports); returns the loss declaration to send (empty when the source
+  /// had already ended).
+  [[nodiscard]] std::vector<PublicationFrame> Fail(const TypedError &refusal);
 
  private:
-  [[nodiscard]] std::optional<std::string> Rows(
+  [[nodiscard]] std::optional<RowRefusal> Rows(
       const std::vector<PublishedChange> &changes,
       std::map<std::string, PublicationRow, std::less<>> &rows) const;
   [[nodiscard]] PublicationFrame Frame(link::ProgramBlackboardPublicationBody kind,
                                        std::uint64_t sequence,
                                        const std::map<std::string, PublicationRow, std::less<>> &rows,
                                        bool baseline);
-  [[nodiscard]] std::vector<PublicationFrame> Latch(std::string message);
+  [[nodiscard]] std::vector<PublicationFrame> Latch(TypedError fault);
 
   PublicationScope scope_;
   std::uint64_t source_ordinal_;

@@ -1,5 +1,7 @@
 #pragma once
 
+#include <manyforge_core/types/error_code.hpp>
+
 #include <array>
 #include <atomic>
 #include <cstdint>
@@ -73,7 +75,8 @@ struct ObservedRobotStatePublishResult {
   bool complete = false;
   bool velocities_complete = false;
   std::uint64_t sequence = 0;
-  const char* reason = "";
+  /// Why the sample was refused; unset when it was published (CORE, H-C 3).
+  std::optional<ErrorReason> reason;
 };
 
 struct ObservedRobotStatePublicationMetrics {

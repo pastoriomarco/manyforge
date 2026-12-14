@@ -2,6 +2,7 @@
 
 #include <manyforge_content_identity/canonical_value.hpp>
 #include <manyforge_core/process_diagnostics.hpp>
+#include <manyforge_core/types/typed_error.hpp>
 #include <manyforge_deployment/artifact_codec.hpp>
 
 #include <fcntl.h>
@@ -40,8 +41,8 @@ constexpr std::size_t kMaximumEnvironmentMembers = 64U;
 constexpr std::size_t kMaximumEnvironmentValueBytes = 4096U;
 constexpr int kChildSetupFailureStatus = 127;
 
-[[noreturn]] void Invalid(const std::string &detail) {
-  throw std::invalid_argument("application process list: " + detail);
+[[noreturn]] void Fail(const std::string &path, const core::ProblemKind kind) {
+  throw core::ProblemError(path, kind);
 }
 
 [[noreturn]] void FailErrno(const std::string &context, const int error) {
@@ -53,10 +54,11 @@ constexpr int kChildSetupFailureStatus = 127;
 void RequireExactMembers(const CanonicalValue &object,
                          const std::set<std::string_view> &allowed,
                          const std::string &label) {
-  if (!object.is_object()) Invalid(label + " must be an object");
+  if (!object.is_object()) Fail(label, core::ProblemKind::wrong_type);
   for (const auto &[name, value] : object.as_object()) {
     static_cast<void>(value);
-    if (!allowed.contains(name)) Invalid(label + " has unknown member " + name);
+    if (!allowed.contains(name))
+      Fail(label + "." + name, core::ProblemKind::unknown_member);
   }
 }
 
@@ -64,7 +66,8 @@ const CanonicalValue &RequiredMember(const CanonicalValue &object,
                                      const std::string_view name,
                                      const std::string &label) {
   const auto *member = object.find_object_member(name);
-  if (member == nullptr) Invalid(label + " lacks " + std::string(name));
+  if (member == nullptr)
+    Fail(label + "." + std::string(name), core::ProblemKind::missing);
   return *member;
 }
 
@@ -93,19 +96,19 @@ std::vector<ApplicationProcessSpec>
 ParseApplicationProcessList(const std::string_view document) {
   const auto parsed = deployment::parse_strict_json_model_yaml(document);
   const auto &root = parsed.root();
-  const std::string document_label = "document";
+  const std::string document_label = "application_processes";
   RequireExactMembers(root, {"api_version", "processes"}, document_label);
   const auto &version = RequiredMember(root, "api_version", document_label);
   if (!version.is_string() ||
       version.as_string() != kApplicationProcessesApiVersion)
-    Invalid("api_version must be " +
-            std::string(kApplicationProcessesApiVersion));
+    Fail(document_label + ".api_version", core::ProblemKind::version_unsupported);
   const auto &processes = RequiredMember(root, "processes", document_label);
-  if (!processes.is_array()) Invalid("processes must be an array");
+  if (!processes.is_array())
+    Fail(document_label + ".processes", core::ProblemKind::wrong_type);
   std::vector<ApplicationProcessSpec> result;
   std::set<core::ApplicationRole> roles;
   for (const auto &entry : processes.as_array()) {
-    const std::string label = "process " + std::to_string(result.size());
+    const std::string label = "processes[" + std::to_string(result.size()) + "]";
     RequireExactMembers(entry, {"role", "argv", "environment", "start"}, label);
     ApplicationProcessSpec spec;
     const auto &role = RequiredMember(entry, "role", label);
@@ -116,37 +119,37 @@ ParseApplicationProcessList(const std::string_view document) {
                          *parsed_role != core::ApplicationRole::kProgramRunner &&
                          *parsed_role != core::ApplicationRole::kComposer &&
                          *parsed_role != core::ApplicationRole::kModel))
-      Invalid(label + " role must be headless, program_runner, composer or model");
+      Fail(label + ".role", core::ProblemKind::unsupported);
     if (!roles.insert(*parsed_role).second)
-      Invalid(label + " repeats role " + RoleText(*parsed_role));
+      Fail(label + ".role", core::ProblemKind::duplicate);
     spec.role = *parsed_role;
     const auto &argv = RequiredMember(entry, "argv", label);
     if (!argv.is_array() || argv.as_array().empty() ||
         argv.as_array().size() > kMaximumArguments)
-      Invalid(label + " argv must hold 1 to 256 strings");
+      Fail(label + ".argv", core::ProblemKind::cardinality);
     for (const auto &argument : argv.as_array()) {
       if (!argument.is_string() ||
           !PlainText(argument.as_string(), kMaximumArgumentBytes))
-        Invalid(label + " argv holds an empty, oversized or NUL argument");
+        Fail(label + ".argv", core::ProblemKind::invalid_value);
       spec.argv.push_back(argument.as_string());
     }
     if (!std::filesystem::path(spec.argv.front()).is_absolute())
-      Invalid(label + " argv[0] must be an absolute path");
+      Fail(label + ".argv[0]", core::ProblemKind::invalid_identifier);
     const auto &environment = RequiredMember(entry, "environment", label);
     if (!environment.is_object() ||
         environment.as_object().size() > kMaximumEnvironmentMembers)
-      Invalid(label + " environment must be an object of at most 64 members");
+      Fail(label + ".environment", core::ProblemKind::cardinality);
     for (const auto &[name, value] : environment.as_object()) {
       if (!EnvironmentName(name) || !value.is_string() ||
           value.as_string().size() > kMaximumEnvironmentValueBytes ||
           value.as_string().find('\0') != std::string::npos)
-        Invalid(label + " environment member " + name + " is invalid");
+        Fail(label + ".environment." + name, core::ProblemKind::invalid_value);
       spec.environment.emplace_back(name, value.as_string());
     }
     const auto &start = RequiredMember(entry, "start", label);
     if (!start.is_string() || (start.as_string() != "immediate" &&
                                start.as_string() != "after_baseline"))
-      Invalid(label + " start must be immediate or after_baseline");
+      Fail(label + ".start", core::ProblemKind::unsupported);
     spec.after_baseline = start.as_string() == "after_baseline";
     result.push_back(std::move(spec));
   }

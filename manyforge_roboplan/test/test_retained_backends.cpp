@@ -15,6 +15,7 @@
 #include <manyforge_core/types/command_schema.hpp>
 #include <manyforge_core/types/manager_liveness.hpp>
 #include <manyforge_core/types/stop_control.hpp>
+#include <manyforge_core/types/typed_error.hpp>
 #include <future>
 #include <limits>
 #include <manyforge_core/runtime_participant_binding.hpp>
@@ -153,7 +154,7 @@ make_binding(CoordinateKind kind, std::string target = "gripper.target",
                                   RuntimeEpoch("runtime-epoch.1")}}};
   auto sealed = verify_runtime_participant_binding(std::move(value));
   if (!sealed.ok()) {
-    throw std::logic_error(sealed.error().message);
+    throw std::logic_error(sealed.error().code);
   }
   return std::move(sealed.value());
 }
@@ -220,8 +221,7 @@ public:
     if (positions_si.size() != context_.resources.size() ||
         (!velocities_si.empty() &&
          velocities_si.size() != context_.resources.size())) {
-      return failure(RetainedStateProjectionStatus::kRejected,
-                     "fake_state_shape_mismatch");
+      return failure(RetainedStateProjectionStatus::kRejected);
     }
     state_.positions.clear();
     for (std::size_t index = 0U; index < positions_si.size(); ++index) {
@@ -248,13 +248,11 @@ public:
     std::lock_guard lock(mutex_);
     ++project_calls_;
     if (projection_fail_) {
-      return failure(RetainedStateProjectionStatus::kFailed,
-                     "fake_projection_failed");
+      return failure(RetainedStateProjectionStatus::kFailed);
     }
     if (projection_busy_count_ > 0) {
       --projection_busy_count_;
-      return failure(RetainedStateProjectionStatus::kBusy,
-                     "fake_projection_busy");
+      return failure(RetainedStateProjectionStatus::kBusy);
     }
     ++project_applied_calls_;
     return {RetainedStateProjectionStatus::kApplied, std::nullopt};
@@ -268,17 +266,13 @@ public:
                         std::stop_token cancellation) override {
     if (cancellation.stop_requested()) {
       return {RetainedStateProjectionStatus::kFailed,
-              ErrorDTO{"invalid_request",
-                       "fake publication cancelled",
-                       {{"reason", "fake_publication_cancelled"}}}};
+              core::MakeError("invalid_request")};
     }
     {
       std::lock_guard lock(mutex_);
       if (block_publish_) {
         return {RetainedStateProjectionStatus::kFailed,
-                ErrorDTO{"invalid_request",
-                         "fake publication blocked",
-                         {{"reason", "fake_publication_deadline"}}}};
+                core::MakeError("invalid_request")};
       }
     }
     return publish_state(positions_si, velocities_si, source_timestamp_ns,
@@ -336,17 +330,13 @@ public:
                         std::stop_token cancellation) const override {
     if (cancellation.stop_requested()) {
       return Result<ObservedStateSnapshotDTO>::Err(
-          ErrorDTO{"invalid_request",
-                   "fake read cancelled",
-                   {{"reason", "fake_read_cancelled"}}});
+          core::MakeError("invalid_request"));
     }
     {
       std::lock_guard lock(mutex_);
       if (block_read_) {
         return Result<ObservedStateSnapshotDTO>::Err(
-            ErrorDTO{"invalid_request",
-                     "fake read blocked",
-                     {{"reason", "fake_read_deadline"}}});
+            core::MakeError("invalid_request"));
       }
     }
     return current_state(now_ns);
@@ -446,10 +436,8 @@ public:
 
 private:
   [[nodiscard]] static RetainedStateProjectionResult
-  failure(RetainedStateProjectionStatus status, std::string reason) {
-    return {status, ErrorDTO{std::string(to_string(ErrorCode::kInvalidRequest)),
-                             "injected retained-state result",
-                             {{"reason", std::move(reason)}}}};
+  failure(RetainedStateProjectionStatus status) {
+    return {status, core::MakeError(ErrorCode::kInvalidRequest)};
   }
 
   ObservedStateQueryContextDTO context_;
@@ -515,9 +503,9 @@ TEST(RetainedObservedStateChannelTest,
 
   EXPECT_FALSE(published.applied());
   ASSERT_TRUE(published.error.has_value());
-  EXPECT_EQ(published.error->details.at("reason"), "retained_state_route_busy");
+  EXPECT_TRUE(core::HasReason(*published.error, core::ErrorReason::retained_state_route_busy));
   EXPECT_FALSE(read.ok());
-  EXPECT_EQ(read.error().details.at("reason"), "retained_state_route_busy");
+  EXPECT_TRUE(core::HasReason(read.error(), core::ErrorReason::retained_state_route_busy));
   EXPECT_LT(elapsed, 100ms);
 }
 
@@ -536,12 +524,12 @@ TEST(RetainedObservedStateChannelTest,
   ASSERT_TRUE(channel.publish_state(position, velocity, 100, 100).applied());
   ASSERT_TRUE(channel.RebindRoute(binding, 101).ok());
   const auto initial = channel.current_state(101);
-  ASSERT_TRUE(initial.ok()) << initial.error().message;
+  ASSERT_TRUE(initial.ok()) << initial.error().code;
   EXPECT_EQ(initial.value().control_route_id, ControlRouteId("route.native"));
   ASSERT_TRUE(channel.RebindRoute(rebound, 102).ok());
 
   const auto current = channel.current_state(102);
-  ASSERT_TRUE(current.ok()) << current.error().message;
+  ASSERT_TRUE(current.ok()) << current.error().code;
   EXPECT_EQ(current.value().control_route_id,
             ControlRouteId("route.successor"));
   EXPECT_DOUBLE_EQ(
@@ -558,7 +546,7 @@ TEST(RetainedObservedStateChannelTest,
     auto value = binding.value();
     value.control_path->state_authority_class = StateAuthorityClass::kMeasured;
     auto sealed = verify_runtime_participant_binding(std::move(value));
-    if (!sealed.ok()) throw std::logic_error(sealed.error().message);
+    if (!sealed.ok()) throw std::logic_error(sealed.error().code);
     return std::move(sealed.value());
   };
   const auto binding = measured(make_binding(
@@ -584,7 +572,7 @@ TEST(RetainedObservedStateChannelTest,
   EXPECT_FALSE(channel.wait_for_fresh_state(0ns));
   ASSERT_TRUE(channel.publish_state(second, velocity, 103, 103).applied());
   const auto current = channel.current_state(103);
-  ASSERT_TRUE(current.ok()) << current.error().message;
+  ASSERT_TRUE(current.ok()) << current.error().code;
   EXPECT_EQ(current.value().control_route_id, ControlRouteId("route.successor"));
   EXPECT_EQ(current.value().state_authority_class, StateAuthorityClass::kMeasured);
   EXPECT_DOUBLE_EQ(
@@ -617,7 +605,7 @@ TEST(RetainedObservedStateChannelTest,
             split_state.value().control_route_id);
 
   const auto bound = channel.current_bound_state(101);
-  ASSERT_TRUE(bound.ok()) << bound.error().message;
+  ASSERT_TRUE(bound.ok()) << bound.error().code;
   EXPECT_EQ(bound.value().binding.value(), rebound.value());
   EXPECT_EQ(bound.value().state.control_route_id,
             ControlRouteId("route.successor"));
@@ -640,7 +628,7 @@ TEST(RetainedObservedStateChannelTest,
         current.value().binding.value().control_path->control_route_id ==
             current.value().state.control_route_id;
     EXPECT_TRUE(paired) << (current.ok() ? "crossed route identity"
-                                         : current.error().message);
+                                         : current.error().code);
     if (!paired) break;
     ++reads;
   }
@@ -731,8 +719,7 @@ TEST(RetainedObservedStateChannelTest,
   EXPECT_TRUE(channel.wait_for_render_change(generation_before, 0ns));
   const auto authoritative_after = channel.current_state(100);
   ASSERT_FALSE(authoritative_after.ok());
-  EXPECT_EQ(authoritative_after.error().details,
-            authoritative_before.error().details);
+  EXPECT_EQ(authoritative_after.error(), authoritative_before.error());
   EXPECT_FALSE(channel.current_state_bounded(100, 101, {}).ok());
   EXPECT_FALSE(channel.current_controlled_state().ok());
   EXPECT_EQ(channel.wait_for_fresh_state(0ns), fresh_before);
@@ -954,7 +941,7 @@ TEST(RetainedObservedStateChannelTest,
   // Stale broadcaster: the live vendor pose, with the addressed identity.
   ASSERT_FALSE(channel.current_bound_state(1200).ok());
   read = channel.current_live_bound_state(1200);
-  ASSERT_TRUE(read.ok()) << read.error().message;
+  ASSERT_TRUE(read.ok()) << read.error().code;
   EXPECT_EQ(read.value().binding.value(), sealed.value().value());
   EXPECT_EQ(read.value().state.joint_names, names);
   EXPECT_DOUBLE_EQ(position(read.value().state, 0), 0.4);
@@ -1176,11 +1163,12 @@ TEST(ProgramResetPositionObservation, EventWaitRequiresConsumptionAcknowledgment
       std::chrono::steady_clock::now(), [] { return core::Result<bool>::Ok(false); },
       [] { return core::Result<void>::Ok(); });
   ASSERT_FALSE(expired.ok());
-  EXPECT_EQ(expired.error().details.at("reason"), "reset_position_acknowledgment_timeout");
+  EXPECT_TRUE(core::HasReason(expired.error(),
+                              core::ErrorReason::reset_position_acknowledgment_timeout));
   const auto invalid = host_detail::WaitForMockResetObservation(wake, {},
       std::chrono::steady_clock::now() + std::chrono::seconds(1),
       [] { ADD_FAILURE() << "A revoked scope cannot read the source"; return core::Result<bool>::Ok(true); },
-      [] { return core::Result<void>::Err({"scope_revoked", "fault", {}}); });
+      [] { return core::Result<void>::Err(core::MakeError("scope_revoked")); });
   ASSERT_FALSE(invalid.ok());
   EXPECT_EQ(invalid.error().code, "scope_revoked");
   auto controlled_now = std::chrono::steady_clock::time_point{};
@@ -1191,7 +1179,8 @@ TEST(ProgramResetPositionObservation, EventWaitRequiresConsumptionAcknowledgment
         return core::Result<bool>::Ok(true);
       }, [] { return core::Result<void>::Ok(); }, [&] { return controlled_now; });
   ASSERT_FALSE(late.ok());
-  EXPECT_EQ(late.error().details.at("reason"), "reset_position_acknowledgment_timeout");
+  EXPECT_TRUE(core::HasReason(late.error(),
+                              core::ErrorReason::reset_position_acknowledgment_timeout));
   std::stop_source stop;
   stop.request_stop();
   const auto cancelled = host_detail::WaitForMockResetObservation(wake, stop.get_token(),
@@ -1199,7 +1188,8 @@ TEST(ProgramResetPositionObservation, EventWaitRequiresConsumptionAcknowledgment
       [] { ADD_FAILURE() << "Cancellation cannot read the source"; return core::Result<bool>::Ok(true); },
       [] { return core::Result<void>::Ok(); });
   ASSERT_FALSE(cancelled.ok());
-  EXPECT_EQ(cancelled.error().details.at("reason"), "reset_position_cancelled");
+  EXPECT_TRUE(core::HasReason(cancelled.error(),
+                              core::ErrorReason::reset_position_cancelled));
 }
 
 TEST(ProgramResetPositionObservation, SameInitialTargetStillNeedsPostPublishMeasuredEvidence) {
@@ -1261,7 +1251,8 @@ TEST(RetainedObservedStateChannelTest,
     const auto delayed = channel.publish_adapter_state(ObservedRobotStateSourceKind::kCommandedState,
         names, before, zero, stamp, 250);
     EXPECT_FALSE(delayed.published);
-    EXPECT_STREQ(delayed.reason, "commanded_sample_precedes_backend_initialization");
+    EXPECT_EQ(delayed.reason,
+              core::ErrorReason::commanded_sample_precedes_backend_initialization);
   }
   // The addressed publication retains the command despite delayed delivery.
   auto current = channel.publication().current_state(channel.query_context(), 250);
@@ -1506,7 +1497,7 @@ class GripperRuntimeOwnerTestBackend final : public IGripperCommandBackend,
   candidate.graph_revision = GraphRevision("graph.next");
   auto sealed = verify_runtime_participant_binding(std::move(candidate));
   if (!sealed.ok()) {
-    throw std::logic_error(sealed.error().message);
+    throw std::logic_error(sealed.error().code);
   }
   return std::move(sealed.value());
 }
@@ -1525,7 +1516,7 @@ class GripperRuntimeOwnerTestBackend final : public IGripperCommandBackend,
   }
   auto sealed = verify_runtime_participant_binding(std::move(candidate));
   if (!sealed.ok()) {
-    throw std::logic_error(sealed.error().message);
+    throw std::logic_error(sealed.error().code);
   }
   return std::move(sealed.value());
 }
@@ -1585,6 +1576,25 @@ TEST(RetainedGripperRuntimeTest, RecoveryEvidenceDistinguishesDeclaredLaneFromAb
   EXPECT_FALSE(runtime.GripperOwnerRecoveryEvidence(true, binding.value().command_target_id.value(), transport));
   EXPECT_FALSE(runtime.GripperOwnerRecoveryEvidence(false, "other", transport));
   EXPECT_FALSE(runtime.GripperOwnerRecoveryEvidence(false, binding.value().command_target_id.value(), nullptr));
+}
+
+// A construction refused by its state-channel check leaves with that check's
+// own typed error, as its message did before.
+TEST(RetainedGripperRuntimeTest, ConstructionRefusalCarriesTheValidatorsTypedError) {
+  auto binding = make_binding(CoordinateKind::kLinear);
+  auto backend =
+      std::make_shared<GripperRuntimeOwnerTestBackend>(binding.value().command_target_id.value());
+  auto clock = std::make_shared<FakeClock>();
+  auto other_channel = std::make_shared<FakeRetainedStateChannel>(
+      make_binding(CoordinateKind::kLinear, "another.gripper"), std::vector<double>{0.0});
+  try {
+    RetainedGripperRuntime owner(RetainedGripperRuntimeInput{
+        binding, backend, clock, other_channel, nullptr, std::nullopt, false, {}, {},
+        std::nullopt});
+    FAIL() << "a mismatched state channel was accepted";
+  } catch (const TypedError& error) {
+    EXPECT_EQ(error.error().code, "native_gripper_state_channel_binding_mismatch");
+  }
 }
 
 TEST(RetainedGripperRuntimeTest,
@@ -1658,8 +1668,7 @@ TEST(RetainedGripperRuntimeTest, FailedOrUnverifiedRebindKeepsThePredecessorRegi
       binding, backend, clock, state_channel, nullptr, std::nullopt, false,
       [](const RuntimeParticipantBinding&, const std::shared_ptr<IRetainedObservedStateChannel>&,
          const std::optional<RuntimeParticipantStopReadiness>&) {
-        return Result<void>::Err(ErrorDTO{
-            "native_route_readback_mismatch", "candidate gripper route did not verify", {}});
+        return Result<void>::Err(core::MakeError("native_route_readback_mismatch"));
       }, {}, std::nullopt});
   const auto before = owner.registration();
   const auto candidate = make_next_publication_gripper_binding(binding);
@@ -1692,20 +1701,19 @@ TEST(RetainedGripperRuntimeTest, ConstructionRequiresAnExactObservedStateChannel
   auto mismatched_channel =
       std::make_shared<FakeRetainedStateChannel>(other_binding, std::vector<double>{0.0});
 
-  EXPECT_THROW(
-      {
-        RetainedGripperRuntime owner(RetainedGripperRuntimeInput{
-            binding, backend, clock, mismatched_channel, nullptr, std::nullopt,
-            false, {}, {}, std::nullopt});
-      },
-      std::invalid_argument);
-  EXPECT_THROW(
-      {
-        RetainedGripperRuntime owner(RetainedGripperRuntimeInput{
-            binding, backend, clock, {}, nullptr, std::nullopt, false, {},
-            {}, std::nullopt});
-      },
-      std::invalid_argument);
+  // The validator's own typed refusal leaves whole (its code, not a text).
+  const auto refusal_code = [&](std::shared_ptr<FakeRetainedStateChannel> channel) {
+    try {
+      RetainedGripperRuntime owner(RetainedGripperRuntimeInput{
+          binding, backend, clock, std::move(channel), nullptr, std::nullopt,
+          false, {}, {}, std::nullopt});
+    } catch (const TypedError& error) {
+      return error.error().code;
+    }
+    return std::string("accepted");
+  };
+  EXPECT_EQ(refusal_code(mismatched_channel), "native_gripper_state_channel_binding_mismatch");
+  EXPECT_EQ(refusal_code(nullptr), "native_gripper_state_channel_unavailable");
 }
 
 TEST(RetainedGripperRuntimeTest, RouteRebindRefusesAnActiveOrMismatchedGripperStatus) {
@@ -1864,7 +1872,7 @@ TEST(RetainedGripperRoutePublicationOwnerTest,
         ActiveControlConfigurationGeneration(1U),
         ActiveControlConfigurationStateDTO::kReconciled};
     const auto current = owner.ReadCurrentPhysicalParticipants(reconciled);
-    ASSERT_TRUE(current.ok()) << current.error().message;
+    ASSERT_TRUE(current.ok()) << current.error().code;
     ASSERT_EQ(current.value().size(), 1U);
     EXPECT_EQ(current.value().front().value(), binding.value());
 
@@ -1880,7 +1888,7 @@ TEST(RetainedGripperRoutePublicationOwnerTest,
 
     const auto published = owner.PublishAndReadBackRouteConfiguration(
         unreconciled, {});
-    ASSERT_TRUE(published.ok()) << published.error().message;
+    ASSERT_TRUE(published.ok()) << published.error().code;
     EXPECT_EQ(published.value().active_configuration, unreconciled);
     EXPECT_TRUE(published.value().readiness_rows.empty());
     EXPECT_FALSE(published.value().operation_admission_open);
@@ -1893,15 +1901,14 @@ TEST(RetainedGripperRoutePublicationOwnerTest,
     const auto refused = owner.PublishAndReadBackRouteConfiguration(
         unsupported_reconciled, {});
     ASSERT_FALSE(refused.ok());
-    ASSERT_EQ(refused.error().details.size(), 1U);
-    EXPECT_EQ(refused.error().details.at("reason"),
-              "route_publication_gripper_cell_builder_missing");
+    EXPECT_TRUE(core::HasReason(
+        refused.error(), core::ErrorReason::route_publication_gripper_cell_builder_missing));
 
     const auto readback = kernel.runtime_route_configuration_readback(
         unreconciled.control_domain_id,
         unreconciled.active_control_configuration_id,
         unreconciled.active_control_configuration_generation);
-    ASSERT_TRUE(readback.ok()) << readback.error().message;
+    ASSERT_TRUE(readback.ok()) << readback.error().code;
     EXPECT_EQ(readback.value(), published.value());
   }
   std::error_code ignored;
@@ -1970,7 +1977,7 @@ TEST(RetainedGripperRoutePublicationOwnerTest,
     ASSERT_TRUE(kernel.SetRouteRecoveryPending(true).ok());
     const auto adopted =
         owner.AdoptAndReadBackRouteConfigurationPredecessor(predecessor);
-    ASSERT_TRUE(adopted.ok()) << adopted.error().message;
+    ASSERT_TRUE(adopted.ok()) << adopted.error().code;
     EXPECT_EQ(adopted.value().active_configuration, predecessor);
     EXPECT_TRUE(adopted.value().readiness_rows.empty());
     EXPECT_FALSE(adopted.value().operation_admission_open);
@@ -1986,7 +1993,7 @@ TEST(RetainedGripperRoutePublicationOwnerTest,
         predecessor.control_domain_id,
         predecessor.active_control_configuration_id,
         predecessor.active_control_configuration_generation);
-    ASSERT_TRUE(readback.ok()) << readback.error().message;
+    ASSERT_TRUE(readback.ok()) << readback.error().code;
     EXPECT_EQ(readback.value(), adopted.value());
     EXPECT_FALSE(kernel.GetAuthoringAdmission().authoring_allowed);
   }
@@ -2050,16 +2057,15 @@ TEST(RetainedGripperRoutePublicationOwnerTest,
            const std::vector<RuntimeParticipantExecutionRegistration>&) {
           ++builder_calls;
           return Result<RetainedGripperRoutePublicationOwner::KernelCandidate>::Err(
-              ErrorDTO{"test_builder_failed", "injected cell candidate failure", {}});
+              core::MakeError("test_builder_failed"));
         });
 
     ASSERT_TRUE(kernel.SetRouteRecoveryPending(true).ok());
     const auto refused =
         owner.AdoptAndReadBackRouteConfigurationPredecessor(predecessor);
     ASSERT_FALSE(refused.ok());
-    ASSERT_TRUE(refused.error().details.contains("reason"));
-    EXPECT_EQ(refused.error().details.at("reason"),
-              "route_predecessor_gripper_builder_failed");
+    EXPECT_TRUE(core::HasReason(
+        refused.error(), core::ErrorReason::route_predecessor_gripper_builder_failed));
     EXPECT_EQ(rebound_routes,
               (std::vector<ControlRouteId>{
                   predecessor.binding_routes.front().control_route_id,
@@ -2082,11 +2088,9 @@ TEST(RetainedGripperRoutePublicationOwnerTest,
         owner.AdoptAndReadBackRouteConfigurationPredecessor(changed_activation);
     ASSERT_FALSE(refused_activation.ok());
     EXPECT_EQ(refused_activation.error().code, "route_predecessor_gripper_rebind_failed");
-    ASSERT_TRUE(refused_activation.error().details.contains("reason"));
-    EXPECT_EQ(refused_activation.error().details.at("reason"),
+    ASSERT_TRUE(refused_activation.error().cause);
+    EXPECT_EQ(refused_activation.error().cause->code,
               "native_gripper_alias_owner_mismatch");
-    EXPECT_EQ(refused_activation.error().message,
-              "Gripper representatives lost their exact primary command owner");
     EXPECT_EQ(builder_calls, 1);
     EXPECT_EQ(builder_calls, builders_before_activation);
     EXPECT_EQ(rebound_routes, routes_before_activation);
@@ -2180,7 +2184,7 @@ TEST(RetainedGripperRuntimeTest,
                                   clock->now())
                   .applied());
   const auto observed = channel->current_state(clock->now());
-  ASSERT_TRUE(observed.ok()) << observed.error().message;
+  ASSERT_TRUE(observed.ok()) << observed.error().code;
   EXPECT_DOUBLE_EQ(
       std::get<LinearPositionDTO>(observed.value().positions.front()).value_m,
       positions.front());
@@ -2205,7 +2209,7 @@ TEST(RetainedGripperRuntimeTest,
 [[nodiscard]] RuntimeParticipantBinding seal_gripper_alias_test_binding(
     RuntimeParticipantBindingDTO value) {
   auto sealed = verify_runtime_participant_binding(std::move(value));
-  if (!sealed.ok()) throw std::logic_error(sealed.error().message);
+  if (!sealed.ok()) throw std::logic_error(sealed.error().code);
   return std::move(sealed.value());
 }
 
@@ -2368,7 +2372,7 @@ void expect_same_gripper_alias_rows(
   plan.containment_granularity = plan.escalation_stages.back().containment_granularity;
   auto made = MakeResolvedStopBasePlan(std::move(plan));
   if (!made.ok()) {
-    throw std::logic_error(made.error().message + ": " + made.error().details.at("reason"));
+    throw std::logic_error(core::ErrorJson(made.error()));
   }
   return std::move(made.value());
 }
@@ -2460,7 +2464,7 @@ void expect_same_gripper_alias_rows(
       std::move(endpoint_bindings)};
   auto sealed = verify_controller_lifecycle_expected_domain(std::move(value));
   if (!sealed.ok()) {
-    throw std::logic_error(sealed.error().message);
+    throw std::logic_error(sealed.error().code);
   }
   return std::move(sealed.value());
 }
@@ -2499,7 +2503,7 @@ TEST(RetainedGripperRuntimeTest, CommandAndFeedbackAliasesKeepOneEngineAndOneCom
                   ? static_cast<IControlDomainExecutionPort*>(runtime->participant_engine())
                   : static_cast<IControlDomainExecutionPort*>(backend.get()));
     const auto staged = runtime->PrepareRegistrations(representatives, {std::nullopt, std::nullopt});
-    ASSERT_TRUE(staged.ok()) << staged.error().message;
+    ASSERT_TRUE(staged.ok()) << staged.error().code;
     expect_same_gripper_alias_rows(staged.value(), rows);
     RetainedComponentOwner component(runtime);
     const auto physical = component.physical_bindings();
@@ -2600,7 +2604,7 @@ TEST(RetainedGripperRuntimeTest,
       auto verified = verify_runtime_participant_stop_readiness(
           {binding.value().controllable_component_id, ComponentLifecycleGeneration(1U),
            expected.value(), gripper_alias_stop_plan_for(binding, *backend)}, binding, expected);
-      ASSERT_TRUE(verified.ok()) << verified.error().message;
+      ASSERT_TRUE(verified.ok()) << verified.error().code;
       readiness.push_back(std::move(verified.value()));
     }
     auto clock = std::make_shared<FakeClock>();
@@ -2611,7 +2615,7 @@ TEST(RetainedGripperRuntimeTest,
         command, backend, clock, channel, backend.get(), readiness.front(), true,
         {}, scheduler, std::nullopt, {}, representatives});
     auto registrations = runtime.PrepareRegistrations(representatives, readiness);
-    ASSERT_TRUE(registrations.ok()) << registrations.error().message;
+    ASSERT_TRUE(registrations.ok()) << registrations.error().code;
     ASSERT_EQ(registrations.value().size(), 2U);
     EXPECT_EQ(registrations.value()[0].engine, registrations.value()[1].engine);
     EXPECT_FALSE(registrations.value()[1].intrinsic_direct_control);
@@ -2639,7 +2643,7 @@ TEST(RetainedGripperRuntimeTest,
                                 std::nullopt, std::nullopt},
           true, 1U, 1U, true, true, 0U, 0U, 0U};
       const auto admission = kernel.UpdateCellAdmissionReadiness(ready);
-      ASSERT_TRUE(admission.ok()) << admission.error().message;
+      ASSERT_TRUE(admission.ok()) << admission.error().code;
       ASSERT_TRUE(admission.value().authoring_allowed);
       const auto& value = command.value();
       const auto& schema = *value.command_schema;
@@ -2657,8 +2661,8 @@ TEST(RetainedGripperRuntimeTest,
       const auto before = kernel.resource_table_snapshot();
       const auto refused = kernel.execute(intent);
       ASSERT_FALSE(refused.ok());
-      ASSERT_TRUE(refused.error().details.contains("reason"));
-      EXPECT_EQ(refused.error().details.at("reason"), "runtime_command_mapping_incomplete");
+      EXPECT_TRUE(core::HasReason(refused.error(),
+                                  core::ErrorReason::runtime_command_mapping_incomplete));
       EXPECT_EQ(backend->validate_calls.load(), 0);
       EXPECT_EQ(backend->command_calls.load(), 0);
       EXPECT_EQ(kernel.resource_table_snapshot(), before);
@@ -2670,14 +2674,14 @@ TEST(RetainedGripperRuntimeTest,
       intent.request_context.request_key = TestRequestKey("request.primary.command");
       intent.participants.front().required_capability_id = value.capability_id;
       const auto accepted = kernel.execute(intent);
-      ASSERT_TRUE(accepted.ok()) << accepted.error().message;
+      ASSERT_TRUE(accepted.ok()) << accepted.error().code;
       EXPECT_GT(backend->validate_calls.load(), 0);
       EXPECT_EQ(backend->command_calls.load(), 1);
       const auto prepared = runtime.participant_engine()->ObservePreparedCapabilityCommand(1U);
-      ASSERT_TRUE(prepared.ok()) << prepared.error().message;
+      ASSERT_TRUE(prepared.ok()) << prepared.error().code;
       EXPECT_EQ(prepared.value().state, ResolvedPreparedCapabilityCommandStateDTO::kDispatched);
       const auto replay = kernel.execute(intent);
-      ASSERT_TRUE(replay.ok()) << replay.error().message;
+      ASSERT_TRUE(replay.ok()) << replay.error().code;
       EXPECT_EQ(replay.value().operation_id, accepted.value().operation_id);
       EXPECT_EQ(backend->command_calls.load(), 1);
     }
@@ -2754,7 +2758,7 @@ TEST(RetainedGripperRoutePublicationOwnerTest,
       auto peer_configuration = gripper_route_configuration(peer_binding);
       peer_configuration.state = ActiveControlConfigurationStateDTO::kExternalOrUnknownUnreconciled;
       const auto peer_before = kernel.publish_runtime_route_configuration(peer_configuration);
-      ASSERT_TRUE(peer_before.ok()) << peer_before.error().message;
+      ASSERT_TRUE(peer_before.ok()) << peer_before.error().code;
       int builder_calls = 0;
       int adopted_caches = 0;
       RetainedGripperRoutePublicationOwner owner(runtime, clock, kernel,
@@ -2778,7 +2782,7 @@ TEST(RetainedGripperRoutePublicationOwnerTest,
           });
       const auto current_configuration = gripper_alias_configuration(current, current_feedback);
       const auto read = owner.ReadCurrentPhysicalParticipants(current_configuration);
-      ASSERT_TRUE(read.ok()) << read.error().message;
+      ASSERT_TRUE(read.ok()) << read.error().code;
       ASSERT_EQ(read.value().size(), 2U);
       EXPECT_EQ(read.value()[0].value(), current.value());
       EXPECT_EQ(read.value()[1].value(), current_feedback.value());
@@ -2792,7 +2796,7 @@ TEST(RetainedGripperRoutePublicationOwnerTest,
 
       ASSERT_TRUE(kernel.SetRouteRecoveryPending(true).ok());
       const auto adopted = owner.AdoptAndReadBackRouteConfigurationPredecessor(predecessor);
-      ASSERT_TRUE(adopted.ok()) << adopted.error().message;
+      ASSERT_TRUE(adopted.ok()) << adopted.error().code;
       EXPECT_EQ(builder_calls, 1);
       EXPECT_EQ(adopted_caches, 1);
       EXPECT_EQ(adopted.value().active_configuration, predecessor);
@@ -2819,12 +2823,12 @@ TEST(RetainedGripperRoutePublicationOwnerTest,
       const auto readback = kernel.runtime_route_configuration_readback(
           predecessor.control_domain_id, predecessor.active_control_configuration_id,
           predecessor.active_control_configuration_generation);
-      ASSERT_TRUE(readback.ok()) << readback.error().message;
+      ASSERT_TRUE(readback.ok()) << readback.error().code;
       EXPECT_EQ(readback.value(), adopted.value());
       const auto peer_after = kernel.runtime_route_configuration_readback(
           peer_configuration.control_domain_id, peer_configuration.active_control_configuration_id,
           peer_configuration.active_control_configuration_generation);
-      ASSERT_TRUE(peer_after.ok()) << peer_after.error().message;
+      ASSERT_TRUE(peer_after.ok()) << peer_after.error().code;
       EXPECT_EQ(peer_after.value(), peer_before.value());
       EXPECT_EQ(peer.registration().binding.value(), peer_binding.value());
       EXPECT_EQ(peer.registration().engine, peer_registration.engine);
@@ -2879,13 +2883,13 @@ TEST(RetainedGripperRoutePublicationOwnerTest,
           ++builder_calls;
           EXPECT_EQ(aliases.size(), 2U);
           return Result<RetainedGripperRoutePublicationOwner::KernelCandidate>::Err(
-              {"test_alias_builder_failed", "injected complete-cell builder failure", {}});
+              core::MakeError("test_alias_builder_failed"));
         });
     ASSERT_TRUE(kernel.SetRouteRecoveryPending(true).ok());
     const auto refused = owner.AdoptAndReadBackRouteConfigurationPredecessor(predecessor);
     ASSERT_FALSE(refused.ok());
-    ASSERT_TRUE(refused.error().details.contains("reason"));
-    EXPECT_EQ(refused.error().details.at("reason"), "route_predecessor_gripper_builder_failed");
+    EXPECT_TRUE(core::HasReason(
+        refused.error(), core::ErrorReason::route_predecessor_gripper_builder_failed));
     EXPECT_EQ(builder_calls, 1);
     EXPECT_EQ(rebound_routes, (std::vector<ControlRouteId>{ControlRouteId("route.native"),
                                                         ControlRouteId("route.successor")}));

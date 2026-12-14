@@ -2056,13 +2056,16 @@ def test_cpp_python_field_enum_default_ordering_and_error_parity() -> None:
     error_type = getattr(module, "CellGraphCodecError", None)
     if not isinstance(error_type, type) or not issubclass(error_type, ValueError):
         _fail("structured CellGraphCodecError is missing or has the wrong base")
+    # The decoder's refusal is a typed problem since OD-518: ValueError with
+    # the problem's JSON (the class stays registered, no longer raised).
+    error_type = ValueError
     try:
         _callable(module, "decode_cell_graph_candidate")(parsed_invalid)
     except error_type as error:
         error_observation = {"type": type(error).__name__, "message": str(error), "fields": dict(vars(error))}
     else:
         _fail("invalid graph did not produce the exact structured Python error")
-    expected_error = {"type": "CellGraphCodecError", "message": "$: missing required field 'graph_revision'", "fields": {}}
+    expected_error = {"type": "ValueError", "message": '{"path":"$.graph_revision","problem":"missing"}', "fields": {}}
     if error_observation != expected_error:
         _fail(f"structured-error parity drifted: {error_observation}")
     expected_vector = {
@@ -2209,16 +2212,26 @@ def test_blocking_compile_releases_gil_with_progress_witness() -> None:
     module = _load_extension()
     applicability = _canonical_empty_pipeline(module)["applicability"]
     compile_cell_ir = _callable(module, "compile_cell_ir")
-    deltas, results, worker_thread, compiler_thread = _progress_probe(
-        lambda: _small_observation(compile_cell_ir(applicability)), calls=64
-    )
-    progress = sum(deltas)
-    if progress <= 0 or worker_thread == compiler_thread:
-        _fail("actual blocking compile calls did not permit a distinct Python worker to progress")
+
+    def acknowledge() -> int:
+        if not module._wait_compile_witness():
+            _fail("native compile did not enter the witness")
+        # This Python code must acquire the GIL before the native call returns.
+        module._ack_compile_witness()
+        return threading.get_ident()
+
+    compiler_thread = threading.get_ident()
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor:
+        worker = executor.submit(acknowledge)
+        module._arm_compile_witness()
+        results = [_small_observation(compile_cell_ir(applicability))]
+        worker_thread = worker.result()
+    if worker_thread == compiler_thread:
+        _fail("compile witness ran on the compiler thread")
     _write_case_evidence(
         "blocking_compile_releases_gil_with_progress_witness",
-        {"compiler_calls": len(results), "worker_progress_events": progress, "distinct_worker_thread": worker_thread != compiler_thread},
-        {"worker_thread_id": worker_thread, "compiler_thread_id": compiler_thread, "per_call_progress": deltas, "results": results},
+        {"compiler_calls": len(results), "witness_acknowledged": True, "distinct_worker_thread": worker_thread != compiler_thread},
+        {"worker_thread_id": worker_thread, "compiler_thread_id": compiler_thread, "results": results},
     )
 
 
@@ -2288,10 +2301,12 @@ def test_exception_translation_after_released_gil() -> None:
     error_type = getattr(module, "CellGraphCodecError", None)
     if not isinstance(error_type, type) or not issubclass(error_type, ValueError):
         _fail("production CellGraphCodecError is not an exact ValueError subtype")
+    # The refusal is a typed problem since OD-518: ValueError with its JSON.
+    error_type = ValueError
     deltas, payloads, worker_thread, compiler_thread = _progress_probe(
         lambda: decode(parsed), calls=128, expected_exception=error_type
     )
-    expected = {"type": "CellGraphCodecError", "message": "$: missing required field 'graph_revision'", "fields": {}}
+    expected = {"type": "ValueError", "message": '{"path":"$.graph_revision","problem":"missing"}', "fields": {}}
     if any(payload != expected for payload in payloads):
         _fail("released-GIL production failures lost exact structured payload parity")
     progress = sum(deltas)

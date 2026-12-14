@@ -3,6 +3,7 @@
 #include <manyforge_core/types/error_code.hpp>
 #include <manyforge_core/types/geometry.hpp>
 #include <manyforge_core/types/plan_request.hpp>
+#include <manyforge_core/types/typed_error.hpp>
 #include <string>
 #include <vector>
 
@@ -92,10 +93,10 @@ class IPlannerBackend {
   virtual IkResultDTO solve_ik(const IkRequestDTO& /*request*/) {
     IkResultDTO result;
     result.ok = false;
-    result.error = ErrorDTO{
-        std::string(to_string(ErrorCode::kUnsupportedCapability)),
-        "single-shot IK not supported by this planner backend",
-        {{"reason", "single_shot_ik_unsupported"}, {"capability", "planning.ik.single_shot"}}};
+    link::ErrorDetailsCartesianPathT details;
+    details.capability = "planning.ik.single_shot";
+    result.error = MakeError(ErrorCode::kUnsupportedCapability,
+                             ErrorReason::single_shot_ik_unsupported, std::move(details));
     return result;
   }
 };

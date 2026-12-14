@@ -75,10 +75,15 @@ def _safe_path(path: Path, root: Path | None = None) -> Path:
     return path
 
 
-def _check_root_identity(root: Path, root_fd: int) -> None:
+def _check_root_identity(root: Path, root_fd: int | None = None, *,
+                         expected_identity: tuple[int, int] | None = None) -> None:
     path_row = root.stat(follow_symlinks=False)
-    held_row = os.fstat(root_fd)
-    if (path_row.st_dev, path_row.st_ino) != (held_row.st_dev, held_row.st_ino):
+    actual = (path_row.st_dev, path_row.st_ino)
+    if root_fd is not None:
+        held_row = os.fstat(root_fd)
+        if actual != (held_row.st_dev, held_row.st_ino):
+            raise ValueError("selected state root changed during session selection")
+    if expected_identity is not None and actual != expected_identity:
         raise ValueError("selected state root changed during session selection")
 
 
@@ -525,17 +530,21 @@ def _finish_selection(root: Path, plan: dict) -> dict:
 
 def prepare_session(root: Path, session_id: str, *, lock_fd: int,
                     stable_entries: frozenset[str],
-                    process_boundary: dict | None = None) -> dict:
+                    process_boundary: dict | None = None,
+                    locked_identity: tuple[int, int] | None = None) -> dict:
     """Select a fresh, empty current before any owner starts.
 
     ``stable_entries`` names the root's own kept entries besides the session
-    entries; any other entry is preserved and refused.
+    entries; any other entry is preserved and refused. When ``locked_identity``
+    is given, the host launcher holds the root flock on that ``(st_dev, st_ino)``
+    and this helper verifies the identity without taking a second lock.
     """
     if not _ID.fullmatch(session_id):
         raise ValueError("invalid session identity")
     root = _safe_path(root)
-    _check_root_identity(root, lock_fd)
-    fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    _check_root_identity(root, lock_fd, expected_identity=locked_identity)
+    if locked_identity is None:
+        fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
     selected_archive = _safe_path(root / "previous-runs" / session_id, root)
     if selected_archive.exists() or selected_archive.is_symlink():
         raise ValueError("session identity already names a previous session; preserved")
@@ -980,13 +989,13 @@ class DiskLimits:
 
 
 # The site settings file (machine facts). The launchers read only its disk
-# members and `core_dumps`; the Manager and the execution host read the file
-# themselves.
-SITE_SETTINGS_SCHEMA = "manyforge.site.v2"
+# members, `core_dumps` and `ros_discovery`; the Manager and the execution host
+# read the file themselves.
+SITE_SETTINGS_SCHEMA = "manyforge.site.v3"
 SITE_SETTINGS_MAX_BYTES = 1024 * 1024
 _SITE_MEMBERS = frozenset({"schema", "device_addresses", "project_folders",
                            "disk_max_percent", "disk_always_free_bytes", "disk_machine_minimum_bytes",
-                           "core_dumps"})
+                           "core_dumps", "ros_discovery"})
 # The largest integer a JSON number carries exactly.
 _SITE_MAX_BYTES_VALUE = 2 ** 53 - 1
 
@@ -1002,11 +1011,31 @@ def site_schema_has_disk_limits(schema: object) -> bool:
     True when the schema carries the disk limits and ``core_dumps``. Decided
     exception: version 1 files carry neither and use the defaults.
     """
-    if schema == SITE_SETTINGS_SCHEMA:
+    if schema in ("manyforge.site.v2", SITE_SETTINGS_SCHEMA):
         return True
     if schema == "manyforge.site.v1":
         return False
-    raise ValueError("site settings schema must be manyforge.site.v2")
+    raise ValueError("site settings schema must be manyforge.site.v3, v2 or v1")
+
+
+class RosDiscoverySettingsError(ValueError):
+    code = "site_settings_ros_discovery_invalid"
+
+
+def site_ros_discovery(site: Mapping[str, object]) -> tuple[tuple[str, ...], str | None]:
+    """The `ros_discovery` peers and interface, as written.
+
+    The C++ Manager is the one owner of the site document and validates it in
+    full (site_settings.cpp); the launchers only read the two values and check
+    what a split launch needs (scripts/lib/ros_discovery.py).
+    """
+    discovery = site.get("ros_discovery")
+    if discovery is None:
+        return (), None
+    try:
+        return tuple(discovery["allowed_peers"]), discovery.get("interface")
+    except (KeyError, TypeError, AttributeError) as error:
+        raise RosDiscoverySettingsError("ros_discovery cannot be read: it needs allowed_peers") from error
 
 
 def _site_integer(site: Mapping[str, object], name: str, low: int, high: int, default: int,
@@ -1063,7 +1092,7 @@ def site_disk_limits(site: object) -> DiskLimits:
                       defaults.machine_minimum_bytes))
 
 
-def _read_site(path: Path) -> object:
+def read_site_document(path: Path) -> dict:
     if not Path(path).is_absolute():
         raise ValueError("site settings path must be absolute")
     with open(path, "rb") as source:
@@ -1074,17 +1103,17 @@ def _read_site(path: Path) -> object:
         site = json.loads(data)
     except ValueError as error:
         raise ValueError(f"site settings file must be JSON: {error}") from error
-    return site
+    return _checked_site(site)
 
 
 def read_site_disk_limits(path: Path | None) -> DiskLimits:
     """The disk limits from the site settings file; without a file, the defaults."""
-    return DiskLimits() if path is None else site_disk_limits(_read_site(path))
+    return DiskLimits() if path is None else site_disk_limits(read_site_document(path))
 
 
 def read_site_core_dump_limit(path: Path | None) -> int:
     """The core-file size limit from the site settings file, read once at start; 0 without a file."""
-    return 0 if path is None else site_core_dump_limit(_read_site(path))
+    return 0 if path is None else site_core_dump_limit(read_site_document(path))
 
 
 @dataclass(frozen=True)

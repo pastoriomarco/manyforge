@@ -132,7 +132,7 @@ TEST(ExecutionHostControlEnd, ResetCompletesOnlyAfterTheKernelRetiresTheOperatio
                     participant)},
       clock, scheduler, journal, {core::kTestApplicationStartId, core::CellId("cell.test"), 8U});
   const auto operation = kernel->execute(motion_operation("request.host-reset-end.motion"));
-  ASSERT_TRUE(operation.ok()) << operation.error().message;
+  ASSERT_TRUE(operation.ok()) << core::ErrorJson(operation.error());
   participant.emit_transition(core::ExecutionState::kPlanning, core::ExecutionState::kExecuting);
   const auto stopped = kernel->stop(stop_request("request.host-reset-end.stop", operation.value(),
                                                  operation.value().operation_revision.value()));
@@ -140,7 +140,7 @@ TEST(ExecutionHostControlEnd, ResetCompletesOnlyAfterTheKernelRetiresTheOperatio
   ASSERT_TRUE(wait_stop_complete(*kernel, stopped.event_id));
 
   const auto before = kernel->get_operation_projection(operation.value().operation_id);
-  ASSERT_TRUE(before.ok()) << before.error().message;
+  ASSERT_TRUE(before.ok()) << core::ErrorJson(before.error());
   ASSERT_TRUE(before.value().resident);
   ASSERT_EQ(before.value().operation.state, core::OperationStateKind::kStopped);
 
@@ -154,7 +154,7 @@ TEST(ExecutionHostControlEnd, ResetCompletesOnlyAfterTheKernelRetiresTheOperatio
   participant.reset_effect_hook = reset_effect.Blocker();
   const auto accepted = kernel->reset(control_request("request.host-reset-end.reset", operation.value(),
                                                       before.value().operation.operation_revision.value()));
-  ASSERT_TRUE(accepted.ok()) << accepted.error().message;
+  ASSERT_TRUE(accepted.ok()) << core::ErrorJson(accepted.error());
   ASSERT_TRUE(reset_effect.Entered());
   EXPECT_FALSE(ExecutionHostControlEndTestAccess::Read(surface, accepted.value()).has_value());
 
@@ -201,13 +201,13 @@ TEST(ExecutionHostControlEnd, ProgramResetWaitsForTheKernelToRetireACompletedOpe
                     participant)},
       clock, scheduler, journal, {core::kTestApplicationStartId, core::CellId("cell.test"), 8U});
   const auto operation = kernel->execute(motion_operation("request.host-close-run.motion"));
-  ASSERT_TRUE(operation.ok()) << operation.error().message;
+  ASSERT_TRUE(operation.ok()) << core::ErrorJson(operation.error());
   HeldSettlementCall retirement_effect;
   participant.acknowledge_effect_hook = retirement_effect.Blocker();
   participant.emit_transition(core::ExecutionState::kPlanning, core::ExecutionState::kCompleted);
   ASSERT_TRUE(retirement_effect.Entered());
   const auto held = kernel->get_operation_projection(operation.value().operation_id);
-  ASSERT_TRUE(held.ok()) << held.error().message;
+  ASSERT_TRUE(held.ok()) << core::ErrorJson(held.error());
   ASSERT_TRUE(held.value().resident);
   ASSERT_EQ(held.value().operation.state, core::OperationStateKind::kCompleted);
   ASSERT_TRUE(held.value().operation.program_run_id.has_value());
@@ -227,7 +227,7 @@ TEST(ExecutionHostControlEnd, ProgramResetWaitsForTheKernelToRetireACompletedOpe
     retirement_effect.Release();
     const auto early = closing.get();
     FAIL() << "close_run ended while the operation was still retiring: "
-           << (early ? early->code + ": " + early->message : std::string("no refusal"));
+           << (early ? core::ErrorJson(*early) : std::string("no refusal"));
   }
   retirement_effect.Release();
   if (closing.wait_for(10s) != std::future_status::ready) {
@@ -236,7 +236,7 @@ TEST(ExecutionHostControlEnd, ProgramResetWaitsForTheKernelToRetireACompletedOpe
     FAIL() << "close_run did not end after the Kernel retired the operation";
   }
   const auto closed = closing.get();
-  EXPECT_FALSE(closed.has_value()) << closed->code << ": " << closed->message;
+  EXPECT_FALSE(closed.has_value()) << core::ErrorJson(*closed);
   const auto retired = kernel->get_operation_projection(operation.value().operation_id);
   ASSERT_TRUE(retired.ok());
   EXPECT_FALSE(retired.value().resident);
@@ -270,7 +270,7 @@ TEST(ResetPositionCapabilityStatics, TheReadUsesTheIdentityStoredAtBuild) {
       "sha256:fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
   const auto refused = ResetPositionTargetRefusal(arm, target, joints);
   ASSERT_TRUE(refused.has_value());
-  EXPECT_EQ(refused->details.at("reason"), "reset_position_simulator_unsupported");
+  EXPECT_TRUE(core::HasReason(*refused, core::ErrorReason::reset_position_simulator_unsupported));
   // No identity stored at build: refused, never derived on read.
   arm.reset_position_runtime_identity.reset();
   target.component_runtime_identity = stored;
@@ -624,9 +624,10 @@ TEST(ExecutionHostLanes, AFailedAcceptIsAComponentFaultAndNeverPausesOrEndsTheHo
   ASSERT_NE(fault, nullptr);
   EXPECT_EQ(fault->code, core::FaultCode::kCommunication);
   EXPECT_FALSE(fault->clearable);
-  EXPECT_EQ(fault->details.at("reason"), "execution_command_accept_failed");
-  EXPECT_EQ(fault->details.at("lane"), "observation");
-  EXPECT_EQ(fault->details.at("errno_name"), "EMFILE");
+  EXPECT_EQ(fault->reason, core::ErrorReason::command_accept_failed);
+  ASSERT_TRUE(fault->external_text.has_value());
+  EXPECT_EQ(fault->external_text->text, std::strerror(EMFILE));
+  EXPECT_FALSE(fault->external_text->cut);
   // The pending client stays in the backlog; the lane no longer polls it.
   EXPECT_EQ(ExecutionHostControlEndTestAccess::PolledListener(*host.surface, listening.get()), -1);
 }
@@ -760,10 +761,7 @@ TEST(ExecutionHostLanes, AReplyThatDoesNotFitClosesTheClientWithoutWaiting) {
   ASSERT_EQ(::socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, pair), 0);
   FileDescriptor server(pair[0]);
   FileDescriptor reader(pair[1]);
-  // A refusal of about 4 KiB: sixteen 256-byte detail entries.
-  std::map<std::string, std::string> padding;
-  for (char key = 'a'; key < 'a' + 16; ++key) padding.emplace(std::string(1U, key), std::string(256U, 'x'));
-  const auto value = RefuseKernel("test_reply_padding", "padding", padding);
+  const auto value = RefuseKernel(core::MakeError("test_reply_padding"));
   EXPECT_TRUE(ExecutionHostControlEndTestAccess::Send(*host.surface, server.get(), value));
   const auto started = std::chrono::steady_clock::now();
   std::size_t sent = 1U;
@@ -812,34 +810,33 @@ TEST(ExecutionReplyTyped, AnOkReplyCarriesItsArmAndApiVersion) {
 
 TEST(ExecutionReplyTyped, ARefusalCarriesItsTypedDetailsAndProducer) {
   flatbuffers::FlatBufferBuilder fbb;
+  link::ErrorDetailsKernelRefusalT details;
+  details.effect_disposition = link::ErrorDetailsInvalidRequestEffectDisposition::known_no_effect;
   const auto &reply = *FinishedReply(
-      fbb, RefuseKernel("execution_owner_not_ready",
-                        "the managed execution owner has no active physical product",
-                        {{"effect_disposition", "known_no_effect"}}));
+      fbb, RefuseKernel(core::MakeError("execution_owner_not_ready", std::move(details))));
   EXPECT_FALSE(reply.ok());
   EXPECT_EQ(reply.reply_type(), link::Reply::NONE);
   ASSERT_NE(reply.refusal(), nullptr);
   const auto &error = *reply.refusal()->error();
   EXPECT_EQ(error.code()->str(), "execution_owner_not_ready");
-  EXPECT_EQ(error.message()->str(), "the managed execution owner has no active physical product");
   ASSERT_NE(error.producer(), nullptr);
   EXPECT_EQ(error.producer()->str(), "kernel");
-  const auto *details = error.details_as_execution_owner_not_ready();
-  ASSERT_NE(details, nullptr);
-  ASSERT_TRUE(details->effect_disposition().has_value());
-  EXPECT_EQ(*details->effect_disposition(),
-            link::ExecutionErrorDetailsFallbackEffectDisposition::known_no_effect);
+  const auto *carried = error.details_as_kernel_refusal();
+  ASSERT_NE(carried, nullptr);
+  ASSERT_TRUE(carried->effect_disposition().has_value());
+  EXPECT_EQ(*carried->effect_disposition(),
+            link::ErrorDetailsInvalidRequestEffectDisposition::known_no_effect);
   EXPECT_FALSE(reply.refusal()->refused_command().has_value());
 }
 
-TEST(ExecutionReplyTyped, AnUnknownCodeKeepsItsDetailsInTheFallbackArm) {
+TEST(ExecutionReplyTyped, AnUnknownCodeIsCarriedWithNoDetails) {
   flatbuffers::FlatBufferBuilder fbb;
-  const auto &reply =
-      *FinishedReply(fbb, Refuse(core::ErrorDTO{"test_unknown_code", "m", {{"key", "value"}}}));
+  const auto &reply = *FinishedReply(fbb, Refuse(core::MakeError("test_unknown_code")));
   const auto &error = *reply.refusal()->error();
-  EXPECT_EQ(error.producer(), nullptr);
+  ASSERT_NE(error.producer(), nullptr);
+  EXPECT_EQ(error.producer()->str(), "kernel");
   EXPECT_EQ(error.code()->str(), "test_unknown_code");
-  EXPECT_NE(error.details_type(), link::ExecutionErrorDetails::NONE);
+  EXPECT_EQ(error.details_type(), link::ErrorDetails::none);
 }
 
 TEST(ExecutionReplyTyped, TheStopReplyCarriesTheAcceptedEvent) {
@@ -852,7 +849,7 @@ TEST(ExecutionReplyTyped, TheStopReplyCarriesTheAcceptedEvent) {
                     participant)},
       clock, scheduler, journal, {core::kTestApplicationStartId, core::CellId("cell.test"), 8U});
   const auto operation = kernel->execute(motion_operation("request.typed-reply.motion"));
-  ASSERT_TRUE(operation.ok()) << operation.error().message;
+  ASSERT_TRUE(operation.ok()) << core::ErrorJson(operation.error());
   participant.emit_transition(core::ExecutionState::kPlanning, core::ExecutionState::kExecuting);
   const auto accepted = kernel->stop(stop_request("request.typed-reply.stop", operation.value(),
                                                   operation.value().operation_revision.value()));
@@ -973,7 +970,7 @@ TEST(HeldStopRead, IsAnsweredWhenTheStopCompletesAndAtOnceWhenItAlreadyDiffers) 
                     participant)},
       clock, scheduler, journal, {core::kTestApplicationStartId, core::CellId("cell.test"), 8U});
   const auto operation = kernel->execute(motion_operation("request.held-stop-read.motion"));
-  ASSERT_TRUE(operation.ok()) << operation.error().message;
+  ASSERT_TRUE(operation.ok()) << core::ErrorJson(operation.error());
   participant.emit_transition(core::ExecutionState::kPlanning, core::ExecutionState::kExecuting);
   HeldSettlementCall settlement;
   participant.participant_stop_settlement_hook = settlement.Blocker();
@@ -1019,7 +1016,7 @@ TEST(HeldStopRead, EndsWhenItsConnectionCloses) {
                     participant)},
       clock, scheduler, journal, {core::kTestApplicationStartId, core::CellId("cell.test"), 8U});
   const auto operation = kernel->execute(motion_operation("request.held-stop-close.motion"));
-  ASSERT_TRUE(operation.ok()) << operation.error().message;
+  ASSERT_TRUE(operation.ok()) << core::ErrorJson(operation.error());
   participant.emit_transition(core::ExecutionState::kPlanning, core::ExecutionState::kExecuting);
   const auto stopped = kernel->stop(stop_request("request.held-stop-close.stop", operation.value(),
                                                  operation.value().operation_revision.value()));
@@ -1298,10 +1295,14 @@ class SteppedAdapter final : public core::IComponentAdapter {
     core::ComponentState state;
     const bool fault = faulted.load() || now_ns >= fault_at_ns.load();
     state.lifecycle = fault ? core::ComponentLifecycle::kFault : core::ComponentLifecycle::kEnabled;
-    if (fault)
-      state.fault = core::Fault{core::FaultCode::kStreamStale, "stale", true,
-                                core::FaultOperatorAction::kRecover, std::nullopt,
-                                std::nullopt, {}, now_ns};
+    if (fault) {
+      core::Fault stream_fault;
+      stream_fault.code = core::FaultCode::kStreamStale;
+      stream_fault.clearable = true;
+      stream_fault.operator_action = core::FaultOperatorAction::kRecover;
+      stream_fault.since_ns = now_ns;
+      state.fault = std::make_shared<const core::Fault>(std::move(stream_fault));
+    }
     state.activity = core::ComponentActivity::kIdle;
     state.observed_at_ns = now_ns;
     return state;
@@ -1671,8 +1672,9 @@ TEST(ExecutionHostResetEffect, APositionResetAcrossAnApplyIsRefusedTyped) {
   const auto *refused = RefusalOf(outcome.answer);
   ASSERT_NE(refused, nullptr);
   EXPECT_EQ(refused->code, "program_reset_position_unavailable");
-  EXPECT_EQ(refused->details.at("reason"), "reset_position_deployment_changed");
-  EXPECT_EQ(refused->details.at("effect_disposition"), "unknown");
+  EXPECT_EQ(refused->reason, core::ErrorReason::reset_position_deployment_changed);
+  ASSERT_NE(core::DetailsOf<link::ErrorDetailsProgramRunT>(*refused), nullptr);
+  EXPECT_EQ(core::DetailsOf<link::ErrorDetailsProgramRunT>(*refused)->effect_disposition, "unknown");
 }
 
 TEST(ExecutionHostResetEffect, AnApplyProceedsWhileAnActiveTcpResetWaitsOnRos) {
@@ -1691,7 +1693,8 @@ TEST(ExecutionHostResetEffect, AnActiveTcpResetAcrossAnApplyIsRefusedTyped) {
   const auto *refused = RefusalOf(outcome.answer);
   ASSERT_NE(refused, nullptr);
   EXPECT_EQ(refused->code, "active_bundle_publication_not_current");
-  EXPECT_EQ(refused->details.at("effect_disposition"), "unknown");
+  ASSERT_NE(core::DetailsOf<link::ErrorDetailsProgramRunT>(*refused), nullptr);
+  EXPECT_EQ(core::DetailsOf<link::ErrorDetailsProgramRunT>(*refused)->effect_disposition, "unknown");
 }
 
 }  // namespace

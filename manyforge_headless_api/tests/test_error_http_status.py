@@ -28,7 +28,9 @@ def _generator():
 
 # The reference: Headless's status rules as they were before the table
 # (``app._error_status`` and ``component_model.RUN_REFUSAL_CODES``), copied
-# unchanged.
+# unchanged but for codes the catalog no longer has.
+# CHANGED-BY OD-518 B3: `manager_unavailable` and `program_run_history_full`
+# left the run refusals with their rows (no producer in the tree).
 _REFERENCE_RUN_REFUSAL_CODES: frozenset[str] = frozenset(
     {
         "cell_latched",
@@ -42,10 +44,8 @@ _REFERENCE_RUN_REFUSAL_CODES: frozenset[str] = frozenset(
         "manual_operation_in_progress",
         "program_not_executable",
         "execution_host_internal_fault",
-        "manager_unavailable",
         "program_scene_preparation_failed",
         "program_cycle_reset_required",
-        "program_run_history_full",
         "program_end_effector_tcp_unavailable",
         "program_motion_resume_incomplete",
         "io_manual_write_motion_executing",
@@ -176,9 +176,11 @@ def _reference_status(code: str) -> int:
     return 500
 
 
-def test_the_table_names_every_catalogued_code_and_nothing_else() -> None:
+def test_the_table_names_every_live_catalogued_code_and_nothing_else() -> None:
     generator = _generator()
-    assert set(HTTP_STATUS) == {code for code, _compact, _full in generator.read_catalog()}
+    assert set(HTTP_STATUS) == {
+        code for code, _compact, _full, retired, kind in generator.read_catalog()
+        if not retired and kind == "code"}
     assert DEFAULT_HTTP_STATUS == 500
 
 
@@ -220,5 +222,7 @@ def test_every_code_the_rules_name_is_catalogued() -> None:
         and not node.value.endswith("_")
     }
     assert named - set(HTTP_STATUS) == set()
-    # The runner's refusal of a second Run keeps base's 409.
-    assert HTTP_STATUS["program_run_already_active"] == 409
+    # CHANGED-BY OD-518 B3: `program_run_already_active` (base's 409 for a second
+    # Run) left the catalog with no producer; the runner's admission refusal
+    # keeps its 409.
+    assert HTTP_STATUS["program_run_admission_failed"] == 409

@@ -10,7 +10,7 @@ import type { HistorianDetail, HistorianEvent, HistorianRetention, ProgramNodeCo
 import { parseProgramRunEnd } from '../api/parsers/components';
 import { parseProgramNodeCounts } from '../api/parsers/historian';
 import { ErrorCutHint, NodeCountsTable } from './ProgramHistoryRecords';
-import { localText, runEndPresentation, utcText, type RunEndPresentation } from '../state/componentPresentation';
+import { codedErrorText, localText, runEndPresentation, utcText, type RunEndPresentation } from '../state/componentPresentation';
 import { copyToClipboard } from '../utils/clipboard';
 import type { NoticeHistoryRef } from '../state/workbenchNotices';
 
@@ -760,6 +760,8 @@ export function ExecutionHistoryPanel({
                   >{copied?.sequence !== selectedDetail.sequence ? 'Copy' : copied.ok ? 'Copied' : 'Copy failed'}</button>
                 </span>
               </header>
+              {typeof selectedDetail.event.payload.code === 'string'
+                && <p><strong>{codedErrorText({ code: selectedDetail.event.payload.code })}</strong></p>}
               <HistoryRunEnd payload={selectedDetail.event.payload} />
               <HistoryErrorCut payload={selectedDetail.event.payload} />
               <HistoryNodeCounts event={selectedDetail.event} />

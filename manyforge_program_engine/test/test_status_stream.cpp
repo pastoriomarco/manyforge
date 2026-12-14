@@ -24,6 +24,7 @@
 #include <memory>
 #include <span>
 #include <string>
+#include <variant>
 #include <vector>
 
 namespace manyforge::program_engine::test {
@@ -99,6 +100,7 @@ class Applier {
     }
     if (const auto *opened = delta->run_as_opened()) {
       ++opened_runs;
+      opened_classes.push_back(delta->event_class());
       ids_.clear();
       for (const auto *id : *opened->node_ids())
         ids_.push_back(id->str());
@@ -108,6 +110,7 @@ class Applier {
       Changes(View(changed, "P2RunChanges").as_object());
     } else if (delta->run_as_closed() != nullptr) {
       ++closed_runs;
+      closed_classes.push_back(delta->event_class());
       Slot(cycle_, "run") = CanonicalValue();
       Slot(cycle_, "runtime_controls") = CanonicalValue();
     }
@@ -134,6 +137,9 @@ class Applier {
   }
 
   std::vector<lk::P2EventClass> classes;
+  /// The classes of the deltas that opened and closed a run.
+  std::vector<lk::P2EventClass> opened_classes;
+  std::vector<lk::P2EventClass> closed_classes;
   int opened_runs{0};
   int closed_runs{0};
 
@@ -246,7 +252,7 @@ class StreamCheck final : public LoopClient {
     Audit().OnUnroutedRunFact(run, fact);
   }
   void OnGlobalFact(const LinkFrame &fact) override { Audit().OnGlobalFact(fact); }
-  void OnLinkClosed(const LinkId link) override { Audit().OnLinkClosed(link); }
+  void OnLinkClosed(const LinkLost &lost) override { Audit().OnLinkClosed(lost); }
   void OnTurnEnd() override {
     Audit().OnTurnEnd();
     if (!rig_.engine.loop.RunReady())
@@ -262,13 +268,19 @@ class StreamCheck final : public LoopClient {
       ASSERT_FALSE(bytes.empty());
       applier.Apply(bytes);
       ASSERT_FALSE(applier.classes.empty());
-      EXPECT_EQ(applier.classes.back(), *change);
+      changes.push_back(*change);
+      // Held back for the window only what is presented as progress.
+      if (*change == StatusChange::kProgress) {
+        EXPECT_EQ(applier.classes.back(), lk::P2EventClass::node_progress);
+      }
     }
     applier.Check(rig_.owner);
     EXPECT_FALSE(stream_.Prepare(rig_.owner).has_value()) << "a delta left a difference behind";
   }
 
   Applier applier;
+  /// When each delta is sent (Prepare), in step with applier.classes.
+  std::vector<StatusChange> changes;
   int points{0};
 
  private:
@@ -328,19 +340,24 @@ TEST(StatusStream, ARunFromStartToResetIsCarriedBySnapshotAndDeltas) {
                    {{"kind", Text("key")}, {"key", Text("count")}, {"value", IntegerValue(value)}});
     rig.engine.Settle();
   };
+  EXPECT_EQ(check.applier.opened_classes, std::vector<lk::P2EventClass>{lk::P2EventClass::critical});
   observe(1);
   ASSERT_FALSE(check.applier.classes.empty());
   EXPECT_EQ(check.applier.classes.back(), lk::P2EventClass::node_progress);
+  EXPECT_EQ(check.changes.back(), StatusChange::kProgress);
   observe(2);
   EXPECT_EQ(check.applier.classes.back(), lk::P2EventClass::node_progress);
+  EXPECT_EQ(check.changes.back(), StatusChange::kProgress);
   rig.Post(2U, "reset_cycle",
            test_fixtures::ResetCycleMembers("k-reset", {{"reset_stored_values", CanonicalValue(true)}}), "k-reset");
   EXPECT_EQ(rig.owner.state(), CycleState::kResetting);
   EXPECT_EQ(check.applier.classes.back(), lk::P2EventClass::critical);
+  EXPECT_EQ(check.changes.back(), StatusChange::kTransition);
   rig.ProgramEnd();
   rig.AnswerReleases();
   EXPECT_EQ(rig.owner.state(), CycleState::kIdleAfterReset);
   EXPECT_EQ(check.applier.closed_runs, 1);
+  EXPECT_EQ(check.applier.closed_classes, std::vector<lk::P2EventClass>{lk::P2EventClass::critical});
   EXPECT_GT(check.points, 5);
 }
 
@@ -361,11 +378,135 @@ TEST(StatusStream, AFailurePauseItsOfferAndItsResetAreCarried) {
   ASSERT_NE(rig.Last("clear_outside_change"), nullptr);
   rig.FailOperations({rig.Last("clear_outside_change")->request_id});
   EXPECT_TRUE(Member(FrameOf(rig.owner), "recovery_offer").is_object()) << "the pause shows no offer";
+  // The intervention (a hold, its offer): a transition, critical.
+  EXPECT_EQ(check.applier.classes.back(), lk::P2EventClass::critical);
+  EXPECT_EQ(check.changes.back(), StatusChange::kTransition);
   rig.Post(2U, "reset_cycle", test_fixtures::ResetCycleMembers("k-reset"), "k-reset");
   rig.ProgramEnd();
   rig.AnswerReleases();
   EXPECT_EQ(rig.owner.state(), CycleState::kIdleAfterReset);
   EXPECT_GT(check.points, 5);
+}
+
+/// The Kernel's run scope of run 1 frozen at `frozen` ("halt", "none").
+void Freeze(CycleRig &rig, const std::string &frozen) {
+  const CanonicalValue none(CanonicalValue::Array{});
+  rig.PostFact("run_scope", {{"program_run_id", IntegerValue(1)}},
+               test_fixtures::L1FixtureValue(
+                   "run_scope_settled",
+                   {{"scope", CanonicalValue(Object{{"program_run_id", IntegerValue(1)},
+                                                    {"hold_revision", IntegerValue(2)},
+                                                    {"held_node_indices", none},
+                                                    {"ready_node_indices", none},
+                                                    {"program_held_nodes", none},
+                                                    {"stopped_by", CanonicalValue()},
+                                                    {"rule_id", CanonicalValue()}})},
+                    {"program_run_hold", CanonicalValue(Object{{"program_run_id", IntegerValue(1)},
+                                                               {"hold_revision", IntegerValue(2)},
+                                                               {"frozen", Text(frozen)}})},
+                    {"last_stop_event_id", CanonicalValue()},
+                    {"stop_progress_sequence", IntegerValue(0)}}));
+}
+
+// OD-467 (f), 0.4.2's two classes: a node's routine result is sent at once
+// (a transition of the read model) and presented as `node_progress` (the
+// GUI coalesces it, engine_surface.cpp IsCriticalChange in 0.4.2); a Halt,
+// its Resume and the Program Stop are critical, sent at once.
+TEST(StatusStream, ANodesRoutineResultIsSentAtOnceAsNodeProgressAndHaltResumeStopAreCritical) {
+  CycleRig rig;
+  rig.starter.parallel_leaves = true;  // `a` waits for a command, `b` for 100 ms
+  LeafScript timer = Waits(LeafScript::Kind::kWaitDeadline);
+  timer.duration = 100 * kMillisecond;
+  rig.engine.leaves.scripts["b"] = timer;
+  WithClock(rig);
+  StreamCheck check(rig);
+  rig.Start();
+  ASSERT_EQ(rig.owner.state(), CycleState::kRunning);
+  EXPECT_EQ(check.applier.opened_classes, std::vector<lk::P2EventClass>{lk::P2EventClass::critical});
+  const std::size_t before = check.applier.classes.size();
+  rig.engine.AdvanceAndSettle(100 * kMillisecond);
+  ASSERT_EQ(rig.owner.state(), CycleState::kRunning);
+  ASSERT_GT(check.applier.classes.size(), before) << "b's success was not published";
+  EXPECT_EQ(check.applier.classes.back(), lk::P2EventClass::node_progress);
+  EXPECT_EQ(check.changes.back(), StatusChange::kTransition);
+  const auto critical_at_once = [&check](const char *what) {
+    ASSERT_FALSE(check.applier.classes.empty()) << what;
+    EXPECT_EQ(check.applier.classes.back(), lk::P2EventClass::critical) << what;
+    EXPECT_EQ(check.changes.back(), StatusChange::kTransition) << what;
+  };
+  Freeze(rig, "halt");
+  critical_at_once("the Halt");
+  Freeze(rig, "none");
+  critical_at_once("the Resume");
+  rig.ProgramEnd();
+  critical_at_once("the Program Stop");
+}
+
+// W13, OD-470 (ao), A1: a committed value alone moves only the run's values
+// revision: progress (within the window), presented as `node_progress`.
+TEST(StatusStream, ACommittedValueAloneIsProgress) {
+  ProgramValuesInput input;
+  KeyDeclaration count;
+  count.key = "count";
+  count.type = "int64";
+  count.access = KeyAccess::kReadWrite;
+  input.keys = {count};
+  auto compiled = ProgramValues::Compile(std::move(input));
+  ASSERT_TRUE(std::holds_alternative<std::shared_ptr<const ProgramValues>>(compiled));
+  auto opened = ValueStore::Open(std::get<std::shared_ptr<const ProgramValues>>(std::move(compiled)), RunId{1},
+                                 nullptr, {}, nullptr, nullptr);
+  ASSERT_TRUE(std::holds_alternative<std::unique_ptr<ValueStore>>(opened));
+  const std::unique_ptr<ValueStore> store = std::get<std::unique_ptr<ValueStore>>(std::move(opened));
+  CycleRig rig;
+  rig.starter.store = store.get();
+  WithClock(rig);
+  StreamCheck check(rig);
+  rig.Start();
+  ASSERT_EQ(rig.owner.state(), CycleState::kRunning);
+  const std::size_t before = check.applier.classes.size();
+  const std::uint64_t revision = store->revision();
+  WriteOrigin origin;
+  origin.value_source = "runtime_control";
+  origin.program_run_id = RunId{1};
+  origin.request_key = std::string(32U, 'a');
+  ASSERT_TRUE(std::holds_alternative<InputWrite>(store->WriteInput("count", IntegerValue(5), origin)));
+  ASSERT_GT(store->revision(), revision);
+  rig.engine.Settle();
+  ASSERT_EQ(check.applier.classes.size(), before + 1U) << "the value's revision was not published once";
+  EXPECT_EQ(check.applier.classes.back(), lk::P2EventClass::node_progress);
+  EXPECT_EQ(check.changes.back(), StatusChange::kProgress);
+}
+
+// Maintainer, 2026-12-14 (as 0.4.2): runtime controls changed only by audit
+// appends (the Mock lane's `program_node_mock_simulation` records; here the
+// owner's public `program_runtime_controls_reset` record stands for any) are
+// progress, presented as `node_progress`; with a transition in the same
+// delta they travel critical, at once.
+TEST(StatusStream, AnAuditAppendAloneIsProgressAndWithATransitionCritical) {
+  // `alone`: the append is the publication point's only change; else a Halt
+  // follows it before the next point, in the same delta.
+  for (const bool alone : {true, false}) {
+    CycleRig rig;
+    WithClock(rig);
+    StreamCheck check(rig);
+    rig.Start();
+    ASSERT_EQ(rig.owner.state(), CycleState::kRunning);
+    const std::size_t before = check.applier.classes.size();
+    const Object before_controls = Member(FrameOf(rig.owner), "runtime_controls").as_object();
+    rig.owner.run_owner()->MarkReset(std::string(32U, 'b'), Text("operator"));
+    if (alone) {
+      rig.engine.Settle();
+      ASSERT_EQ(check.applier.classes.size(), before + 1U) << "the audit append was not published once";
+      EXPECT_NE(Member(FrameOf(rig.owner), "runtime_controls").as_object(), before_controls);
+      EXPECT_EQ(check.applier.classes.back(), lk::P2EventClass::node_progress);
+      EXPECT_EQ(check.changes.back(), StatusChange::kProgress);
+    } else {
+      Freeze(rig, "halt");
+      ASSERT_GT(check.applier.classes.size(), before);
+      EXPECT_EQ(check.applier.classes.at(before), lk::P2EventClass::critical);
+      EXPECT_EQ(check.changes.at(before), StatusChange::kTransition);
+    }
+  }
 }
 
 // A subscriber that connects while a run goes on gets it in its snapshot
@@ -390,8 +531,8 @@ TEST(StatusStream, ALateSubscribersSnapshotCarriesTheRunningRun) {
 // OD-510 (6) check (decision sheet round 4, C7): the cycle section is sized
 // with the fixed per-row content guess (status_stream.cpp kRowContentBytes);
 // a section past its reservation throws, which faults the engine
-// (event_loop.cpp). A cycle failure whose free text is at its capacity
-// (`message`, TextCapacity::message, 1 KiB) fits its section: carried
+// (event_loop.cpp). A cycle failure whose outside text is at its capacity
+// (`external_text`, link::kExternalTextBytes) fits its section: carried
 // by the deltas and by a late subscriber's snapshot. The regression test for
 // the sizing from the cell fact.
 TEST(StatusStream, ACycleFailureWithItsFreeTextAtItsCapacityFitsItsSection) {
@@ -400,17 +541,31 @@ TEST(StatusStream, ACycleFailureWithItsFreeTextAtItsCapacityFitsItsSection) {
   rig.StartToClaim();
   rig.AnswerHost("cell_admission_acquire", rig.StartClaim());
   rig.AnswerManager(CycleRig::Applied());
-  const std::string text(static_cast<std::size_t>(lk::TextCapacity::message), 'm');
+  const std::string text(lk::kExternalTextBytes, 'm');
+  // The host's refusal of `open_run`, its text the error's outside text (C19).
   rig.RefuseHost("open_run", "program_run_open_refused", {}, text);
   ASSERT_EQ(rig.owner.state(), CycleState::kTerminalAwaitingReset);
-  // The cycle's failure (the start's, the host's text after the engine's
-  // words) carries a message at its capacity; the deltas carried it
+  // The cycle's failure is the start's typed error, the host's refusal whole
+  // as its cause (cycle_owner.cpp StartedThenFailed): the text at its
+  // capacity travelled with that cause, and the deltas carried it
   // (StreamCheck compared them with the frame).
   const Object frame = rig.owner.Frame().program_cycle.as_object();
   ASSERT_TRUE(Member(frame, "failure").is_object());
-  const CanonicalValue &message = Member(Member(frame, "failure").as_object(), "message");
-  ASSERT_TRUE(message.is_string());
-  EXPECT_EQ(message.as_string().size(), text.size());
+  const CanonicalValue &failure = Member(frame, "failure");
+  EXPECT_EQ(Member(failure.as_object(), "code"), Text("program_run_started_then_failed"));
+  EXPECT_EQ(Find(failure.as_object(), "reason"), nullptr);  // the start's own failure has none
+  const CanonicalValue &details = Member(failure.as_object(), "details");
+  ASSERT_TRUE(details.is_object());
+  EXPECT_EQ(Member(details.as_object(), "needs_reset"), Flag(true));
+  const CanonicalValue &cause = Member(failure.as_object(), "cause");
+  ASSERT_TRUE(cause.is_object());
+  EXPECT_EQ(Member(cause.as_object(), "code"), Text("program_run_open_refused"));
+  const CanonicalValue &external = Member(cause.as_object(), "external_text");
+  ASSERT_TRUE(external.is_object());
+  const CanonicalValue &words = Member(external.as_object(), "text");
+  ASSERT_TRUE(words.is_string());
+  EXPECT_EQ(words.as_string().size(), lk::kExternalTextBytes);
+  EXPECT_EQ(Member(external.as_object(), "cut"), Flag(false));
   StatusStream late;
   Applier applier;
   std::span<const std::uint8_t> bytes;

@@ -1,5 +1,6 @@
 #include <manyforge_core/execution_event_change_signal.hpp>
 #include <manyforge_roboplan/retained_ros2_control_runtime_handle.hpp>
+#include <manyforge_roboplan/controller_launch_process.hpp>
 #include <manyforge_roboplan/retained_gripper_runtime.hpp>
 #include <manyforge_component_manager/execution_host_exit.hpp>
 
@@ -93,7 +94,8 @@ using HardwareStateService =
 // Every call a Real arm sends to its controller manager (a
 // switch, a hardware-state request, a status query) is allowed
 // min(this shared cap, the step's remaining time). No answer within it is
-// the connection lost (`controller_manager_unresponsive` and the fault). 10 s
+// `execution_rejected` with reason `ros2_control_switch_timeout` (a switch)
+// or `ros2_control_hardware_state_timeout` (a hardware-state request). 10 s
 // until measured live.
 constexpr std::chrono::nanoseconds kComponentCallResponseCap{
     core::kComponentCallResponseCapNs};
@@ -162,13 +164,37 @@ template <typename Signal, typename Future>
   }
 }
 
+// `difference` (a binding field path, when one names the mismatch) is the
+// typed problem's path.
 template <typename Value>
-[[nodiscard]] core::Result<Value> reject(std::string reason,
-                                         std::string message) {
-  return core::Result<Value>::Err(core::ErrorDTO{
-      std::string(core::to_string(core::ErrorCode::kInvariantViolation)),
-      std::move(message),
-      {{"reason", std::move(reason)}}});
+[[nodiscard]] core::Result<Value> reject(const core::ErrorReason reason,
+                                         const std::string_view difference = {}) {
+  link::ErrorDetailsValidationProblemT arm;
+  if (!difference.empty())
+    arm.problem = std::make_unique<core::ValidationProblem>(core::ProblemError::Problem(
+        std::string(difference), core::ProblemKind::mismatch));
+  return core::Result<Value>::Err(core::MakeError(
+      core::error_codes::kInvariantViolation, reason, std::move(arm)));
+}
+
+// A caught exception on `error`: a ManyForge one (TypedError, ProblemError) as
+// its typed cause, any other one's what() as external_text (outside text).
+[[nodiscard]] core::ErrorDTO with_exception(core::ErrorDTO error,
+                                            const std::exception &exception) {
+  if (dynamic_cast<const core::TypedError *>(&exception) != nullptr ||
+      dynamic_cast<const core::ProblemError *>(&exception) != nullptr)
+    core::SetCause(error, core::CauseOf(exception, error.code, "kernel"));
+  else
+    core::SetExternalText(error, exception.what());
+  return error;
+}
+
+// A ROS transport executor's failure: its exception text (outside text). The
+// owner's name is on the executor's fault line (ros2_transport_resources.cpp).
+[[nodiscard]] Ros2ControlFault transport_fault_of(const std::string &executor_text) {
+  auto carrier = core::MakeError("fault_ros_transport_failed");
+  core::SetExternalText(carrier, executor_text);
+  return Ros2ControlFault{std::nullopt, std::move(*carrier.external_text), std::nullopt};
 }
 
 // Ordinary execution-host route publication changes the route generation of
@@ -218,40 +244,20 @@ template <typename Value>
                                                           verified.value());
 }
 
-[[nodiscard]] core::ErrorDTO switch_error(std::string reason,
-                                          std::string message) {
-  return core::ErrorDTO{
-      std::string(core::to_string(core::ErrorCode::kExecutionRejected)),
-      std::move(message),
-      {{"reason", std::move(reason)}}};
+[[nodiscard]] core::ErrorDTO switch_error(const core::ErrorReason reason) {
+  return core::MakeError(core::error_codes::kExecutionRejected, reason,
+                         link::ErrorDetailsKernelRefusalT{});
 }
 
-[[nodiscard]] std::string bounded_switch_detail(std::string text) {
-  constexpr std::size_t limit = 256U;
-  constexpr std::string_view marker = "[truncated]";
-  if (text.size() <= limit)
-    return text;
-  auto end = limit - marker.size();
-  // Reuse the controller-launch diagnostic's complete UTF-8 prefix rule.
-  while (end > 0U && (static_cast<unsigned char>(text[end]) & 0xc0U) == 0x80U)
-    --end;
-  text.resize(end);
-  text += marker;
-  return text;
-}
-
-[[nodiscard]] RetainedRos2ControlSwitchResult not_sent(std::string reason,
-                                                       std::string message) {
-  return {RetainedRos2ControlSwitchOutcome::kNotSent,
-          switch_error(std::move(reason), std::move(message))};
+[[nodiscard]] RetainedRos2ControlSwitchResult not_sent(const core::ErrorReason reason) {
+  return {RetainedRos2ControlSwitchOutcome::kNotSent, switch_error(reason)};
 }
 
 /// Prepare on a component this host enabled is refused, nothing sent: its
 /// Disable takes it back to prepared.
 [[nodiscard]] RetainedRos2ControlSwitchResult component_enabled() {
   return {RetainedRos2ControlSwitchOutcome::kNotSent,
-          core::ErrorDTO{std::string(core::error_codes::kComponentEnabled),
-                         "The component is enabled; Disable it first", {}}};
+          core::MakeError(core::error_codes::kComponentEnabled)};
 }
 
 // No time left at the send refuses a request before dispatch.
@@ -260,9 +266,8 @@ refuse_if_expired_at_send(const std::optional<std::chrono::steady_clock::time_po
   if (!deadline || std::chrono::steady_clock::now() < *deadline) return std::nullopt;
   return RetainedRos2ControlSwitchResult{
       RetainedRos2ControlSwitchOutcome::kNotSent,
-      core::ErrorDTO{"component_lifecycle_deadline_expired",
-                     "the lifecycle deadline expired before dispatch",
-                     {{"reason", "deadline_exhausted"}}}};
+      core::MakeError("component_lifecycle_deadline_expired",
+                      core::ErrorReason::deadline_exhausted)};
 }
 
 /// A display joint sample in the arm binding's compiled names: one position
@@ -427,17 +432,13 @@ private:
     return core::ExecutionPortCommandResultDTO{
         core::ExecutionPortDispatch::kNotDispatched,
         core::ExecutionPortRefusal::kNotReady,
-        core::ErrorDTO{"execution_rejected",
-                       "The accepted position Reset has not completed",
-                       {{"reason", "mock_reset_position_pending"}}}};
+        switch_error(core::ErrorReason::mock_reset_position_pending)};
   }
 
   [[nodiscard]] static core::ExecutionPortCommandResultDTO InvalidJoints() {
     return {core::ExecutionPortDispatch::kNotDispatched,
             core::ExecutionPortRefusal::kInvalidInput,
-            core::ErrorDTO{"execution_rejected",
-                           "The trajectory names a joint outside the binding",
-                           {{"reason", "trajectory_joint_outside_binding"}}}};
+            switch_error(core::ErrorReason::trajectory_joint_outside_binding)};
   }
 
   /// Every joint the trajectory names is one of the binding's; the adapter
@@ -675,7 +676,7 @@ RetainedRos2ControlRuntimeHandle::StageMachineOwner() {
         stage->adapter, arm.compiled_joint_names, stage->reset_motion_admitted);
     if (stage->participant) {
       auto staged_port = stage->participant->StageOwnerRebind(stage->port);
-      if (!staged_port.ok()) throw std::runtime_error(staged_port.error().message);
+      if (!staged_port.ok()) throw core::TypedError(staged_port.error());
       stage->participant_stage = std::move(staged_port.value());
     }
   }
@@ -1204,15 +1205,15 @@ core::Result<void> RetainedRos2ControlRuntimeHandle::ActivateMeasuredOwnerRebind
     const std::shared_ptr<StagedMeasuredOwnerRebind> &stage) {
   if (!stage || stage->handle != this || stage->candidate->joined() ||
       stage->candidate->executor_failure_started())
-    return reject<void>("measured_state_owner_mismatch", "measured source owner is not ready");
+    return reject<void>(core::ErrorReason::measured_state_owner_mismatch);
   const auto storage = stage->installed->storage_;
   std::lock_guard handle_lock(mutex_);
   if (resources_ != stage->candidate)
-    return reject<void>("measured_state_owner_mismatch", "measured source handle changed during rebind");
+    return reject<void>(core::ErrorReason::measured_state_owner_mismatch);
   std::lock_guard storage_lock(storage->mutex);
   if (storage->node != stage->candidate->node() ||
       storage->subscription != stage->candidate_subscription)
-    return reject<void>("measured_state_owner_mismatch", "measured source changed during rebind");
+    return reject<void>(core::ErrorReason::measured_state_owner_mismatch);
   stage->callbacks_enabled->store(true, std::memory_order_release);
   return core::Result<void>::Ok();
 }
@@ -1256,9 +1257,7 @@ RetainedRos2ControlRuntimeHandle::StageMeasuredStateSources(
   std::unique_lock lock(mutex_);
   if (!resources_ || (!arm_ && !gripper_only_) || !receiver_clock ||
       clock_ != receiver_clock.get() || weak_from_this().expired())
-    return reject<Sources>(
-        "measured_state_owner_mismatch",
-        "Measured source requires the bound node and its exact owning clock.");
+    return reject<Sources>(core::ErrorReason::measured_state_owner_mismatch);
   // The candidate's gripper is the bound target it names (a tool binds
   // one per jaw pair, each staging its own measured source).
   const auto *bound_gripper = candidate_gripper
@@ -1267,9 +1266,7 @@ RetainedRos2ControlRuntimeHandle::StageMeasuredStateSources(
   if (motion_binding_.has_value() != candidate_motion.has_value() ||
       candidate_gripper.has_value() != (bound_gripper != nullptr) ||
       (!candidate_gripper && !gripper_targets_.empty()))
-    return reject<Sources>(
-        "measured_state_candidate_owner_mismatch",
-        "Measured candidate must retain the bound motion and tool owners.");
+    return reject<Sources>(core::ErrorReason::measured_state_candidate_owner_mismatch);
   const auto motion_difference = candidate_motion
       ? measured_candidate_physical_owner_difference(*motion_binding_, *candidate_motion)
       : std::string_view{};
@@ -1281,23 +1278,17 @@ RetainedRos2ControlRuntimeHandle::StageMeasuredStateSources(
       motion_difference.empty() ? gripper_difference : motion_difference;
   if (!difference.empty())
     return reject<Sources>(
-        "measured_state_candidate_owner_mismatch",
-        "Measured candidate differs from the bound physical owner: " +
-            std::string(difference));
+        core::ErrorReason::measured_state_candidate_owner_mismatch, difference);
   const auto& measured_lane = arm_ ? arm_->transport.measured_joint_state_lane : gripper_only_->measured_lane;
   if (!measured_lane)
-    return reject<Sources>(
-        "measured_state_lane_unavailable",
-        "Bound lane has no qualified continuous measured source.");
+    return reject<Sources>(core::ErrorReason::measured_state_lane_unavailable);
   const auto &lane = *measured_lane;
   if (lane.absolute_topic.empty() || lane.absolute_topic.front() != '/' ||
       lane.freshness_budget_ns <= 0 ||
       lane.measured_state_authority_id.value() !=
           kMeasuredJointStateAuthorityId ||
       lane.measured_source_profile_id != kMeasuredJointStateProfileId)
-    return reject<Sources>(
-        "measured_state_lane_unqualified",
-        "Bound lane measured source contract is unavailable.");
+    return reject<Sources>(core::ErrorReason::measured_state_lane_unqualified);
   for (const auto &descriptor : descriptors) {
     const auto valid = descriptor.validate();
     if (!valid.ok())
@@ -1337,9 +1328,7 @@ RetainedRos2ControlRuntimeHandle::StageMeasuredStateSources(
         config.source_precedence.front().source_id != lane.absolute_topic ||
         config.source_precedence.front().authority_profile_id !=
             lane.measured_source_profile_id)
-      return reject<Sources>(
-          "measured_state_physical_source_mismatch",
-          "Measured source differs from the actual bound physical lane.");
+      return reject<Sources>(core::ErrorReason::measured_state_physical_source_mismatch);
   }
   // Every staged subscription records the streams declared at bind.
   auto replacement = std::make_shared<PreparedMeasuredStateSources::Storage>(
@@ -1393,9 +1382,7 @@ RetainedRos2ControlRuntimeHandle::StageMeasuredStateSources(
     // A lost race drops the subscription; its borrow releases on the owner.
     if (resources_ != owner || arm_ != arm || gripper_only_ != gripper_only) {
       lock.unlock();
-      return reject<Sources>(
-          "measured_state_owner_mismatch",
-          "Measured source requires the bound node and its exact owning clock.");
+      return reject<Sources>(core::ErrorReason::measured_state_owner_mismatch);
     }
     std::lock_guard storage_lock(replacement->mutex);
     replacement->subscription = std::move(subscription);
@@ -1540,8 +1527,7 @@ RetainedRos2ControlRuntimeHandle::QuiesceForHostShutdown(
     if (retained_participant) {
       const auto detached = retained_participant->DetachSchedulerForHostShutdown(deadline);
       if (!detached.ok()) {
-        const auto reason = detached.error().details.find("reason");
-        if (reason != detached.error().details.end() && reason->second == "scheduler_detach_timeout")
+        if (core::HasReason(detached.error(), core::ErrorReason::scheduler_detach_timeout))
           return {HostQuiesceOutcome::kUnresolved, stage, "component_quiesce_not_drained"};
         return {HostQuiesceOutcome::kUnresolved, stage, detached.error().code};
       }
@@ -1569,10 +1555,10 @@ RetainedRos2ControlRuntimeHandle::OwnerShutdownDeadline() const noexcept {
 core::Result<void> RetainedRos2ControlRuntimeHandle::SetOwnerShutdownTimeout(
     const core::Duration timeout_ns) {
   if (timeout_ns <= 0)
-    return reject<void>("owner_shutdown_timeout_invalid", "Owner shutdown timeout must be positive");
+    return reject<void>(core::ErrorReason::owner_shutdown_timeout_invalid);
   std::lock_guard lock(mutex_);
   if (owner_shutdown_timeout_ns_ && *owner_shutdown_timeout_ns_ != timeout_ns)
-    return reject<void>("owner_shutdown_timeout_changed", "Owner shutdown timeout changed");
+    return reject<void>(core::ErrorReason::owner_shutdown_timeout_changed);
   owner_shutdown_timeout_ns_ = timeout_ns;
   return core::Result<void>::Ok();
 }
@@ -1606,12 +1592,12 @@ core::Result<void> RetainedRos2ControlRuntimeHandle::BindGripperOnly(
     RetainedRos2ControlArmController controller,
     std::shared_ptr<core::IClock> clock_owner,
     std::optional<RetainedMeasuredJointStateLane> measured_lane) {
-  const auto reject_owned = [&](const char* reason, const char* message) {
+  const auto reject_owned = [&](const core::ErrorReason reason) {
     if (gripper) gripper->shutdown();
     if (resources) resources->quiesce();
     gripper.reset();
     resources.reset();
-    return reject<void>(reason, message);
+    return reject<void>(reason);
   };
   // Every target is one gripper of the same component, each its own target
   // id with its own control path, all configured in `gripper`.
@@ -1621,8 +1607,7 @@ core::Result<void> RetainedRos2ControlRuntimeHandle::BindGripperOnly(
   for (const auto& binding : bindings) {
     const auto& id = binding.value().command_target_id.value();
     if (!gripper || !binding.value().control_path)
-      return reject_owned("ros2_control_gripper_only_binding_invalid",
-                          "Gripper-only transport requires its exact binding/controller/clock");
+      return reject_owned(core::ErrorReason::ros2_control_gripper_only_binding_invalid);
     no_output = no_output ||
         (gripper->gripper_output_mode(id) == core::GripperOutputMode::kNone &&
          gripper->gripper_actuation_kind(id) == core::GripperActuationKind::kPneumatic);
@@ -1638,8 +1623,7 @@ core::Result<void> RetainedRos2ControlRuntimeHandle::BindGripperOnly(
        !controller.controller_name.empty() && !controller.hardware_component_name.empty());
   if (!resources || !gripper || targets.empty() || !controller_valid ||
       (clock_owner && clock_owner.get() != &clock))
-    return reject_owned("ros2_control_gripper_only_binding_invalid",
-                        "Gripper-only transport requires its exact binding/controller/clock");
+    return reject_owned(core::ErrorReason::ros2_control_gripper_only_binding_invalid);
   auto owner = std::make_shared<GripperOnlyState>();
   owner->controller = std::move(controller);
   owner->physical_controller_required = !no_controller;
@@ -1654,11 +1638,11 @@ core::Result<void> RetainedRos2ControlRuntimeHandle::BindGripperOnly(
   std::unique_lock lock(mutex_);
   if (closing_) {
     lock.unlock();
-    return reject_owned("ros2_control_handle_closing", "ROS runtime handle is closing");
+    return reject_owned(core::ErrorReason::ros2_control_handle_closing);
   }
   if (resources_ || arm_ || gripper_only_) {
     lock.unlock();
-    return reject_owned("ros2_control_handle_already_bound", "ROS runtime handle is already bound");
+    return reject_owned(core::ErrorReason::ros2_control_handle_already_bound);
   }
   // The streams are the component's (a lane tool has one target).
   auto streams = declare_bound_component_streams(owner->measured_lane, bindings.front(),
@@ -1704,8 +1688,7 @@ core::Result<void> RetainedRos2ControlRuntimeHandle::BindProcessOnly(
       controller.hardware_component_name.empty() || !controller.controller_name.empty() ||
       (clock_owner && clock_owner.get() != &clock)) {
     cleanup();
-    return reject<void>("ros2_control_process_only_binding_invalid",
-                        "A robot controller's process requires its controller manager, hardware and clock");
+    return reject<void>(core::ErrorReason::ros2_control_process_only_binding_invalid);
   }
   // The no-arm state of a gripper-only binding, without a gripper: its
   // activity subscription observes the controller manager and the hardware.
@@ -1717,12 +1700,12 @@ core::Result<void> RetainedRos2ControlRuntimeHandle::BindProcessOnly(
   if (closing_) {
     lock.unlock();
     cleanup();
-    return reject<void>("ros2_control_handle_closing", "ROS runtime handle is closing");
+    return reject<void>(core::ErrorReason::ros2_control_handle_closing);
   }
   if (resources_ || arm_ || gripper_only_) {
     lock.unlock();
     cleanup();
-    return reject<void>("ros2_control_handle_already_bound", "ROS runtime handle is already bound");
+    return reject<void>(core::ErrorReason::ros2_control_handle_already_bound);
   }
   auto shared_owner = std::shared_ptr<ros2_control_execution::Ros2TransportResources>(std::move(resources));
   auto published_owners = std::make_shared<const TransportOwners>(TransportOwners{shared_owner, {}});
@@ -1742,19 +1725,17 @@ core::Result<void> RetainedRos2ControlRuntimeHandle::Bind(
     const core::RuntimeParticipantBinding &motion_binding,
     const std::optional<core::RuntimeParticipantBinding> &gripper_binding,
     std::shared_ptr<core::IClock> clock_owner) {
-  const auto reject_owned = [&](const char *reason, const char *message) {
+  const auto reject_owned = [&](const core::ErrorReason reason) {
     if (gripper)
       gripper->shutdown();
     if (resources)
       resources->quiesce();
     gripper.reset();
     resources.reset();
-    return reject<void>(reason, message);
+    return reject<void>(reason);
   };
   if (!clock_owner || clock_owner.get() != &clock)
-    return reject_owned(
-        "ros2_control_handle_clock_owner_mismatch",
-        "ROS runtime handle clock owner must name its exact receiver clock");
+    return reject_owned(core::ErrorReason::ros2_control_handle_clock_owner_mismatch);
   if (!resources || !make_participant ||
       gripper_binding.has_value() != (gripper != nullptr) ||
       !motion_binding.value().control_path.has_value() ||
@@ -1765,9 +1746,7 @@ core::Result<void> RetainedRos2ControlRuntimeHandle::Bind(
       arm.controller.controller_manager.empty() ||
       arm.controller.controller_name.empty() ||
       arm.controller.hardware_component_name.empty()) {
-    return reject_owned("ros2_control_handle_binding_invalid",
-                        "ROS runtime handle requires exact control-addressed "
-                        "physical bindings and arm controller facts");
+    return reject_owned(core::ErrorReason::ros2_control_handle_binding_invalid);
   }
 
   if (arm.gripper_controller.has_value() &&
@@ -1779,10 +1758,7 @@ core::Result<void> RetainedRos2ControlRuntimeHandle::Bind(
            arm.controller.controller_manager ||
        arm.gripper_controller->hardware_component_name !=
            arm.controller.hardware_component_name)) {
-    return reject_owned(
-        "ros2_control_gripper_controller_binding_invalid",
-        "the gripper controller requires its exact domain in the "
-        "same controller manager and hardware");
+    return reject_owned(core::ErrorReason::ros2_control_gripper_controller_binding_invalid);
   }
   if (arm.mock_reset_position) {
     const auto &target = *arm.mock_reset_position;
@@ -1794,9 +1770,7 @@ core::Result<void> RetainedRos2ControlRuntimeHandle::Bind(
         target.positions.size() != target.joint_names.size() ||
         !std::all_of(target.positions.begin(), target.positions.end(),
                      [](double value) { return std::isfinite(value); }))
-      return reject_owned(
-          "mock_reset_target_binding_invalid",
-          "Mock reset writer must retain its exact ordered immutable target");
+      return reject_owned(core::ErrorReason::mock_reset_target_binding_invalid);
   }
   const auto &motion_domain =
       motion_binding.value().control_path->control_domain_id;
@@ -1806,18 +1780,15 @@ core::Result<void> RetainedRos2ControlRuntimeHandle::Bind(
                 gripper_binding->value().control_path->control_domain_id)
           : std::nullopt;
   if (gripper_domain.has_value() && *gripper_domain == motion_domain) {
-    return reject_owned("ros2_control_handle_domain_alias",
-                        "motion and gripper bindings cannot alias one control "
-                        "domain");
+    return reject_owned(core::ErrorReason::ros2_control_handle_domain_alias);
   }
   {
     std::unique_lock lock(mutex_);
     if (closing_ || arm_ || motion_domain_id_.has_value()) {
       const bool closing = closing_;
       lock.unlock();
-      if (closing) return reject_owned("ros2_control_handle_closing", "ROS runtime handle is closing");
-      return reject_owned("ros2_control_handle_already_bound",
-                          "ROS runtime handle is already bound");
+      if (closing) return reject_owned(core::ErrorReason::ros2_control_handle_closing);
+      return reject_owned(core::ErrorReason::ros2_control_handle_already_bound);
     }
   }
 
@@ -1851,12 +1822,13 @@ core::Result<void> RetainedRos2ControlRuntimeHandle::Bind(
     if (gripper)
       gripper->shutdown();
     resources->quiesce();
-    return reject<void>("ros2_control_handle_participant_invalid", error.what());
+    return core::Result<void>::Err(with_exception(
+        reject<void>(core::ErrorReason::ros2_control_handle_participant_invalid).error(),
+        error));
   }
   if (!participant) {
     state->adapter->shutdown();
-    return reject_owned("ros2_control_handle_participant_invalid",
-                        "ROS runtime handle has no Core participant");
+    return reject_owned(core::ErrorReason::ros2_control_handle_participant_invalid);
   }
   auto streams = declare_bound_component_streams(
       state->transport.measured_joint_state_lane, motion_binding, gripper_binding);
@@ -1878,8 +1850,8 @@ core::Result<void> RetainedRos2ControlRuntimeHandle::Bind(
   if (closing_ || resources_ || arm_ || gripper_only_) {
     const bool closing = closing_;
     lock.unlock();
-    return reject_owned(closing ? "ros2_control_handle_closing" : "ros2_control_handle_already_bound",
-                        closing ? "ROS runtime handle is closing" : "ROS runtime handle is already bound");
+    return reject_owned(closing ? core::ErrorReason::ros2_control_handle_closing
+                                : core::ErrorReason::ros2_control_handle_already_bound);
   }
   measured_stream_ = std::move(streams.value().measured);
   gripper_feedback_stream_ = std::move(streams.value().gripper_feedback);
@@ -2043,9 +2015,7 @@ bool RetainedRos2ControlRuntimeHandle::MotionStartMeetsLifecycleStepLocked(
 namespace {
 
 [[nodiscard]] core::ErrorDTO lifecycle_step_in_flight_error() {
-  return core::ErrorDTO{std::string(core::to_string(core::ErrorCode::kExecutionRejected)),
-                        "A lifecycle step of this component is in progress",
-                        {{"reason", "component_lifecycle_step_in_flight"}}};
+  return switch_error(core::ErrorReason::component_lifecycle_step_in_flight);
 }
 
 } // namespace
@@ -2109,16 +2079,18 @@ core::Result<void> RetainedRos2ControlRuntimeHandle::RebindRetainedToolContext(
   {
     std::lock_guard lock(mutex_);
     if (!active_tcp_robot_)
-      return core::Result<void>::Err({"retained_tool_context_invalid", "Retained robot has no Active TCP owner", {}});
+      return core::Result<void>::Err(core::MakeError(
+          "retained_tool_context_invalid", core::ErrorReason::active_tcp_owner_missing));
     if (tool_context_hook_ && (!source || !committed_source || !fixed_pose))
-      return core::Result<void>::Err({"retained_tool_context_invalid", "Candidate tool context source is incomplete", {}});
+      return core::Result<void>::Err(core::MakeError(
+          "retained_tool_context_invalid", core::ErrorReason::tool_context_source_incomplete));
     previous = active_tcp_.value();
     previous_reference = active_tcp_.reference();
     ActiveTcp candidate(std::move(rows), retained_associations);
     if (candidate.reference() &&
         candidate.find(*candidate.reference()) == nullptr)
-      return core::Result<void>::Err({"retained_tool_context_invalid",
-                                      "End-effector TCP lacks retained association", {}});
+      return core::Result<void>::Err(core::MakeError(
+          "retained_tool_context_invalid", core::ErrorReason::tcp_retained_association_missing));
     unchanged_no_tcp = !previous && !candidate.value();
     reset = !unchanged_no_tcp &&
         (!previous_reference || candidate.find(*previous_reference) == nullptr);
@@ -2207,11 +2179,19 @@ bool RetainedRos2ControlRuntimeHandle::ActiveTcpHoldsRobot() const {
 
 namespace {
 
-/// A failed tool-context call that may still act (`details.effect`).
+template <class Effect>
+[[nodiscard]] bool effect_remains(const flatbuffers::Optional<Effect> &effect) {
+  return effect && (*effect == Effect::possible || *effect == Effect::observed);
+}
+
+/// A failed tool-context call that may still act (the `effect` member of the
+/// refusal's or the controller call's arm).
 [[nodiscard]] bool tool_context_effect_remains(const core::ErrorDTO &error) {
-  const auto effect = error.details.find("effect");
-  return effect != error.details.end() &&
-         (effect->second == "possible" || effect->second == "observed");
+  if (const auto *refusal = core::DetailsOf<link::ErrorDetailsKernelRefusalT>(error))
+    return effect_remains(refusal->effect);
+  if (const auto *call = core::DetailsOf<link::ErrorDetailsControllerCallT>(error))
+    return effect_remains(call->effect);
+  return false;
 }
 
 } // namespace
@@ -2447,22 +2427,23 @@ core::Result<void> RetainedRos2ControlRuntimeHandle::ApplyCommittedToolPayloadCl
     core::NotifyComponentChange();  // OD-499 (57) F11; lock-free
     return core::Result<void>::Err(std::move(error));
   };
-  const auto unavailable = [](const std::string &message) {
-    return core::Result<void>::Err(core::ErrorDTO{
-        std::string(core::to_string(core::ErrorCode::kExecutionRejected)), message,
-        {{"reason", "execution_port_not_ready"}}});
+  const auto unavailable = [] {
+    return core::Result<void>::Err(switch_error(core::ErrorReason::execution_port_not_ready));
   };
   {
     std::lock_guard lock(mutex_);
     if (tool_context_fault_) return core::Result<void>::Err(*tool_context_fault_);
   }
-  if (!read) return unavailable("Scene source is unavailable");
+  if (!read) return unavailable();
   std::shared_ptr<const core::LogicalSceneSnapshotDTO> scene;
   try { scene = read(); }
-  catch (const std::exception &error) { return unavailable(error.what()); }
-  catch (...) { return unavailable("Committed Scene read failed"); }
+  catch (const std::exception &error) {
+    return core::Result<void>::Err(
+        with_exception(switch_error(core::ErrorReason::execution_port_not_ready), error));
+  }
+  catch (...) { return unavailable(); }
   if (!scene || !scene->revision.valid())
-    return unavailable("Committed Scene snapshot is unavailable or stale");
+    return unavailable();
   std::optional<ToolContextHook> hook;
   CommittedToolContextSourceFn source;
   std::optional<std::string> frame;
@@ -2479,9 +2460,8 @@ core::Result<void> RetainedRos2ControlRuntimeHandle::ApplyCommittedToolPayloadCl
   core::Result<core::ToolContextDTO> context = [&]() {
     try { return source(frame, *scene); }
     catch (const std::exception &error) {
-      return core::Result<core::ToolContextDTO>::Err(core::ErrorDTO{
-          std::string(core::to_string(core::ErrorCode::kExecutionRejected)), error.what(),
-          {{"reason", "tool_payload_composition_failed"}}});
+      return core::Result<core::ToolContextDTO>::Err(with_exception(
+          switch_error(core::ErrorReason::tool_payload_composition_failed), error));
     }
   }();
   if (!context.ok()) return fault(context.error());
@@ -2540,10 +2520,7 @@ RetainedRos2ControlRuntimeHandle::RebindAfterRearm(const std::chrono::nanosecond
         break;
     }
     if (std::chrono::steady_clock::now() >= deadline)
-      return core::Result<void>::Err(switch_error(
-          "ros2_control_reengage_controllers_inactive",
-          "the driver did not reactivate the trajectory controller and the joint state "
-          "broadcaster in time; Recover the robot"));
+      return core::Result<void>::Err(switch_error(core::ErrorReason::ros2_control_reengage_controllers_inactive));
     std::this_thread::sleep_for(std::chrono::milliseconds(10));
   }
   // The reactivated controller is a new binding epoch, bound as an Enable
@@ -2562,9 +2539,7 @@ RetainedRos2ControlRuntimeHandle::RebindAfterRearm(const std::chrono::nanosecond
   }
   while (!adapter->ActionServerIsReady()) {
     if (std::chrono::steady_clock::now() >= deadline)
-      return core::Result<void>::Err(switch_error(
-          "ros2_control_reengage_action_server_unavailable",
-          "the trajectory controller's action server was not discovered after the re-arm"));
+      return core::Result<void>::Err(switch_error(core::ErrorReason::ros2_control_reengage_action_server_unavailable));
     std::this_thread::sleep_for(std::chrono::milliseconds(10));
   }
   return core::Result<void>::Ok();
@@ -2572,8 +2547,8 @@ RetainedRos2ControlRuntimeHandle::RebindAfterRearm(const std::chrono::nanosecond
 
 void RetainedRos2ControlRuntimeHandle::InstallControllerProcessFaultSource(
     std::function<std::optional<std::string>()> source,
-    std::function<core::Result<std::optional<std::string>>()> health_source,
-    std::function<std::string()> output_tail) {
+    std::function<core::Result<std::optional<Ros2ControlProcessExit>>()> health_source,
+    std::function<core::ExternalText()> output_tail) {
   std::lock_guard lock(mutex_);
   if (start_attempted_ || process_fault_source_ || !source) {
     throw std::logic_error(
@@ -2680,15 +2655,13 @@ RetainedRos2ControlRuntimeHandle::WaitForControllerLaunch(const std::stop_token 
         if (settled()) return std::nullopt;
         return RetainedRos2ControlSwitchResult{
             RetainedRos2ControlSwitchOutcome::kNotSent,
-            core::ErrorDTO{"component_launch_not_settled",
-                           "The component's launch did not finish starting its controllers in time",
-                           {}}};
+            core::MakeError("component_launch_not_settled")};
       });
 }
 
 bool RetainedRos2ControlRuntimeHandle::ControllerLaunchSettling() const {
   std::function<bool()> settled;
-  std::function<core::Result<std::optional<std::string>>()> health;
+  std::function<core::Result<std::optional<Ros2ControlProcessExit>>()> health;
   std::chrono::steady_clock::time_point bound;
   {
     std::lock_guard lock(mutex_);
@@ -2705,7 +2678,7 @@ bool RetainedRos2ControlRuntimeHandle::ControllerLaunchSettling() const {
 }
 
 bool RetainedRos2ControlRuntimeHandle::ControllerLaunchExited() const {
-  std::function<core::Result<std::optional<std::string>>()> health;
+  std::function<core::Result<std::optional<Ros2ControlProcessExit>>()> health;
   {
     std::lock_guard lock(mutex_);
     health = process_health_source_;
@@ -2717,8 +2690,8 @@ bool RetainedRos2ControlRuntimeHandle::ControllerLaunchExited() const {
 
 void RetainedRos2ControlRuntimeHandle::ReplaceControllerProcessFaultSource(
     std::function<std::optional<std::string>()> source,
-    std::function<core::Result<std::optional<std::string>>()> health_source,
-    std::function<std::string()> output_tail) {
+    std::function<core::Result<std::optional<Ros2ControlProcessExit>>()> health_source,
+    std::function<core::ExternalText()> output_tail) {
   std::lock_guard lock(mutex_);
   if (!process_fault_source_ || !source)
     throw std::logic_error("ROS controller process fault source replaces an installed one");
@@ -2811,13 +2784,11 @@ core::Result<void> RetainedRos2ControlRuntimeHandle::RebindMotionRoute(
   {
     std::lock_guard lock(mutex_);
     if (!participant_ || !motion_binding_)
-      return reject<void>("ros2_control_motion_route_rebind_mismatch",
-                          "ROS route publication has no physical arm owner");
+      return reject<void>(core::ErrorReason::ros2_control_motion_route_rebind_mismatch);
     const auto difference = route_physical_owner_difference(*motion_binding_, binding);
     if (!difference.empty())
-      return reject<void>("ros2_control_motion_route_rebind_mismatch",
-                          "ROS route publication changed the physical arm owner: " +
-                              std::string(difference));
+      return reject<void>(core::ErrorReason::ros2_control_motion_route_rebind_mismatch,
+                          difference);
     participant = participant_;
   }
   auto rebound = participant->RebindRoute(binding, std::move(aliases));
@@ -2835,8 +2806,7 @@ core::Result<void> RetainedRos2ControlRuntimeHandle::BindGripperDisplayChannel(
       ? FindGripperTargetLocked(channel->binding().value().command_target_id.value())
       : nullptr;
   if (!target || channel->binding().value() != target->binding.value())
-    return reject<void>("ros2_control_gripper_display_binding_mismatch",
-                        "Display channel must name the current exact gripper binding");
+    return reject<void>(core::ErrorReason::ros2_control_gripper_display_binding_mismatch);
   target->display_channel = channel;
   return core::Result<void>::Ok();
 }
@@ -2853,8 +2823,7 @@ core::Result<void> RetainedRos2ControlRuntimeHandle::PublishGripperDisplayPositi
     }
   }
   if (!channel || !binding || binding->value().resources.size() != 1U)
-    return reject<void>("ros2_control_gripper_display_source_unavailable",
-                        "Display has no current exact scalar gripper channel");
+    return reject<void>(core::ErrorReason::ros2_control_gripper_display_source_unavailable);
   const std::array<std::string, 1U> names{binding->value().resources.front().compiled_resource_name};
   const std::array<double, 1U> positions{position};
   // Route validation is inside the channel: a concurrent rebind refuses this
@@ -2868,24 +2837,19 @@ core::Result<void> RetainedRos2ControlRuntimeHandle::RebindGripperRoute(
   std::lock_guard lock(mutex_);
   auto *target = FindGripperTargetLocked(binding.value().command_target_id.value());
   if (!gripper_ || !target || !channel)
-    return reject<void>("ros2_control_gripper_route_rebind_mismatch",
-                        "ROS route publication has no physical gripper owner");
+    return reject<void>(core::ErrorReason::ros2_control_gripper_route_rebind_mismatch);
   const auto difference = route_physical_owner_difference(target->binding, binding);
   if (!difference.empty())
-    return reject<void>("ros2_control_gripper_route_rebind_mismatch",
-                        "ROS route publication changed the physical gripper owner: " +
-                            std::string(difference));
+    return reject<void>(core::ErrorReason::ros2_control_gripper_route_rebind_mismatch,
+                        difference);
   const auto expected = core::make_observed_state_query_context(
       binding, channel->query_context().freshness_budget_ns);
   if (!expected.ok() || expected.value() != channel->query_context())
-    return reject<void>(
-        "ros2_control_gripper_route_rebind_mismatch",
-        "ROS gripper route crosses its addressed state authority");
+    return reject<void>(core::ErrorReason::ros2_control_gripper_route_rebind_mismatch);
   if (!target->display_channel.expired()) {
     auto display = std::dynamic_pointer_cast<RetainedObservedStateChannel>(channel);
     if (!display)
-      return reject<void>("ros2_control_gripper_display_source_unavailable",
-                          "Rebound display requires the actual retained channel");
+      return reject<void>(core::ErrorReason::ros2_control_gripper_display_source_unavailable);
     target->display_channel = std::move(display);
   }
   target->binding = std::move(binding);
@@ -3339,7 +3303,7 @@ core::Result<void> RetainedRos2ControlRuntimeHandle::InstallGripperLateCancelJou
     if (FindGripperTargetLocked(gripper_id)) gripper = gripper_.get();
   }
   if (!gripper)
-    return reject<void>("gripper_journal_owner_missing", "Gripper journal owner is unavailable");
+    return reject<void>(core::ErrorReason::gripper_journal_owner_missing);
   return gripper->InstallGripperLateCancelJournalHook(gripper_id, engine_identity, std::move(hook));
 }
 
@@ -3352,12 +3316,10 @@ core::Result<void> RetainedRos2ControlRuntimeHandle::FlushLateCancelHandoff() {
     hook = late_cancel_journal_hook_;
   }
   if (pending.empty()) return core::Result<void>::Ok();
-  if (!hook) return reject<void>("late_cancel_journal_unavailable",
-                                 "Late-cancel execution journal is unavailable");
+  if (!hook) return reject<void>(core::ErrorReason::late_cancel_journal_unavailable);
   for (const auto &row : pending) {
     if (!row.execution_id || *row.execution_id == 0U)
-      return reject<void>("late_cancel_execution_identity_missing",
-                          "Late-cancel goal has no owning execution identity");
+      return reject<void>(core::ErrorReason::late_cancel_execution_identity_missing);
     const auto recorded = hook(*row.execution_id);
     if (!recorded.ok()) return recorded;
     std::lock_guard lock(mutex_);
@@ -3374,11 +3336,10 @@ core::Result<void> RetainedRos2ControlRuntimeHandle::RotateEpochLocked(
     std::unique_lock<std::mutex> &lock,
     const std::chrono::steady_clock::time_point deadline) {
   if (closing_)
-    return reject<void>("ros2_control_handle_closing", "ROS runtime handle is closing");
+    return reject<void>(core::ErrorReason::ros2_control_handle_closing);
   if (arm_->epoch_used) {
     if (arm_->epoch == std::numeric_limits<std::uint64_t>::max()) {
-      return reject<void>("ros2_control_binding_epoch_exhausted",
-                          "ROS controller binding epoch is exhausted");
+      return reject<void>(core::ErrorReason::ros2_control_binding_epoch_exhausted);
     }
     // The caller's `kArm` step serializes this lifecycle operation. Pin the exact old
     // epoch while its bounded cancel drain and executor join run without the
@@ -3397,15 +3358,13 @@ core::Result<void> RetainedRos2ControlRuntimeHandle::RotateEpochLocked(
       const auto handed_off = FlushLateCancelHandoff();
       lock.lock();
       if (!handed_off.ok()) return handed_off;
-      return reject<void>("component_quiesce_not_drained",
-                          "ROS controller action leaf did not drain before its lifecycle deadline");
+      return reject<void>(core::ErrorReason::component_quiesce_not_drained);
     }
     const bool joined = old_epoch->quiesce_until(deadline);
     lock.lock();
     RetainLateCancelObligationsLocked(std::move(unresolved));
     if (!joined)
-      return reject<void>("ros2_control_owner_join_timeout",
-                          "ROS controller owner did not join before its lifecycle deadline");
+      return reject<void>(core::ErrorReason::ros2_control_owner_join_timeout);
     // The caller's `kArm` step excludes every other epoch change: the one
     // identity check is the one before install, below.
     lock.unlock();
@@ -3451,10 +3410,8 @@ core::Result<void> RetainedRos2ControlRuntimeHandle::RotateEpochLocked(
       if (built_joined) adapter->release_ros_entities();
       lock.lock();
       if (!built_joined)
-        return reject<void>("ros2_control_owner_join_timeout",
-                            "ROS controller owner did not join before its lifecycle deadline");
-      return reject<void>("ros2_control_binding_epoch_changed",
-                          "ROS controller binding changed during epoch construction");
+        return reject<void>(core::ErrorReason::ros2_control_owner_join_timeout);
+      return reject<void>(core::ErrorReason::ros2_control_binding_epoch_changed);
     }
     auto published_owners = std::make_shared<const TransportOwners>(
         TransportOwners{resources_, epoch_resources});
@@ -3493,8 +3450,7 @@ RetainedRos2ControlSwitchResult RetainedRos2ControlRuntimeHandle::SendSwitch(
   {
     std::lock_guard lock(mutex_);
     if (!arm_ && !gripper_only_)
-      return not_sent("ros2_control_switch_unavailable",
-                      "the controller-manager switch client is not started");
+      return not_sent(core::ErrorReason::ros2_control_switch_unavailable);
     controller = selected_controller.value_or(
         arm_ ? arm_->transport.controller.controller_name
              : gripper_only_->controller.controller_name);
@@ -3548,13 +3504,12 @@ RetainedRos2ControlRuntimeHandle::WaitForReportedActivity(
     return gripper_only_ && name == gripper_only_->controller.controller_name;
   };
   const auto not_observed = [](const std::string &name) {
+    link::ErrorDetailsComponentActionT arm;
+    arm.controller_name = name;
     return RetainedRos2ControlSwitchResult{
         RetainedRos2ControlSwitchOutcome::kFailed,
-        core::ErrorDTO{std::string(core::error_codes::kComponentActionResultNotObserved),
-                       "the controller manager's activity report didn't show " + name +
-                           " in the requested state",
-                       {{"reason", "activity_not_reported"},
-                        {"controller_name", bounded_switch_detail(name)}}}};
+        core::MakeError(core::error_codes::kComponentActionResultNotObserved,
+                        core::ErrorReason::activity_not_reported, std::move(arm))};
   };
   return wait_for_endpoints(
       cancellation, deadline, [&]() -> std::optional<RetainedRos2ControlSwitchResult> {
@@ -3590,8 +3545,7 @@ RetainedRos2ControlRuntimeHandle::SendControllerSwitch(
   {
     std::lock_guard lock(mutex_);
     if ((!arm_ || !arm_->switch_client) && (!gripper_only_ || !gripper_only_->switch_client))
-      return not_sent("ros2_control_switch_unavailable",
-                      "the controller-manager switch client is not started");
+      return not_sent(core::ErrorReason::ros2_control_switch_unavailable);
     client = arm_ ? arm_->switch_client : gripper_only_->switch_client;
     owner = resources_;
     node = owner->node();
@@ -3604,9 +3558,7 @@ RetainedRos2ControlRuntimeHandle::SendControllerSwitch(
            std::chrono::steady_clock::now() < *lifecycle_deadline)
       std::this_thread::sleep_for(std::chrono::milliseconds(10));
   if (!client->service_is_ready())
-    return not_sent("ros2_control_switch_service_unavailable",
-                    "the controller manager's switch_controller service is not "
-                    "available");
+    return not_sent(core::ErrorReason::ros2_control_switch_service_unavailable);
   auto request = std::make_shared<SwitchService::Request>();
   request->activate_controllers = activate_controllers;
   request->deactivate_controllers = deactivate_controllers;
@@ -3615,8 +3567,7 @@ RetainedRos2ControlRuntimeHandle::SendControllerSwitch(
   request->activate_asap = false;
   if (response_deadline &&
       std::chrono::steady_clock::now() >= *response_deadline)
-    return not_sent("ros2_control_switch_timeout",
-                    "The controller switch step deadline elapsed before dispatch");
+    return not_sent(core::ErrorReason::ros2_control_switch_timeout);
   const auto started = std::chrono::steady_clock::now();
   const auto logger = node->get_logger();
   const auto signal = controller_call_signal_;
@@ -3626,7 +3577,7 @@ RetainedRos2ControlRuntimeHandle::SendControllerSwitch(
   };
   std::optional<decltype(client->async_send_request(request, answered))> pending;
   if (!owner->try_sdk_send([&] { pending.emplace(client->async_send_request(request, answered)); }))
-    return not_sent("ros2_control_switch_unavailable", "The ROS owner closed before switch dispatch");
+    return not_sent(core::ErrorReason::ros2_control_switch_unavailable);
   auto future = std::move(*pending);
   // Allowed min(the call cap, the Reset bound, the lifecycle command time),
   // as the hardware transition (OD-524 (3)).
@@ -3641,33 +3592,22 @@ RetainedRos2ControlRuntimeHandle::SendControllerSwitch(
     if (waited == ControllerCallEnd::kCancelled) {
       log_call(logger, "switch_controller", "cancelled", started);
       return {RetainedRos2ControlSwitchOutcome::kUncertain,
-              switch_error("ros2_control_switch_cancelled",
-                           "the controller switch was cancelled before its "
-                           "answer; its effect is unknown")};
+              switch_error(core::ErrorReason::ros2_control_switch_cancelled)};
     }
     if (waited == ControllerCallEnd::kLost) {
       log_call(logger, "switch_controller", "lost", started);
       return {RetainedRos2ControlSwitchOutcome::kUncertain,
-              switch_error("controller_manager_unresponsive",
-                           "the controller manager was lost before it answered "
-                           "the controller switch; its effect is unknown")};
+              switch_error(core::ErrorReason::controller_manager_unresponsive)};
     }
     log_call(logger, "switch_controller", "timeout", started);
     if (response_deadline && now >= *response_deadline)
       return {RetainedRos2ControlSwitchOutcome::kUncertain,
-              switch_error("ros2_control_switch_timeout",
-                           "The controller switch response exceeded the stock "
-                           "CM 1 s fault bound; its effect is unknown")};
+              switch_error(core::ErrorReason::ros2_control_switch_timeout)};
     if (lifecycle_deadline && now >= *lifecycle_deadline)
       return {RetainedRos2ControlSwitchOutcome::kUncertain,
-              switch_error("ros2_control_switch_timeout",
-                           "the controller manager did not answer the "
-                           "controller switch within the lifecycle command "
-                           "time; its effect is unknown")};
+              switch_error(core::ErrorReason::ros2_control_switch_timeout)};
     return {RetainedRos2ControlSwitchOutcome::kUncertain,
-            switch_error("ros2_control_switch_timeout",
-                         "the controller manager did not answer the controller "
-                         "switch within its call cap; its effect is unknown")};
+            switch_error(core::ErrorReason::ros2_control_switch_timeout)};
   }
   const auto response = future.get();
   log_call(logger, "switch_controller", "answered", started);
@@ -3676,36 +3616,31 @@ RetainedRos2ControlRuntimeHandle::SendControllerSwitch(
   // ordinary lifecycle callers retain their existing cancellation semantics.
   if (response_deadline && cancellation.stop_requested()) {
     return {RetainedRos2ControlSwitchOutcome::kUncertain,
-            switch_error("ros2_control_switch_cancelled",
-                         "the controller switch was cancelled before its "
-                         "answer; its effect is unknown")};
+            switch_error(core::ErrorReason::ros2_control_switch_cancelled)};
   }
   if (response_deadline &&
       std::chrono::steady_clock::now() >= *response_deadline) {
     return {RetainedRos2ControlSwitchOutcome::kUncertain,
-            switch_error("ros2_control_switch_timeout",
-                         "The controller switch response exceeded the stock "
-                         "CM 1 s fault bound; its effect is unknown")};
+            switch_error(core::ErrorReason::ros2_control_switch_timeout)};
   }
   if (!response || !response->ok) {
-    auto error = switch_error(activate ? "ros2_control_activation_refused"
-                                      : "ros2_control_deactivation_refused",
-                             "the controller manager refused the controller switch");
+    auto error = switch_error(activate ? core::ErrorReason::ros2_control_activation_refused
+                                      : core::ErrorReason::ros2_control_deactivation_refused);
     if (response) {
-      const auto action = bounded_switch_detail(activate ? "activate" : "deactivate");
-      const auto name = bounded_switch_detail(controller);
-      const auto service = bounded_switch_detail(client->get_service_name());
-      const auto response_message = bounded_switch_detail(response->message);
-      error.details.emplace("switch_action", action);
-      error.details.emplace("controller_name", name);
-      error.details.emplace("controller_service", service);
-      if (!response_message.empty())
-        error.details.emplace("controller_response_message", response_message);
+      auto *refusal = core::DetailsOf<link::ErrorDetailsKernelRefusalT>(error);
+      refusal->switch_action = activate ? "activate" : "deactivate";
+      refusal->controller_name = controller;
+      refusal->controller_service = client->get_service_name();
+      // The controller manager's own text (outside text, 256 B, marked when cut).
+      if (!response->message.empty())
+        core::SetExternalText(error, response->message, link::kControllerTextBytes);
       // One actual refused response, one bounded warning. Cached health reads
       // and missing responses do not emit or manufacture controller text.
       RCLCPP_WARN(node->get_logger(),
                   "Controller-manager switch refused: action=%s controller=%s service=%s response=%s",
-                  action.c_str(), name.c_str(), service.c_str(), response_message.c_str());
+                  refusal->switch_action.c_str(), refusal->controller_name.c_str(),
+                  refusal->controller_service.c_str(),
+                  error.external_text ? error.external_text->text.c_str() : "");
     }
     return {RetainedRos2ControlSwitchOutcome::kFailed, std::move(error)};
   }
@@ -3725,7 +3660,7 @@ RetainedRos2ControlSwitchResult RetainedRos2ControlRuntimeHandle::PrepareArmCont
   {
     std::lock_guard lock(mutex_);
     if (!arm_)
-      return not_sent("ros2_control_arm_unbound", "no arm controller is bound");
+      return not_sent(core::ErrorReason::ros2_control_arm_unbound);
   }
   if (auto waited = wait_for_endpoints(
           cancellation, deadline, [&]() -> std::optional<RetainedRos2ControlSwitchResult> {
@@ -3737,8 +3672,7 @@ RetainedRos2ControlSwitchResult RetainedRos2ControlRuntimeHandle::PrepareArmCont
             const auto &activity = arm_->activity;
             if (!activity.controller_manager_present || !activity.observed ||
                 !activity.controller_loaded)
-              return not_sent("ros2_control_controller_not_loaded",
-                              "the trajectory controller is not loaded");
+              return not_sent(core::ErrorReason::ros2_control_controller_not_loaded);
             return std::nullopt;
           }))
     return *waited;
@@ -3749,8 +3683,7 @@ RetainedRos2ControlSwitchResult RetainedRos2ControlRuntimeHandle::PrepareArmCont
     if (activity.controller_active && arm_->bound)
       return component_enabled();
     if (activity.controller_active)
-      return not_sent("ros2_control_controller_active_unrequested",
-                      "the trajectory controller is active without an Enable");
+      return not_sent(core::ErrorReason::ros2_control_controller_active_unrequested);
   }
   // The hardware is left as it is: a vendor driver arms its robot when its
   // hardware is switched on, which its adapter does at Enable
@@ -3778,7 +3711,7 @@ RetainedRos2ControlRuntimeHandle::ActivateArmController(
   {
     std::lock_guard lock(mutex_);
     if (!arm_ || !participant_)
-      return not_sent("ros2_control_arm_unbound", "no arm controller is bound");
+      return not_sent(core::ErrorReason::ros2_control_arm_unbound);
     // Already enabled by this host (bound and active), the
     // Enable is satisfied; a switch would be refused.
     if (arm_->bound && arm_->activity.observed && arm_->activity.controller_active)
@@ -3795,10 +3728,10 @@ RetainedRos2ControlRuntimeHandle::ActivateArmController(
   if (committed_scene) {
     try { committed_snapshot = committed_scene(); }
     catch (...) {
-      return not_sent("execution_port_not_ready", "Scene snapshot is unavailable");
+      return not_sent(core::ErrorReason::execution_port_not_ready);
     }
     if (!committed_snapshot || !committed_snapshot->revision.valid())
-      return not_sent("execution_port_not_ready", "Scene snapshot is unavailable");
+      return not_sent(core::ErrorReason::execution_port_not_ready);
   }
   if (hook) {
     // Active TCP: the Enable re-sync at the Active TCP (the
@@ -3809,7 +3742,7 @@ RetainedRos2ControlRuntimeHandle::ActivateArmController(
     // make the driver reactivate every controller). A sent offset or re-arm
     // that may still act leaves the step uncertain.
     if (!committed_snapshot || !committed_tool_context)
-      return not_sent("ros2_control_switch_unavailable", "Committed Scene source is unavailable");
+      return not_sent(core::ErrorReason::ros2_control_switch_unavailable);
     const auto context = committed_tool_context(active_tcp_frame, *committed_snapshot);
     if (!context.ok())
       return {RetainedRos2ControlSwitchOutcome::kNotSent, context.error()};
@@ -3883,7 +3816,7 @@ RetainedRos2ControlRuntimeHandle::DeactivateArmController(
   {
     std::lock_guard lock(mutex_);
     if (!arm_)
-      return not_sent("ros2_control_arm_unbound", "no arm controller is bound");
+      return not_sent(core::ErrorReason::ros2_control_arm_unbound);
     active = !arm_->activity.observed || arm_->activity.controller_active;
   }
   const auto result =
@@ -3910,11 +3843,10 @@ RetainedRos2ControlRuntimeHandle::SwitchArmHardware(
   {
     std::lock_guard lock(mutex_);
     if (!arm_)
-      return not_sent("ros2_control_arm_unbound", "no arm controller is bound");
+      return not_sent(core::ErrorReason::ros2_control_arm_unbound);
     const auto &activity = arm_->activity;
     if (!activity.observed || activity.controller_active)
-      return not_sent("ros2_control_controller_still_active",
-                      "the trajectory controller is switched off first");
+      return not_sent(core::ErrorReason::ros2_control_controller_still_active);
     hardware_active = activity.hardware_active;
     broadcaster_loaded = activity.broadcaster_loaded;
     broadcaster_off = broadcaster_loaded && !activity.broadcaster_active;
@@ -3951,19 +3883,15 @@ RetainedRos2ControlRuntimeHandle::SendHardwareState(
   {
     std::lock_guard lock(mutex_);
     if (!arm_ || !arm_->hardware_state_client)
-      return not_sent("ros2_control_hardware_state_unavailable",
-                      "the hardware-state client is not started");
+      return not_sent(core::ErrorReason::ros2_control_hardware_state_unavailable);
     client = arm_->hardware_state_client;
     owner = resources_;
     hardware = arm_->transport.controller.hardware_component_name;
   }
   if (!client->service_is_ready())
-    return not_sent("ros2_control_hardware_state_service_unavailable",
-                    "the controller manager's set_hardware_component_state "
-                    "service is not available");
+    return not_sent(core::ErrorReason::ros2_control_hardware_state_service_unavailable);
   if (cancellation.stop_requested())
-    return not_sent("ros2_control_hardware_state_cancelled",
-                    "the hardware transition was cancelled before dispatch");
+    return not_sent(core::ErrorReason::ros2_control_hardware_state_cancelled);
   auto request = std::make_shared<HardwareStateService::Request>();
   request->name = hardware;
   request->target_state.id =
@@ -3983,7 +3911,7 @@ RetainedRos2ControlRuntimeHandle::SendHardwareState(
   };
   std::optional<decltype(client->async_send_request(request, answered))> pending;
   if (!owner->try_sdk_send([&] { pending.emplace(client->async_send_request(request, answered)); }))
-    return not_sent("ros2_control_hardware_state_unavailable", "The ROS owner closed before hardware-state dispatch");
+    return not_sent(core::ErrorReason::ros2_control_hardware_state_unavailable);
   auto future = std::move(*pending);
   const auto waited = wait_for_controller_call(*signal, future, losses, cancellation, deadline);
   if (waited != ControllerCallEnd::kAnswered) {
@@ -3993,20 +3921,18 @@ RetainedRos2ControlRuntimeHandle::SendHardwareState(
                                                                         : "timeout";
     log_call(logger, "set_hardware_component_state", outcome, started);
     return {RetainedRos2ControlSwitchOutcome::kUncertain,
-            switch_error(waited == ControllerCallEnd::kCancelled ? "ros2_control_hardware_state_cancelled"
-                         : waited == ControllerCallEnd::kLost    ? "controller_manager_unresponsive"
-                                                                 : "ros2_control_hardware_state_timeout",
-                         "the hardware transition got no answer; its "
-                         "effect is unknown")};
+            switch_error(waited == ControllerCallEnd::kCancelled
+                             ? core::ErrorReason::ros2_control_hardware_state_cancelled
+                         : waited == ControllerCallEnd::kLost
+                             ? core::ErrorReason::controller_manager_unresponsive
+                             : core::ErrorReason::ros2_control_hardware_state_timeout)};
   }
   const auto response = future.get();
   log_call(logger, "set_hardware_component_state", "answered", started);
   if (!response || !response->ok)
     return {RetainedRos2ControlSwitchOutcome::kFailed,
-            switch_error(active ? "ros2_control_hardware_activation_refused"
-                                : "ros2_control_hardware_deactivation_refused",
-                         "the controller manager refused the hardware "
-                         "transition")};
+            switch_error(active ? core::ErrorReason::ros2_control_hardware_activation_refused
+                                : core::ErrorReason::ros2_control_hardware_deactivation_refused)};
   // The transition's result is the reported hardware state.
   if (auto unseen = WaitForReportedActivity({}, {}, active, cancellation, deadline))
     return *unseen;
@@ -4120,28 +4046,22 @@ RetainedRos2ControlRuntimeHandle::ResetMockPosition(
         (rerun ? arm_->requested != core::ComponentLifecycleStateDTO::kActive
                : !arm_->bound || !arm_->activity.controller_active ||
                      arm_->reset_writer_active || arm_->reset_writer_possibly_active))
-      return not_sent("mock_reset_position_unavailable",
-                      "Mock position reset requires the active exact arm and "
-                      "inactive writer");
+      return not_sent(core::ErrorReason::mock_reset_position_unavailable);
     rerun_possibly_active = arm_->reset_writer_possibly_active;
     target = *arm_->transport.mock_reset_position;
     controller = arm_->transport.controller.controller_name;
     predecessor = arm_->epoch;
     if (arm_->epoch_used &&
         arm_->epoch == std::numeric_limits<std::uint64_t>::max())
-      return not_sent("ros2_control_binding_epoch_exhausted",
-                      "ROS controller binding epoch is exhausted");
+      return not_sent(core::ErrorReason::ros2_control_binding_epoch_exhausted);
     expected_successor = arm_->epoch_used ? arm_->epoch + 1U : arm_->epoch;
     publisher = arm_->reset_publisher;
     publisher_owner = resources_;
   }
   if (cancellation.stop_requested())
-    return not_sent("mock_reset_position_cancelled",
-                    "Mock position reset was cancelled before effects");
+    return not_sent(core::ErrorReason::mock_reset_position_cancelled);
   if (publisher->get_subscription_count() != 1U)
-    return not_sent("mock_reset_writer_endpoint_unavailable",
-                    "Mock position reset requires exactly one discovered stock "
-                    "writer subscription");
+    return not_sent(core::ErrorReason::mock_reset_writer_endpoint_unavailable);
   MockResetPositionStepDeadline step_deadline;
   const auto notify = [&](MockResetPositionPhase next,
                           bool acknowledged = false, bool published = false) {
@@ -4158,23 +4078,20 @@ RetainedRos2ControlRuntimeHandle::ResetMockPosition(
     try {
       auto result = phase(transition, step_deadline);
       if (result.ok() && std::chrono::steady_clock::now() >= step_deadline)
-        return core::Result<void>::Err(switch_error(
-            "mock_reset_step_timeout", "The position Reset step deadline elapsed"));
+        return core::Result<void>::Err(switch_error(core::ErrorReason::mock_reset_step_timeout));
       return result;
     } catch (const std::exception &error) {
       return core::Result<void>::Err(
-          switch_error("mock_reset_phase_failed", error.what()));
+          with_exception(switch_error(core::ErrorReason::mock_reset_phase_failed), error));
     } catch (...) {
-      return core::Result<void>::Err(switch_error(
-          "mock_reset_phase_failed", "Reset phase callback failed"));
+      return core::Result<void>::Err(switch_error(core::ErrorReason::mock_reset_phase_failed));
     }
   };
   auto accepted = notify(MockResetPositionPhase::kSwitchingToWriter);
   if (!accepted.ok())
     return {RetainedRos2ControlSwitchOutcome::kNotSent, accepted.error()};
   if (cancellation.stop_requested())
-    return not_sent("mock_reset_position_cancelled",
-                    "Mock position reset was cancelled before effects");
+    return not_sent(core::ErrorReason::mock_reset_position_cancelled);
   const auto send = [&](std::vector<std::string> activate,
                         std::vector<std::string> deactivate) {
     try {
@@ -4184,12 +4101,11 @@ RetainedRos2ControlRuntimeHandle::ResetMockPosition(
     } catch (const std::exception &error) {
       return RetainedRos2ControlSwitchResult{
           RetainedRos2ControlSwitchOutcome::kUncertain,
-          switch_error("mock_reset_switch_unknown", error.what())};
+          with_exception(switch_error(core::ErrorReason::mock_reset_switch_unknown), error)};
     } catch (...) {
       return RetainedRos2ControlSwitchResult{
           RetainedRos2ControlSwitchOutcome::kUncertain,
-          switch_error("mock_reset_switch_unknown",
-                       "Controller switch outcome is unknown")};
+          switch_error(core::ErrorReason::mock_reset_switch_unknown)};
     }
   };
   // A rerun's strict switch names only what is not yet in place: the writer
@@ -4225,15 +4141,10 @@ RetainedRos2ControlRuntimeHandle::ResetMockPosition(
         arm_->reset_writer_possibly_active = false;
       } else {
         failed.outcome = RetainedRos2ControlSwitchOutcome::kUncertain;
-        if (failed.error)
-          failed.error->details.emplace("writer_containment", "unresolved");
       }
     }
     if (failed.outcome == RetainedRos2ControlSwitchOutcome::kNotSent)
       failed.outcome = RetainedRos2ControlSwitchOutcome::kFailed;
-    if (failed.error)
-      failed.error->message +=
-          " Robot position unknown after a failed position reset.";
     return failed;
   };
   auto switched =
@@ -4263,29 +4174,24 @@ RetainedRos2ControlRuntimeHandle::ResetMockPosition(
   if (!mock_reset_writer_active())
     return abort(
         {RetainedRos2ControlSwitchOutcome::kFailed,
-         switch_error(
-             "mock_reset_writer_activation_unobserved",
-             "The acknowledged writer destination has not been observed")});
+         switch_error(core::ErrorReason::mock_reset_writer_activation_unobserved)});
   accepted = notify(MockResetPositionPhase::kSettingState);
   if (!accepted.ok())
     return abort({RetainedRos2ControlSwitchOutcome::kFailed, accepted.error()});
   if (cancellation.stop_requested())
     return abort(
-        not_sent("mock_reset_position_cancelled",
-                 "Mock position reset was cancelled before publication"));
+        not_sent(core::ErrorReason::mock_reset_position_cancelled));
   std_msgs::msg::Float64MultiArray command;
   command.data = target.positions;
   try {
     if (!publisher_owner->try_sdk_send([&] { publisher->publish(command); }))
-      return abort(not_sent("mock_reset_position_unavailable",
-                            "The ROS owner closed before target publication"));
+      return abort(not_sent(core::ErrorReason::mock_reset_position_unavailable));
   } catch (const std::exception &error) {
     return abort({RetainedRos2ControlSwitchOutcome::kUncertain,
-                  switch_error("mock_reset_publish_unknown", error.what())});
+                  with_exception(switch_error(core::ErrorReason::mock_reset_publish_unknown), error)});
   } catch (...) {
     return abort({RetainedRos2ControlSwitchOutcome::kUncertain,
-                  switch_error("mock_reset_publish_unknown",
-                               "Target publication outcome is unknown")});
+                  switch_error(core::ErrorReason::mock_reset_publish_unknown)});
   }
   // GenericSystem 6.9.0 generic_system.cpp:449-476 (read's position branch)
   // loops the position command back exactly. One fresh target-valued sample
@@ -4303,23 +4209,18 @@ RetainedRos2ControlRuntimeHandle::ResetMockPosition(
     std::unique_lock lock(mutex_);
     accepted = RotateEpochLocked(lock, step_deadline);
     if (accepted.ok() && arm_->epoch != expected_successor)
-      accepted = core::Result<void>::Err(switch_error(
-          "mock_reset_successor_mismatch",
-          "The rotated binding differs from the authorized successor"));
+      accepted = core::Result<void>::Err(switch_error(core::ErrorReason::mock_reset_successor_mismatch));
   } catch (const std::exception &error) {
     accepted = core::Result<void>::Err(
-        switch_error("mock_reset_rotation_unknown", error.what()));
+        with_exception(switch_error(core::ErrorReason::mock_reset_rotation_unknown), error));
   } catch (...) {
-    accepted = core::Result<void>::Err(switch_error(
-        "mock_reset_rotation_unknown", "Binding rotation did not complete"));
+    accepted = core::Result<void>::Err(switch_error(core::ErrorReason::mock_reset_rotation_unknown));
   }
   if (!accepted.ok())
     return abort(
         {RetainedRos2ControlSwitchOutcome::kUncertain, accepted.error()});
   if (cancellation.stop_requested())
-    return abort(not_sent(
-        "mock_reset_position_cancelled",
-        "Mock position reset was cancelled before successor activation"));
+    return abort(not_sent(core::ErrorReason::mock_reset_position_cancelled));
   switched = send({controller}, {target.controller_name});
   {
     std::lock_guard lock(mutex_);
@@ -4341,9 +4242,7 @@ RetainedRos2ControlRuntimeHandle::ResetMockPosition(
   if (!mock_reset_successor_ready())
     return abort(
         {RetainedRos2ControlSwitchOutcome::kFailed,
-         switch_error(
-             "mock_reset_jtc_activation_unobserved",
-             "The acknowledged successor destination has not been observed")});
+         switch_error(core::ErrorReason::mock_reset_jtc_activation_unobserved)});
   {
     std::lock_guard lock(mutex_);
     arm_->reset_position_pending = false;
@@ -4362,7 +4261,7 @@ RetainedRos2ControlRuntimeHandle::RecoverArmController(
   {
     std::lock_guard lock(mutex_);
     if (!arm_)
-      return not_sent("ros2_control_arm_unbound", "no arm controller is bound");
+      return not_sent(core::ErrorReason::ros2_control_arm_unbound);
     active = arm_->activity.controller_active;
   }
   if (active) {
@@ -4407,8 +4306,7 @@ RetainedRos2ControlRuntimeHandle::PrepareGripperController(
                 if (!gripper_activity_.controller_manager_present ||
                     !gripper_activity_.observed || !gripper_activity_.controller_loaded ||
                     !gripper_activity_.hardware_active)
-                  return not_sent("ros2_control_gripper_controller_not_loaded",
-                                  "the exact gripper controller is not loaded on active hardware");
+                  return not_sent(core::ErrorReason::ros2_control_gripper_controller_not_loaded);
                 return std::nullopt;
               }
             }
@@ -4432,8 +4330,8 @@ RetainedRos2ControlRuntimeHandle::PrepareGripperController(
                 return std::nullopt;
               return RetainedRos2ControlSwitchResult{
                   RetainedRos2ControlSwitchOutcome::kNotSent,
-                  core::ErrorDTO{"ros2_control_gripper_bridge_not_ready",
-                                 "The exact gripper command bridge is not ready", {}}};
+                  core::MakeError("ros2_control_gripper_bridge_not_ready",
+                                  core::ErrorReason::gripper_command_bridge_not_ready)};
             }
           }))
     return *waited;
@@ -4443,8 +4341,7 @@ RetainedRos2ControlRuntimeHandle::PrepareGripperController(
       for (const auto &target : gripper_targets_) {
         const auto owner = gripper_->gripper_transport_readiness(target.id);
         if (!owner.configured || !owner.logical_owner_ready)
-          return not_sent("ros2_control_gripper_logical_owner_unavailable",
-                          "The exact no-output gripper owner is not configured and ready");
+          return not_sent(core::ErrorReason::ros2_control_gripper_logical_owner_unavailable);
       }
       // This is the same configured logical owner, not a fabricated loaded CM
       // controller. The component coordinator already closed command
@@ -4453,7 +4350,7 @@ RetainedRos2ControlRuntimeHandle::PrepareGripperController(
       return {RetainedRos2ControlSwitchOutcome::kSucceeded, std::nullopt};
     }
     if ((!arm_ || !arm_->transport.gripper_controller) && !gripper_only_)
-      return not_sent("ros2_control_gripper_controller_unbound", "No exact gripper controller is bound");
+      return not_sent(core::ErrorReason::ros2_control_gripper_controller_unbound);
   }
   // gripper_only_ is set at bind time and never rebound.
   if (gripper_only_ && !gripper_only_->physical_controller_required)
@@ -4464,8 +4361,7 @@ RetainedRos2ControlRuntimeHandle::PrepareGripperController(
       gripper_requested_ == core::ComponentLifecycleStateDTO::kActive)
     return component_enabled();
   if (gripper_activity_.controller_active)
-    return not_sent("ros2_control_gripper_controller_active_unrequested",
-                    "the gripper controller is already active although ManyForge did not switch it on");
+    return not_sent(core::ErrorReason::ros2_control_gripper_controller_active_unrequested);
   gripper_requested_ = core::ComponentLifecycleStateDTO::kPrepared;
   return {RetainedRos2ControlSwitchOutcome::kSucceeded, std::nullopt};
 }
@@ -4487,21 +4383,18 @@ RetainedRos2ControlRuntimeHandle::SwitchGripperController(
     std::lock_guard lock(mutex_);
     if (AllGripperTargetsLocalNoneLocked()) {
       if (cancellation.stop_requested())
-        return not_sent("ros2_control_switch_cancelled",
-                        "No-output gripper lifecycle request was cancelled before its local change");
+        return not_sent(core::ErrorReason::ros2_control_switch_cancelled);
       for (const auto &target : gripper_targets_) {
         const auto owner = gripper_->gripper_transport_readiness(target.id);
         if (!owner.configured || !owner.logical_owner_ready)
-          return not_sent("ros2_control_gripper_logical_owner_unavailable",
-                          "The exact no-output gripper owner is not configured and ready");
+          return not_sent(core::ErrorReason::ros2_control_gripper_logical_owner_unavailable);
       }
       gripper_requested_ = activate ? core::ComponentLifecycleStateDTO::kActive
                                     : core::ComponentLifecycleStateDTO::kDisabled;
       return {RetainedRos2ControlSwitchOutcome::kSucceeded, std::nullopt};
     }
     if ((!arm_ || !arm_->transport.gripper_controller) && !gripper_only_)
-      return not_sent("ros2_control_gripper_controller_unbound",
-                      "no exact controller-manager gripper is bound");
+      return not_sent(core::ErrorReason::ros2_control_gripper_controller_unbound);
     bridge = gripper_only_ && !gripper_only_->physical_controller_required;
   }
   if (bridge)
@@ -4560,8 +4453,8 @@ RetainedRos2ControlSwitchResult RetainedRos2ControlRuntimeHandle::RunGripperBrid
     const auto transport = gripper.gripper_transport_readiness(id);
     if (transport.transport_kind != "isaac_joint_state_effort") return std::nullopt;
     if (target != Lifecycle::kDisabled && !transport.command_path_ready)
-      return Result{false, false, core::ErrorDTO{"ros2_control_gripper_bridge_not_ready",
-                                                 "The exact gripper command transport is not ready", {}}};
+      return Result{false, false, core::MakeError("ros2_control_gripper_bridge_not_ready",
+                                                  core::ErrorReason::gripper_command_transport_not_ready)};
     return Result{true, false, std::nullopt};
   };
   if (target == Lifecycle::kDisabled) {
@@ -4641,12 +4534,33 @@ RetainedRos2ControlRuntimeHandle::PublishedTransportOwners() const noexcept {
 core::ActionResult RetainedRos2ControlRuntimeHandle::RecoverFaultedOwner(
     TransportOwners expected, std::stop_token stop, TransportOwners &replacement) {
   replacement = {};
-  const auto fail = [](std::string message) {
+  // A failed inner step is the error's reason, its typed error the cause
+  // (C18, D-H6); a library's exception text is its external_text.
+  const auto fail = [](const core::ErrorReason reason,
+                       std::optional<core::ExternalText> external_text = std::nullopt,
+                       std::optional<core::ErrorCause> cause = std::nullopt) {
     core::ActionResult result;
     result.action = core::ComponentAction::kRecover;
     result.outcome = core::ActionOutcome::kFailed;
-    result.error = core::ActionError{"component_not_ready", std::move(message), {}, {}};
+    result.error = core::ActionError{"component_not_ready", reason, {}, std::move(external_text),
+                                     std::move(cause)};
     return result;
+  };
+  // A ManyForge exception's typed error as the cause; none for another.
+  const auto inner_cause = [](const std::exception &error) -> std::optional<core::ErrorCause> {
+    if (dynamic_cast<const core::TypedError *>(&error) == nullptr &&
+        dynamic_cast<const core::ProblemError *>(&error) == nullptr)
+      return std::nullopt;
+    return core::AsCause(core::CauseOf(error, "component_not_ready", "kernel"));
+  };
+  // A non-ManyForge exception's what() (outside text); none for a ManyForge one.
+  const auto outside_text = [](const std::exception &error) -> std::optional<core::ExternalText> {
+    if (dynamic_cast<const core::TypedError *>(&error) != nullptr ||
+        dynamic_cast<const core::ProblemError *>(&error) != nullptr)
+      return std::nullopt;
+    auto carrier = core::MakeError("component_not_ready");
+    core::SetExternalText(carrier, error.what());
+    return std::move(*carrier.external_text);
   };
   const auto recovery_started = std::chrono::steady_clock::now();
   core::Duration recovery_timeout = 0;
@@ -4655,27 +4569,26 @@ core::ActionResult RetainedRos2ControlRuntimeHandle::RecoverFaultedOwner(
     if (arm_) recovery_timeout = arm_->transport.adapter.lifecycle_command_timeout_ns;
     else if (owner_shutdown_timeout_ns_) recovery_timeout = *owner_shutdown_timeout_ns_;
   }
-  if (recovery_timeout <= 0) return fail("The authored owner recovery timeout is unavailable");
+  if (recovery_timeout <= 0) return fail(core::ErrorReason::owner_recovery_timeout_unavailable);
   const auto recovery_deadline = recovery_started + std::chrono::nanoseconds(recovery_timeout);
   const auto current = TransportOwnerSnapshot();
   if (!expected.machine || current.machine != expected.machine || current.epoch != expected.epoch)
-    return fail("The accepted ROS owner identity is no longer current");
+    return fail(core::ErrorReason::owner_identity_not_current);
   const bool machine_failed = expected.machine->executor_failure_started();
   const bool epoch_failed = expected.epoch && expected.epoch->executor_failure_started();
-  if (!machine_failed && !epoch_failed) return fail("The accepted ROS owner is not faulted");
-  if (stop.stop_requested()) return fail("ROS owner recovery was interrupted");
+  if (!machine_failed && !epoch_failed) return fail(core::ErrorReason::owner_not_faulted);
+  if (stop.stop_requested()) return fail(core::ErrorReason::owner_recovery_interrupted);
   try {
     auto stage = StageMachineOwner();
     if (stage->previous != expected.machine || stage->previous_epoch_owner != expected.epoch)
-      return fail("The accepted ROS owner changed while staging recovery");
+      return fail(core::ErrorReason::owner_changed_while_staging);
     if (stage->previous_arm && (!stage->participant || !stage->participant_stage ||
                                 !stage->notify || !stage->qualified))
-      return fail("The arm recovery observation owner is unavailable");
+      return fail(core::ErrorReason::recovery_observation_owner_unavailable);
     const auto failed = machine_failed ? expected.machine : expected.epoch;
     const auto fault = failed->executor_fault();
-    if (!fault) return fail("The ROS owner fault is not yet published");
-    std::string pending_fault = "ROS transport executor thread failed: " + *fault +
-        " (owner " + failed->node()->get_fully_qualified_name() + ")";
+    if (!fault) return fail(core::ErrorReason::owner_fault_not_published);
+    std::optional<Ros2ControlFault> pending_fault = transport_fault_of(*fault);
     if (stage->previous_adapter) {
       stage->previous_adapter->close_admission_without_cancel();
       auto unresolved = stage->previous_adapter->ReadUnresolvedLateCancels();
@@ -4685,10 +4598,12 @@ core::ActionResult RetainedRos2ControlRuntimeHandle::RecoverFaultedOwner(
       }
     }
     const auto handed_off = FlushLateCancelHandoff();
-    if (!handed_off.ok()) return fail(handed_off.error().message);
+    if (!handed_off.ok())
+      return fail(core::ErrorReason::late_cancel_handoff_failed, std::nullopt,
+                  core::AsCause(handed_off.error()));
     if (machine_failed) {
       if (expected.epoch && !expected.epoch->quiesce_until(recovery_deadline))
-        return fail("ROS controller owner did not join before the recovery deadline");
+        return fail(core::ErrorReason::controller_owner_join_timeout);
       if (stage->previous_adapter) stage->previous_adapter->release_ros_entities();
       (void)ros2_control_execution::Ros2TransportResources::rebuild_faulted(
           *expected.machine, recovery_deadline, [] {}, [&] { return stage->candidate; }, [](auto &) {});
@@ -4703,16 +4618,18 @@ core::ActionResult RetainedRos2ControlRuntimeHandle::RecoverFaultedOwner(
     }
     if (stage->participant && stage->participant_stage) {
       const auto retired = stage->participant->RetireOwnerRebindTimer(stage->participant_stage);
-      if (!retired.ok()) return fail(retired.error().message);
+      if (!retired.ok())
+        return fail(core::ErrorReason::owner_rebind_timer_retire_failed, std::nullopt,
+                    core::AsCause(retired.error()));
     }
-    if (stop.stop_requested()) return fail("ROS owner recovery was interrupted after retirement");
+    if (stop.stop_requested()) return fail(core::ErrorReason::owner_recovery_interrupted_after_retirement);
 
     struct Commit final {
       RetainedRos2ControlRuntimeHandle *self;
       std::shared_ptr<StagedMachineOwner> stage;
       TransportOwners expected;
       std::shared_ptr<ros2_control_execution::Ros2TransportResources> failed;
-      std::string pending_fault;
+      std::optional<Ros2ControlFault> pending_fault;
       TransportOwners *replacement{};
       bool participant_locked{};
       bool swapped{};
@@ -4778,7 +4695,7 @@ core::ActionResult RetainedRos2ControlRuntimeHandle::RecoverFaultedOwner(
           if (c.needs_motion_proof)
             self.owner_recovery_pending_fault_.swap(c.pending_fault);
           else
-            self.owner_recovery_pending_fault_.clear();
+            self.owner_recovery_pending_fault_.reset();
         } else if (s.previous_gripper) {
           self.gripper_activity_ = {};
           self.gripper_only_->activity_endpoints.swap(s.activity_endpoints);
@@ -4828,7 +4745,10 @@ core::ActionResult RetainedRos2ControlRuntimeHandle::RecoverFaultedOwner(
     };
     commit.swap_slots = swap_slots;
     commit.commit_gripper = commit_gripper;
-    std::optional<std::string> post_commit_error;
+    // The first failed post-commit step and a library's exception text.
+    std::optional<core::ErrorReason> post_commit_error;
+    std::optional<core::ExternalText> post_commit_text;
+    std::optional<core::ErrorCause> post_commit_cause;
     {
       SerializedStep step(*this, SerializedStepKind::kArm);
       if (stage->source_commit)
@@ -4841,11 +4761,12 @@ core::ActionResult RetainedRos2ControlRuntimeHandle::RecoverFaultedOwner(
         commit.participant_locked = false;
       }
       if (!commit.swapped && commit.participant_stage_invalid) {
-        auto refused = fail({});
-        refused.error->code = std::string(core::error_codes::kOwnerRebindStageInvalid);
+        auto refused = fail(core::ErrorReason::owner_identities_changed_before_commit);
+        refused.error = core::ActionError{
+            std::string(core::error_codes::kOwnerRebindStageInvalid), std::nullopt, {}, {}, {}};
         return refused;
       }
-      if (!commit.swapped) return fail("ROS owner identities changed before the joint commit");
+      if (!commit.swapped) return fail(core::ErrorReason::owner_identities_changed_before_commit);
       try {
         CommittedSceneSourceFn read;
         {
@@ -4854,12 +4775,17 @@ core::ActionResult RetainedRos2ControlRuntimeHandle::RecoverFaultedOwner(
         }
         if (read) {
           const auto payload = ApplyCommittedToolPayloadClaimed(read);
-          if (!payload.ok()) post_commit_error = payload.error().message;
+          if (!payload.ok()) {
+            post_commit_error = core::ErrorReason::tool_payload_refresh_failed;
+            post_commit_cause = core::AsCause(payload.error());
+          }
         }
       } catch (const std::exception &error) {
-        post_commit_error = error.what();
+        post_commit_error = core::ErrorReason::tool_payload_refresh_failed;
+        post_commit_text = outside_text(error);
+        post_commit_cause = inner_cause(error);
       } catch (...) {
-        post_commit_error = "Committed tool payload refresh failed";
+        post_commit_error = core::ErrorReason::tool_payload_refresh_failed;
       }
     }
     if (stage->participant) {
@@ -4867,31 +4793,41 @@ core::ActionResult RetainedRos2ControlRuntimeHandle::RecoverFaultedOwner(
         const auto marker = stage->participant->owner_rebuild_observation();
         std::lock_guard lock(mutex_);
         owner_recovery_marker_ = marker;
-        if (!marker) owner_recovery_pending_fault_.clear();
+        if (!marker) owner_recovery_pending_fault_.reset();
       } catch (...) {
-        if (!post_commit_error) post_commit_error = "Owner recovery observation failed";
+        if (!post_commit_error) post_commit_error = core::ErrorReason::owner_recovery_observation_failed;
       }
       try { if (stage->notify) stage->notify(); }
       catch (const std::exception &error) {
-        if (!post_commit_error) post_commit_error = error.what();
+        if (!post_commit_error) {
+          post_commit_error = core::ErrorReason::owner_recovery_notification_failed;
+          post_commit_text = outside_text(error);
+          post_commit_cause = inner_cause(error);
+        }
       } catch (...) {
-        if (!post_commit_error) post_commit_error = "Owner recovery notification failed";
+        if (!post_commit_error) post_commit_error = core::ErrorReason::owner_recovery_notification_failed;
       }
     }
     try { ActivateStagedMachineOwner(stage); }
-    catch (...) { if (!post_commit_error) post_commit_error = "Machine observer activation failed"; }
+    catch (...) { if (!post_commit_error) post_commit_error = core::ErrorReason::machine_observer_activation_failed; }
     try {
       if (stage->measured) {
         const auto activated = ActivateMeasuredOwnerRebind(stage->measured);
-        if (!activated.ok() && !post_commit_error) post_commit_error = activated.error().message;
+        if (!activated.ok() && !post_commit_error) {
+          post_commit_error = core::ErrorReason::measured_observer_activation_failed;
+          post_commit_cause = core::AsCause(activated.error());
+        }
       }
-    } catch (...) { if (!post_commit_error) post_commit_error = "Measured observer activation failed"; }
+    } catch (...) { if (!post_commit_error) post_commit_error = core::ErrorReason::measured_observer_activation_failed; }
     try {
       if (stage->gripper) {
         const auto activated = gripper_->activate_ros_rebind(stage->gripper);
-        if (!activated.ok() && !post_commit_error) post_commit_error = activated.error().message;
+        if (!activated.ok() && !post_commit_error) {
+          post_commit_error = core::ErrorReason::gripper_observer_activation_failed;
+          post_commit_cause = core::AsCause(activated.error());
+        }
       }
-    } catch (...) { if (!post_commit_error) post_commit_error = "Gripper observer activation failed"; }
+    } catch (...) { if (!post_commit_error) post_commit_error = core::ErrorReason::gripper_observer_activation_failed; }
     stage->previous.reset();
     stage->previous_epoch_owner.reset();
     stage->previous_adapter.reset();
@@ -4917,16 +4853,17 @@ core::ActionResult RetainedRos2ControlRuntimeHandle::RecoverFaultedOwner(
     stage->participant_stage.reset();
     if (replacement.machine->executor_failure_started() ||
         (replacement.epoch && replacement.epoch->executor_failure_started()))
-      return fail("The replacement ROS owner failed during recovery");
-    if (post_commit_error) return fail(*post_commit_error);
+      return fail(core::ErrorReason::replacement_owner_failed_during_recovery);
+    if (post_commit_error)
+      return fail(*post_commit_error, std::move(post_commit_text), std::move(post_commit_cause));
     core::ActionResult result;
     result.action = core::ComponentAction::kRecover;
     result.outcome = core::ActionOutcome::kSucceeded;
     return result;
   } catch (const std::exception &error) {
-    return fail(error.what());
+    return fail(core::ErrorReason::owner_recovery_exception, outside_text(error), inner_cause(error));
   } catch (...) {
-    return fail("ROS owner recovery failed with an unknown exception");
+    return fail(core::ErrorReason::unknown_non_std_exception);
   }
 }
 
@@ -4939,20 +4876,19 @@ RetainedRos2ControlRuntimeHandle::ReadObservation(const core::TimePoint now_ns) 
   if (const auto owners = PublishedTransportOwners()) {
     for (const auto &owner : {owners->machine, owners->epoch}) {
       if (!owner) continue;
-      if (const auto stalled = owner->owner_stall()) {
-        observation.owner_stalled =
-            "ROS transport owner " + stalled->owner + " stalled in " + stalled->task;
+      if (owner->owner_stall()) {
+        observation.owner_stalled = true;
         return observation;
       }
     }
   }
-  std::function<core::Result<std::optional<std::string>>()> process_health;
-  std::function<std::string()> process_output_tail;
+  std::function<core::Result<std::optional<Ros2ControlProcessExit>>()> process_health;
+  std::function<core::ExternalText()> process_output_tail;
   std::shared_ptr<ros2_control_execution::Ros2ControlExecutionBackend> adapter;
   ros2_control_execution::Ros2GripperCommandBackend *gripper{};
   std::optional<std::pair<std::uint64_t, std::uint64_t>> recovery_marker;
   std::function<bool(std::uint64_t, std::uint64_t)> recovery_qualified;
-  std::string pending_recovery_fault;
+  std::optional<Ros2ControlFault> pending_recovery_fault;
   bool retired_late_cancel_unknown = false;
   bool cm_controller = false;
   core::IClock *clock{};
@@ -4968,15 +4904,22 @@ RetainedRos2ControlRuntimeHandle::ReadObservation(const core::TimePoint now_ns) 
     retired_late_cancel_unknown = !pending_late_cancel_handoff_.empty();
     if (resources_) {
       if (const auto failed = resources_->executor_fault())
-        observation.transport_fault = "ROS transport executor thread failed: " + *failed +
-                                      " (owner " + resources_->owner_name() + ")";
+        observation.transport_fault = transport_fault_of(*failed);
     }
     if (!observation.transport_fault && arm_ && arm_->epoch_resources) {
       if (const auto failed = arm_->epoch_resources->executor_fault())
-        observation.transport_fault = "ROS transport executor thread failed: " + *failed +
-                                      " (owner " + arm_->epoch_resources->owner_name() + ")";
+        observation.transport_fault = transport_fault_of(*failed);
     }
-    if (tool_context_fault_) observation.tool_context_fault = tool_context_fault_->message;
+    if (tool_context_fault_) {
+      // The unconfirmed call itself is the error Recover and the tool-context
+      // calls return (tool_context_fault_); the fault carries its outside text.
+      observation.tool_context_fault = Ros2ControlFault{
+          core::ErrorReason::tool_context_unconfirmed,
+          tool_context_fault_->external_text
+              ? std::optional<core::ExternalText>(*tool_context_fault_->external_text)
+              : std::nullopt,
+          std::nullopt};
+    }
     gripper = gripper_.get();
     const auto &activity = arm_ ? arm_->activity : gripper_activity_;
     cm_controller = arm_ || gripper_only_->physical_controller_required;
@@ -4993,7 +4936,7 @@ RetainedRos2ControlRuntimeHandle::ReadObservation(const core::TimePoint now_ns) 
           gripper_requested_ == core::ComponentLifecycleStateDTO::kActive;
     }
   }
-  if (!pending_recovery_fault.empty()) {
+  if (pending_recovery_fault) {
     const bool qualified = recovery_marker && recovery_qualified &&
         recovery_qualified(recovery_marker->first, recovery_marker->second);
     if (qualified) {
@@ -5001,8 +4944,8 @@ RetainedRos2ControlRuntimeHandle::ReadObservation(const core::TimePoint now_ns) 
       if (owner_recovery_marker_ == recovery_marker &&
           owner_recovery_pending_fault_ == pending_recovery_fault) {
         owner_recovery_marker_.reset();
-        owner_recovery_pending_fault_.clear();
-      } else if (!owner_recovery_pending_fault_.empty() && !observation.transport_fault) {
+        owner_recovery_pending_fault_.reset();
+      } else if (owner_recovery_pending_fault_ && !observation.transport_fault) {
         observation.transport_fault = owner_recovery_pending_fault_;
       }
     } else if (!observation.transport_fault) {
@@ -5012,25 +4955,30 @@ RetainedRos2ControlRuntimeHandle::ReadObservation(const core::TimePoint now_ns) 
   // The exact launch owner's cached exit, never its advancement source.
   if (process_health) {
     auto exited = process_health();
-    if (!exited.ok())
-      observation.process_fault = exited.error().message;
-    else if (exited.value())
-      observation.process_fault = *exited.value();
-    // Memory only, outside this handle's lock: the launch's own output lock.
-    if (observation.process_fault && process_output_tail)
-      observation.process_output_tail = process_output_tail();
+    if (!exited.ok() || exited.value()) {
+      // The exit's description stays the launch owner's (H-5: not fault text);
+      // the fault carries the launch's last output lines.
+      Ros2ControlFault process;
+      // Memory only, outside this handle's lock: the launch's own output lock.
+      if (process_output_tail) {
+        const auto tail = process_output_tail();
+        if (!tail.text.empty() || tail.cut) process.external_text = CutOutputTail(tail);
+      }
+      if (exited.ok()) process.process_exit = *exited.value();
+      observation.process_fault = std::move(process);
+    }
   }
   // A second publisher on the component's controller-manager or
   // controller topics (another instance) is the component's fault.
   // An endpoint not yet established is no fault.
   if (auto endpoint = ReadEndpointDiagnostic();
       endpoint && endpoint->code == "duplicate_component_instance")
-    observation.guard_fault = endpoint->message;
+    observation.guard_fault = Ros2ControlFault{core::ErrorReason::duplicate_component_instance, {}, {}};
   if (adapter) {
     const auto goals = adapter->ReadGoalActivity();
     if (goals.late_cancel_not_issued) {
       if (!observation.guard_fault)
-        observation.guard_fault = "A required late goal cancel could not be scheduled";
+        observation.guard_fault = Ros2ControlFault{core::ErrorReason::late_goal_cancel_unscheduled, {}, {}};
       observation.goal_outcome_unknown = true;
     }
     observation.goal_running = goals.goal_running;
@@ -5062,13 +5010,13 @@ RetainedRos2ControlRuntimeHandle::ReadObservation(const core::TimePoint now_ns) 
     if (gripper->gripper_late_cancel_failed()) {
       observation.goal_outcome_unknown = true;
       if (!observation.guard_fault)
-        observation.guard_fault = "A required gripper goal cancel remains unresolved";
+        observation.guard_fault = Ros2ControlFault{core::ErrorReason::gripper_goal_cancel_unresolved, {}, {}};
     }
   }
   if (retired_late_cancel_unknown) {
     observation.goal_outcome_unknown = true;
     if (!observation.guard_fault)
-      observation.guard_fault = "A required old-epoch goal cancel remains unresolved";
+      observation.guard_fault = Ros2ControlFault{core::ErrorReason::old_epoch_goal_cancel_unresolved, {}, {}};
   }
   return observation;
 }

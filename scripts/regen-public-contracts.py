@@ -483,9 +483,11 @@ def _append_change_requests(body: list[str], spec: dict, facts: dict) -> None:
         "`end` is null while the command runs. When the command has ended, "
         "`end` has " + ", ".join(f"`{name}`" for name in end) + ". "
         "`end.outcome` is one of " + ", ".join(f"`{name}`" for name in facts["outcomes"])
-        + "; `end.code` is null exactly when the outcome is "
-        f"`{facts['outcomes'][0]}`.\n\n"
-        "An Apply command's row also has `step_source`: what the command "
+        + "; `end.error` is the whole typed error (`code`, `details`, `producer`, "
+        "and `reason`, `cause`, `external_text` when set) and is null exactly when "
+        f"the outcome is `{facts['outcomes'][0]}`.\n\n"
+        "An Apply command's row also has `components`: the Apply's component rows "
+        "(at most 256), also when it failed, or null. It also has `step_source`: what the command "
         "waits for now, or null. When `step_source.status` is `manager_apply`, "
         "it names the Manager Apply (`apply_id`, `apply_generation`). Read that "
         f"Apply's details at `GET {_MANAGER_APPLY_STATUS_PATH}?apply_id=...&apply_generation=...`.\n\n"
@@ -634,7 +636,9 @@ def _change_request_facts(app: object, spec: dict) -> dict:
     table = CommandRowTable(clock_ns=lambda: 1)
     key = "0" * 32
     accepted = table.accept("kind", key)
-    ended = table.end(key, "failed", "code")
+    ended = table.end(
+        key, "failed", {"code": "code", "details": {}, "producer": "composer"}
+    )
     return {
         "sources": sources,
         "drafts": drafts,

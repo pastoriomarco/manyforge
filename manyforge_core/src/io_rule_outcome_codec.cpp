@@ -5,6 +5,7 @@
 #include <manyforge_content_identity/content_identity.hpp>
 #include <manyforge_core/io_rule_outcome_codec.hpp>
 #include <manyforge_core/types/operation_member_id_json.hpp>
+#include <manyforge_core/types/typed_error.hpp>
 #include <set>
 #include <stdexcept>
 #include <tuple>
@@ -13,35 +14,37 @@ namespace manyforge::core {
 namespace {
 using V = content_identity::CanonicalValue;
 constexpr std::uint64_t kSafe = 9'007'199'254'740'991ULL;
-[[noreturn]] void bad(std::string_view why) {
-  throw std::invalid_argument(std::string(why));
+// ManyForge's own checks throw the typed problem (OD-516 (3.1)): the member
+// path where the check knows it; the row index is added at the boundary.
+[[noreturn]] void bad(std::string_view path, ProblemKind kind) {
+  throw ProblemError(std::string(path), kind);
 }
-void require(bool value, std::string_view why) {
-  if (!value) bad(why);
+void require(bool value, std::string_view path, ProblemKind kind) {
+  if (!value) bad(path, kind);
 }
 const V& get(const V& v, std::string_view name) {
   const auto* p = v.find_object_member(name);
-  if (!p) bad("missing rule evidence field");
+  if (!p) bad(name, ProblemKind::missing);
   return *p;
 }
 void shape(const V& v, std::initializer_list<std::string_view> required,
            std::initializer_list<std::string_view> optional = {}) {
-  require(v.is_object(), "rule evidence object required");
+  require(v.is_object(), "", ProblemKind::wrong_type);
   for (auto name : required) (void)get(v, name);
   std::set<std::string_view> seen;
   for (const auto& [name, value] : v.as_object()) {
     (void)value;
-    require(seen.insert(name).second, "duplicate evidence field");
+    require(seen.insert(name).second, name, ProblemKind::duplicate);
     require(std::find(required.begin(), required.end(), name) != required.end() ||
                 std::find(optional.begin(), optional.end(), name) != optional.end(),
-            "unknown rule evidence field");
+            name, ProblemKind::unknown_member);
   }
 }
 std::string text(const V& v, bool identity = true) {
-  require(v.is_string(), "evidence string required");
+  require(v.is_string(), "", ProblemKind::wrong_type);
   const auto& s = v.as_string();
   if (identity)
-    require(!s.empty() && s.find('\0') == std::string::npos, "invalid evidence identity");
+    require(!s.empty() && s.find('\0') == std::string::npos, "", ProblemKind::invalid_identifier);
   return s;
 }
 template <class T>
@@ -58,49 +61,49 @@ std::uint64_t counter(const V& v, bool positive = true) {
   auto [p, ec] = std::from_chars(s.data(), s.data() + s.size(), n);
   require(ec == std::errc{} && p == s.data() + s.size() && std::to_string(n) == s &&
               (!positive || n != 0U),
-          "invalid canonical unsigned evidence counter");
+          "", ProblemKind::not_canonical);
   return n;
 }
 V count(std::uint64_t n, bool positive = true) {
-  require(!positive || n != 0U, "zero evidence counter");
+  require(!positive || n != 0U, "", ProblemKind::out_of_range);
   return V(std::to_string(n));
 }
 std::uint64_t safe(const V& v, bool positive = true) {
   require(
       v.is_number() && std::isfinite(v.as_number()) && v.as_number() >= (positive ? 1.0 : 0.0) &&
           v.as_number() <= static_cast<double>(kSafe) && std::floor(v.as_number()) == v.as_number(),
-      "invalid safe evidence number");
+      "", ProblemKind::out_of_range);
   return static_cast<std::uint64_t>(v.as_number());
 }
 V number(std::uint64_t n, bool positive = true) {
-  require(n <= kSafe && (!positive || n), "unsafe evidence number");
+  require(n <= kSafe && (!positive || n), "", ProblemKind::out_of_range);
   return V(static_cast<double>(n));
 }
 OperationParticipantId participant_from(const V& v) {
   const auto parsed = ParseOperationParticipantId(v);
-  require(parsed.has_value(), "invalid evidence participant");
+  require(parsed.has_value(), "participant_id", ProblemKind::invalid_identifier);
   return *parsed;
 }
 ControllerGoalId goal_from(const V& v) {
   const auto parsed = ParseControllerGoalId(v);
-  require(parsed.has_value(), "invalid evidence controller goal");
+  require(parsed.has_value(), "controller_goal_id", ProblemKind::invalid_identifier);
   return *parsed;
 }
 TimePoint stamp(const V& v) {
   const auto n = counter(v, false);
-  require(n <= static_cast<std::uint64_t>(INT64_MAX), "evidence time overflow");
+  require(n <= static_cast<std::uint64_t>(INT64_MAX), "", ProblemKind::out_of_range);
   return static_cast<TimePoint>(n);
 }
 V time(TimePoint n) {
-  require(n >= 0, "negative evidence time");
+  require(n >= 0, "", ProblemKind::out_of_range);
   return count(static_cast<std::uint64_t>(n), false);
 }
 bool boolean(const V& v) {
-  require(v.is_bool(), "evidence Boolean required");
+  require(v.is_bool(), "", ProblemKind::wrong_type);
   return v.as_bool();
 }
 const V::Array& array(const V& v) {
-  require(v.is_array(), "evidence array required");
+  require(v.is_array(), "", ProblemKind::wrong_type);
   return v.as_array();
 }
 template <class T, class F>
@@ -112,36 +115,26 @@ V opt(const std::optional<T>& v, F f) {
   return v ? f(*v) : V(nullptr);
 }
 // OD-511 (a): a rule row's, sample's, evaluation's or source loss's error
-// leaves the Kernel as its code and reason only ({code, reason}, shared.fbs
-// ErrorCodeReason); the whole error stays once in the participant's
+// leaves the Kernel as its code and reason only ({code, reason}, the
+// ErrorCodeReason form); the whole error stays once in the participant's
 // terminal_error / terminal_fact.error.
 V error_value(const ErrorDTO& e) {
-  require(!e.code.empty(), "empty evidence error code");
+  require(!e.code.empty(), "error.code", ProblemKind::empty);
   V::Object value{{"code", V(e.code)}};
-  if (const auto reason = e.details.find("reason"); reason != e.details.end())
-    value.emplace_back("reason", V(reason->second));
+  if (e.reason) value.emplace_back("reason", V(std::string(link::EnumNameErrorReason(*e.reason))));
   return V(std::move(value));
 }
-// Reads {code, reason} and, for rows stored before OD-511, the whole
-// {code, message, details}; either keeps the code and reason.
+// The reason token's ErrorReason value (the append-only enum's names).
+ErrorReason reason_from(const V& v) {
+  const auto token = text(v);
+  for (const auto reason : link::EnumValuesErrorReason())
+    if (token == link::EnumNameErrorReason(reason)) return reason;
+  bad("error.reason", ProblemKind::invalid_value);
+}
 ErrorDTO error_from(const V& v) {
-  require(v.is_object(), "rule evidence object required");
-  if (v.find_object_member("message") == nullptr) {
-    shape(v, {"code"}, {"reason"});
-    ErrorDTO e{text(get(v, "code")), {}, {}};
-    if (const auto* reason = v.find_object_member("reason"))
-      e.details.emplace("reason", text(*reason, false));
-    return e;
-  }
-  shape(v, {"code", "message", "details"});
-  ErrorDTO e{text(get(v, "code")), {}, {}};
-  const auto& d = get(v, "details");
-  require(d.is_object(), "error details object required");
-  std::set<std::string_view> keys;
-  for (const auto& [k, x] : d.as_object()) {
-    require(keys.insert(k).second, "duplicate error detail");
-    if (k == "reason") e.details.emplace(k, text(x, false));
-  }
+  shape(v, {"code"}, {"reason"});
+  auto e = MakeError(text(get(v, "code")));
+  if (const auto* reason = v.find_object_member("reason")) e.reason = reason_from(*reason);
   return e;
 }
 V error(const std::optional<ErrorDTO>& e) {
@@ -202,7 +195,7 @@ IoRuleRegistrationDTO registration_from(const V& v) {
             "controllable_component_id", "command_target_id", "controller_goal_id",
             "preparation_id", "prepared_contract_digest",
             "motion_interrupt_scope_id"});
-  require(text(get(s, "kind")) == "operation", "activation scope is not an operation result");
+  require(text(get(s, "kind")) == "operation", "registration.scope.kind", ProblemKind::mismatch);
   return {
       counter(get(v, "catalog_generation"), false),
       counter(get(v, "registration_id")), id<InterruptPolicyId>(get(v, "policy_id")),
@@ -222,9 +215,9 @@ V sample_value(const IoSignalSampleDTO& s) {
                          : p.validity == IoSampleValidity::kInvalid     ? "invalid"
                          : p.validity == IoSampleValidity::kUnavailable ? "unavailable"
                                                                         : nullptr;
-  require(validity, "invalid sample validity");
+  require(validity, "sample.validity", ProblemKind::invalid_value);
   require((p.validity == IoSampleValidity::kValid) == p.value.has_value(),
-          "sample validity/value disagreement");
+          "sample.value", ProblemKind::mismatch);
   return V(V::Object{{"controllable_component_id", idv(p.signal_id.controllable_component_id)},
                      {"signal_name", V(text(V(p.signal_id.name)))},
                      {"source_id", idv(p.source_id)},
@@ -256,7 +249,7 @@ IoSignalSampleDTO sample_from(const V& v) {
   return s;
 }
 V bb_scope_value(const IoProgramBlackboardScopeDTO& s) {
-  require(s.claim_generation.has_value() == s.program_run_id.has_value(), "partial BB Run scope");
+  require(s.claim_generation.has_value() == s.program_run_id.has_value(), "blackboard.scope.claim_generation", ProblemKind::incomplete);
   return V(V::Object{
       {"program_binding_id", idv(s.program_binding_id)},
       {"active_publication_generation", number(s.active_publication_generation.value())},
@@ -281,33 +274,33 @@ IoProgramBlackboardScopeDTO bb_scope_from(const V& v) {
   return s;
 }
 V bb_value(const IoBlackboardValueDTO& v) {
-  require(v.value.has_value(), "matched BB key is unavailable");
+  require(v.value.has_value(), "blackboard.values.value", ProblemKind::missing);
   V scalar(nullptr);
   const char* type = nullptr;
   switch (v.value_kind) {
     case IoConditionValueKind::kBoolean:
-      require(std::holds_alternative<bool>(*v.value), "BB type mismatch");
+      require(std::holds_alternative<bool>(*v.value), "blackboard.values.value", ProblemKind::wrong_type);
       type = "bool";
       scalar = V(std::get<bool>(*v.value));
       break;
     case IoConditionValueKind::kInt64:
-      require(std::holds_alternative<std::int64_t>(*v.value), "BB type mismatch");
+      require(std::holds_alternative<std::int64_t>(*v.value), "blackboard.values.value", ProblemKind::wrong_type);
       type = "int64";
       scalar = V(std::to_string(std::get<std::int64_t>(*v.value)));
       break;
     case IoConditionValueKind::kFloat64:
       require(std::holds_alternative<double>(*v.value) && std::isfinite(std::get<double>(*v.value)),
-              "BB type mismatch");
+              "blackboard.values.value", ProblemKind::wrong_type);
       type = "float64";
       scalar = V(std::get<double>(*v.value));
       break;
     case IoConditionValueKind::kString:
-      require(std::holds_alternative<std::string>(*v.value), "BB type mismatch");
+      require(std::holds_alternative<std::string>(*v.value), "blackboard.values.value", ProblemKind::wrong_type);
       type = "string";
       scalar = V(std::get<std::string>(*v.value));
       break;
   }
-  require(type, "unknown BB type");
+  require(type, "blackboard.values.value_type", ProblemKind::invalid_value);
   return V(V::Object{
       {"name", V(text(V(v.name)))}, {"value_type", V(type)}, {"value", std::move(scalar)}});
 }
@@ -324,26 +317,26 @@ IoBlackboardValueDTO bb_value_from(const V& v) {
     std::int64_t n{};
     auto [p, ec] = std::from_chars(s.data(), s.data() + s.size(), n);
     require(ec == std::errc{} && p == s.data() + s.size() && std::to_string(n) == s,
-            "invalid signed BB integer");
+            "blackboard.values.value", ProblemKind::not_canonical);
     r.value_kind = IoConditionValueKind::kInt64;
     r.value = n;
   } else if (type == "float64") {
-    require(x.is_number() && std::isfinite(x.as_number()), "finite BB number required");
+    require(x.is_number() && std::isfinite(x.as_number()), "blackboard.values.value", ProblemKind::not_finite);
     r.value_kind = IoConditionValueKind::kFloat64;
     r.value = x.as_number();
   } else if (type == "string") {
     r.value_kind = IoConditionValueKind::kString;
     r.value = text(x, false);
   } else
-    bad("unknown BB value type");
+    bad("blackboard.values.value_type", ProblemKind::invalid_value);
   return r;
 }
 V bb_trip_value(const IoBlackboardTripEvidenceDTO& b) {
-  require(!b.values.empty(), "matched BB values are empty");
+  require(!b.values.empty(), "blackboard.values", ProblemKind::empty);
   V::Array values;
   std::string previous;
   for (const auto& v : b.values) {
-    require(v && v->name > previous, "null, duplicate or unordered BB evidence");
+    require(v && v->name > previous, "blackboard.values", ProblemKind::not_canonical);
     previous = v->name;
     values.push_back(bb_value(*v));
   }
@@ -384,7 +377,7 @@ IoBlackboardSourceLossEvidenceDTO bb_loss_from(const V& v) {
           optional<std::string>(get(v, "unavailable_key"), [](const auto& x) { return text(x); })};
 }
 V barrier_value(const IoIngressLossBarrierDTO& b) {
-  require(b.first_received_at_ns <= b.last_received_at_ns, "reversed ingress barrier times");
+  require(b.first_received_at_ns <= b.last_received_at_ns, "ingress_barrier.last_received_at_ns", ProblemKind::out_of_range);
   return V(V::Object{
       {"source_id", idv(b.source_id)},
       {"source_epoch", idv(b.incarnation)},
@@ -434,14 +427,14 @@ const char* loss_name(IoSourceLossReason k) {
     case IoSourceLossReason::kSenderDeclaredLost:
       return "sender_declared_lost";
   }
-  bad("unknown source loss reason");
+  bad("source_loss.reason", ProblemKind::invalid_value);
 }
 V source_loss_value(const IoSourceLossDTO& l) {
   require(l.first_lost_source_sequence.has_value() == l.last_lost_source_sequence.has_value(),
-          "partial source loss range");
+          "source_loss.first_lost_source_sequence", ProblemKind::incomplete);
   if (l.first_lost_source_sequence)
     require(*l.first_lost_source_sequence <= *l.last_lost_source_sequence,
-            "reversed source loss range");
+            "source_loss.last_lost_source_sequence", ProblemKind::out_of_range);
   return V(
       V::Object{{"reason", V(loss_name(l.reason))},
                 {"last_accepted_source_sequence", count(l.last_accepted_source_sequence, false)},
@@ -460,7 +453,7 @@ IoSourceLossDTO source_loss_from(const V& v) {
                  IoSourceLossReason::kIncarnationChanged, IoSourceLossReason::kIngressOverflow,
                  IoSourceLossReason::kIngressLoss, IoSourceLossReason::kSenderDeclaredLost})
     if (text(get(v, "reason")) == loss_name(x)) k = x;
-  require(k.has_value(), "unknown source loss reason");
+  require(k.has_value(), "source_loss.reason", ProblemKind::invalid_value);
   IoSourceLossDTO l{*k,
                     counter(get(v, "last_accepted_source_sequence"), false),
                     optional<std::uint64_t>(get(v, "first_lost_source_sequence"),
@@ -485,11 +478,11 @@ const char* failure_name(IoRuleSourceFailureKind k) {
     case IoRuleSourceFailureKind::kUnavailable:
       return "unavailable";
   }
-  bad("unknown source failure kind");
+  bad("evidence.source_losses.kind", ProblemKind::invalid_value);
 }
 void cursor_registration(const IoSourceCursorDTO& c, const IoRuleRegistrationDTO& r) {
   require(c.catalog_generation == r.catalog_generation,
-          "cursor registration mismatch");
+          "cursor.catalog_generation", ProblemKind::mismatch);
 }
 V trip_value(const IoRuleTripEvidenceDTO& t) {
   V::Array samples, cursors;
@@ -499,32 +492,32 @@ V trip_value(const IoRuleTripEvidenceDTO& t) {
     require(s.publication.validity == IoSampleValidity::kValid && s.publication.value &&
                 s.received_at_ns <= t.evaluated_at_ns &&
                 names.insert(s.publication.signal_id).second,
-            "invalid or duplicate matched sample");
+            "evidence.trip.matched_samples", ProblemKind::invalid_value);
     samples.push_back(sample_value(s));
   }
   for (const auto& c : t.source_cursors) {
     cursor_registration(c, t.registration);
-    require(sources.insert(c.source_id).second, "duplicate supporting source");
+    require(sources.insert(c.source_id).second, "evidence.trip.source_cursors", ProblemKind::duplicate);
     cursors.push_back(cursor_value(c));
   }
   std::map<InterruptSourceId, IoSourceIncarnation> incarnations;
   for (const auto& s : t.matched_samples) {
-    require(sources.contains(s.publication.source_id), "matched sample has no supporting source");
+    require(sources.contains(s.publication.source_id), "evidence.trip.matched_samples", ProblemKind::unknown_reference);
     const auto [found, inserted] =
         incarnations.emplace(s.publication.source_id, s.publication.incarnation);
     require(inserted || found->second == s.publication.incarnation,
-            "matched source contains contradictory incarnations");
+            "evidence.trip.matched_samples", ProblemKind::mismatch);
   }
   V acquisition(nullptr);
   if (t.triggering_acquisition) {
     const auto& a = *t.triggering_acquisition;
     cursor_registration(a.source_cursor, t.registration);
     require(a.source_id == a.source_cursor.source_id && sources.contains(a.source_id),
-            "causal source mismatch");
+            "evidence.trip.triggering_acquisition.source_id", ProblemKind::mismatch);
     const auto c = std::find(t.source_cursors.begin(), t.source_cursors.end(), a.source_cursor);
-    require(c != t.source_cursors.end(), "causal cursor is not supporting snapshot");
+    require(c != t.source_cursors.end(), "evidence.trip.triggering_acquisition.source_cursor", ProblemKind::unknown_reference);
     if (const auto found = incarnations.find(a.source_id); found != incarnations.end())
-      require(found->second == a.incarnation, "causal source incarnation mismatch");
+      require(found->second == a.incarnation, "evidence.trip.triggering_acquisition.source_epoch", ProblemKind::mismatch);
     acquisition = V(V::Object{{"source_id", idv(a.source_id)},
                               {"source_epoch", idv(a.incarnation)},
                               {"source_sequence", count(a.source_sequence)},
@@ -538,11 +531,11 @@ V trip_value(const IoRuleTripEvidenceDTO& t) {
   if (t.blackboard) {
     const auto& b = *t.blackboard;
     require(sources.contains(b.source_id) && b.trusted_received_at_ns <= t.evaluated_at_ns,
-            "BB trip provenance mismatch");
+            "evidence.trip.blackboard", ProblemKind::mismatch);
     if (t.triggering_acquisition && t.triggering_acquisition->source_id == b.source_id)
       require(t.triggering_acquisition->incarnation == b.incarnation &&
                   t.triggering_acquisition->source_sequence == b.message_sequence,
-              "BB causal frame mismatch");
+              "evidence.trip.blackboard.message_sequence", ProblemKind::mismatch);
     o.emplace_back("blackboard", bb_trip_value(b));
   }
   return V(std::move(o));
@@ -571,18 +564,18 @@ IoRuleTripEvidenceDTO trip_from(const V& v) {
 }
 V loss_value(const IoRuleSourceLossEvidenceDTO& l) {
   cursor_registration(l.cursor, l.registration);
-  require(l.cursor.source_id == l.source_id, "loss cursor source mismatch");
+  require(l.cursor.source_id == l.source_id, "evidence.source_losses.cursor.source_id", ProblemKind::mismatch);
   if (l.sample)
     require(l.sample->publication.source_id == l.source_id &&
                 l.sample->publication.incarnation == l.incarnation &&
                 l.sample->received_at_ns <= l.evaluated_at_ns,
-            "loss sample provenance mismatch");
+            "evidence.source_losses.sample", ProblemKind::mismatch);
   require((l.kind == IoRuleSourceFailureKind::kContinuityLoss) == l.source_loss.has_value(),
-          "continuity loss requires its actual source record");
+          "evidence.source_losses.source_loss", ProblemKind::mismatch);
   if (l.source_loss && l.source_loss->ingress_barrier)
     require(l.source_loss->ingress_barrier->source_id == l.source_id &&
                 l.source_loss->ingress_barrier->incarnation == l.incarnation,
-            "loss barrier provenance mismatch");
+            "evidence.source_losses.source_loss.ingress_barrier", ProblemKind::mismatch);
   V::Object o{{"registration", registration_value(l.registration)},
               {"source_id", idv(l.source_id)},
               {"source_epoch", idv(l.incarnation)},
@@ -594,10 +587,10 @@ V loss_value(const IoRuleSourceLossEvidenceDTO& l) {
   if (l.blackboard) {
     const auto& b = *l.blackboard;
     require(b.source_id == l.source_id && b.incarnation == l.incarnation,
-            "BB loss provenance mismatch");
+            "evidence.source_losses.blackboard", ProblemKind::mismatch);
     if (l.source_loss)
       require(b.last_accepted_message_sequence == l.source_loss->last_accepted_source_sequence,
-              "BB source loss last accepted frame mismatch");
+              "evidence.source_losses.blackboard.last_accepted_message_sequence", ProblemKind::mismatch);
     o.emplace_back("blackboard", bb_loss_value(b));
   }
   return V(std::move(o));
@@ -612,7 +605,7 @@ IoRuleSourceLossEvidenceDTO loss_from(const V& v) {
                  IoRuleSourceFailureKind::kStale, IoRuleSourceFailureKind::kInvalid,
                  IoRuleSourceFailureKind::kUnavailable})
     if (text(get(v, "kind")) == failure_name(x)) k = x;
-  require(k.has_value(), "unknown failure kind");
+  require(k.has_value(), "evidence.source_losses.kind", ProblemKind::invalid_value);
   IoRuleSourceLossEvidenceDTO l{registration_from(get(v, "registration")),
                                 id<InterruptSourceId>(get(v, "source_id")),
                                 id<IoSourceIncarnation>(get(v, "source_epoch")),
@@ -636,11 +629,11 @@ const char* arbitration(IoRuleArbitrationDispositionDTO v) {
     case IoRuleArbitrationDispositionDTO::kSuperseded:
       return "superseded";
   }
-  bad("unknown arbitration disposition");
+  bad("arbitration_disposition", ProblemKind::invalid_value);
 }
 std::string stop_result(StopEventResult v) {
   const auto token = to_string(v);
-  if (token.empty()) bad("unknown Stop result");
+  if (token.empty()) bad("stop_result", ProblemKind::invalid_value);
   return std::string(token);
 }
 const char* cause(MotionExecutionTerminalCause v) {
@@ -656,25 +649,25 @@ const char* cause(MotionExecutionTerminalCause v) {
     case MotionExecutionTerminalCause::kInterruptedFault:
       return "interrupted_fault";
     default:
-      bad("unsupported rule terminal cause");
+      bad("terminal_cause", ProblemKind::unsupported);
   }
 }
 V outcome_value(const IoMotionRuleOutcomeDTO& o) {
   require(std::holds_alternative<IoOperationRuleScopeDTO>(o.registration.scope),
-          "activation scope is not an operation result");
+          "registration.scope.kind", ProblemKind::mismatch);
   require((!o.stop_event_id || o.stop_event_id->nonzero()) &&
               (!o.stop_result || o.stop_event_id),
-          "partial Stop event identity");
+          "stop_event_id", ProblemKind::incomplete);
   require(o.evidence.state == IoRuleRegistrationState::kArmed ||
               o.evidence.state == IoRuleRegistrationState::kRetired,
-          "invalid registration state");
+          "evidence.state", ProblemKind::invalid_value);
   if (o.evidence.trip)
-    require(o.evidence.trip->registration == o.registration, "trip relabels registration");
+    require(o.evidence.trip->registration == o.registration, "evidence.trip.registration", ProblemKind::mismatch);
   V::Array losses;
   std::set<InterruptSourceId> lost;
   for (const auto& l : o.evidence.source_losses) {
     require(l.registration == o.registration && lost.insert(l.source_id).second,
-            "duplicate or relabeled source loss");
+            "evidence.source_losses", ProblemKind::duplicate);
     losses.push_back(loss_value(l));
   }
   V evidence(V::Object{
@@ -700,7 +693,7 @@ IoMotionRuleOutcomeDTO outcome_from(const V& v) {
   const auto& e = get(v, "evidence");
   shape(e, {"state", "trip", "source_losses", "evaluation_error"});
   const auto state = text(get(e, "state"));
-  require(state == "armed" || state == "retired", "unknown registration state");
+  require(state == "armed" || state == "retired", "evidence.state", ProblemKind::invalid_value);
   IoMotionRuleOutcomeDTO o{
       registration_from(get(v, "registration")),
       {state == "armed" ? IoRuleRegistrationState::kArmed : IoRuleRegistrationState::kRetired,
@@ -720,7 +713,7 @@ IoMotionRuleOutcomeDTO outcome_from(const V& v) {
         o.stop_result = x;
         found = true;
       }
-    require(found, "unknown Stop result");
+    require(found, "stop_result", ProblemKind::invalid_value);
   }
   if (!get(v, "terminal_cause").is_null()) {
     bool found = false;
@@ -732,7 +725,7 @@ IoMotionRuleOutcomeDTO outcome_from(const V& v) {
         o.terminal_cause = x;
         found = true;
       }
-    require(found, "unknown rule terminal cause");
+    require(found, "terminal_cause", ProblemKind::invalid_value);
   }
   o.error = error(get(v, "error"));
   if (const auto* a = v.find_object_member("arbitration_disposition")) {
@@ -745,26 +738,37 @@ IoMotionRuleOutcomeDTO outcome_from(const V& v) {
         o.arbitration_disposition = x;
         found = true;
       }
-    require(found, "unknown arbitration");
+    require(found, "arbitration_disposition", ProblemKind::invalid_value);
   }
   (void)outcome_value(o);
   return o;
 }
 ErrorDTO failure(const std::exception& e) {
-  return {
-      "io_rule_outcome_invalid", "I/O rule outcome projection is invalid", {{"reason", e.what()}}};
+  return CauseOf(e, "io_rule_outcome_invalid", {});
+}
+// A row's problem names the row's index (`[i].path`).
+template <class F>
+auto row(std::size_t index, F&& f) {
+  try {
+    return f();
+  } catch (const ProblemError& problem) {
+    throw problem.Within("[" + std::to_string(index) + "]");
+  }
 }
 }  // namespace
 Result<std::string> EncodeIoRuleOutcomes(std::span<const IoMotionRuleOutcomeDTO> outcomes) {
   try {
-    require(!outcomes.empty(), "empty rule extension");
+    require(!outcomes.empty(), "", ProblemKind::empty);
     V::Array rows;
     std::set<std::tuple<std::uint64_t, std::uint64_t>> ids;
-    for (const auto& o : outcomes) {
-      require(ids.emplace(o.registration.catalog_generation, o.registration.registration_id)
-                  .second,
-              "duplicate rule registration");
-      rows.push_back(outcome_value(o));
+    for (std::size_t i = 0; i < outcomes.size(); ++i) {
+      const auto& o = outcomes[i];
+      row(i, [&] {
+        require(ids.emplace(o.registration.catalog_generation, o.registration.registration_id)
+                    .second,
+                "registration", ProblemKind::duplicate);
+        rows.push_back(outcome_value(o));
+      });
     }
     return Result<std::string>::Ok(content_identity::canonical_json(V(std::move(rows))));
   } catch (const std::exception& e) {
@@ -776,7 +780,9 @@ Result<std::vector<IoMotionRuleOutcomeDTO>> DecodeIoRuleOutcomes(std::string_vie
     content_identity::CanonicalJsonParseLimits limits;
     auto value = content_identity::parse_canonical_json(bytes, limits);
     std::vector<IoMotionRuleOutcomeDTO> rows;
-    for (const auto& v : array(value)) rows.push_back(outcome_from(v));
+    const auto& values = array(value);
+    for (std::size_t i = 0; i < values.size(); ++i)
+      rows.push_back(row(i, [&] { return outcome_from(values[i]); }));
     const auto checked = EncodeIoRuleOutcomes(rows);
     if (!checked.ok()) return Result<std::vector<IoMotionRuleOutcomeDTO>>::Err(checked.error());
     return Result<std::vector<IoMotionRuleOutcomeDTO>>::Ok(std::move(rows));
@@ -800,7 +806,7 @@ Result<void> ValidateIoRuleOutcomeParticipant(
                   s->controllable_component_id == component &&
                   s->command_target_id == target &&
                   s->controller_goal_id == goal,
-              "rule registration does not match containing operation participant");
+              "registration.scope", ProblemKind::mismatch);
     }
     return Result<void>::Ok();
   } catch (const std::exception& e) {

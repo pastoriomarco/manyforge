@@ -4,6 +4,7 @@
 #include <iterator>
 #include <limits>
 #include <manyforge_core/pick_place_candidate.hpp>
+#include <manyforge_core/types/typed_error.hpp>
 #include <numbers>
 #include <set>
 #include <stdexcept>
@@ -16,10 +17,8 @@ namespace {
 constexpr double kVectorEpsilon = 1.0e-9;
 
 template <typename T>
-[[nodiscard]] Result<T> candidate_error(std::string reason, std::string message) {
-  return Result<T>::Err(ErrorDTO{std::string(to_string(ErrorCode::kInvalidRequest)),
-                                 std::move(message),
-                                 {{"reason", std::move(reason)}}});
+[[nodiscard]] Result<T> candidate_error(const ErrorReason reason) {
+  return Result<T>::Err(MakeError(ErrorCode::kInvalidRequest, reason));
 }
 
 [[nodiscard]] bool finite_pose(const Pose3DTO& pose) noexcept {
@@ -37,8 +36,7 @@ template <typename T>
 [[nodiscard]] Result<QuaternionDTO> normalized(QuaternionDTO value) {
   const double norm = quaternion_norm(value);
   if (!std::isfinite(norm) || norm < kVectorEpsilon) {
-    return candidate_error<QuaternionDTO>("pick_candidate_orientation_invalid",
-                                          "pick candidate orientation is non-finite or near zero");
+    return candidate_error<QuaternionDTO>(ErrorReason::pick_candidate_orientation_invalid);
   }
   value.x /= norm;
   value.y /= norm;
@@ -93,7 +91,7 @@ template <typename T>
 [[nodiscard]] std::array<double, 3U> normalize_vector(const std::array<double, 3U>& value) {
   const double length = norm(value);
   if (!std::isfinite(length) || length < kVectorEpsilon) {
-    throw std::invalid_argument("cannot normalize near-zero vector");
+    throw ProblemError("vector", ProblemKind::invalid_value);
   }
   return {value[0] / length, value[1] / length, value[2] / length};
 }
@@ -151,14 +149,10 @@ template <typename T>
 [[nodiscard]] Result<std::vector<double>> axis_values(const double minimum, const double maximum,
                                                       const double step) {
   if (!std::isfinite(minimum) || !std::isfinite(maximum) || !std::isfinite(step) || step <= 0.0) {
-    return candidate_error<std::vector<double>>(
-        "pick_candidate_grid_axis_invalid",
-        "pick candidate grid bounds and step must be finite with a positive "
-        "step");
+    return candidate_error<std::vector<double>>(ErrorReason::pick_candidate_grid_axis_invalid);
   }
   if (minimum > maximum + kVectorEpsilon) {
-    return candidate_error<std::vector<double>>(
-        "pick_candidate_grid_axis_reversed", "pick candidate envelope minimum exceeds its maximum");
+    return candidate_error<std::vector<double>>(ErrorReason::pick_candidate_grid_axis_reversed);
   }
   if (std::abs(minimum - maximum) <= kVectorEpsilon) {
     return Result<std::vector<double>>::Ok({minimum});
@@ -169,9 +163,7 @@ template <typename T>
     const double rounded = std::round(current * 1.0e9) / 1.0e9;
     values.push_back(rounded);
     if (values.size() > 1'000'000U || current > std::numeric_limits<double>::max() - step) {
-      return candidate_error<std::vector<double>>(
-          "pick_candidate_grid_axis_unbounded",
-          "pick candidate grid axis exceeds its deterministic bound");
+      return candidate_error<std::vector<double>>(ErrorReason::pick_candidate_grid_axis_unbounded);
     }
     current += step;
   }
@@ -211,13 +203,12 @@ template <typename T>
   for (const auto& axis : axes) {
     if (axis.empty() || count > std::numeric_limits<std::size_t>::max() / axis.size()) {
       return candidate_error<std::vector<PickCandidateGrid::OffsetSample>>(
-          "pick_candidate_grid_size_overflow", "pick candidate grid size cannot be represented");
+          ErrorReason::pick_candidate_grid_size_overflow);
     }
     count *= axis.size();
     if (count > maximum_sample_count) {
       return candidate_error<std::vector<PickCandidateGrid::OffsetSample>>(
-          "pick_candidate_count_exceeded",
-          "pick candidate offset grid exceeds its declared total bound");
+          ErrorReason::pick_candidate_count_exceeded);
     }
   }
   std::vector<PickCandidateGrid::OffsetSample> result;
@@ -275,13 +266,8 @@ template <typename T>
 }
 
 [[nodiscard]] bool start_collision(const ErrorDTO& error) {
-  const auto found = error.details.find("start_in_collision");
-  if (found != error.details.end() &&
-      (found->second == "true" || found->second == "1" || found->second == "yes")) {
-    return true;
-  }
-  const auto failure_stage = error.details.find("failure_stage");
-  return failure_stage != error.details.end() && failure_stage->second == "start_state";
+  const auto* details = DetailsOf<link::ErrorDetailsPlanningFailureT>(error);
+  return details != nullptr && details->failure_stage == "start_state";
 }
 
 [[nodiscard]] MotionParticipantIntentDTO* motion_payload(
@@ -332,7 +318,8 @@ template <typename T>
 void set_absolute_pose(OperationIntentDTO& operation, const Pose3DTO& pose) {
   auto* request = motion_payload(operation);
   if (request == nullptr) {
-    throw std::logic_error("pick candidate motion payload disappeared");
+    throw TypedError(MakeError(ErrorCode::kInvariantViolation,
+                               ErrorReason::pick_candidate_motion_payload_missing));
   }
   request->target_mode = MotionTargetModeDTO::kAbsolute;
   request->target_reference.reset();
@@ -346,7 +333,8 @@ void set_absolute_path(OperationIntentDTO& operation,
                        const CartesianPathDTO& path) {
   auto* request = motion_payload(operation);
   if (request == nullptr) {
-    throw std::logic_error("pick candidate motion payload disappeared");
+    throw TypedError(MakeError(ErrorCode::kInvariantViolation,
+                               ErrorReason::pick_candidate_motion_payload_missing));
   }
   request->target_mode = MotionTargetModeDTO::kAbsolute;
   request->target_reference.reset();
@@ -394,17 +382,13 @@ Result<PickCandidateGrid> PickCandidateGrid::Create(SceneObjectSnapshotDTO selec
       config.maximum_candidate_count > 1'000'000U ||
       (config.min_tcp_z_m.has_value() &&
        (!std::isfinite(*config.min_tcp_z_m) || *config.min_tcp_z_m < 0.0))) {
-    return candidate_error<PickCandidateGrid>(
-        "pick_candidate_input_invalid",
-        "pick candidate object, pose, minimum height, or bound is invalid");
+    return candidate_error<PickCandidateGrid>(ErrorReason::pick_candidate_input_invalid);
   }
   auto object_orientation = normalized(object_pose_in_motion_base.orientation);
   auto pick_basis = normalized(config.pick_offset_basis.resolved_orientation_in_base);
   auto approach_basis = normalized(config.approach_offset_basis.resolved_orientation_in_base);
   if (!object_orientation.ok() || !pick_basis.ok() || !approach_basis.ok()) {
-    return candidate_error<PickCandidateGrid>(
-        "pick_candidate_orientation_invalid",
-        "pick candidate object or offset-basis orientation is invalid");
+    return candidate_error<PickCandidateGrid>(ErrorReason::pick_candidate_orientation_invalid);
   }
   object_pose_in_motion_base.orientation = object_orientation.value();
   config.pick_offset_basis.resolved_orientation_in_base = pick_basis.value();
@@ -425,8 +409,7 @@ Result<PickCandidateGrid> PickCandidateGrid::Create(SceneObjectSnapshotDTO selec
   if (pick_offsets.value().empty() || approach_offsets.value().empty() ||
       pick_offsets.value().size() >
           config.maximum_candidate_count / approach_offsets.value().size()) {
-    return candidate_error<PickCandidateGrid>(
-        "pick_candidate_count_exceeded", "pick candidate grid exceeds its declared total bound");
+    return candidate_error<PickCandidateGrid>(ErrorReason::pick_candidate_count_exceeded);
   }
   return Result<PickCandidateGrid>::Ok(PickCandidateGrid(
       std::move(selected_object), std::move(object_pose_in_motion_base), std::move(config),
@@ -441,9 +424,7 @@ std::size_t PickCandidateGrid::size() const noexcept {
 Result<PickPoseCandidateDTO> PickCandidateGrid::candidate(
     const std::size_t zero_based_index) const {
   if (zero_based_index >= size()) {
-    return candidate_error<PickPoseCandidateDTO>(
-        "pick_candidate_index_out_of_range",
-        "pick candidate index is outside the deterministic grid");
+    return candidate_error<PickPoseCandidateDTO>(ErrorReason::pick_candidate_index_out_of_range);
   }
   const auto& pick_offset = pick_offsets_[zero_based_index / approach_offsets_.size()];
   const auto& approach_offset = approach_offsets_[zero_based_index % approach_offsets_.size()];
@@ -508,8 +489,8 @@ Result<PickPoseCandidateDTO> PickCandidateGrid::candidate(
 
 Result<PickCandidateSearchOutcomeDTO> AddressedPickCandidatePlanner::Search(
     PickCandidatePlanningRequestDTO request, const std::stop_token stop_token) {
-  const auto reject = [](std::string reason, std::string message) {
-    return candidate_error<PickCandidateSearchOutcomeDTO>(std::move(reason), std::move(message));
+  const auto reject = [](const ErrorReason reason) {
+    return candidate_error<PickCandidateSearchOutcomeDTO>(reason);
   };
   const auto& predecessor = request.predecessor_projection;
   const auto* attach =
@@ -549,9 +530,7 @@ Result<PickCandidateSearchOutcomeDTO> AddressedPickCandidatePlanner::Search(
        descend_motion->runtime_object_bindings.front().scene_resource_id !=
            request.grid.selected_object_id()) ||
       !retreat_motion->runtime_object_bindings.empty()) {
-    return reject("pick_candidate_planning_request_invalid",
-                  "pick candidate planning request is incomplete or crosses "
-                  "binding, object, carrier, or projection identity");
+    return reject(ErrorReason::pick_candidate_planning_request_invalid);
   }
 
   PickCandidateSearchOutcomeDTO outcome;
@@ -561,9 +540,7 @@ Result<PickCandidateSearchOutcomeDTO> AddressedPickCandidatePlanner::Search(
   for (std::size_t index = 0U; index < request.grid.size(); ++index) {
     if (stop_token.stop_requested()) {
       return Result<PickCandidateSearchOutcomeDTO>::Err(
-          ErrorDTO{std::string(to_string(ErrorCode::kExecutionAborted)),
-                   "Pick candidate search was cancelled",
-                   {{"reason", "pick_candidate_search_cancelled"}}});
+          MakeError(ErrorCode::kExecutionAborted, ErrorReason::pick_candidate_search_cancelled));
     }
     auto synthesized = request.grid.candidate(index);
     if (!synthesized.ok()) {
@@ -677,8 +654,8 @@ Result<PickCandidateSearchOutcomeDTO> AddressedPickCandidatePlanner::Search(
 
 Result<PlacePlanningOutcomeDTO> AddressedPlacePlanner::Plan(PlacePlanningRequestDTO request,
                                                             const std::stop_token stop_token) {
-  const auto reject = [](std::string reason, std::string message) {
-    return candidate_error<PlacePlanningOutcomeDTO>(std::move(reason), std::move(message));
+  const auto reject = [](const ErrorReason reason) {
+    return candidate_error<PlacePlanningOutcomeDTO>(reason);
   };
   const auto& predecessor = request.predecessor_projection;
   const auto* requested_detach =
@@ -710,9 +687,7 @@ Result<PlacePlanningOutcomeDTO> AddressedPlacePlanner::Plan(PlacePlanningRequest
       !approach_motion->runtime_object_bindings.empty() ||
       !descend_motion->runtime_object_bindings.empty() ||
       !retreat_motion->runtime_object_bindings.empty()) {
-    return reject("place_planning_request_invalid",
-                  "place planning request is incomplete or crosses binding, "
-                  "carrier, or projection identity");
+    return reject(ErrorReason::place_planning_request_invalid);
   }
 
   const auto object =
@@ -740,17 +715,13 @@ Result<PlacePlanningOutcomeDTO> AddressedPlacePlanner::Plan(PlacePlanningRequest
           request.carrier_frame_selector.controllable_component_id ||
       attachment->command_target_id != request.carrier_frame_selector.command_target_id ||
       !std::holds_alternative<ComponentSceneFrameRefDTO>(attachment->carrier_frame_ref)) {
-    return reject("place_selected_attachment_mismatch",
-                  "place requires the selected object to be carried by the "
-                  "exact bound carrier and attachment revision");
+    return reject(ErrorReason::place_selected_attachment_mismatch);
   }
   const auto& carrier_frame = std::get<ComponentSceneFrameRefDTO>(attachment->carrier_frame_ref);
   if (carrier_frame.controllable_component_id !=
           request.carrier_frame_selector.controllable_component_id ||
       carrier_frame.frame_role_id != request.carrier_frame_selector.frame_role_id) {
-    return reject("place_selected_carrier_frame_mismatch",
-                  "place attachment carrier differs from the exact selected "
-                  "carrier frame");
+    return reject(ErrorReason::place_selected_carrier_frame_mismatch);
   }
 
   PickCandidateReportDTO report{1U, {}};

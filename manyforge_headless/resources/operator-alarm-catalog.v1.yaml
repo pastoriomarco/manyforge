@@ -1,6 +1,6 @@
 schema_version: manyforge.operator_alarm_catalog.v1
 catalog_version: 2.13.0
-descriptor_digest: sha256:c59c4c1404b2bb7712ae53c31f8840c65fa66c3d97372316d4a280960003ddf9
+descriptor_digest: sha256:fff94bd6dc581af1d4289b7ac113addd23794463c20c8afa455c76a36bd54615
 definitions:
   - definition_id: manyforge.motion.runtime_collision
     version: 2
@@ -419,7 +419,7 @@ definitions:
     consequence: >-
       One of ManyForge's parts held more file descriptors than its limit
       allows, so the Manager stopped accepting new commands. Commands already
-      accepted finish. The details name the connection that hit the limit and
+      accepted finish. The details carry the typed error; its reason says
       whether the process or the system limit was reached.
     operator_response: >-
       Collect the logs and report the defect, then restart ManyForge.

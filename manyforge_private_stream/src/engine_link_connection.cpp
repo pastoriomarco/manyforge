@@ -71,10 +71,14 @@ struct Edges {
            (std::size_t{entry.value} * 0xC2B2'AE3DU);
   }
 
-  /// Sized at declaration (configuration time); keeps what is recorded.
-  void Reserve(const std::uint32_t wanted) {
-    if (wanted <= capacity) return;
-    capacity = wanted;
+  /// The declared form, exactly (configuration time: a subject's
+  /// declaration). `declared` 0 = not "ordered": the writer then fills no
+  /// edges. The storage keeps its largest size (it grows here only, never on
+  /// a send). What is recorded is kept: a pending subject is redeclared only
+  /// to grow; a smaller form comes only with a reused index, which the
+  /// producer takes only once its slot was delivered (empty).
+  void Declare(const std::uint32_t declared) {
+    capacity = declared;
     entries.reserve(capacity);
     std::size_t size = 2U;
     while (size < 2U * std::size_t{capacity}) size *= 2U;
@@ -242,10 +246,9 @@ struct LinkCore {
 /// The error frame of a defect found here (a few hundred bytes: always
 /// within the bound).
 [[nodiscard]] std::string DefectFrame(const ReceiverProfile &profile, const std::string_view code,
-                                      const std::string &message) {
-  // No details shape of its own: the fallback arm, `{}` (as today).
-  const PlainError defect(code, message, profile.producer);
-  return EncodeErrorFrame(profile.link, defect.in()).value_or(std::string());
+                                      const std::optional<link::ErrorReason> reason) {
+  // The code's arm without members; the reason names the defect.
+  return EncodeErrorFrame(profile.link, CodeError(code, reason, profile.producer)).value_or(std::string());
 }
 
 /// The writer of one link: takes the head of the one queue (an "ordered"
@@ -258,8 +261,8 @@ void RunWriter(LinkCore &core, const ReceiverProfile &profile,
     return private_stream::SendMessage(core.fd(), core.stop.get(), bytes,
                                        core.maximum_bytes, std::nullopt);
   };
-  const auto end_here = [&](const std::string_view code, const std::string &message) {
-    const std::string last = DefectFrame(profile, code, message);
+  const auto end_here = [&](const std::string_view code, const std::optional<link::ErrorReason> reason) {
+    const std::string last = DefectFrame(profile, code, reason);
     {
       const std::lock_guard lock(core.mutex);
       core.EndLocked(std::nullopt);
@@ -313,9 +316,9 @@ void RunWriter(LinkCore &core, const ReceiverProfile &profile,
         return;
       }
       // An "ordered" fact its producer did not encode for its edges is a
-      // defect of the receiver: its error frame ends the link.
+      // defect of this side's own frame: its error frame ends the link.
       if (item.edges_failed) {
-        end_here(profile.frame_invalid_code, "a fact frame was not encoded for its edges");
+        end_here(profile.own_frame_invalid_code, link::ErrorReason::fact_not_encoded_for_edges);
         return;
       }
       const auto sent = send(item.bytes);
@@ -367,6 +370,24 @@ std::string_view CloseCauseName(const CloseCause cause) noexcept {
   return "closed_by_peer";
 }
 
+link::ErrorReason CloseCauseReason(const CloseCause cause) noexcept {
+  switch (cause) {
+    case CloseCause::kPeerClosed:
+      return link::ErrorReason::closed_by_peer;
+    case CloseCause::kPeerError:
+      return link::ErrorReason::peer_error;
+    case CloseCause::kViolation:
+      return link::ErrorReason::protocol_violation;
+    case CloseCause::kReceiveFailed:
+      return link::ErrorReason::receive_failed;
+    case CloseCause::kClosedHere:
+      return link::ErrorReason::closed_here;
+    case CloseCause::kPeerStoppedReading:
+      return link::ErrorReason::peer_stopped_reading;
+  }
+  return link::ErrorReason::closed_by_peer;
+}
+
 // ---------------------------------------------------------------------------
 // EngineLinkReceiver
 // ---------------------------------------------------------------------------
@@ -386,8 +407,7 @@ struct EngineLinkReceiver::State {
       if (!core.open)
         return false;
       if (core.frames_in_use >= core.frame_limit || core.free_frames.empty()) {
-        core.EndLocked(DefectFrame(profile, profile.frame_invalid_code,
-                                   "the engine has more answers pending than its routes allow"));
+        core.EndLocked(DefectFrame(profile, profile.frame_invalid_code, link::ErrorReason::answers_over_routes));
       } else {
         queued = true;
         const std::uint32_t ref = core.free_frames.back();
@@ -420,12 +440,13 @@ struct EngineLinkReceiver::State {
       const std::lock_guard lock(core.mutex);
       if (!core.open)
         return false;
-      const char *defect = subject >= core.subjects.size() ? "a fact for an undeclared subject" : nullptr;
-      if (defect == nullptr) {
+      std::optional<link::ErrorReason> defect;
+      if (subject >= core.subjects.size()) defect = link::ErrorReason::fact_undeclared_subject;
+      if (!defect) {
         const std::uint32_t ref = kSubjectRef | subject;
         Slot &slot = core.subjects[subject];
-        if (ordered && !RecordEdges(slot, fact)) defect = "an ordered fact's entries exceed the declared capacity";
-        if (defect == nullptr) {
+        if (ordered && !RecordEdges(slot, fact)) defect = link::ErrorReason::ordered_fact_over_capacity;
+        if (!defect) {
           if (slot.linked) core.UnlinkLocked(ref);
           replaced.swap(slot.bytes);
           slot.bytes = std::move(frame);
@@ -433,7 +454,7 @@ struct EngineLinkReceiver::State {
           queued = true;
         }
       }
-      if (defect != nullptr) core.EndLocked(DefectFrame(profile, profile.frame_invalid_code, defect));
+      if (defect) core.EndLocked(DefectFrame(profile, profile.own_frame_invalid_code, defect));
     }
     core.ready.notify_one();
     return queued;
@@ -540,14 +561,14 @@ void EngineLinkReceiver::Serve(const int listening, const short listening_revent
     state_->core.ready.notify_all();
     serving.phase = Serving::Phase::kEnded;
   };
-  const auto fail = [&](const std::string_view code, const std::string &message) {
-    end(DefectFrame(profile, code, message));
+  const auto fail = [&](const std::string_view code, const std::optional<link::ErrorReason> reason) {
+    end(DefectFrame(profile, code, reason));
   };
   // A connection whose hello fails gets its error frame if the socket has
   // room now, and is closed; the receiver goes on listening.
-  const auto refuse = [&](const std::string_view code, const std::string &message) {
+  const auto refuse = [&](const std::string_view code, const std::optional<link::ErrorReason> reason) {
     static_cast<void>(private_stream::SendMessage(
-        serving.pending->get(), -1, DefectFrame(profile, code, message),
+        serving.pending->get(), -1, DefectFrame(profile, code, reason),
         profile.maximum_frame_bytes, FramingClock::now()));
     serving.pending.reset();
     serving.phase = Serving::Phase::kListening;
@@ -556,9 +577,9 @@ void EngineLinkReceiver::Serve(const int listening, const short listening_revent
   const auto handle = [&](std::string message, const bool over) {
     if (serving.phase == Serving::Phase::kHello) {
       if (over || !Verify(profile.link, message)) {
+        // An oversized frame: its code says it all.
         refuse(over ? profile.frame_oversized_code : profile.frame_invalid_code,
-               over ? "an engine frame exceeds its byte bound"
-                    : "an engine frame does not verify as the link's schema");
+               over ? std::nullopt : std::optional(link::ErrorReason::frame_not_verified));
         return false;
       }
       const auto *hello = HelloOf(profile.link, message);
@@ -567,18 +588,15 @@ void EngineLinkReceiver::Serve(const int listening, const short listening_revent
                            : CheckHello(profile.link, *hello, Role::program_runner,
                                         serving.application_start_id);
       if (check == HelloCheck::kSchemaVersionMismatch) {
-        refuse(kSchemaVersionMismatchCode,
-               "the engine's hello names another schema version of the link");
+        refuse(kSchemaVersionMismatchCode, std::nullopt);
         return false;
       }
       if (check == HelloCheck::kOtherApplicationStart) {
-        refuse(kStaleApplicationStartCode,
-               "the engine belongs to another application start");
+        refuse(kStaleApplicationStartCode, std::nullopt);
         return false;
       }
       if (check != HelloCheck::kAccepted) {
-        refuse(profile.frame_invalid_code,
-               "the first frame is not the hello of the program_runner");
+        refuse(profile.frame_invalid_code, link::ErrorReason::hello_invalid);
         return false;
       }
       // A receiver's hello carries no owner routes (common.fbs Hello).
@@ -603,11 +621,11 @@ void EngineLinkReceiver::Serve(const int listening, const short listening_revent
       return true;
     }
     if (over) {
-      fail(profile.frame_oversized_code, "an engine frame exceeds its byte bound");
+      fail(profile.frame_oversized_code, std::nullopt);
       return false;
     }
     if (!Verify(profile.link, message)) {
-      fail(profile.frame_invalid_code, "an engine frame does not verify as the link's schema");
+      fail(profile.frame_invalid_code, link::ErrorReason::frame_not_verified);
       return false;
     }
     if (ErrorOf(profile.link, message) != nullptr) {
@@ -625,9 +643,8 @@ void EngineLinkReceiver::Serve(const int listening, const short listening_revent
       return true;
     }
     if (!IsRequest(profile.link, message)) {
-      fail(profile.frame_invalid_code,
-           HelloOf(profile.link, message) != nullptr ? "a second hello"
-                                                     : "an engine frame the engine never sends");
+      fail(profile.frame_invalid_code, HelloOf(profile.link, message) != nullptr ? link::ErrorReason::second_hello
+                                                                                 : link::ErrorReason::frame_never_sent);
       return false;
     }
     serving.handler(ReceivedRequest(profile.link, std::move(message)));
@@ -745,7 +762,7 @@ void EngineLinkReceiver::DeclareSubject(const std::uint32_t subject, const std::
   const std::lock_guard lock(state_->core.mutex);
   auto &core = state_->core;
   if (core.subjects.size() <= subject) core.subjects.resize(std::size_t{subject} + 1U);
-  core.subjects[subject].edges.Reserve(edge_capacity);
+  core.subjects[subject].edges.Declare(edge_capacity);
 }
 
 bool EngineLinkReceiver::SubjectPending(const std::uint32_t subject) const {
@@ -755,6 +772,10 @@ bool EngineLinkReceiver::SubjectPending(const std::uint32_t subject) const {
 }
 
 bool EngineLinkReceiver::SendRefusal(const std::uint64_t request_id, const LinkErrorIn &error) {
+  return state_->PushFrame(EncodeReceiverRefusal(state_->profile, request_id, error));
+}
+
+bool EngineLinkReceiver::SendRefusal(const std::uint64_t request_id, const link::LinkError &error) {
   return state_->PushFrame(EncodeReceiverRefusal(state_->profile, request_id, error));
 }
 

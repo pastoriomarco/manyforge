@@ -6,18 +6,24 @@ namespace manyforge::core {
 namespace {
 
 
-ErrorDTO global_rule_error(const char* reason) {
-  return {"invalid_state_transition", "Global interrupt rule activation is not current",
-          {{"reason", reason}}};
+ErrorDTO global_rule_error(const ErrorReason reason) {
+  return MakeError(ErrorCode::kInvalidStateTransition, reason);
 }
 
-ErrorDTO global_activation_stale_error(const char* stage) {
-  auto error = global_rule_error("io_global_rule_activation_stale");
-  error.message += " [";
-  error.message += stage;
-  error.message += "]";
-  error.details.emplace("activation_stage", stage);
-  return error;
+using ActivationStage =
+    decltype(link::ErrorDetailsStateMismatchT::activation_stage)::value_type;
+
+/// The activation went stale at `stage`; a bundle mismatch names both
+/// bundles.
+ErrorDTO global_activation_stale_error(const ActivationStage stage,
+                                       std::string candidate_bundle = {},
+                                       std::string observed_bundle = {}) {
+  link::ErrorDetailsStateMismatchT facts;
+  facts.activation_stage = stage;
+  facts.candidate_bundle = std::move(candidate_bundle);
+  facts.observed_bundle = std::move(observed_bundle);
+  return MakeError(ErrorCode::kInvalidStateTransition,
+                   ErrorReason::io_global_rule_activation_stale, std::move(facts));
 }
 
 template <class T>
@@ -47,7 +53,7 @@ Result<void> validate_global_definitions(
         (rule.stop_entry_stage_id && !global_identity(*rule.stop_entry_stage_id)) ||
         (rule.on_trip == IoRuleOnTripDTO::kNotify &&
          (rule.after_stop != IoRuleAfterStopDTO::kHold || rule.stop_entry_stage_id)))
-      return Result<void>::Err(global_rule_error("io_global_rule_definition_invalid"));
+      return Result<void>::Err(global_rule_error(ErrorReason::io_global_rule_definition_invalid));
     previous = &rule.policy_id;
     if (waiting && (program_binding_id || !canonical_global_names(rule.waiting_for_program_keys) ||
         std::any_of(rule.waiting_for_program_keys.begin(), rule.waiting_for_program_keys.end(),
@@ -56,7 +62,7 @@ Result<void> validate_global_definitions(
                              key == "node_outcome" || key.starts_with("node_outcome.") ||
                              key == "interrupt_state" || key.starts_with("interrupt_state.");
                     })))
-      return Result<void>::Err(global_rule_error("io_global_rule_waiting_definition_invalid"));
+      return Result<void>::Err(global_rule_error(ErrorReason::io_global_rule_waiting_definition_invalid));
     if (rule.condition) for (const auto& input : rule.condition->inputs())
       if (const auto* key = std::get_if<IoConditionBlackboardKeyDTO>(&input.source))
         keys.insert(key->name);
@@ -67,18 +73,18 @@ Result<void> validate_global_definitions(
           std::any_of(group->group_ids.begin(), group->group_ids.end(),
                       [](const auto& id) { return id.empty() || id.find('\0') != std::string::npos; }) ||
           !canonical_global_names(group->subjects))
-        return Result<void>::Err(global_rule_error("io_global_rule_group_scope_invalid"));
+        return Result<void>::Err(global_rule_error(ErrorReason::io_global_rule_group_scope_invalid));
       for (const auto& subject : group->subjects)
         if (!global_identity(subject.controllable_component_id) ||
             !global_identity(subject.command_target_id) || !global_identity(subject.control_domain_id) ||
             !global_identity(subject.control_binding_id) ||
             !global_identity(subject.control_binding_revision))
-          return Result<void>::Err(global_rule_error("io_global_rule_group_subject_invalid"));
+          return Result<void>::Err(global_rule_error(ErrorReason::io_global_rule_group_subject_invalid));
     }
   }
   if (std::vector<std::string>(keys.begin(), keys.end()) !=
       referenced_keys)
-    return Result<void>::Err(global_rule_error("io_global_rule_key_union_invalid"));
+    return Result<void>::Err(global_rule_error(ErrorReason::io_global_rule_key_union_invalid));
   return Result<void>::Ok();
 }
 
@@ -88,7 +94,7 @@ Result<void> validate_global_catalog(const IoActivationRuleCatalogDTO& catalog,
       catalog.context.catalog_generation != service.catalog_generation ||
       catalog.rules.size() > service.maximum_registrations ||
       service.maximum_registrations == 0U)
-    return Result<void>::Err(global_rule_error("io_global_rule_catalog_invalid"));
+    return Result<void>::Err(global_rule_error(ErrorReason::io_global_rule_catalog_invalid));
   return validate_global_definitions(catalog.rules, catalog.program_binding_id,
                                      catalog.referenced_program_blackboard_keys);
 }
@@ -104,14 +110,14 @@ Result<void> validate_global_installation(
       context.active_publication_generation.value() > 9'007'199'254'740'991ULL ||
       static_cast<bool>(catalog) != static_cast<bool>(service) ||
       (waiting && (catalog || service || waiting->context != context || waiting->rules.empty())))
-    return Result<void>::Err(global_rule_error("io_global_rule_candidate_invalid"));
+    return Result<void>::Err(global_rule_error(ErrorReason::io_global_rule_candidate_invalid));
   if (waiting) {
     const auto valid = validate_global_definitions(waiting->rules, std::nullopt, {});
     if (!valid.ok()) return valid;
     if (std::any_of(waiting->rules.begin(), waiting->rules.end(), [](const auto& rule) {
           return rule.waiting_for_program_keys.empty() || !rule.required_signal_sources.empty();
         }))
-      return Result<void>::Err(global_rule_error("io_global_rule_waiting_definition_invalid"));
+      return Result<void>::Err(global_rule_error(ErrorReason::io_global_rule_waiting_definition_invalid));
     return Result<void>::Ok();
   }
   // Null/null is a trusted, actually qualified empty Applied product. No
@@ -120,15 +126,31 @@ Result<void> validate_global_installation(
   const auto& actual = catalog->context;
   if (context != IoRuleAppliedContextDTO{actual.active_publication_generation,
                                         actual.retained_bundle_id, actual.graph_revision})
-    return Result<void>::Err(global_rule_error("io_global_rule_candidate_context_mismatch"));
+    return Result<void>::Err(global_rule_error(ErrorReason::io_global_rule_candidate_context_mismatch));
   const auto configuration = service->RuleServiceConfiguration();
   if (!configuration.ok()) return Result<void>::Err(configuration.error());
   return validate_global_catalog(*catalog, configuration.value());
 }
 
-ErrorDTO rule_holds_error(const InterruptPolicyId& rule_id, const char* why) {
-  return {"rule_holds", "Rule " + rule_id.value() + " holds its scope (" + why + ")",
-          {{"rule_id", rule_id.value()}}};
+ErrorDTO rule_holds_error(const InterruptPolicyId& rule_id, const ErrorReason why) {
+  link::ErrorDetailsRuleHoldT facts;
+  facts.rule_id = rule_id.value();
+  return MakeError("rule_holds", why, std::move(facts));
+}
+
+// `rule_unknown` shares the `interrupt_fault` arm.
+ErrorDTO rule_unknown_error(const InterruptPolicyId& rule_id) {
+  link::ErrorDetailsInterruptT facts;
+  facts.rule_id = rule_id.value();
+  return MakeError("rule_unknown", std::move(facts));
+}
+
+/// The output signal a refused write or clear names.
+link::ErrorDetailsIoSignalT signal_facts(const IoSignalId& signal) {
+  link::ErrorDetailsIoSignalT facts;
+  facts.signal_component_id = signal.controllable_component_id.value();
+  facts.signal_name = signal.name;
+  return facts;
 }
 
 bool reads_program_keys(const IoActivationRulePolicyBindingDTO& rule) {
@@ -149,10 +171,8 @@ Result<void> reserve_rule_states(const IoActivationRuleCatalogDTO& catalog,
   return service.ReserveRuleStates(rules);
 }
 
-bool qualification_reason_is(const std::optional<ErrorDTO>& error, std::string_view reason) {
-  if (!error) return false;
-  const auto found = error->details.find("reason");
-  return found != error->details.end() && found->second == reason;
+bool qualification_reason_is(const std::optional<ErrorDTO>& error, const ErrorReason reason) {
+  return error && HasReason(*error, reason);
 }
 
 // Before the first Program key baseline a key rule has nothing to watch
@@ -160,7 +180,7 @@ bool qualification_reason_is(const std::optional<ErrorDTO>& error, std::string_v
 template <class Row>
 bool key_baseline_pending(const Row& row, const IoActivationRulePolicyBindingDTO& rule) {
   return !row.watched && !row.registration && reads_program_keys(rule) &&
-         qualification_reason_is(row.qualification_error, "io_rule_baseline_unavailable");
+         qualification_reason_is(row.qualification_error, ErrorReason::io_rule_baseline_unavailable);
 }
 
 }  // namespace
@@ -173,7 +193,7 @@ Result<void> ResourceAddressedExecutionKernel::StageGlobalIoRuleCatalog(
     const CellAdmissionClaimDTO& actual_parent_claim,
     std::shared_ptr<const IoRuleWaitingForProgramCatalogDTO> waiting_for_program) {
   if (!held_fence.valid())
-    return Result<void>::Err(global_rule_error("io_global_rule_candidate_invalid"));
+    return Result<void>::Err(global_rule_error(ErrorReason::io_global_rule_candidate_invalid));
   const auto valid = validate_global_installation(context, catalog, service, waiting_for_program);
   if (!valid.ok()) return valid;
   if (catalog) {
@@ -196,14 +216,14 @@ Result<void> ResourceAddressedExecutionKernel::StageGlobalIoRuleCatalog(
       !config_.operation_admission_gate ||
       !config_.operation_admission_gate->exact_fence_is_held(
           held_fence.configuration_fence_id, held_fence.expected_scope))
-    return Result<void>::Err(global_rule_error("io_global_rule_candidate_parent_not_held"));
+    return Result<void>::Err(global_rule_error(ErrorReason::io_global_rule_candidate_parent_not_held));
   std::lock_guard lock(state_mutex_);
   const auto& installed = staged->context;
   if (installed.retained_bundle_id != stop_retained_bundle_id_ ||
       installed.graph_revision != stop_graph_revision_ ||
       (global_io_rule_applied_context_ && installed.active_publication_generation <=
               global_io_rule_applied_context_->active_publication_generation))
-    return Result<void>::Err(global_rule_error("io_global_rule_candidate_stale"));
+    return Result<void>::Err(global_rule_error(ErrorReason::io_global_rule_candidate_stale));
   if (staged_global_io_rule_catalog_ &&
       (staged_global_io_rule_catalog_->fence != held_fence ||
        staged_global_io_rule_catalog_->parent != actual_parent_claim ||
@@ -215,7 +235,7 @@ Result<void> ResourceAddressedExecutionKernel::StageGlobalIoRuleCatalog(
            static_cast<bool>(staged->waiting_for_program) ||
        (staged->waiting_for_program && *staged_global_io_rule_catalog_->waiting_for_program !=
            *staged->waiting_for_program)))
-    return Result<void>::Err(global_rule_error("io_global_rule_candidate_conflict"));
+    return Result<void>::Err(global_rule_error(ErrorReason::io_global_rule_candidate_conflict));
   if (staged_global_io_rule_catalog_) return Result<void>::Ok();
   staged_global_io_rule_catalog_ = std::move(staged);
   return Result<void>::Ok();
@@ -235,12 +255,12 @@ Result<void> ResourceAddressedExecutionKernel::DiscardStagedGlobalIoRuleCatalog(
   if (!ValidateCellAdmissionRecoveryReceipt(held.value()).ok() ||
       held.value().status != CellAdmissionRecoveryReceiptStatusDTO::kHeldExact ||
       held.value().matched_claim != std::optional(actual_parent_claim))
-    return Result<void>::Err(global_rule_error("io_global_rule_candidate_parent_not_held"));
+    return Result<void>::Err(global_rule_error(ErrorReason::io_global_rule_candidate_parent_not_held));
   std::lock_guard lock(state_mutex_);
   if (!staged_global_io_rule_catalog_) return Result<void>::Ok();
   if (staged_global_io_rule_catalog_->fence != held_fence ||
       staged_global_io_rule_catalog_->parent != actual_parent_claim)
-    return Result<void>::Err(global_rule_error("io_global_rule_candidate_stale"));
+    return Result<void>::Err(global_rule_error(ErrorReason::io_global_rule_candidate_stale));
   const auto retired = retire_staged_global_io_rules_locked();
   if (!retired.ok()) return retired;
   // Candidate-only state acquired no claim, latch or event.
@@ -258,14 +278,13 @@ Result<void> ResourceAddressedExecutionKernel::ActivateGlobalIoRuleCatalog(
   std::lock_guard admission_lock(admission_lock_);
   if (!config_.operation_admission_gate ||
       config_.operation_admission_gate->has_held_configuration_fences())
-    return Result<void>::Err(global_rule_error("io_global_rule_apply_fence_held"));
+    return Result<void>::Err(global_rule_error(ErrorReason::io_global_rule_apply_fence_held));
   auto owner = cell_admission_owner_->AcquireManagedProductAdmission();
   if (!owner.ok()) return Result<void>::Err(owner.error());
   if (owner.value().retained_bundle_id() != actual_applied_context.retained_bundle_id) {
-    auto error = global_activation_stale_error("managed_owner_bundle");
-    error.details.emplace("candidate_bundle", actual_applied_context.retained_bundle_id.value());
-    error.details.emplace("observed_bundle", owner.value().retained_bundle_id().value());
-    return Result<void>::Err(std::move(error));
+    return Result<void>::Err(global_activation_stale_error(
+        ActivationStage::managed_owner_bundle, actual_applied_context.retained_bundle_id.value(),
+        owner.value().retained_bundle_id().value()));
   }
   std::lock_guard lock(state_mutex_);
   if (global_io_rule_applied_context_ == actual_applied_context &&
@@ -274,7 +293,7 @@ Result<void> ResourceAddressedExecutionKernel::ActivateGlobalIoRuleCatalog(
   if (!staged_global_io_rule_catalog_ ||
       staged_global_io_rule_catalog_->context != actual_applied_context ||
       staged_global_io_rule_catalog_->service != expected_service)
-    return Result<void>::Err(global_activation_stale_error("staged_candidate"));
+    return Result<void>::Err(global_activation_stale_error(ActivationStage::staged_candidate));
   prior_global_service = global_io_rule_service_;
   prior_io_service = io_signal_service_;
   const auto installed = install_global_io_rule_catalog_locked(*staged_global_io_rule_catalog_);
@@ -308,14 +327,13 @@ Result<void> ResourceAddressedExecutionKernel::RestoreGlobalIoRuleCatalog(
   if (!cell_admission_owner_->route_recovery_pending() ||
       !config_.operation_admission_gate ||
       config_.operation_admission_gate->has_held_configuration_fences())
-    return Result<void>::Err(global_rule_error("io_global_rule_restore_not_excluded"));
+    return Result<void>::Err(global_rule_error(ErrorReason::io_global_rule_restore_not_excluded));
   auto owner = cell_admission_owner_->AcquireManagedProductAdmission();
   if (!owner.ok()) return Result<void>::Err(owner.error());
   if (owner.value().retained_bundle_id() != candidate.context.retained_bundle_id) {
-    auto error = global_activation_stale_error("restore_managed_owner_bundle");
-    error.details.emplace("candidate_bundle", candidate.context.retained_bundle_id.value());
-    error.details.emplace("observed_bundle", owner.value().retained_bundle_id().value());
-    return Result<void>::Err(std::move(error));
+    return Result<void>::Err(global_activation_stale_error(
+        ActivationStage::restore_managed_owner_bundle, candidate.context.retained_bundle_id.value(),
+        owner.value().retained_bundle_id().value()));
   }
   std::lock_guard lock(state_mutex_);
   if (global_io_rule_applied_context_ == candidate.context &&
@@ -324,7 +342,7 @@ Result<void> ResourceAddressedExecutionKernel::RestoreGlobalIoRuleCatalog(
             static_cast<bool>(candidate.waiting_for_program) ||
         (candidate.waiting_for_program &&
          *global_io_rule_waiting_for_program_ != *candidate.waiting_for_program))
-      return Result<void>::Err(global_rule_error("io_global_rule_candidate_conflict"));
+      return Result<void>::Err(global_rule_error(ErrorReason::io_global_rule_candidate_conflict));
     return Result<void>::Ok();
   }
   // A partially failed installation retains its owned registrations in the
@@ -337,7 +355,7 @@ Result<void> ResourceAddressedExecutionKernel::RestoreGlobalIoRuleCatalog(
         (candidate.catalog && *retained.catalog != *candidate.catalog) ||
         static_cast<bool>(retained.waiting_for_program) != static_cast<bool>(candidate.waiting_for_program) ||
         (candidate.waiting_for_program && *retained.waiting_for_program != *candidate.waiting_for_program))
-      return Result<void>::Err(global_rule_error("io_global_rule_candidate_conflict"));
+      return Result<void>::Err(global_rule_error(ErrorReason::io_global_rule_candidate_conflict));
   } else {
     staged_global_io_rule_catalog_ =
         std::make_unique<StagedGlobalIoRuleCatalog>(std::move(candidate));
@@ -357,11 +375,11 @@ Result<void> ResourceAddressedExecutionKernel::install_global_io_rule_catalog_lo
       actual_applied_context.graph_revision != stop_graph_revision_ ||
       (global_io_rule_applied_context_ && actual_applied_context.active_publication_generation <=
           global_io_rule_applied_context_->active_publication_generation))
-    return Result<void>::Err(global_activation_stale_error("installed_product"));
+    return Result<void>::Err(global_activation_stale_error(ActivationStage::installed_product));
   // Preserve the existing service replacement exclusions. This is not an
   // alternate route for replacing a live captured Run or operation rule.
   if (has_active_io_rules_locked() || (program_cycle_claim_run_ && program_cycle_claim_run_->capture))
-    return Result<void>::Err(global_rule_error("io_signal_service_rules_active"));
+    return Result<void>::Err(global_rule_error(ErrorReason::io_signal_service_rules_active));
   const auto cleanup = retire_staged_global_io_rules_locked();
   if (!cleanup.ok()) return cleanup;
   const auto& catalog = staged.catalog;
@@ -395,7 +413,7 @@ Result<void> ResourceAddressedExecutionKernel::install_global_io_rule_catalog_lo
     if (!global_rule_registration_matches(armed.value(), candidate.context, rule.policy_id)) {
       const auto retired = retire_staged_global_io_rules_locked();
       if (!retired.ok()) return retired;
-      return Result<void>::Err(global_rule_error("io_global_rule_service_identity_mismatch"));
+      return Result<void>::Err(global_rule_error(ErrorReason::io_global_rule_service_identity_mismatch));
     }
     const auto evidence = expected_service->ReadRuleEvidence(armed.value());
     if (!evidence.ok()) {
@@ -530,14 +548,10 @@ Result<std::uint64_t> ResourceAddressedExecutionKernel::register_rule_state_watc
         : std::find_if(global_io_rules_.begin(), global_io_rules_.end(),
                        [&](const auto& row) { return row.state.rule_id == request.rule_id; });
     if (found == global_io_rules_.end())
-      return Result<std::uint64_t>::Err(
-          {"rule_unknown", "Rule " + request.rule_id.value() + " is not in the Deployment",
-           {{"rule_id", request.rule_id.value()}}});
+      return Result<std::uint64_t>::Err(rule_unknown_error(request.rule_id));
     if (rule_state_watches_.size() >= kMaximumRuleStateWatches ||
         last_rule_state_watch_id_ == UINT64_MAX)
-      return Result<std::uint64_t>::Err({"execution_rejected",
-                                         "Rule state watch registration bound reached",
-                                         {{"reason", "rule_state_watch_bound_exceeded"}}});
+      return Result<std::uint64_t>::Err(MakeError("execution_rejected", ErrorReason::rule_state_watch_bound_exceeded));
     id = ++last_rule_state_watch_id_;
     RuleStateWatch watch{request, std::nullopt};
     // Level: the current state meets it at once (ordering R7). Edge: only a
@@ -730,18 +744,18 @@ std::optional<ErrorDTO> ResourceAddressedExecutionKernel::global_io_rule_hold_lo
     if (!signal) continue;
     const auto observed = global_io_rule_service_->ReadSignal(*signal);
     if (!observed.ok() || observed.value().availability != IoSignalAvailability::kFresh)
-      return rule_holds_error(rule.policy_id, "a signal is not fresh");
+      return rule_holds_error(rule.policy_id, ErrorReason::io_global_rule_signal_not_fresh);
   }
   if (key_baseline_pending(row, rule)) return std::nullopt;
   // Program values count as unavailable while the Runner cannot be heard.
   if (!row.registration || (program_runner_loss_ && reads_program_keys(rule)))
-    return rule_holds_error(rule.policy_id, "it can't watch its signals");
+    return rule_holds_error(rule.policy_id, ErrorReason::io_global_rule_cant_watch);
   const auto evidence = global_io_rule_service_->ReadRuleEvidence(*row.registration);
   if (!evidence.ok() || !evidence.value().source_losses.empty() ||
       evidence.value().evaluation_error)
-    return rule_holds_error(rule.policy_id, "it can't watch its signals");
+    return rule_holds_error(rule.policy_id, ErrorReason::io_global_rule_cant_watch);
   if (rule.on_trip == IoRuleOnTripDTO::kStop && row.state.state == IoGlobalRuleState::kTripped)
-    return rule_holds_error(rule.policy_id, "its condition holds");
+    return rule_holds_error(rule.policy_id, ErrorReason::io_global_rule_condition_holds);
   return std::nullopt;
 }
 
@@ -755,7 +769,7 @@ std::optional<ErrorDTO> ResourceAddressedExecutionKernel::global_io_rule_command
     // A key rule watches only the current Run's published keys.
     if (operation && global_io_rules_[index].active && reads_program_keys(rule) &&
         !program_blackboard_source_matches_operation_locked(*operation))
-      return rule_holds_error(rule.policy_id, "it can't watch this Run's keys");
+      return rule_holds_error(rule.policy_id, ErrorReason::io_global_rule_cant_watch_run_keys);
   }
   return std::nullopt;
 }
@@ -769,19 +783,19 @@ std::vector<ErrorDTO> ResourceAddressedExecutionKernel::ReadRuleHolds() const {
     if (!hold) continue;
     // The rule's scope, so readiness blocks Execute/Resume only when it meets
     // the Program's components.
+    using Scope = decltype(link::ErrorDetailsRuleHoldT::scope)::value_type;
     const auto& scope = global_io_rule_catalog_->rules[index].scope;
+    auto* facts = DetailsOf<link::ErrorDetailsRuleHoldT>(*hold);
     if (std::holds_alternative<IoActivationEverythingScopeDTO>(scope)) {
-      hold->details["scope"] = "everything";
+      facts->scope = Scope::everything;
     } else if (std::holds_alternative<IoActivationAllMotionScopeDTO>(scope)) {
-      hold->details["scope"] = "all_motion";
+      facts->scope = Scope::all_motion;
     } else {
       std::set<std::string> ids;
       for (const auto& subject : std::get<IoActivationExecutionGroupsScopeDTO>(scope).subjects)
         ids.insert(subject.controllable_component_id.value());
-      std::string joined;
-      for (const auto& id : ids) joined += (joined.empty() ? "" : ",") + id;
-      hold->details["scope"] = "execution_groups";
-      hold->details["component_ids"] = std::move(joined);
+      facts->scope = Scope::execution_groups;
+      facts->component_ids.assign(ids.begin(), ids.end());
     }
     holds.push_back(std::move(*hold));
   }
@@ -794,11 +808,9 @@ Result<IoRuleRegistrationDTO> ResourceAddressedExecutionKernel::arm_global_io_ru
   if (std::any_of(
           rule.required_signal_sources.begin(), rule.required_signal_sources.end(),
           [&](const auto& source) { return planned_disabled_io_sources_.contains(source); }))
-    return Result<IoRuleRegistrationDTO>::Err({kErrorMotionInterruptArmFailed,
-                                               "Input source is intentionally disabled",
-                                               {{"reason", "io_rule_source_disabled"}}});
+    return Result<IoRuleRegistrationDTO>::Err(MakeError(kErrorMotionInterruptArmFailed, ErrorReason::io_rule_source_disabled));
   if (!rule.waiting_for_program_keys.empty())
-    return Result<IoRuleRegistrationDTO>::Err(global_rule_error("io_global_rule_waiting_for_program"));
+    return Result<IoRuleRegistrationDTO>::Err(global_rule_error(ErrorReason::io_global_rule_waiting_for_program));
   auto sources = rule.required_signal_sources;
   if (reads_program_keys(rule)) {
     // The producer retains literal key references, never a caller-selected BB
@@ -808,9 +820,7 @@ Result<IoRuleRegistrationDTO> ResourceAddressedExecutionKernel::arm_global_io_ru
         io_signal_service_ != service ||
         program_blackboard_source_->scope.active_publication_generation !=
             context.active_publication_generation)
-      return Result<IoRuleRegistrationDTO>::Err(
-          {kErrorMotionInterruptArmFailed, "Blackboard baseline is unavailable",
-           {{"reason", "io_rule_baseline_unavailable"}}});
+      return Result<IoRuleRegistrationDTO>::Err(MakeError(kErrorMotionInterruptArmFailed, ErrorReason::io_rule_baseline_unavailable));
     sources.push_back(program_blackboard_source_->source_id);
     std::sort(sources.begin(), sources.end());
     sources.erase(std::unique(sources.begin(), sources.end()), sources.end());
@@ -830,7 +840,7 @@ Result<void> ResourceAddressedExecutionKernel::SetGlobalIoSourcesPlannedDisabled
   std::lock_guard admission_lock(admission_lock_);
   std::lock_guard lock(state_mutex_);
   if (expected_service != io_signal_service_)
-    return Result<void>::Err(global_rule_error("io_global_rule_service_identity_mismatch"));
+    return Result<void>::Err(global_rule_error(ErrorReason::io_global_rule_service_identity_mismatch));
   if (!disabled) {
     for (const auto& source : sources) planned_disabled_io_sources_.erase(source);
     return Result<void>::Ok();  // Only actual fresh acquisitions may rearm.
@@ -838,13 +848,12 @@ Result<void> ResourceAddressedExecutionKernel::SetGlobalIoSourcesPlannedDisabled
   const auto idle = require_idle_for_component_readiness_locked();
   if (!idle.ok()) return idle;
   if (program_cycle_claim_run_)
-    return Result<void>::Err(global_rule_error("io_rule_source_disable_program_active"));
+    return Result<void>::Err(global_rule_error(ErrorReason::io_rule_source_disable_program_active));
   if (!global_io_rule_catalog_) return Result<void>::Ok();
   for (const auto& source : sources)
-    if (source.empty()) return Result<void>::Err(global_rule_error("io_rule_source_invalid"));
-  const ErrorDTO disabled_reason{kErrorMotionInterruptArmFailed,
-                                 "Input source is intentionally disabled",
-                                 {{"reason", "io_rule_source_disabled"}}};
+    if (source.empty()) return Result<void>::Err(global_rule_error(ErrorReason::io_rule_source_invalid));
+  const ErrorDTO disabled_reason =
+      MakeError(kErrorMotionInterruptArmFailed, ErrorReason::io_rule_source_disabled);
   for (std::size_t index = 0; index < global_io_rules_.size(); ++index) {
     const auto& rule = global_io_rule_catalog_->rules[index];
     if (std::none_of(rule.required_signal_sources.begin(), rule.required_signal_sources.end(),
@@ -868,7 +877,7 @@ Result<void> ResourceAddressedExecutionKernel::SetGlobalIoSourcesPlannedDisabled
 Result<void> ResourceAddressedExecutionKernel::arm_pending_global_io_rules_locked() {
   if (!global_io_rule_catalog_) return Result<void>::Ok();
   if (!global_io_rule_service_ || global_io_rules_.size() != global_io_rule_catalog_->rules.size())
-    return Result<void>::Err(global_rule_error("io_global_rule_owner_incomplete"));
+    return Result<void>::Err(global_rule_error(ErrorReason::io_global_rule_owner_incomplete));
   const auto& context = global_io_rule_catalog_->context;
   for (std::size_t index = 0; index < global_io_rules_.size(); ++index) {
     auto& row = global_io_rules_[index];
@@ -883,7 +892,7 @@ Result<void> ResourceAddressedExecutionKernel::arm_pending_global_io_rules_locke
     }
     row.registration = armed.value();  // Retain the actual handle even on a bad response.
     if (!global_rule_registration_matches(armed.value(), context, rule.policy_id))
-      return Result<void>::Err(global_rule_error("io_global_rule_service_identity_mismatch"));
+      return Result<void>::Err(global_rule_error(ErrorReason::io_global_rule_service_identity_mismatch));
     row.qualification_error.reset();
     row.trip_consumed = false;
     row.watched = true;
@@ -900,7 +909,7 @@ Result<bool> ResourceAddressedExecutionKernel::global_io_rule_supersedes_node_lo
   auto node_resources = participant.resources;
   std::sort(node_resources.begin(), node_resources.end());
   const auto node_source = rule_source_order(evidence);
-  if (!node_source) return Result<bool>::Err(global_rule_error("io_rule_ordering_evidence_missing"));
+  if (!node_source) return Result<bool>::Err(global_rule_error(ErrorReason::io_rule_ordering_evidence_missing));
   for (std::size_t index = 0; index < global_io_rules_.size(); ++index) {
     const auto& row = global_io_rules_[index];
     const auto& rule = global_io_rule_catalog_->rules[index];
@@ -927,7 +936,7 @@ Result<bool> ResourceAddressedExecutionKernel::global_io_rule_supersedes_node_lo
       continue;
     }
     const auto source = rule_source_order(actual.value());
-    if (!source) return Result<bool>::Err(global_rule_error("io_rule_ordering_evidence_missing"));
+    if (!source) return Result<bool>::Err(global_rule_error(ErrorReason::io_rule_ordering_evidence_missing));
     if (source_order_less(*source, *node_source) ||
         (!source_order_less(*node_source, *source) &&
          rule.policy_id < node.policy_id)) return Result<bool>::Ok(true);
@@ -1071,7 +1080,7 @@ Result<void> ResourceAddressedExecutionKernel::process_global_io_rule_evidence_l
           continue;
         }
         if (!participant.prepared_participant || !public_row->command_id.nonzero())
-          return Result<void>::Err(global_rule_error("io_global_rule_response_membership_stale"));
+          return Result<void>::Err(global_rule_error(ErrorReason::io_global_rule_response_membership_stale));
         const auto entry = ResolvePreparedIoRuleStopEntry(*participant.ordinary_stop_plan,
                                                           policy.stop_entry_stage_id);
         if (!entry.ok()) return Result<void>::Err(entry.error());
@@ -1155,8 +1164,7 @@ Result<void> ResourceAddressedExecutionKernel::process_global_io_rule_evidence_l
     // A Runner loss makes a key rule's Program values unavailable, like a lost source.
     if (!evidence.source_losses.empty() || evidence.evaluation_error ||
         (program_runner_loss_ && reads_program_keys(policy))) {
-      auto reason = evidence.evaluation_error.value_or(ErrorDTO{kErrorMotionInterruptArmFailed,
-          "Rule input is unavailable", {{"reason", "io_rule_source_unavailable"}}});
+      auto reason = evidence.evaluation_error.value_or(MakeError(kErrorMotionInterruptArmFailed, ErrorReason::io_rule_source_unavailable));
       const auto stopped = stop_scope(candidate_order, true);
       if (!stopped.ok()) return stopped;
       const auto unwatched = unwatch_global_io_rule_locked(index, std::move(reason));
@@ -1182,7 +1190,7 @@ Result<void> ResourceAddressedExecutionKernel::process_global_io_rule_evidence_l
       }
       row.registration = armed.value();
       if (!global_rule_registration_matches(armed.value(), context, policy.policy_id))
-        return Result<void>::Err(global_rule_error("io_global_rule_service_identity_mismatch"));
+        return Result<void>::Err(global_rule_error(ErrorReason::io_global_rule_service_identity_mismatch));
       set_global_io_rule_state_locked(index, IoGlobalRuleState::kClear);
       continue;
     }
@@ -1210,9 +1218,9 @@ Result<void> ResourceAddressedExecutionKernel::process_global_io_rule_evidence_l
 Result<void> ResourceAddressedExecutionKernel::validate_global_io_rule_stop_locked(
     const GlobalInterruptStopSelection& selection) const {
   if (!selection.everything && selection.participants.empty())
-    return Result<void>::Err(global_rule_error("io_global_rule_response_membership_invalid"));
+    return Result<void>::Err(global_rule_error(ErrorReason::io_global_rule_response_membership_invalid));
   if (!global_io_rule_catalog_ || !global_io_rule_service_)
-    return Result<void>::Err(global_rule_error("io_global_rule_response_stale"));
+    return Result<void>::Err(global_rule_error(ErrorReason::io_global_rule_response_stale));
   const auto policy = std::lower_bound(global_io_rule_catalog_->rules.begin(),
       global_io_rule_catalog_->rules.end(), selection.policy_id,
       [](const auto& rule, const auto& id) { return rule.policy_id < id; });
@@ -1223,7 +1231,7 @@ Result<void> ResourceAddressedExecutionKernel::validate_global_io_rule_stop_lock
       std::holds_alternative<IoActivationEverythingScopeDTO>(policy->scope) != selection.everything ||
       (!selection.watch_lost && policy->after_stop == IoRuleAfterStopDTO::kFailNode) !=
           selection.fail_node)
-    return Result<void>::Err(global_rule_error("io_global_rule_response_policy_stale"));
+    return Result<void>::Err(global_rule_error(ErrorReason::io_global_rule_response_policy_stale));
   const auto index = static_cast<std::size_t>(policy - global_io_rule_catalog_->rules.begin());
   const auto& row = global_io_rules_.at(index);
   const bool watching = selection.registration && selection.evidence &&
@@ -1238,16 +1246,16 @@ Result<void> ResourceAddressedExecutionKernel::validate_global_io_rule_stop_lock
              : !row.registration && row.qualification_error && !key_baseline_pending(row, *policy))
       : watching && selection.evidence->trip;
   if (!row.active || !evidence_current)
-    return Result<void>::Err(global_rule_error("io_global_rule_response_evidence_stale"));
+    return Result<void>::Err(global_rule_error(ErrorReason::io_global_rule_response_evidence_stale));
   const GlobalInterruptStopParticipant* previous = nullptr;
   for (const auto& selected : selection.participants) {
     if (previous && std::tie(previous->operation_id, previous->participant_id) >=
                         std::tie(selected.operation_id, selected.participant_id))
-      return Result<void>::Err(global_rule_error("io_global_rule_response_membership_invalid"));
+      return Result<void>::Err(global_rule_error(ErrorReason::io_global_rule_response_membership_invalid));
     previous = &selected;
     const auto* operation = find_active_operation_locked(selected.operation_id);
     if (!operation || operation->ended())
-      return Result<void>::Err(global_rule_error("io_global_rule_response_membership_stale"));
+      return Result<void>::Err(global_rule_error(ErrorReason::io_global_rule_response_membership_stale));
     const auto participant = std::find_if(operation->participants.begin(), operation->participants.end(),
         [&](const auto& value) { return value.slot_owner.participant_id == selected.participant_id; });
     const auto public_row = std::find_if(operation->state.participants.begin(), operation->state.participants.end(),
@@ -1262,10 +1270,10 @@ Result<void> ResourceAddressedExecutionKernel::validate_global_io_rule_stop_lock
         participant->ordinary_stop_plan != selected.plan ||
         public_row == operation->state.participants.end() ||
         public_row->command_id != selected.controller_goal_id)
-      return Result<void>::Err(global_rule_error("io_global_rule_response_membership_stale"));
+      return Result<void>::Err(global_rule_error(ErrorReason::io_global_rule_response_membership_stale));
     const auto entry = ResolvePreparedIoRuleStopEntry(*selected.plan, policy->stop_entry_stage_id);
     if (!entry.ok() || entry.value() != selected.stop_entry)
-      return Result<void>::Err(global_rule_error("io_global_rule_response_plan_stale"));
+      return Result<void>::Err(global_rule_error(ErrorReason::io_global_rule_response_plan_stale));
   }
   return Result<void>::Ok();
 }
@@ -1303,8 +1311,7 @@ Result<void> ResourceAddressedExecutionKernel::set_rule_active(const InterruptPo
         : std::find_if(global_io_rules_.begin(), global_io_rules_.end(),
                        [&](const auto& row) { return row.state.rule_id == rule_id; });
     if (found == global_io_rules_.end())
-      return Result<void>::Err({"rule_unknown", "Rule " + rule_id.value() + " is not in the Deployment",
-                                {{"rule_id", rule_id.value()}}});
+      return Result<void>::Err(rule_unknown_error(rule_id));
     const auto changed = set_global_io_rule_active_locked(
         static_cast<std::size_t>(found - global_io_rules_.begin()), active);
     if (!changed.ok()) return changed;
@@ -1332,9 +1339,7 @@ Result<void> ResourceAddressedExecutionKernel::reset_rule_activation() {
 Result<void> ResourceAddressedExecutionKernel::clear_outside_change(const IoSignalId& output) {
   std::lock_guard lock(state_mutex_);
   if (!io_signal_service_)
-    return Result<void>::Err({"io_signal_unknown", "No I/O signals are installed",
-                              {{"signal_component_id", output.controllable_component_id.value()},
-                               {"signal_name", output.name}}});
+    return Result<void>::Err(MakeError("io_signal_unknown", signal_facts(output)));
   return io_signal_service_->ClearOutsideChange(output);
 }
 
@@ -1342,8 +1347,7 @@ Result<void> ResourceAddressedExecutionKernel::admit_output_write(
     const IoSignalId& output, const bool manual) const {
   std::lock_guard lock(state_mutex_);
   if (auto refusal = cell_latch_refusal_locked()) {
-    refusal->details.emplace("signal_component_id", output.controllable_component_id.value());
-    refusal->details.emplace("signal_name", output.name);
+    refusal->details.Set(signal_facts(output));
     return Result<void>::Err(std::move(*refusal));
   }
   // A manual write waits only while motion executes
@@ -1358,9 +1362,7 @@ Result<void> ResourceAddressedExecutionKernel::admit_output_write(
   if (manual && (!immediate_step_engines_.empty() ||
                  std::any_of(active_operations_.begin(), active_operations_.end(), moving)))
     return Result<void>::Err(
-        {"io_manual_write_motion_executing", "Motion is executing",
-         {{"signal_component_id", output.controllable_component_id.value()},
-          {"signal_name", output.name}}});
+        MakeError("io_manual_write_motion_executing", signal_facts(output)));
   if (!global_io_rule_catalog_) return Result<void>::Ok();
   // Only an `everything` rule covers an output.
   for (std::size_t index = 0; index < global_io_rules_.size(); ++index) {

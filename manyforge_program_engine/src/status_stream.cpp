@@ -69,48 +69,64 @@ using Object = CanonicalValue::Object;
 using link_input::Arena;
 using link_input::Build;
 using link_input::CountOf;
-using link_input::CycleError;
 using link_input::Find;
 using link_input::ObjectOf;
 using link_input::TextOr;
 namespace cat = lk::catalog;
 
-/// Decision 8 (S2-HANDBACK-W2 item 8): a typed error's details go on P2 as
-/// its own HistErrorDetails value, copied from the TypedError's verified
-/// union into the message being encoded (S0c Copy<Union>, an `UnionIn`'s
-/// `built`). The stream encodes each section alone for its comparison and
-/// then the message, each a new message of the one encoder: the copies are
-/// made again right after each Begin (Recopy). At most the cycle's failure,
-/// its prior failure and the command rows (kErrorCopies); the offers'
-/// failure details are a second set (one per leaf, the offers section's).
+/// Decision 8 (S2-HANDBACK-W2 item 8), C18: a typed error goes on P2 whole
+/// (a LinkError member) or as its details (a command row's, an offer's),
+/// copied from the TypedError's verified bytes into the message being
+/// encoded (S0c Copy, an `In`'s `built`). The stream encodes each section
+/// alone for its comparison and then the message, each a new message of the
+/// one encoder: the copies are made again right after each Begin (Recopy).
+/// Each set's count is fixed by the run's image and reserved at its opening
+/// (kErrorCopies, the offers' and the outcome's per leaf): Add never grows.
 class ErrorCopies {
  public:
   void Reserve(const std::size_t count) { entries_.reserve(count); }
   void Clear() noexcept { entries_.clear(); }
+  /// `into` carries `from` whole from the next Recopy on.
+  void Add(lk::LinkErrorIn &into, const lk::LinkError &from) {
+    into.built = {};
+    entries_.push_back(Entry{&into, nullptr, &from});
+  }
   /// `into` carries `from`'s details from the next Recopy on.
-  void Add(lk::UnionIn<lk::HistErrorDetails> &into, const lk::LinkError &from) {
+  void Add(lk::UnionIn<lk::ErrorDetails> &into, const lk::LinkError &from) {
     into.type = from.details_type();
     into.value = nullptr;
-    entries_.push_back(Entry{&into, &from});
+    entries_.push_back(Entry{nullptr, &into, &from});
   }
   /// After the encoder's Begin, before anything is encoded.
   void Recopy(lk::Encoder &encoder) {
     for (const Entry &entry : entries_)
-      entry.into->built = lk::CopyHistErrorDetails(encoder, entry.from->details_type(), entry.from->details());
+      if (entry.error != nullptr)
+        entry.error->built = lk::Copy(encoder, *entry.from);
+      else
+        entry.details->built = lk::CopyErrorDetails(encoder, entry.from->details_type(), entry.from->details());
   }
 
  private:
   struct Entry {
-    lk::UnionIn<lk::HistErrorDetails> *into;
+    lk::LinkErrorIn *error;
+    lk::UnionIn<lk::ErrorDetails> *details;
     const lk::LinkError *from;
   };
   std::vector<Entry> entries_;
 };
 
+/// `error` whole as a LinkError member (its view in the arena), copied by
+/// `copies`.
+[[nodiscard]] inline lk::LinkErrorIn *Whole(Build &b, ErrorCopies &copies, const lk::LinkError &error) {
+  auto *out = b.arena.Make<lk::LinkErrorIn>(1U);
+  copies.Add(*out, error);
+  return out;
+}
+
 /// Whether a typed error has details to show (today's object was not
 /// empty): a details value with at least one member present.
 [[nodiscard]] inline bool HasDetails(const TypedError &error) {
-  if (error.empty() || error.details_type() == lk::HistErrorDetails::NONE)
+  if (error.empty() || error.details_type() == lk::ErrorDetails::NONE)
     return false;
   const auto *table = static_cast<const flatbuffers::Table *>(error.error().details());
   const std::uint8_t *vtable = table->GetVTable();
@@ -121,6 +137,14 @@ class ErrorCopies {
   return false;
 }
 
+/// A failed run's error when neither the owner nor a node gave one
+/// (program_tree_failed, arm none): made once, primed at the stream's
+/// reservation (StatusStream::Reserve), copied like the others.
+[[nodiscard]] inline const TypedError &TreeFailed() {
+  static const TypedError error = TypedError::Make(codes::kProgramTreeFailed);
+  return error;
+}
+
 // The bounds the reservation is sized with (OD-470 (bn) 140), each the
 // rule of its one owner here.
 inline constexpr std::size_t kVector = lk::Encoder::kVectorOverhead;
@@ -128,9 +152,10 @@ inline constexpr std::size_t kString = lk::Encoder::kStringOverhead;
 inline constexpr std::size_t kFinish = lk::Encoder::kFinishOverhead;
 /// runtime.py `_wait_value`: a wait's text is cut to 256 bytes.
 inline constexpr std::size_t kCutBytes = 256U;
-/// failure_details.py `bounded_failure_details`: 2,048 canonical bytes (the
-/// run owner's BoundedFailureDetails).
-inline constexpr std::size_t kBoundedDetailsBytes = BoundedFailureDetails::kCanonicalBytes;
+/// A typed error copied whole (ErrorCopies) when no run gives the bound
+/// (the cycle's own errors before a run opens; a run's opening sizes them,
+/// StatusStreamCounts::error_bytes): the LinkError's constant bound (OD-547).
+inline constexpr std::size_t kCycleErrorBytes = cat::kLinkErrorMaxWireBytes;
 /// RO `node_wait_values`: at most 32 (p2.fbs capacity).
 inline constexpr std::size_t kWaitRows = 32U;
 /// RO's audit keeps the newest 256 events (p2.fbs `audit` capacity).
@@ -296,13 +321,10 @@ class StatusView {
     // beneath a later one. `failed_phase_` has no member in P2CycleError
     // (schema gap, reported): not carried.
     if (c.failure_.has_value()) {
-      lk::P2CycleErrorIn *failure = si::CycleError(b, encoder, *c.failure_);
-      copies.Add(failure->details, c.failure_->error());
-      if (c.prior_scene_failure_.has_value() && c.failure_->code() != codes::kProgramScenePreparationFailed) {
-        lk::P2CycleErrorIn *prior = si::CycleError(b, encoder, *c.prior_scene_failure_);
-        copies.Add(prior->details, c.prior_scene_failure_->error());
-        failure->prior_scene_preparation_failure = prior;
-      }
+      auto *failure = b.arena.Make<lk::P2CycleErrorIn>(1U);
+      failure->error = si::Whole(b, copies, c.failure_->error());
+      if (c.prior_scene_failure_.has_value() && c.failure_->code() != codes::kProgramScenePreparationFailed)
+        failure->prior_scene_preparation_failure = si::Whole(b, copies, c.prior_scene_failure_->error());
       out.failure = failure;
     }
     // OD-457: the failure holds operator commands released, newest first.
@@ -484,6 +506,7 @@ class StatusView {
       c.capture_bytes += capture.node_policies.data[i].instance_id.size();
     for (std::size_t i = 0U; i < capture.owner_identities.size; ++i)
       c.capture_bytes += capture.owner_identities.data[i].application_start_id.size();
+    c.error_bytes = o.error_bytes_;
     return c;
   }
 
@@ -572,7 +595,7 @@ class StatusView {
   }
 
   /// RO StatusObject's reason, failures, Halt and end.
-  [[nodiscard]] static const lk::P2RunOutcomeIn *Outcome(Build &b, const RunOwner &o) {
+  [[nodiscard]] static const lk::P2RunOutcomeIn *Outcome(Build &b, si::ErrorCopies &copies, const RunOwner &o) {
     auto *out = b.arena.Make<lk::P2RunOutcomeIn>(1U);
     // operation_failures: each held operation's row, then a failed run's own.
     const bool own_failure = o.state_ == RunState::kFailed && o.last_failure_.has_value() && o.failed_row_.present;
@@ -581,61 +604,57 @@ class StatusView {
     std::size_t at = 0U;
     for (std::size_t slot = 0U; slot < o.operation_failures_.size(); ++slot)
       if (const OperationFailureRow &row = o.operation_failures_[slot]; row.present)
-        FailureRow(b, *o.ids_[slot], row, row.operator_facing_run_revision, failures[at++]);
+        FailureRow(b, copies, *o.ids_[slot], row, row.operator_facing_run_revision, failures[at++]);
     if (own_failure)
-      FailureRow(b, o.last_failure_->first, o.failed_row_, o.revision_, failures[at++]);
+      FailureRow(b, copies, o.last_failure_->first, o.failed_row_, o.revision_, failures[at++]);
     out->operation_failures = {failures, rows};
-    // The run's reason (program_run_owner.py `_set_reason`).
+    // The run's reason (program_run_owner.py `_set_reason`), OD-520 (4): the
+    // typed error whole when there is one, else its code alone (an operator
+    // Stop's intervention decided on no cause).
+    const TypedError *error = nullptr;
     std::optional<std::string_view> reason_code;
-    std::string_view message;
     const lk::P2FailureOriginIn *origin = nullptr;
-    // The failure whose details are shown: its typed bounded details, kept
-    // by the run owner beside it (BoundedFailureDetails, OD-498 (a) A6).
-    const BoundedFailureDetails *details = nullptr;
     std::string_view failed_node;
     if (o.reason_.has_value() && o.state_ != RunState::kSucceeded) {
-      reason_code = o.reason_->code();
-      message = o.reason_->message();
+      error = &*o.reason_;
       auto *runner = b.arena.Make<lk::P2FailureOriginIn>(1U);
       runner->kind = lk::P2FailureOriginKind::program_runner;
       origin = runner;
-      details = &o.reason_details_;
     } else {
       const std::string *node = nullptr;
       const NodeFailure *failure = nullptr;
       if (o.state_ == RunState::kFailed && o.last_failure_.has_value()) {
         node = &o.last_failure_->first;
         failure = &o.last_failure_->second;
-        details = &o.last_failure_details_;
       } else if (o.state_ == RunState::kInterventionRequired) {
         for (const auto &[id, record] : o.nodes_)
           if (record.failure_hold.has_value()) {
             node = &id;
             failure = &*record.failure_hold;
-            details = &record.failure_details;
             break;
           }
+        // The Stop's cause carries the reason's code (stop_outcome.cpp
+        // OperationSnapshotFromFacts): the cause whole, else the code.
         if (failure == nullptr)
           for (const auto &[id, record] : o.nodes_)
             if (record.hold.has_value() && record.offer_id != 0U && record.hold->outcome.reason_code.has_value()) {
-              reason_code = std::string_view(*record.hold->outcome.reason_code);
-              message = record.hold->outcome.message.has_value() ? std::string_view(*record.hold->outcome.message)
-                                                                 : std::string_view();
+              if (!record.hold->outcome.cause.empty())
+                error = &record.hold->outcome.cause;
+              else
+                reason_code = std::string_view(*record.hold->outcome.reason_code);
               break;
             }
       }
       if (failure != nullptr) {
-        reason_code = failure->code();
-        message = failure->message();
+        error = failure;
         origin = NodeOrigin(b, o, *node, *failure);
         failed_node = *node;
       }
     }
-    out->reason_code = reason_code;
-    out->message = message;
+    const lk::LinkErrorIn *error_in = error != nullptr ? si::Whole(b, copies, error->error()) : nullptr;
+    out->error = error_in;
+    out->reason_code = error_in == nullptr ? reason_code : std::nullopt;
     out->origin = origin;
-    if (details != nullptr && !details->empty())
-      out->details = FailureDetails(b, *details);
     // F3's Halt cause while halting or halted.
     const lk::ProgramRunHold *hold = RunHold(o);
     if ((o.state_ == RunState::kHalting || o.state_ == RunState::kHalted) && hold != nullptr &&
@@ -657,11 +676,8 @@ class StatusView {
       end->details = b.arena.Make<lk::P2RunCompletedDetailsIn>(1U);
       out->run_end = {lk::P2RunEnd::completed, end};
     } else if (o.state_ == RunState::kFailed) {
-      auto *error = b.arena.Make<lk::P2RunEndErrorIn>(1U);
-      error->code = reason_code.value_or(std::string_view(codes::kProgramTreeFailed));
-      error->message = message;
       auto *details_in = b.arena.Make<lk::P2RunFailedDetailsIn>(1U);
-      details_in->error = error;
+      details_in->error = error_in != nullptr ? error_in : si::Whole(b, copies, si::TreeFailed().error());
       if (!failed_node.empty())
         details_in->node_instance_id = failed_node;
       auto *end = b.arena.Make<lk::P2RunFailedIn>(1U);
@@ -863,9 +879,13 @@ class StatusView {
       const std::string &node = *o.ids_[slot];
       if ((entry & 1U) != 0U) {
         const RunOwner::NodeRecord &record = *o.records_[slot];
-        const lk::P2RecoveryOfferIn *offer =
-            Offer(b, copies, o.offer_memo_.at(node).second,
-                  record.failure_hold.has_value() ? &*record.failure_hold : nullptr);
+        // The typed error the offer's reason names (C18): the held failure,
+        // else the Stop's cause (its code is the reason's,
+        // stop_outcome.cpp OperationSnapshotFromFacts).
+        const TypedError *reason = record.failure_hold.has_value() ? &*record.failure_hold : nullptr;
+        if (reason == nullptr && record.hold.has_value() && !record.hold->outcome.cause.empty())
+          reason = &record.hold->outcome.cause;
+        const lk::P2RecoveryOfferIn *offer = Offer(b, copies, o.offer_memo_.at(node).second, reason);
         if ((entry & 2U) != 0U) {
           first_failure = first_failure != nullptr ? first_failure : offer;
           lk::P2RecoveryHoldIn &hold = hold_rows[hold_at++];
@@ -1214,18 +1234,10 @@ class StatusView {
       auto *end = b.arena.Make<lk::P2CommandEndIn>(1U);
       end->outcome =
           b.Enum<lk::P2CommandOutcome>(CycleOwner::RowOutcome(row, row.refusal), lk::EnumNamesP2CommandOutcome());
-      if (row.refusal.has_value()) {
-        end->code = row.refusal->code();
-        if (si::HasDetails(*row.refusal)) {
-          if (copies != nullptr) {
-            copies->Add(end->details, row.refusal->error());
-          } else {
-            const lk::LinkError &verified = row.refusal->error();
-            end->details.type = verified.details_type();
-            end->details.built = lk::CopyHistErrorDetails(encoder, verified.details_type(), verified.details());
-          }
-        }
-      }
+      // The refusal whole (C18, C19); null exactly when succeeded.
+      if (row.refusal.has_value())
+        end->error = copies != nullptr ? si::Whole(b, *copies, row.refusal->error())
+                                       : link_input::ErrorCopy(b, encoder, *row.refusal);
       end->finished_at_ns = static_cast<std::int64_t>(*row.finished_at);
       out.end = end;
     }
@@ -1249,7 +1261,7 @@ class StatusView {
 
   /// One `operation_failures` row (RO OperationFailureRow over SO FailureFact):
   /// the node's typed row, shown with `run_revision`.
-  static void FailureRow(Build &b, const std::string &node, const OperationFailureRow &row,
+  static void FailureRow(Build &b, si::ErrorCopies &copies, const std::string &node, const OperationFailureRow &row,
                          const std::uint64_t run_revision, lk::P2OperationFailureIn &out) {
     out.node_instance_id = std::string_view(node);
     out.node_attempt_id = row.node_attempt_id;
@@ -1261,10 +1273,7 @@ class StatusView {
     for (std::size_t i = 0U; i < row.resource_ids.size(); ++i)
       resources[i] = row.resource_ids[i];
     out.resource_ids = {resources, row.resource_ids.size()};
-    auto *text = b.arena.Make<lk::P2OperationFailureTextIn>(1U);
-    text->code = row.code;
-    text->message = row.message;
-    out.failure = text;
+    out.failure = si::Whole(b, copies, row.failure.error());
     auto *facts = b.arena.Make<lk::P2TerminalFactIn>(row.terminal_facts.size());
     for (std::size_t i = 0U; i < row.terminal_facts.size(); ++i) {
       facts[i].kind = row.terminal_facts[i].kind;
@@ -1349,46 +1358,17 @@ class StatusView {
              assessment->status() == lk::RecoveryAssessmentStatus::unavailable);
   }
 
-  /// P2FailureDetails from the run owner's typed BoundedFailureDetails
-  /// (p2.fbs: the text keys, the typed `reference` and `retryable`; OD-498
-  /// (a) A6/D3). Every member is typed: no input leaves the frame unmapped.
-  [[nodiscard]] static const lk::P2FailureDetailsIn *FailureDetails(Build &b, const BoundedFailureDetails &details) {
-    auto *out = b.arena.Make<lk::P2FailureDetailsIn>(1U);
-    const auto text = [&](const std::size_t index) -> std::optional<std::string_view> {
-      const std::string *value = details.Text(index);
-      return value != nullptr ? std::optional<std::string_view>(*value) : std::nullopt;
-    };
-    out->reason = text(0U);
-    out->reference_type = text(1U);
-    if (const auto reference = details.Reference()) {
-      auto *in = b.arena.Make<lk::P2FailureReferenceIn>(1U);
-      in->component_id = reference->component_id;
-      in->signal_name = reference->signal_name;
-      out->reference = in;
-    }
-    out->reference_id = text(3U);
-    out->input_problem = text(4U);
-    out->path = text(5U);
-    out->source_kind = text(6U);
-    out->source_reference = text(7U);
-    out->rule_id = text(8U);
-    out->component_id = text(9U);
-    out->retryable = details.Retryable();
-    out->required_action = text(11U);
-    return out;
-  }
-
-  /// `manyforge.cycle_recovery_offer.v6` from the memo's wire (RO OfferOf);
+  /// `manyforge.cycle_recovery_offer.v7` from the memo's wire (RO OfferOf);
   /// a failure offer's details are its held failure's own (decision 8: the
-  /// TypedError's HistErrorDetails, copied by `copies`).
+  /// TypedError's reason and details, copied by `copies`).
   [[nodiscard]] static const lk::P2RecoveryOfferIn *Offer(Build &b, si::ErrorCopies &copies, const Object &wire,
                                                           const NodeFailure *failure) {
     auto *out = b.arena.Make<lk::P2RecoveryOfferIn>(1U);
     const auto text = [&](const char *name) { return b.Text(si::Find(wire, name)); };
     const auto count = [&](const char *name) { return b.Count(si::Find(wire, name)); };
-    if (text("schema_version") != "manyforge.cycle_recovery_offer.v6")
+    if (text("schema_version") != "manyforge.cycle_recovery_offer.v7")
       b.unmapped = true;
-    out->schema_version = lk::P2RecoveryOfferSchema::v6;
+    out->schema_version = lk::P2RecoveryOfferSchema::v7;
     out->offer_id = text("offer_id");
     out->offer_revision = count("offer_revision");
     out->generated_at_ns = count("generated_at_ns");
@@ -1439,9 +1419,11 @@ class StatusView {
         si::Find(manual, "disabled_reason_code"), lk::EnumNamesP2ManualResultDisabledReason());
     out->manual_result = manual_in;
     out->reason_code = text("reason_code");
-    out->message = text("message");
-    if (failure != nullptr && si::HasDetails(*failure))
-      copies.Add(out->details, failure->error());
+    if (failure != nullptr) {
+      out->reason = failure->reason();
+      if (si::HasDetails(*failure))
+        copies.Add(out->details, failure->error());
+    }
     if (const Object *origin = si::ObjectOf(si::Find(wire, "origin")); origin != nullptr) {
       auto *origin_in = b.arena.Make<lk::P2FailureOriginIn>(1U);
       origin_in->kind =
@@ -1797,6 +1779,9 @@ struct Pending {
   // The run's sections (full: all of them, change forms throughout).
   bool full{false};
   bool scalars{false};
+  /// A scalar other than the node status and values revisions moved (the
+  /// run's revision, state, tree status, settlement count).
+  bool scalars_transition{false};
   lk::P2RunScalarsIn scalars_in{};
   bool outcome_computed{false};
   bool outcome{false};
@@ -1877,6 +1862,9 @@ inline constexpr std::size_t kCommandRows = kMaximumEndedCommandRows + 1U;
 /// ErrorCopies: the cycle's failure and its prior one, and each command row's
 /// refusal.
 inline constexpr std::size_t kErrorCopies = 2U + kCommandRows;
+/// The outcome's errors copied whole: a failure row per leaf and the failed
+/// run's own, the reason, the end's (the reason's, or program_tree_failed).
+[[nodiscard]] constexpr std::size_t kOutcomeErrors(const std::size_t leaves) { return leaves + 3U; }
 /// The cycle's rows with content: the command rows, the failure and the
 /// scene preparation failure beneath it, the releases, the cycle's texts.
 inline constexpr std::size_t kCycleContentRows = kCommandRows + 2U + kMaximumFailureReleases + 1U;
@@ -1960,7 +1948,7 @@ struct Plan {
 };
 
 /// CO Frame's cycle (StatusView::Cycle), at its caps.
-[[nodiscard]] Tally CycleTally() {
+[[nodiscard]] Tally CycleTally(const std::size_t error_bytes) {
   Tally t;
   t.Wire(cat::kMinWireBytesP2CycleScalars + kFinish)
       .Each<lk::P2RunnerCommandsIn>(1U)
@@ -1969,7 +1957,9 @@ struct Plan {
       .Each<lk::P2CommandEndIn>(kCommandRows, cat::kMinWireBytesP2CommandEnd)
       .Wire(kCommandRows * kDecimalBytes)
       .Views(kCommandRows * kDecimalBytes)
-      .Each<lk::P2CycleErrorIn>(2U, cat::kMinWireBytesP2CycleError)
+      .Each<lk::P2CycleErrorIn>(1U, cat::kMinWireBytesP2CycleError)
+      .Each<lk::LinkErrorIn>(kErrorCopies)
+      .Wire(kErrorCopies * error_bytes)
       .Make<lk::P2FailureReleaseIn>(kMaximumFailureReleases, cat::kElementBytesP2CycleScalarsFailureReleases)
       .Each<lk::P2ResetOptionsIn>(1U, cat::kMinWireBytesP2ResetOptions)
       .Each<lk::P2ResetPositionAvailabilityIn>(1U)
@@ -1987,7 +1977,7 @@ struct Plan {
 /// node statuses, the controls, the full forms' ids and copies.
 [[nodiscard]] Plan PlanFor(const std::optional<StatusStreamCounts> &run) {
   Plan plan;
-  Tally all = CycleTally();
+  Tally all = CycleTally(run.has_value() ? run->error_bytes : kCycleErrorBytes);
   plan.sections[kCycleBytes] = all.wire;
   all.Wire(cat::kMinWireBytesP2Frame + cat::kMinWireBytesP2Snapshot + cat::kMinWireBytesP2Delta +
            cat::kMinWireBytesP2RunClosed + kFinish);
@@ -2002,24 +1992,23 @@ struct Plan {
     const std::size_t offer_rows = 1U + c.robots;
     std::array<Tally, kSectionCount> s{};
     // The outcome: a failure row per leaf and the failed run's own, the
-    // reason's origin and bounded details, the Halt, the end.
+    // reason's error whole and its origin, the Halt, the end (its error the
+    // reason's, else program_tree_failed). Each error copied whole is at
+    // most the run's LinkError (C2: reserved here).
     s[kOutcomeBytes]
         .Wire(cat::kMinWireBytesP2RunOutcome + kFinish)
         .Each<lk::P2RunOutcomeIn>(1U)
         .Make<lk::P2OperationFailureIn>(leaves + 1U, cat::kElementBytesP2RunOutcomeOperationFailures)
         .Each<lk::P2OperationRefIn>(leaves + 1U)
-        .Each<lk::P2OperationFailureTextIn>(leaves + 1U)
+        .Each<lk::LinkErrorIn>(kOutcomeErrors(leaves))
+        .Wire(kOutcomeErrors(leaves) * c.error_bytes)
         .Each<lk::P2FailureOriginIn>(1U, cat::kMinWireBytesP2FailureOrigin)
-        .Each<lk::P2FailureDetailsIn>(1U, cat::kMinWireBytesP2FailureDetails)
-        .Each<lk::P2FailureReferenceIn>(1U, cat::kMinWireBytesP2FailureReference)
-        .Wire(kBoundedDetailsBytes)
         .Each<lk::P2RunHaltIn>(1U, cat::kMinWireBytesP2RunHalt)
         .Wire(kEndArmBytes)
         .Each<lk::P2RunCellFaultDetailsIn>(1U)
         .Each<lk::P2RunCellFaultIn>(1U)
         .Each<lk::P2RunCompletedIn>(1U)
         .Each<lk::P2RunCompletedDetailsIn>(1U)
-        .Each<lk::P2RunEndErrorIn>(1U)
         .Each<lk::P2RunFailedDetailsIn>(1U)
         .Each<lk::P2RunFailedIn>(1U)
         .Each<lk::P2RunStoppedDetailsIn>(1U)
@@ -2061,6 +2050,7 @@ struct Plan {
         .Make<lk::P2OperatorQuestionIn>(leaves, cat::kElementBytesP2OffersOperatorQuestions)
         .Content(leaves)
         .Each<lk::P2RecoveryOfferIn>(leaves, offer)
+        .Wire(leaves * c.error_bytes)  // each offer's reason's details (ErrorCopies)
         .Each<lk::P2RecoveryFencesIn>(leaves)
         .Make<lk::P2RecoveryOfferActionRowIn>(leaves * kOfferActions, 0U, leaves)
         .Each<lk::P2ManualResultAvailabilityIn>(leaves)
@@ -2129,6 +2119,7 @@ struct StatusStream::State {
   State() {
     Reserve(si::PlanFor(std::nullopt));
     copies.Reserve(si::kErrorCopies);
+    static_cast<void>(si::TreeFailed());  // made here, not on a failure
   }
 
   /// OD-470 (bn) 140: the buffers for `plan`, replacing the previous run's
@@ -2161,6 +2152,7 @@ struct StatusStream::State {
   /// the cycle section's, and the offers section's (one per leaf).
   si::ErrorCopies copies;
   si::ErrorCopies offer_copies;
+  si::ErrorCopies outcome_copies;
   std::uint64_t sequence{0U};
   lk::EncodeError refused{lk::EncodeError::kNone};
   si::Baseline base;
@@ -2180,11 +2172,13 @@ struct StatusStream::State {
   template <class In>
   [[nodiscard]] std::span<const std::uint8_t> Alone(const In &in) {
     encoder->Begin();
-    // The errors' copies are the cycle section's only (ErrorCopies).
+    // The errors' copies: each section's own (ErrorCopies).
     if constexpr (std::is_same_v<In, lk::P2CycleScalarsIn>)
       copies.Recopy(*encoder);
     if constexpr (std::is_same_v<In, lk::P2OffersIn>)
       offer_copies.Recopy(*encoder);
+    if constexpr (std::is_same_v<In, lk::P2RunOutcomeIn>)
+      outcome_copies.Recopy(*encoder);
     const auto root = lk::Encode(*encoder, in);
     const auto bytes = encoder->Finish(root, nullptr);
     if (encoder->failed() && refused == lk::EncodeError::kNone)
@@ -2198,12 +2192,13 @@ struct StatusStream::State {
     encoder->Begin();
     copies.Clear();
     offer_copies.Clear();
+    outcome_copies.Clear();
     refused = lk::EncodeError::kNone;
     si::Pending &p = pending;
     p.cycle = false;
     p.run = si::RunChange::kNone;
     p.owner = nullptr;
-    p.full = p.scalars = p.outcome_computed = p.outcome = p.statuses = false;
+    p.full = p.scalars = p.scalars_transition = p.outcome_computed = p.outcome = p.statuses = false;
     p.since_computed = p.since = p.waits = p.look_ahead = p.control = false;
     p.offers_computed = p.offers = p.selections_computed = p.selections = false;
     p.outcome_in = nullptr;
@@ -2229,20 +2224,24 @@ struct StatusStream::State {
     StatusView::Scalars(o, p.scalars_in);
     const lk::P2RunScalarsIn &s = p.scalars_in;
     const lk::P2RunScalarsIn &was = base.scalars;
-    p.scalars = full || s.run_revision != was.run_revision || s.state != was.state ||
-                s.tree_status != was.tree_status || s.node_status_revision != was.node_status_revision ||
-                s.active_operation_count != was.active_operation_count || s.values_revision != was.values_revision;
+    p.scalars_transition = full || s.run_revision != was.run_revision || s.state != was.state ||
+                           s.tree_status != was.tree_status ||
+                           s.active_operation_count != was.active_operation_count;
+    p.scalars = p.scalars_transition || s.node_status_revision != was.node_status_revision ||
+                s.values_revision != was.values_revision;
     // OD-470 (bn) 140: a section's views are dropped again when it is
     // unchanged (only the changed ones' are encoded).
     // Outcome: built when its inputs moved.
     if (full || !StatusView::SameOutcome(base.outcome_key, o)) {
       p.outcome_computed = true;
       const si::Arena::Mark mark = arena.Here();
-      p.outcome_in = StatusView::Outcome(b, o);
+      p.outcome_in = StatusView::Outcome(b, outcome_copies, o);
       StatusView::TakeOutcome(p.outcome_key, o);
       p.outcome = sections.Differs(si::kOutcomeBytes, Alone(*p.outcome_in)) || full;
-      if (!p.outcome)
+      if (!p.outcome) {
         arena.Rewind(mark);
+        outcome_copies.Clear();
+      }
     }
     // Node statuses: visited when the revision moved, by rank.
     const std::size_t nodes = StatusView::NodeCount(tables);
@@ -2419,6 +2418,7 @@ struct StatusStream::State {
     StatusView::Open(tables, *owner);
     ReserveLeaves(StatusView::LeafCount(*owner), p.since_ranks, p.wait_ranks, p.offer_entries);
     offer_copies.Reserve(StatusView::LeafCount(*owner));
+    outcome_copies.Reserve(si::kOutcomeErrors(StatusView::LeafCount(*owner)));
     Reserve(si::PlanFor(StatusView::CountsOf(tables, *owner)));
   }
 
@@ -2558,6 +2558,7 @@ std::span<const std::uint8_t> StatusStream::Snapshot(const CycleOwner &cycle) {
   s.encoder->Begin();
   s.copies.Recopy(*s.encoder);
   s.offer_copies.Recopy(*s.encoder);
+  s.outcome_copies.Recopy(*s.encoder);
   const auto root = lk::Encode(*s.encoder, frame);
   const auto bytes = s.encoder->Finish(root, lk::P2FrameIdentifier());
   if (bytes.empty())
@@ -2567,7 +2568,7 @@ std::span<const std::uint8_t> StatusStream::Snapshot(const CycleOwner &cycle) {
   return bytes;
 }
 
-std::optional<lk::P2EventClass> StatusStream::Prepare(const CycleOwner &cycle) {
+std::optional<StatusChange> StatusStream::Prepare(const CycleOwner &cycle) {
   State &s = *state_;
   s.Begin();
   s.OpenRun(cycle, false);
@@ -2587,11 +2588,30 @@ std::optional<lk::P2EventClass> StatusStream::Prepare(const CycleOwner &cycle) {
     s.Commit();  // the gates' keys only
     return std::nullopt;
   }
-  // I-088: progress when only wait values moved (OD-467 (f)).
-  const bool progress = !p.cycle && p.run == si::RunChange::kChanged && p.waits && !p.scalars && !p.outcome &&
-                        !p.statuses && !p.since && !p.look_ahead && !p.control && !p.offers && !p.selections;
-  p.event_class = progress ? lk::P2EventClass::node_progress : lk::P2EventClass::critical;
-  return p.event_class;
+  const bool run_changed = !p.cycle && p.run == si::RunChange::kChanged;
+  // Runtime controls beyond audit appends (and their revision): retry counts.
+  const bool controls_moved = p.control && p.retry_rows.size != 0U;
+  // When it is sent (OD-467 (f), I-088; 0.4.2 ClassifyStatusChange): progress
+  // when only wait values, the values revision (a committed value, W13) or
+  // audit appends moved (maintainer, 2026-12-14: audit-only as 0.4.2),
+  // within NM-7's window; anything else is a transition, sent at once.
+  const bool progress = run_changed && !p.scalars_transition && !p.outcome && !p.statuses && !p.since &&
+                        !p.look_ahead && !controls_moved && !p.offers && !p.selections;
+  // Its event_class (0.4.2 IsCriticalChange, program_cycle.py
+  // `program_cycle_event_class`: the GUI coalesces `node_progress`):
+  // `critical` when the cycle, the run shown, its state, outcome, retry
+  // counts, offers or groups changed, or a node held, stopping, failed or
+  // interrupted; routine node progress (idle, running, success, running-
+  // since, look-ahead, wait values, values revision, audit appends) is
+  // `node_progress`.
+  bool routine = run_changed && !p.scalars_transition && !p.outcome && !controls_moved && !p.offers && !p.selections;
+  for (std::size_t i = 0U; routine && i < p.status_changes.size; ++i) {
+    const lk::P2NodeStatus status = p.status_changes.data[i].status;
+    routine = status == lk::P2NodeStatus::idle || status == lk::P2NodeStatus::running ||
+              status == lk::P2NodeStatus::success;
+  }
+  p.event_class = routine ? lk::P2EventClass::node_progress : lk::P2EventClass::critical;
+  return progress ? StatusChange::kProgress : StatusChange::kTransition;
 }
 
 std::span<const std::uint8_t> StatusStream::Encode() {
@@ -2659,6 +2679,7 @@ std::span<const std::uint8_t> StatusStream::Encode() {
   s.encoder->Begin();
   s.copies.Recopy(*s.encoder);
   s.offer_copies.Recopy(*s.encoder);
+  s.outcome_copies.Recopy(*s.encoder);
   const auto root = lk::Encode(*s.encoder, frame);
   const auto bytes = s.encoder->Finish(root, lk::P2FrameIdentifier());
   if (bytes.empty())

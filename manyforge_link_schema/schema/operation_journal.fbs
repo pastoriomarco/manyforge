@@ -399,7 +399,7 @@ table HistJournalOperationParticipant {
   /// SOJ:978-994, same 9 members
   stop:ParticipantStopObservation (nullable);
   /// SOJ:434-448 {code, details (string map), message}; no producer
-  terminal_error:ExecutionError (nullable);
+  terminal_error:LinkError (nullable);
   /// SOJ:1032-1033, 450-457
   terminal_fact:ParticipantTerminalFact (omittable);
 }
@@ -465,7 +465,7 @@ table HistJournalRuntimeScaleStatusParticipantsItem {
   controllable_component_id:string (required);
   controller_goal_id:ControllerGoalId (required);
   controller_topology_id:string (required);
-  error:ExecutionError (nullable);
+  error:LinkError (nullable);
   participant_id:OperationParticipantId (required);
   resources:[string] (required);
   scaling_domain_id:string (required);
@@ -599,7 +599,7 @@ table HistInterruptRuleStateV1 {
   /// SOJ:2399-2412
   triggering_acquisition:RuleTriggeringAcquisition (nullable);
   /// SOJ:2421-2422, exactly when state == unknown (HAC:577-585)
-  unavailable_reason:ExecutionError (omittable);
+  unavailable_reason:LinkError (omittable);
 }
 
 /// active_tcp_change_v3.

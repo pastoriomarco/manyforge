@@ -75,7 +75,7 @@ class _ManagerSceneTransport:
         reply = self._gateway.manager("component_frame_lookup", dict(body))
         if isinstance(reply, Mapping) and reply.get("ok") is not True:
             error = reply.get("error") or {}
-            failure = RuntimeError(error.get("message", "component frame lookup refused"))
+            failure = RuntimeError(f"component frame lookup refused: {error.get('code')}")
             failure.code = error.get("code")  # type: ignore[attr-defined]
             raise failure
         # The Manager's run-start read envelope {api_version, ok, read, value}.

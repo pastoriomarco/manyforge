@@ -2,7 +2,11 @@
 // Field names are the contract's, unchanged; the backend owns every value and
 // the GUI only presents it.
 
-/** A typed error as it crosses every layer: a catalogue code and a message. */
+/**
+ * The Composer's ApplyResult row error (apply_orchestration.py `run_apply`):
+ * a catalogue code and the Composer's composed text. Every other wire error
+ * is a TypedError (LinkError).
+ */
 export interface CodedError {
   code: string;
   message: string;
@@ -32,39 +36,89 @@ export type ComponentAction = string;
 export const FAULT_OPERATOR_ACTIONS = ['enable', 'recover', 'none'] as const;
 export type FaultOperatorAction = typeof FAULT_OPERATOR_ACTIONS[number];
 
+/**
+ * Text that entered ManyForge from outside (a controller's text, a process's
+ * output tail): bounded, with its cut marked; `history_event_id` names the
+ * History record that keeps the whole text.
+ */
+export interface ExternalText {
+  text: string;
+  cut: boolean;
+  history_event_id?: number;
+}
+
+/** A state's or latch cause's reason: its typed code only; the catalogue renders the text. */
+export interface ReasonCode {
+  code: string;
+}
+
+/** The details of a `fault_process_exited` fault (the `component_fault` arm). */
+export interface FaultProcessExitedDetails {
+  component_id?: string;
+  controllers_sha256?: string;
+  core_dumped?: boolean;
+  exit_status?: number;
+  fault_code?: string;
+  fault_reason?: string;
+  missing_services?: string[];
+  missing_topic_samples?: string[];
+  pid?: number;
+  robot_description_sha256?: string;
+}
+
+/** A typed cause one level down: the component's fault or stop behind an error. */
+export interface TypedCause {
+  code: string;
+  reason?: string | null;
+  producer: string;
+  external_text?: ExternalText;
+  /** The record that holds this error whole (LinkError.reference). */
+  reference?: Record<string, unknown>;
+}
+
+/** One typed error as the producer sends it: code, reason, typed details, producer and typed cause. */
+export interface TypedError extends TypedCause {
+  details: Record<string, unknown>;
+  cause?: TypedCause;
+}
+
 export interface Fault {
   code: string;
-  message: string;
+  /** The ErrorReason token behind the code. */
+  reason?: string;
   clearable: boolean;
   operator_action: FaultOperatorAction;
   vendor_code?: string;
-  vendor_text?: string;
+  /** The controller's text, or a launch's process output tail. */
+  external_text?: ExternalText;
   /** On an owner's fault, the members it concerns. */
   concerns?: string[];
   since_ns: number;
-  /** The UTC time of the same instant, nanoseconds as decimal text; absent from older owners. */
+  /** The UTC time of the same instant, nanoseconds as decimal text. */
   since_utc_ns?: string;
-  /** A launch fault's last lines of the launched process's output (details `output_tail`). */
-  output_tail?: string;
+  /** Only `fault_process_exited` carries details. */
+  details?: FaultProcessExitedDetails;
 }
 
 /** An emergency stop the component reports (a stop, not a fault). */
 export interface ComponentStop {
   code: 'estop';
-  message: string;
   since_ns: number;
-  /** The UTC time of the same instant, nanoseconds as decimal text; absent from older owners. */
+  /** The UTC time of the same instant, nanoseconds as decimal text. */
   since_utc_ns?: string;
   vendor_code?: string;
-  vendor_text?: string;
+  external_text?: ExternalText;
 }
 
 export const ACTION_OUTCOMES = ['succeeded', 'failed', 'unknown'] as const;
 export type ActionOutcome = typeof ACTION_OUTCOMES[number];
 
-export interface ActionError extends CodedError {
+export interface ActionError {
+  code: string;
+  reason?: string;
   vendor_code?: string;
-  vendor_text?: string;
+  external_text?: ExternalText;
+  cause?: TypedCause;
 }
 
 /** One step of a Recover-and-enable action, in order. */
@@ -101,7 +155,7 @@ export interface ComponentState {
   lifecycle: ComponentLifecycle;
   fault?: Fault;
   stop?: ComponentStop;
-  reason?: CodedError;
+  reason?: ReasonCode;
   activity: ComponentActivity;
   streams: ComponentStream[];
   capabilities: ComponentCapability[];
@@ -144,7 +198,7 @@ export interface CellLatch {
     fault?: Fault;
     stop?: ComponentStop;
     /** Why its activity is unknown, e.g. `stop_unconfirmed` after a Stop that ended uncontained. */
-    reason?: CodedError;
+    reason?: ReasonCode;
   }[];
 }
 
@@ -154,12 +208,11 @@ export type RecoveryEligibility = typeof RECOVERY_ELIGIBILITIES[number];
 /** What stands between a component and Enable, as the operator confirms it. */
 export interface RecoveryCause {
   code: string;
-  message: string;
-  vendor_code: string | null;
-  vendor_text: string | null;
   clearable: boolean;
   operator_action: FaultOperatorAction;
   concerns: string[];
+  vendor_code?: string;
+  external_text?: ExternalText;
 }
 
 export interface RecoveryComponent {
@@ -209,7 +262,7 @@ export interface SignalSample {
 
 export interface SetOutputResult {
   outcome: ActionOutcome;
-  error?: CodedError;
+  error?: TypedError;
 }
 
 /** The core-held signal derived for every eligible output. */
@@ -223,7 +276,8 @@ export function ioSignalId(controllableComponentId: string, signalName: string):
   return `${controllableComponentId}/${signalName}`;
 }
 
-export interface RunBlockedReason extends CodedError {
+export interface RunBlockedReason {
+  code: string;
   component_id?: string;
   rule_id?: string;
   signal_id?: string;
@@ -231,6 +285,8 @@ export interface RunBlockedReason extends CodedError {
   scope?: string;
   /** `rule_holds` with scope execution_groups: the components it holds. */
   component_ids?: string[];
+  /** `component_unhealthy` / `cell_latched`: the component's fault or stop behind it. */
+  cause?: TypedCause;
 }
 
 export interface RunReadiness {
@@ -248,7 +304,7 @@ export interface ProgramRunEnd {
   end_reason: RunEndReason;
   details: {
     node_instance_id?: string;
-    error?: CodedError;
+    error?: TypedError;
     stopped_by?: 'operator' | 'rule';
     rule_id?: string;
     component_id?: string;

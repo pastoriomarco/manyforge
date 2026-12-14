@@ -95,7 +95,12 @@ TEST(Od499P8, TheRunsCaptureRefusesAnL2NodeThatBreaksAGroup) {
   ASSERT_TRUE(std::holds_alternative<TypedError>(captured));
   const TypedError &error = std::get<TypedError>(captured);
   EXPECT_EQ(error.code(), core::error_codes::kProgramCaptureResolutionFailed);
-  EXPECT_NE(std::string(error.message()).find("'contact'"), std::string::npos) << error.message();
+  EXPECT_EQ(error.reason(), std::optional<ErrorReason>(ErrorReason::captured_program_unreadable));
+  const auto *details = error.error().details_as_program_node();
+  ASSERT_NE(details, nullptr);
+  ASSERT_NE(details->problem(), nullptr);
+  EXPECT_EQ(details->problem()->path()->string_view(), "move.parameters");
+  EXPECT_EQ(details->problem()->problem(), link::ProblemKind::not_allowed);
 
   const L2Node one(Move(false, true));
   EXPECT_TRUE(std::holds_alternative<AttemptInputRequest>(

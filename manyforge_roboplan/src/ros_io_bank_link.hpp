@@ -27,10 +27,14 @@ namespace manyforge::roboplan_backend {
 [[nodiscard]] std::string io_bank_topic_prefix(const std::string &component_id);
 
 /// The bank's ROS entities, created and destroyed only through the
-/// component's ROS entity owner. The state subscription runs in a
-/// time-critical group (its inputs feed interrupt rules); its callback stamps
-/// the sample at receipt and hands it on, waiting on nothing. `Send`
-/// publishes directly from the writer's thread.
+/// component's ROS entity owner (IO_BANK_DESIGN.md §11.4, §11.9):
+/// - the state subscription runs in a time-critical group (its inputs feed
+///   interrupt rules); its callback stamps the sample at receipt and hands
+///   it to the component's device tick, taking no lock and waiting on
+///   nothing (OD-111, OD-498 (h));
+/// - the command publisher is reliable, depth 1; only the component's
+///   device tick publishes (one command per send period while writes wait),
+///   with no lock held across the publish.
 class RosIoBankLink final : public IIoBankLink, public AdapterTransportConsumer {
 public:
   using OnState = std::function<void(const IoBankStateSample &)>;
@@ -40,7 +44,7 @@ public:
                 std::shared_ptr<ros2_control_execution::Ros2TransportResources> owner = {});
 
   [[nodiscard]] bool Send(const IoBankCommandMessage &command) override;
-  void Record(const IoBankWriteRecord &record) override;
+  void Record(const IoCommandRecord &record) override;
 
   std::shared_ptr<void> Stage(const std::shared_ptr<Owner> &expected,
                               const std::shared_ptr<Owner> &replacement, Gate active) override;

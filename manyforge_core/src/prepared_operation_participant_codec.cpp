@@ -9,6 +9,7 @@
 #include <manyforge_core/prepared_participant_stop_plan_codec.hpp>
 #include <manyforge_core/prepared_planning_codec.hpp>
 #include <manyforge_core/types/operation_member_id_json.hpp>
+#include <manyforge_core/types/typed_error.hpp>
 #include <manyforge_core/program_frame_identity.hpp>
 #include <stdexcept>
 #include <tuple>
@@ -24,21 +25,10 @@ constexpr std::size_t kMaximumScopes = 64U;
 constexpr std::size_t kMaximumIdentityBytes = 128U;
 constexpr double kMaximumSafeInteger = 9'007'199'254'740'991.0;
 
-class Invalid final : public std::invalid_argument {
- public:
-  using std::invalid_argument::invalid_argument;
-};
+constexpr std::string_view kInvalidCode = "prepared_operation_participant_invalid";
 
-[[noreturn]] void fail(std::string reason) {
-  throw Invalid(std::move(reason));
-}
-
-template <class Value>
-[[nodiscard]] Result<Value> rejected(std::string reason) {
-  return Result<Value>::Err(
-      ErrorDTO{"prepared_operation_participant_invalid",
-               "prepared operation participant is not an exact closed Prepare product",
-               {{"reason", std::move(reason)}}});
+[[noreturn]] void fail(const ErrorReason reason) {
+  throw TypedError(MakeError(kInvalidCode, reason));
 }
 
 [[nodiscard]] bool portable(std::string_view value) noexcept {
@@ -54,15 +44,13 @@ template <class Value>
   });
 }
 
+/// A nested product's encoding: its refusal is the cause (C18) of this one.
 [[nodiscard]] CanonicalValue embedded(const Result<std::string>& encoded,
-                                      std::string_view failure_reason) {
+                                      const ErrorReason failure_reason) {
   if (!encoded.ok()) {
-    auto reason = std::string(failure_reason);
-    const auto nested = encoded.error().details.find("reason");
-    if (nested != encoded.error().details.end() && !nested->second.empty()) {
-      reason.append(".").append(nested->second);
-    }
-    fail(std::move(reason));
+    auto error = MakeError(kInvalidCode, failure_reason);
+    SetCause(error, encoded.error());
+    throw TypedError(std::move(error));
   }
   return content_identity::parse_canonical_json(encoded.value());
 }
@@ -200,7 +188,7 @@ template <class Id>
 }
 
 [[nodiscard]] CanonicalValue structured_value(const InterruptStructuredValue& value) {
-  if (interrupt_structured_value_error(value).has_value()) fail("structured_value_invalid");
+  if (interrupt_structured_value_error(value).has_value()) fail(ErrorReason::structured_value_invalid);
   CanonicalValue::Object result;
   for (const auto& [name, scalar] : value) {
     result.emplace_back(name,
@@ -278,11 +266,11 @@ template <class Id>
   CanonicalValue::Array evidence;
   for (const auto requirement : value.stop_evidence_requirements) {
     const auto token = to_string(requirement);
-    if (token.empty()) fail("stop_evidence_requirement_invalid");
+    if (token.empty()) fail(ErrorReason::stop_evidence_requirement_invalid);
     evidence.emplace_back(std::string(token));
   }
   if (to_string(value.completion_rule).empty() || to_string(value.confirmation_rule).empty()) {
-    fail("command_rule_invalid");
+    fail(ErrorReason::command_rule_invalid);
   }
   return CanonicalValue(CanonicalValue::Object{
       {"command_schema_id", CanonicalValue(value.command_schema_id.value())},
@@ -308,7 +296,7 @@ template <class Id>
     case MotionInterruptActivationMode::kMaintainLevelWithHysteresis:
       return "maintain_level_with_hysteresis";
   }
-  fail("interrupt_activation_mode_invalid");
+  fail(ErrorReason::interrupt_activation_mode_invalid);
 }
 
 [[nodiscard]] std::string node_category_token(MotionInterruptNodeCategory value) {
@@ -318,7 +306,7 @@ template <class Id>
     case MotionInterruptNodeCategory::kPrecisionContact:
       return "precision_contact";
   }
-  fail("interrupt_node_category_invalid");
+  fail(ErrorReason::interrupt_node_category_invalid);
 }
 
 [[nodiscard]] CanonicalValue motion_scope_value(const PreparedMotionInterruptScopeDTO& value) {
@@ -330,7 +318,7 @@ template <class Id>
       (desired && (profile == nullptr || !value.stop_profile ||
                    value.stop_plan->participant_stop_profile != value.stop_profile)) ||
       (fault && value.stop_profile))
-    fail("interrupt_scope_stop_profile_invalid");
+    fail(ErrorReason::interrupt_scope_stop_profile_invalid);
   CanonicalValue::Object fields{
       {"scope_id", CanonicalValue(value.scope_id.value())},
       {"interrupt_policy_id", CanonicalValue(value.interrupt_policy_id.value())},
@@ -348,7 +336,7 @@ template <class Id>
                                             *value.success_through)
              .ok() ||
         (fault && *value.success_through != *value.stop_entry))
-      fail("interrupt_scope_stop_entry_invalid");
+      fail(ErrorReason::interrupt_scope_stop_entry_invalid);
     fields.emplace_back(
         "stop_entry",
         CanonicalValue(CanonicalValue::Object{
@@ -367,12 +355,12 @@ template <class Id>
             {"stage_index",
              CanonicalValue(static_cast<double>(value.success_through->stage_index))}}));
   } else if (value.success_through) {
-    fail("interrupt_scope_stop_entry_missing");
+    fail(ErrorReason::interrupt_scope_stop_entry_missing);
   }
   if (value.arm_timeout_ns) {
     if (*value.arm_timeout_ns < 0 ||
         static_cast<double>(*value.arm_timeout_ns) > kMaximumSafeInteger)
-      fail("interrupt_arm_timeout_invalid");
+      fail(ErrorReason::interrupt_arm_timeout_invalid);
     fields.emplace_back("arm_timeout_ns",
                         CanonicalValue(static_cast<double>(*value.arm_timeout_ns)));
   }
@@ -388,17 +376,17 @@ template <class Id>
   CanonicalValue::Object fields{
       {"move_id", CanonicalValue(value.move_id.value())},
       {"plan_request", embedded(EncodePreparedPlanRequest(value.plan_request),
-                                "prepared_plan_request_encoding_invalid")},
+                                ErrorReason::prepared_plan_request_encoding_invalid)},
       {"trajectory", embedded(EncodePreparedTrajectory(value.trajectory, replacement),
-                              "prepared_trajectory_encoding_invalid")},
+                              ErrorReason::prepared_trajectory_encoding_invalid)},
       {"start_state", embedded(EncodePreparedControlledState(value.start_state),
-                               "prepared_start_state_encoding_invalid")},
+                               ErrorReason::prepared_start_state_encoding_invalid)},
       {"planning_evidence",
        embedded(EncodePreparedMotionPlanningEvidence(value.planning_evidence, replacement),
-                "prepared_planning_evidence_encoding_invalid")},
+                ErrorReason::prepared_planning_evidence_encoding_invalid)},
       {"validation_evidence",
        embedded(EncodePreparedMotionValidationEvidence(value.validation_evidence),
-                "prepared_validation_evidence_encoding_invalid")},
+                ErrorReason::prepared_validation_evidence_encoding_invalid)},
       {"requested_tcp_linear_speed_mps", value.requested_tcp_linear_speed_mps.has_value()
                                              ? CanonicalValue(*value.requested_tcp_linear_speed_mps)
                                              : CanonicalValue(nullptr)},
@@ -518,7 +506,7 @@ void validate_command_payload(const PreparedCapabilityCommandDTO& command,
       command.validated_options.size() > kMaxOperationCommandOptions ||
       command.resource_bindings.size() > kMaximumRows ||
       command.channel_bindings.size() > kMaximumRows) {
-    fail("capability_command_contract_invalid");
+    fail(ErrorReason::capability_command_contract_invalid);
   }
   const auto schema = builtin_gripper_position_command_schema();
   if (command.command_schema_id != schema.command_schema_id ||
@@ -526,7 +514,7 @@ void validate_command_payload(const PreparedCapabilityCommandDTO& command,
       command.completion_rule != schema.completion_rule ||
       command.confirmation_rule != schema.confirmation_rule ||
       command.stop_evidence_requirements != schema.stop_evidence_requirements) {
-    fail("capability_command_schema_invalid");
+    fail(ErrorReason::capability_command_schema_invalid);
   }
   if (command.resource_bindings.size() != schema.resource_role_selectors.size() ||
       command.channel_bindings.size() != schema.channel_role_selectors.size() ||
@@ -547,7 +535,7 @@ void validate_command_payload(const PreparedCapabilityCommandDTO& command,
                        command.validated_options.begin(), command.validated_options.end(),
                        [&](const auto& row) { return row.option_id == declared.option_id; });
           })) {
-    fail("capability_command_schema_projection_invalid");
+    fail(ErrorReason::capability_command_schema_projection_invalid);
   }
   const auto& gripper = command.command_value;
   const auto position_kind = coordinate_kind(gripper.position);
@@ -559,12 +547,12 @@ void validate_command_payload(const PreparedCapabilityCommandDTO& command,
               return x.value_m;
           },
           gripper.position))) {
-    fail("capability_command_position_invalid");
+    fail(ErrorReason::capability_command_position_invalid);
   }
   if (binding.resources.empty() ||
       std::any_of(binding.resources.begin(), binding.resources.end(),
                   [&](const auto& row) { return row.coordinate_kind != position_kind; }))
-    fail("capability_command_coordinate_kind_invalid");
+    fail(ErrorReason::capability_command_coordinate_kind_invalid);
   if (gripper.max_effort) {
     const double effort = std::visit(
         [](const auto& x) {
@@ -576,7 +564,7 @@ void validate_command_payload(const PreparedCapabilityCommandDTO& command,
         *gripper.max_effort);
     if (!std::isfinite(effort) || effort < 0.0 ||
         coordinate_kind(*gripper.max_effort) != position_kind)
-      fail("capability_command_effort_invalid");
+      fail(ErrorReason::capability_command_effort_invalid);
   }
   if (!std::is_sorted(
           command.validated_options.begin(), command.validated_options.end(),
@@ -591,7 +579,7 @@ void validate_command_payload(const PreparedCapabilityCommandDTO& command,
             return row.option_id.empty() ||
                    (value_s != nullptr && (!std::isfinite(*value_s) || *value_s < 0.0));
           }))
-    fail("capability_command_options_invalid");
+    fail(ErrorReason::capability_command_options_invalid);
   const auto sorted_resources =
       std::is_sorted(command.resource_bindings.begin(), command.resource_bindings.end(),
                      [](const auto& lhs, const auto& rhs) {
@@ -627,18 +615,18 @@ void validate_command_payload(const PreparedCapabilityCommandDTO& command,
                        binding.resources.begin(), binding.resources.end(),
                        [&](const auto& source) { return source.resource_id == row.resource_id; });
           }))
-    fail("capability_command_binding_invalid");
+    fail(ErrorReason::capability_command_binding_invalid);
 }
 
 void validate_moving_validation_join(const PreparedMotionExecutionDTO& motion) {
   const auto& input = motion.plan_request.moving_replacement;
   const auto& result = motion.validation_evidence.noncollision_result;
   if (input.has_value() != result.moving_replacement.has_value())
-    fail("moving_replacement_validation_context_mismatch");
+    fail(ErrorReason::moving_replacement_validation_context_mismatch);
   if (!input) return;
   if (!result.trajectory_metrics || motion.trajectory.waypoints.empty() ||
       !motion.plan_request.speed_profile.max_tcp_linear_speed_mps)
-    fail("moving_replacement_metrics_required");
+    fail(ErrorReason::moving_replacement_metrics_required);
   const auto& whole = *result.trajectory_metrics;
   const auto& prefix = result.moving_replacement->unchanged_prefix;
   const auto& future = result.moving_replacement->changed_future;
@@ -669,18 +657,18 @@ void validate_moving_validation_join(const PreparedMotionExecutionDTO& motion) {
           *motion.plan_request.speed_profile.max_tcp_linear_speed_mps + 1.0e-8 ||
       *whole.peak_tcp_linear_speed_mps !=
           std::max(*prefix.peak_tcp_linear_speed_mps, *future.peak_tcp_linear_speed_mps))
-    fail("moving_replacement_metrics_join_invalid");
+    fail(ErrorReason::moving_replacement_metrics_join_invalid);
   for (std::size_t j = 0; j < width; ++j) {
     if (j >= whole.peak_abs_joint_velocity_rad_s.size() ||
         whole.peak_abs_joint_velocity_rad_s[j] != std::max(prefix.peak_abs_joint_velocity_rad_s[j],
                                                            future.peak_abs_joint_velocity_rad_s[j]))
-      fail("moving_replacement_metrics_join_invalid");
+      fail(ErrorReason::moving_replacement_metrics_join_invalid);
   }
   for (std::size_t j = 0; j < whole.peak_abs_joint_acceleration_rad_s2.size(); ++j) {
     if (whole.peak_abs_joint_acceleration_rad_s2[j] !=
         std::max(prefix.peak_abs_joint_acceleration_rad_s2[j],
                  future.peak_abs_joint_acceleration_rad_s2[j]))
-      fail("moving_replacement_metrics_join_invalid");
+      fail(ErrorReason::moving_replacement_metrics_join_invalid);
   }
 }
 
@@ -698,14 +686,14 @@ void validate_motion_payload(const PreparedMotionExecutionDTO& motion,
                                                        tcp->model_revision,
                                                        tcp->compiled_frame_name},
                             binding.motion_endpoint->frame))
-      fail("prepared_motion_endpoint_frame_mismatch");
+      fail(ErrorReason::prepared_motion_endpoint_frame_mismatch);
   }
   // A Cartesian path, or a linear pose goal planned as its two-waypoint line.
   const auto cartesian_waypoints = cartesian_waypoint_count(motion.plan_request.motion);
   if (!motion.trajectory.cartesian_waypoint_times_s.empty()) {
     if (!cartesian_waypoints ||
         *cartesian_waypoints != motion.trajectory.cartesian_waypoint_times_s.size())
-      fail("prepared_cartesian_waypoint_milestones_mismatch");
+      fail(ErrorReason::prepared_cartesian_waypoint_milestones_mismatch);
   }
   const auto metrics_valid = [](const std::vector<double>& values) {
     return std::all_of(values.begin(), values.end(),
@@ -792,7 +780,7 @@ void validate_motion_payload(const PreparedMotionExecutionDTO& motion,
       motion.plan_request.retained_collision_world ||
       motion.plan_request.retained_collision_policy ||
       motion.plan_request.retained_clearance_margins) {
-    fail("motion_payload_join_invalid");
+    fail(ErrorReason::motion_payload_join_invalid);
   }
   std::vector<PlannerRuntimeUnitBindingDTO> expected_runtime_units;
   expected_runtime_units.reserve(enclosing.runtime_unit_epochs.size());
@@ -821,7 +809,7 @@ void validate_motion_payload(const PreparedMotionExecutionDTO& motion,
           planner_path->provider_runtime_unit_id ||
       motion.plan_request.planner_capability_binding.provider_runtime_epoch !=
           planner_path->provider_runtime_epoch) {
-    fail("motion_planner_runtime_join_invalid");
+    fail(ErrorReason::motion_planner_runtime_join_invalid);
   }
   const auto* replacement =
       motion.plan_request.moving_replacement ? &*motion.plan_request.moving_replacement : nullptr;
@@ -837,9 +825,9 @@ void validate_motion_payload(const PreparedMotionExecutionDTO& motion,
           motion.plan_request.planner_capability_binding ||
       motion.planning_evidence.planning_result.projection_revision !=
           motion.plan_request.projection_binding.projection_revision) {
-    fail("motion_planning_evidence_join_invalid");
+    fail(ErrorReason::motion_planning_evidence_join_invalid);
   }
-  if (motion.interrupt_scopes.size() > kMaximumScopes) fail("interrupt_scopes_invalid");
+  if (motion.interrupt_scopes.size() > kMaximumScopes) fail(ErrorReason::interrupt_scopes_invalid);
   std::set<std::string> scope_ids;
   for (const auto& scope : motion.interrupt_scopes) {
     const bool desired =
@@ -868,7 +856,7 @@ void validate_motion_payload(const PreparedMotionExecutionDTO& motion,
         scope.stop_plan->program_revision != enclosing.program_revision ||
         scope.stop_plan->program_binding_id != enclosing.program_binding_id ||
         scope.stop_plan->program_run_id != enclosing.program_run_id)
-      fail("motion_interrupt_scope_invalid");
+      fail(ErrorReason::motion_interrupt_scope_invalid);
   }
 }
 
@@ -880,21 +868,21 @@ Result<PreparedOperationParticipantDTO> MakePreparedOperationParticipant(
   try {
     const auto& binding = sealed_binding.value();
     const auto& readiness = sealed_readiness.value();
-    if (!binding.control_path) fail("control_path_required");
+    if (!binding.control_path) fail(ErrorReason::control_path_required);
     const auto& path = *binding.control_path;
     if (!candidate.operation_id.nonzero() ||
         static_cast<double>(candidate.operation_id.value()) > kMaximumSafeInteger)
-      fail("operation_id_invalid");
+      fail(ErrorReason::operation_id_invalid);
     if (!candidate.operation_revision.nonzero() ||
         static_cast<double>(candidate.operation_revision.value()) > kMaximumSafeInteger)
-      fail("operation_revision_invalid");
+      fail(ErrorReason::operation_revision_invalid);
     if (!candidate.participant_id.nonzero() ||
         static_cast<double>(candidate.participant_id.operation_id.value()) > kMaximumSafeInteger)
-      fail("participant_id_invalid");
+      fail(ErrorReason::participant_id_invalid);
     if (candidate.program_run_id &&
         (!candidate.program_run_id->nonzero() ||
          static_cast<double>(candidate.program_run_id->value()) > kMaximumSafeInteger))
-      fail("program_run_id_invalid");
+      fail(ErrorReason::program_run_id_invalid);
 
     candidate.program_revision = binding.program_revision;
     candidate.program_binding_id = binding.program_binding_id;
@@ -939,7 +927,7 @@ Result<PreparedOperationParticipantDTO> MakePreparedOperationParticipant(
                  row.control_binding_revision == path.control_binding_revision;
         });
     if (expected_binding == readiness.expected_controller_domain.expected_bindings.end())
-      fail("expected_interface_contract_missing");
+      fail(ErrorReason::expected_interface_contract_missing);
     candidate.controller().claimed_command_interfaces = expected_binding->claimed_command_interfaces;
     candidate.controller().claimed_state_interfaces = expected_binding->claimed_state_interfaces;
     const auto& nominal =
@@ -952,7 +940,7 @@ Result<PreparedOperationParticipantDTO> MakePreparedOperationParticipant(
             endpoint.control_route_id == path.control_route_id)
           selected.endpoints.push_back(endpoint);
       }
-      if (selected.endpoints.empty()) fail("selected_route_endpoints_missing");
+      if (selected.endpoints.empty()) fail(ErrorReason::selected_route_endpoints_missing);
       candidate.controller().endpoint_contract = std::move(selected);
     } else {
       const auto& receiver =
@@ -969,7 +957,7 @@ Result<PreparedOperationParticipantDTO> MakePreparedOperationParticipant(
     const auto ordinary_purpose = candidate.controller().ordinary_stop_plan->participant_stop_profile_purpose;
     if (ordinary_purpose != ParticipantStopProfilePurposeDTO::kOrdinary &&
         ordinary_purpose != ParticipantStopProfilePurposeDTO::kOperator) {
-      fail("ordinary_stop_plan_purpose_invalid");
+      fail(ErrorReason::ordinary_stop_plan_purpose_invalid);
     }
     if (candidate.controller().fault_stop_plan.has_value()) {
       const auto& fault = **candidate.controller().fault_stop_plan;
@@ -985,7 +973,7 @@ Result<PreparedOperationParticipantDTO> MakePreparedOperationParticipant(
           fault.participant_stop_profile_purpose != ParticipantStopProfilePurposeDTO::kFault ||
           fault.motion_interrupt_scope_id.has_value() ||
           !fault.participant_stop_profile.has_value()) {
-        fail("fault_stop_plan_invalid");
+        fail(ErrorReason::fault_stop_plan_invalid);
       }
     }
 
@@ -1008,10 +996,10 @@ Result<PreparedOperationParticipantDTO> MakePreparedOperationParticipant(
     if (unsigned_bytes.size() + kDigestMember.size() +
             candidate.prepared_contract_digest.value().size() >
         content_identity::kMaximumCanonicalJsonBytes)
-      fail("canonical_byte_bound_exceeded");
+      fail(ErrorReason::canonical_byte_bound_exceeded);
     return Result<PreparedOperationParticipantDTO>::Ok(std::move(candidate));
   } catch (const std::exception& error) {
-    return rejected<PreparedOperationParticipantDTO>(error.what());
+    return Result<PreparedOperationParticipantDTO>::Err(CauseOf(error, kInvalidCode, {}));
   }
 }
 

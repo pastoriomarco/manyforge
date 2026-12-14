@@ -5,6 +5,7 @@
 #include <manyforge_core/runtime_participant_stop_readiness.hpp>
 #include <manyforge_core/types/operation_member_id_json.hpp>
 #include <manyforge_core/types/participant_stop_stage.hpp>
+#include <manyforge_core/types/typed_error.hpp>
 #include <set>
 #include <stdexcept>
 #include <string>
@@ -18,19 +19,8 @@ using content_identity::CanonicalValue;
 
 constexpr std::uint64_t kMaximumIJsonInteger = 9'007'199'254'740'991ULL;
 
-[[nodiscard]] ErrorDTO invalid_error(std::string reason) {
-  return ErrorDTO{std::string(to_string(ErrorCode::kInvalidRequest)),
-                  "participant Stop-stage value is not an exact closed value",
-                  {{"reason", std::move(reason)}}};
-}
-
-[[nodiscard]] Result<void> invalid(std::string reason) {
-  return Result<void>::Err(invalid_error(std::move(reason)));
-}
-
-template <typename Value>
-[[nodiscard]] Result<Value> invalid_value(std::string reason) {
-  return Result<Value>::Err(invalid_error(std::move(reason)));
+[[nodiscard]] Result<void> invalid(const ErrorReason reason) {
+  return Result<void>::Err(MakeError(ErrorCode::kInvalidRequest, reason));
 }
 
 template <typename StrongId>
@@ -57,17 +47,8 @@ template <typename Counter>
 }
 
 [[nodiscard]] bool stable_error(const ErrorDTO& value) noexcept {
-  if (value.code.empty() || value.code.size() > 128U ||
-      value.code.find('\0') != std::string::npos || value.message.empty() ||
-      value.message.size() > 1024U || value.message.find('\0') != std::string::npos ||
-      value.details.size() > 8U) {
-    return false;
-  }
-  return std::all_of(value.details.begin(), value.details.end(), [](const auto& detail) {
-    return !detail.first.empty() && detail.first.size() <= 64U &&
-           detail.first.find('\0') == std::string::npos && detail.second.size() <= 256U &&
-           detail.second.find('\0') == std::string::npos;
-  });
+  return !value.code.empty() && value.code.size() <= 128U &&
+         value.code.find('\0') == std::string::npos;
 }
 
 [[nodiscard]] std::size_t containment_rank(ContainmentGranularity value) noexcept {
@@ -158,7 +139,7 @@ template <typename ProviderPath>
 [[nodiscard]] CanonicalValue evidence_value(const JsonValueDTO& value, std::size_t depth,
                                             std::size_t& nodes) {
   if (depth > kMaximumStopEvidenceValueDepth || ++nodes > kMaximumStopEvidenceValueNodes) {
-    throw std::invalid_argument("typed evidence exceeds its structural bound");
+    throw ProblemError("evidence", ProblemKind::too_large);
   }
   return std::visit(
       [&](const auto& item) -> CanonicalValue {
@@ -169,7 +150,7 @@ template <typename ProviderPath>
           return CanonicalValue(item);
         } else if constexpr (std::is_same_v<Item, double>) {
           if (!std::isfinite(item)) {
-            throw std::invalid_argument("typed evidence is not finite");
+            throw ProblemError("evidence", ProblemKind::not_finite);
           }
           return CanonicalValue(item);
         } else if constexpr (std::is_same_v<Item, JsonValueDTO::Array>) {
@@ -250,18 +231,18 @@ template <typename ProviderPath>
       !identity(stage.control_route_id) || !identity(stage.provider_runtime_epoch) ||
       !identity(stage.stop_evidence_policy_id) || !identity(stage.stop_evidence_policy_revision) ||
       !known(stage.containment_granularity) || !canonical_resources(stage.resources)) {
-    return invalid("participant_stop_stage_identity_invalid");
+    return invalid(ErrorReason::participant_stop_stage_identity_invalid);
   }
   if (stage.capability_provider_binding_id.has_value() !=
           stage.capability_provider_binding_revision.has_value() ||
       (stage.capability_provider_binding_id.has_value() &&
        (!identity(*stage.capability_provider_binding_id) ||
         !identity(*stage.capability_provider_binding_revision)))) {
-    return invalid("participant_stop_stage_provider_binding_invalid");
+    return invalid(ErrorReason::participant_stop_stage_provider_binding_invalid);
   }
   const auto* command = selected_command(stage);
   if (command == nullptr) {
-    return invalid("participant_stop_plan_join_invalid");
+    return invalid(ErrorReason::participant_stop_plan_join_invalid);
   }
   const auto& plan = *stage.participant_stop_plan;
   if (!manyforge::content_identity::is_sha256_digest(
@@ -269,7 +250,7 @@ template <typename ProviderPath>
       !identity(plan.resolved_stop_base_plan_id) || plan.operation_id != stage.operation_id ||
       plan.operation_revision != stage.operation_revision ||
       plan.participant_id != stage.participant_id) {
-    return invalid("participant_stop_plan_join_invalid");
+    return invalid(ErrorReason::participant_stop_plan_join_invalid);
   }
   const auto& resolved = command->resolved_stage;
   if (resolved.stage_index != stage.stage_index ||
@@ -277,7 +258,7 @@ template <typename ProviderPath>
       resolved.command_target.provider_runtime_epoch != stage.provider_runtime_epoch ||
       resolved.evidence_requirements.empty() ||
       resolved.evidence_requirements.size() > kMaximumStopAcceptedPhases) {
-    return invalid("participant_stop_stage_selection_invalid");
+    return invalid(ErrorReason::participant_stop_stage_selection_invalid);
   }
   return Result<void>::Ok();
 }
@@ -296,12 +277,12 @@ template <typename ProviderPath>
   if (!canonical_resources(expanded_scope_resources) ||
       !std::equal(stage.resources.begin(), stage.resources.end(), expanded_scope_resources.begin(),
                   expanded_scope_resources.end())) {
-    return invalid("participant_stop_stage_expanded_scope_invalid");
+    return invalid(ErrorReason::participant_stop_stage_expanded_scope_invalid);
   }
   const auto& verified_base_plan = readiness.value().resolved_stop_base_plan;
   const auto& binding = verified_participant.value();
   if (!binding.control_path.has_value()) {
-    return invalid("participant_stop_control_path_missing");
+    return invalid(ErrorReason::participant_stop_control_path_missing);
   }
   const auto& path = *binding.control_path;
   const auto& plan = *stage.participant_stop_plan;
@@ -339,7 +320,7 @@ template <typename ProviderPath>
           path.active_control_configuration_generation ||
       verified_base_plan.stop_evidence_policy_id != path.stop_evidence_policy_id ||
       verified_base_plan.stop_evidence_policy_revision != path.stop_evidence_policy_revision) {
-    return invalid("participant_stop_runtime_join_invalid");
+    return invalid(ErrorReason::participant_stop_runtime_join_invalid);
   }
   const auto& resolved = command->resolved_stage;
   const RuntimeCapabilityProviderPathDTO* selected_capability_provider = nullptr;
@@ -376,7 +357,7 @@ template <typename ProviderPath>
        selected_capability_provider == nullptr) ||
       (!stage.capability_provider_binding_id.has_value() &&
        capability_provider_target_available && !control_path_target_available)) {
-    return invalid("participant_stop_capability_provider_join_invalid");
+    return invalid(ErrorReason::participant_stop_capability_provider_join_invalid);
   }
   const bool target_matches_selected_provider =
       selected_capability_provider != nullptr
@@ -391,7 +372,7 @@ template <typename ProviderPath>
   if (!target_matches_selected_provider || !target_epoch_join ||
       containment_rank(stage.containment_granularity) <
           containment_rank(path.containment_granularity)) {
-    return invalid("participant_stop_stage_target_or_containment_join_invalid");
+    return invalid(ErrorReason::participant_stop_stage_target_or_containment_join_invalid);
   }
   const auto scope_activation_matches = [&](const auto& scope) {
     return scope.activation_set_id == path.activation_set_id &&
@@ -403,7 +384,7 @@ template <typename ProviderPath>
           std::get_if<ResolvedStopResourceContainmentScopeDTO>(&resolved.containment_scope);
       if (scope == nullptr || !scope_activation_matches(*scope) ||
           scope->resource_ids != stage.resources) {
-        return invalid("participant_stop_stage_scope_invalid");
+        return invalid(ErrorReason::participant_stop_stage_scope_invalid);
       }
       break;
     }
@@ -411,7 +392,7 @@ template <typename ProviderPath>
       const auto* scope =
           std::get_if<ResolvedStopControllerSetContainmentScopeDTO>(&resolved.containment_scope);
       if (scope == nullptr || !scope_activation_matches(*scope)) {
-        return invalid("participant_stop_stage_scope_invalid");
+        return invalid(ErrorReason::participant_stop_stage_scope_invalid);
       }
       break;
     }
@@ -421,14 +402,14 @@ template <typename ProviderPath>
       if (scope == nullptr || !scope_activation_matches(*scope) ||
           scope->control_domain_id != stage.control_domain_id ||
           scope->control_domain_revision != stage.control_domain_revision) {
-        return invalid("participant_stop_stage_scope_invalid");
+        return invalid(ErrorReason::participant_stop_stage_scope_invalid);
       }
       break;
     }
   }
   for (const auto& resource : binding.resources) {
     if (!std::binary_search(stage.resources.begin(), stage.resources.end(), resource.resource_id)) {
-      return invalid("participant_stop_stage_scope_omits_participant_resource");
+      return invalid(ErrorReason::participant_stop_stage_scope_omits_participant_resource);
     }
   }
   return Result<void>::Ok();
@@ -451,7 +432,7 @@ template <typename ProviderPath>
             StopContainmentCommandKind::kMotionControlledStop ||
         *budget.remaining_controlled_deadline_ns < 0 ||
         *budget.remaining_controlled_deadline_ns > kMaximumStopDurationNs))) {
-    return invalid("participant_stop_remaining_budget_invalid");
+    return invalid(ErrorReason::participant_stop_remaining_budget_invalid);
   }
   return Result<void>::Ok();
 }
@@ -509,36 +490,36 @@ Result<void> ValidateParticipantStopStageResult(
       (result.controller_acknowledgement_sequence.has_value() &&
        !safe_sequence(*result.controller_acknowledgement_sequence)) ||
       (result.error.has_value() && !stable_error(*result.error))) {
-    return invalid("participant_stop_stage_result_shape_invalid");
+    return invalid(ErrorReason::participant_stop_stage_result_shape_invalid);
   }
   const auto* command = selected_command(result.request);
   if (command == nullptr ||
       result.evidence_items.size() != command->resolved_stage.evidence_requirements.size()) {
-    return invalid("participant_stop_stage_result_evidence_invalid");
+    return invalid(ErrorReason::participant_stop_stage_result_evidence_invalid);
   }
   if (result.source_epoch.has_value() &&
       *result.source_epoch != command->resolved_stage.command_target.provider_runtime_epoch) {
-    return invalid("participant_stop_stage_result_source_epoch_invalid");
+    return invalid(ErrorReason::participant_stop_stage_result_source_epoch_invalid);
   }
   const auto expected_mode = requested_mode(*command);
   if (!expected_mode.has_value() &&
       (result.actual_provider_contract_mode.has_value() ||
        result.recoverable_substitution_reason.has_value())) {
-    return invalid("participant_stop_stage_result_mode_not_defined");
+    return invalid(ErrorReason::participant_stop_stage_result_mode_not_defined);
   }
   if (result.attempt_disposition == StopStageAttemptDispositionDTO::kNotDispatched &&
       (result.actual_provider_contract_mode.has_value() ||
        result.recoverable_substitution_reason.has_value() ||
        result.controller_acknowledgement_sequence.has_value() || result.source_epoch.has_value())) {
-    return invalid("participant_stop_stage_not_dispatched_evidence_invalid");
+    return invalid(ErrorReason::participant_stop_stage_not_dispatched_evidence_invalid);
   }
   if (result.actual_provider_contract_mode.has_value()) {
     if (!known(*result.actual_provider_contract_mode)) {
-      return invalid("participant_stop_stage_result_mode_invalid");
+      return invalid(ErrorReason::participant_stop_stage_result_mode_invalid);
     }
     if (*result.actual_provider_contract_mode == *expected_mode) {
       if (result.recoverable_substitution_reason.has_value()) {
-        return invalid("participant_stop_stage_unneeded_substitution_provenance");
+        return invalid(ErrorReason::participant_stop_stage_unneeded_substitution_provenance);
       }
     } else {
       const auto& contract =
@@ -557,14 +538,14 @@ Result<void> ValidateParticipantStopStageResult(
                                 (mode == MotionInterruptStopMode::kSpringBackFast &&
                                  actual == MotionControlledStopMode::kSpringBackFast);
                        })) {
-        return invalid("participant_stop_stage_substitution_unqualified");
+        return invalid(ErrorReason::participant_stop_stage_substitution_unqualified);
       }
     }
   }
   if (expected_mode.has_value() &&
       result.attempt_disposition != StopStageAttemptDispositionDTO::kNotDispatched &&
       !result.actual_provider_contract_mode.has_value()) {
-    return invalid("participant_stop_stage_actual_mode_missing");
+    return invalid(ErrorReason::participant_stop_stage_actual_mode_missing);
   }
 
   bool has_satisfied = false;
@@ -585,35 +566,35 @@ Result<void> ValidateParticipantStopStageResult(
           *actual.source_age_at_evaluation_ns > kMaximumStopDurationNs)) ||
         (actual.evidence.has_value() && !valid_typed_evidence(*actual.evidence)) ||
         (actual.error.has_value() && !stable_error(*actual.error))) {
-      return invalid("participant_stop_stage_result_evidence_invalid");
+      return invalid(ErrorReason::participant_stop_stage_result_evidence_invalid);
     }
     switch (actual.state) {
       case StopEvidenceItemStateDTO::kRequiredPending:
-        return invalid("participant_stop_stage_result_evidence_pending");
+        return invalid(ErrorReason::participant_stop_stage_result_evidence_pending);
       case StopEvidenceItemStateDTO::kSatisfied:
         if (!live || !actual.evidence.has_value() || actual.error.has_value() ||
             *actual.source_age_at_evaluation_ns >
                 expected.requirement.source_requirement.freshness_budget_ns) {
-          return invalid("participant_stop_stage_satisfied_evidence_invalid");
+          return invalid(ErrorReason::participant_stop_stage_satisfied_evidence_invalid);
         }
         has_satisfied = true;
         break;
       case StopEvidenceItemStateDTO::kMissing:
         if (actual.evidence.has_value() || !actual.error.has_value()) {
-          return invalid("participant_stop_stage_missing_evidence_invalid");
+          return invalid(ErrorReason::participant_stop_stage_missing_evidence_invalid);
         }
         has_unsatisfied = true;
         break;
       case StopEvidenceItemStateDTO::kFailed:
         if (!actual.error.has_value()) {
-          return invalid("participant_stop_stage_failed_evidence_invalid");
+          return invalid(ErrorReason::participant_stop_stage_failed_evidence_invalid);
         }
         has_unsatisfied = true;
         break;
       case StopEvidenceItemStateDTO::kInapplicable:
         if (live || actual.evidence.has_value() || !actual.error.has_value() ||
             actual.error->code != "stop_stage_superseded_before_dispatch") {
-          return invalid("participant_stop_stage_inapplicable_evidence_invalid");
+          return invalid(ErrorReason::participant_stop_stage_inapplicable_evidence_invalid);
         }
         has_unsatisfied = true;
         break;
@@ -630,18 +611,18 @@ Result<void> ValidateParticipantStopStageResult(
                     [](const auto& item) {
                       return item.state != StopEvidenceItemStateDTO::kInapplicable;
                     })) {
-      return invalid("participant_stop_stage_superseded_result_invalid");
+      return invalid(ErrorReason::participant_stop_stage_superseded_result_invalid);
     }
   } else {
     if (std::any_of(result.evidence_items.begin(), result.evidence_items.end(),
                     [](const auto& item) {
                       return item.state == StopEvidenceItemStateDTO::kInapplicable;
                     })) {
-      return invalid("participant_stop_stage_ordinary_inapplicable_evidence");
+      return invalid(ErrorReason::participant_stop_stage_ordinary_inapplicable_evidence);
     }
     if (result.attempt_disposition == StopStageAttemptDispositionDTO::kNotDispatched &&
         result.outcome != ParticipantStopStageOutcomeDTO::kFailed) {
-      return invalid("participant_stop_stage_not_dispatched_result_invalid");
+      return invalid(ErrorReason::participant_stop_stage_not_dispatched_result_invalid);
     }
     if (result.attempt_disposition == StopStageAttemptDispositionDTO::kNotDispatched &&
         std::any_of(result.evidence_items.begin(), result.evidence_items.end(),
@@ -650,19 +631,19 @@ Result<void> ValidateParticipantStopStageResult(
                              (item.state != StopEvidenceItemStateDTO::kMissing &&
                               item.state != StopEvidenceItemStateDTO::kFailed);
                     })) {
-      return invalid("participant_stop_stage_not_dispatched_live_evidence");
+      return invalid(ErrorReason::participant_stop_stage_not_dispatched_live_evidence);
     }
     if (result.outcome == ParticipantStopStageOutcomeDTO::kSucceeded &&
         (result.attempt_disposition == StopStageAttemptDispositionDTO::kNotDispatched ||
          result.error.has_value() || has_unsatisfied || !has_satisfied)) {
-      return invalid("participant_stop_stage_success_result_invalid");
+      return invalid(ErrorReason::participant_stop_stage_success_result_invalid);
     }
     if (result.outcome == ParticipantStopStageOutcomeDTO::kPartial &&
         (!result.error.has_value() || !has_satisfied || !has_unsatisfied)) {
-      return invalid("participant_stop_stage_partial_result_invalid");
+      return invalid(ErrorReason::participant_stop_stage_partial_result_invalid);
     }
     if (result.outcome == ParticipantStopStageOutcomeDTO::kFailed && !result.error.has_value()) {
-      return invalid("participant_stop_stage_failed_result_invalid");
+      return invalid(ErrorReason::participant_stop_stage_failed_result_invalid);
     }
   }
   return Result<void>::Ok();

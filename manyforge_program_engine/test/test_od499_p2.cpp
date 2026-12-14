@@ -49,9 +49,7 @@ TEST(OD499P2, AHeldFailureGetsItsOperationFailureRowWhenTheF4FollowsTheResult) {
   rig.Accept(submit);
   // The result first, without any F4 yet: the failure is held at once.
   rig.Result(submit, {{"outcome", Text("failed")},
-                      {"terminal_error", Obj({{"code", Text("planning_failed")},
-                                              {"message", Text("no path for arm_move")},
-                                              {"details", Obj({})}})}});
+                      {"terminal_error", Obj({{"code", Text("planning_failed")}, {"details", Obj({})}})}});
   ASSERT_TRUE(rig.owner->HoldsResult(MotionLeaf("arm_move")));
   ASSERT_EQ(rig.owner->state(), RunState::kInterventionRequired);
   const std::uint64_t held_at = rig.owner->revision();

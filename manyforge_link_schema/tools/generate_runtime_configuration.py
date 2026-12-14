@@ -114,6 +114,8 @@ ENUMS: dict[tuple[str, ...], str] = {
     ("constant_speed", "time_optimal"): "CartesianSpeedMode",
     ("binary_contact", "signed_penetration"): "ContactReleaseEvidenceMode",
     ("bool",): "IoValueType",
+    ("alarm", "fail_node", "record"): "IoAnomalyReactionKind",
+    ("alarm", "record"): "IoAnomalyAlarmReactionKind",
     ("captured", "sampled_only"): "IoTransitionCapability",
     ("pneumatic", "position_commanded"): "GripperActuationKind",
     ("commanded", "none"): "GripperOutputMode",

@@ -12,6 +12,17 @@ describe('reference validation capture', () => {
   it('preserves diagnostics and bounded count for the same capture', () => {
     expect(referenceResult(response, generation)).toEqual({ issues: [row], total: 2, truncated: true, selectorFacts: { components: [], targets: [], signals: [], frames: [], bodies: [], rules: [] } });
   });
+  it('accepts a Stop route refusal as one typed error and refuses the retired form', () => {
+    const route = (reason: unknown) => ({ capability_id: 'cap', control_binding_id: 'b', control_binding_revision: 'r',
+      control_route_id: 'x', stages: [], available: false, reason });
+    const withReason = (reason: unknown) => ({ reference_validation: { ...response.reference_validation,
+      selector_facts: { ...response.reference_validation.selector_facts, targets: [{
+        target: { component_id: 'arm', command_target_id: 'move' }, capabilities: [], source_joint_names: [],
+        tcp_entries: [], default_tcp: null, stop_routes: [route(reason)] }] } } });
+    const error = { code: 'route_unavailable', details: { key: 'value' }, producer: 'prepared_selector_facts' };
+    expect(referenceResult(withReason(error), generation).selectorFacts.targets[0].stop_routes[0].reason).toEqual(error);
+    expect(() => referenceResult(withReason({ code: 'route_unavailable', message: 'text', details: {} }), generation)).toThrow();
+  });
   it('rejects a stale generation', () => {
     expect(() => referenceResult(response, { ...generation, workspace_revision: 2 })).toThrow();
   });

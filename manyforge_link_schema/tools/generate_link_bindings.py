@@ -101,8 +101,6 @@ class Shape:
     tuple_: bool = False
     base: str | None = None  # a shape this one extends by its tags only
     origin: str = ""
-    # json_rest (common.fbs): members not listed are text (string -> string).
-    rest: bool = False
 
 
 @dataclass
@@ -193,11 +191,8 @@ class View:
             return
         variants = self.table_variants(name)
         tuple_ = "json_tuple" in t.attrs
-        rest = any("json_rest" in f.attrs for f in t.fields)
-        if rest and len(variants) != 1:
-            raise ViewError(f"{name}: json_rest on a table with inline fields")
         if len(variants) == 1 and variants[0].suffix == "" and not variants[0].tags:
-            self.shapes[name] = Shape(name, t.file, variants[0].members, [], tuple_, origin=name, rest=rest)
+            self.shapes[name] = Shape(name, t.file, variants[0].members, [], tuple_, origin=name)
             return
         options = []
         for v in variants:
@@ -279,8 +274,8 @@ class View:
         members: list[Member] = list(self.spread_targets().get(name, []))
         fields = {f.json for f in self.s.tables[name].fields}
         for f in own:
-            if "json_spread" in f.attrs or "json_rest" in f.attrs:
-                continue  # no member of its own (spread rows; the rest members)
+            if "json_spread" in f.attrs:
+                continue  # no member of its own (spread rows)
             m = self.member(name, f)
             if m.json in claimed:
                 if m.presence != "omittable":
@@ -627,10 +622,6 @@ class PyModule:
         if disc:
             rows = ", ".join(f"{py_str(py)}: ({', '.join(py_str(x) for x in row)})" for py, row in disc.items())
             out.append(f"    link_discriminated: ClassVar[dict[str, tuple[str, str, str, str]]] = {{{rows}}}")
-        if s.rest:
-            # json_rest: every member not listed is text (string -> string).
-            out.append('    model_config = ConfigDict(extra="allow")')
-            out.append("    __pydantic_extra__: dict[str, str]")
         out += body
         if len(out) == 2:
             out.append("    pass")
@@ -651,6 +642,11 @@ class PyModule:
                      for k in a.kinds]
             out.append(f"{a.name}_KINDS = ({', '.join(kinds)},)")
             objects = [i for i, k in enumerate(a.kinds) if k == "object"]
+            if len(objects) == len(opts):
+                # Every arm is an object: no kind to choose by, and a one-member
+                # Union collapses (the Tag is lost), so a plain ordered union.
+                out.append(f'{a.name} = Annotated[Union[{", ".join(opts)}], Field(union_mode="left_to_right")]')
+                return "\n".join(out)
             tagged = [f'Annotated[{o}, Tag("{i}")]' for i, o in enumerate(opts)
                       if len(objects) < 2 or i not in objects]
             if len(objects) > 1:

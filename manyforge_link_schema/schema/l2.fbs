@@ -1142,11 +1142,13 @@ table ManagerAppliedSelectionResult {
 table ManagerAppliedStatusCommand {}
 
 /// Status (applied_program_projection.cpp:531-580) after WithoutArtifacts.
+/// No `message` (OD-516 (3.7)): the reader renders `non_executable` when
+/// present, the catalog's `program_not_selected` when `executable` is false
+/// without it (applied_program_projection.cpp:563-567).
 table AppliedStatus {
   deployment_revision:string (required);
   executable:bool;
   graph_revision:string (required);
-  message:string (nullable);
   non_executable:NonExecutableOutcome (nullable);
   /// program_revision text when non-executable, else null.
   program:string (nullable);
@@ -1427,14 +1429,19 @@ table ManagerRunReadinessCommand {
 }
 /// Reason (run_readiness.cpp:100-105) with the id members a row carries
 /// (run_readiness.cpp:256-372).
+/// No `message` (OD-516 (3.2)): the code and these typed members carry it
+/// (run_readiness.cpp:95-103, :117-119, :286, :303-307, :332).
 table ReadinessReason {
   code:string (required);
-  message:string (required);
   component_id:string (omittable);
   signal_id:string (omittable);
   rule_id:string (omittable);
-  scope:string (omittable);
+  /// Absent: `everything` (run_readiness.cpp RuleHoldMeetsProgram).
+  scope:ErrorDetailsRuleHoldScope = null (omittable);
   component_ids:[string] (omittable);
+  /// The component's Stop or fault behind the reason, typed (C18; formerly
+  /// copied into the text by LatchSummary run_readiness.cpp:117-119).
+  cause:ErrorCause (omittable);
 }
 /// RunReadiness (run_readiness.cpp:238-392); consumer cycle_owner.cpp:667-680.
 table RunReadiness {

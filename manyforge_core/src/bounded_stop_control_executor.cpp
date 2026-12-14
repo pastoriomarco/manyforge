@@ -1,3 +1,5 @@
+#include <pthread.h>
+
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -5,13 +7,13 @@
 #include <cstdint>
 #include <limits>
 #include <manyforge_core/bounded_stop_control_executor.hpp>
+#include <manyforge_core/types/typed_error.hpp>
 #include <mutex>
 #include <optional>
 #include <semaphore>
 #include <stdexcept>
 #include <stop_token>
 #include <thread>
-#include <pthread.h>
 
 namespace manyforge::core {
 namespace {
@@ -33,9 +35,8 @@ class BoundedStopControlExecutor::Impl final {
  public:
   Impl(const std::size_t capacity, IClock& clock, IStopControlWorkReceiver& receiver)
       : capacity_(capacity), clock_(clock), receiver_(receiver) {
-    if (capacity == 0U || capacity > kMaximumStopControlWorkSlots) {
-      throw std::invalid_argument(
-          "StopControl executor capacity must hold between one and the maximum Stop lanes");
+    if (capacity == 0U) {
+      throw ProblemError("capacity", ProblemKind::out_of_range);
     }
     slots_ = std::make_unique<Slot[]>(capacity_);
     worker_ = std::jthread([this](std::stop_token stop_token) noexcept { Run(stop_token); });

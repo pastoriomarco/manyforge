@@ -201,9 +201,7 @@ void PostInterrupted(OwnerRig &rig, const std::string &node,
   Set(operation, "operation_id", IntegerValue(OperationOf(node)));
   Set(value, "operation", CanonicalValue(std::move(operation)));
   if (terminal_error.has_value())
-    value.emplace_back("terminal_error", Obj({{"code", Text(*terminal_error)},
-                                              {"message", Text("Global interrupt rule matched")},
-                                              {"details", Obj({})}}));
+    value.emplace_back("terminal_error", Obj({{"code", Text(*terminal_error)}, {"details", Obj({})}}));
   rig.Result(rig.Submit(node), std::move(value));
 }
 
@@ -222,10 +220,11 @@ void PostFenceRefusal(OwnerRig &rig, const std::string &node) {
   Set(result, "request_id", IntegerValue(static_cast<std::int64_t>(rig.Submit(node))));
   auto error = Sub(result, "error");
   Set(error, "code", Text("program_node_stop_fence_active"));
-  Set(error, "message", Text("the authored node is held by an accepted Program Stop"));
-  // The fence refusal carries no details: an empty details object (LinkError
-  // `details` is required).
-  Set(error, "details", Obj({}));
+  // The recorded refusal's reason (`operation_effect_in_flight`) is the
+  // fence's.
+  Set(error, "reason", Text("held_before_admission"));
+  // The fence refusal's preemption arm: `by` nullable (null), nothing else.
+  Set(error, "details", Obj({{"by", CanonicalValue()}}));
   Set(result, "error", CanonicalValue(std::move(error)));
   Post(rig, std::move(result));
 }
@@ -384,10 +383,18 @@ class CellRun {
       observed.status += "+question_open";
     observed.run = std::string(RunStateName(rig.owner->state()));
     if (RunStateTerminal(rig.owner->state())) {
+      // The run's code: its `error`'s, else `reason_code` (OD-520 (4):
+      // `reason_code` is set only when the outcome has no error).
       const CanonicalValue::Object status = rig.owner->StatusObject();
-      for (const auto &[name, code] : status)
-        if (name == "reason_code" && code.is_string() && !code.as_string().empty())
-          observed.run += "(" + code.as_string() + ")";
+      for (const auto &[name, value] : status) {
+        const CanonicalValue *code = &value;
+        if (name == "error" && value.is_object())
+          code = value.find_object_member("code");
+        else if (name != "reason_code")
+          continue;
+        if (code != nullptr && code->is_string() && !code->as_string().empty())
+          observed.run += "(" + code->as_string() + ")";
+      }
     }
     observed.recorded = Recorded();
     if (recorded_while_pending_.has_value() && *recorded_while_pending_ != observed.recorded)

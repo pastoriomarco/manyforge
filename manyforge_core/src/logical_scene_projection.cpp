@@ -9,12 +9,9 @@ namespace manyforge::core {
 namespace {
 
 template <typename Value>
-Result<Value> projection_error(std::string message) {
-  return Result<Value>::Err(ErrorDTO{
-      std::string(to_string(ErrorCode::kInvariantViolation)),
-      std::move(message),
-      {{"reason", "resolved_scene_transaction_mismatch"}},
-  });
+Result<Value> projection_error() {
+  return Result<Value>::Err(
+      MakeError(ErrorCode::kInvariantViolation, ErrorReason::resolved_scene_transaction_mismatch));
 }
 
 template <typename Value, typename Id, typename Projection>
@@ -43,8 +40,7 @@ Result<LogicalSceneSnapshotDTO> ApplyResolvedSceneTransaction(
       proposed_projection.retained_bundle_id != prior.retained_bundle_id ||
       proposed_projection.graph_revision != prior.graph_revision ||
       proposed_projection.scene_revision.scene_id != current.revision.scene_id) {
-    return projection_error<LogicalSceneSnapshotDTO>(
-        "resolved scene transaction does not follow its predecessor");
+    return projection_error<LogicalSceneSnapshotDTO>();
   }
 
   LogicalSceneSnapshotDTO candidate = current;
@@ -153,8 +149,7 @@ Result<LogicalSceneSnapshotDTO> ApplyResolvedSceneTransaction(
       },
       transaction.resolved_operation);
   if (!applied) {
-    return projection_error<LogicalSceneSnapshotDTO>(
-        "resolved scene operation does not apply to its predecessor");
+    return projection_error<LogicalSceneSnapshotDTO>();
   }
 
   const auto& proposed = proposed_projection.scene_revision;
@@ -164,8 +159,7 @@ Result<LogicalSceneSnapshotDTO> ApplyResolvedSceneTransaction(
         (topology_changed &&
          candidate.topology_epoch == std::numeric_limits<std::uint64_t>::max()) ||
         (policy_changed && candidate.policy_epoch == std::numeric_limits<std::uint64_t>::max())) {
-      return projection_error<LogicalSceneSnapshotDTO>(
-          "resolved scene successor counters are exhausted or nonsequential");
+      return projection_error<LogicalSceneSnapshotDTO>();
     }
     if (topology_changed) {
       ++candidate.topology_epoch;
@@ -174,8 +168,7 @@ Result<LogicalSceneSnapshotDTO> ApplyResolvedSceneTransaction(
       ++candidate.policy_epoch;
     }
   } else if (proposed != current.revision) {
-    return projection_error<LogicalSceneSnapshotDTO>(
-        "no-op scene transaction changed the composite scene revision");
+    return projection_error<LogicalSceneSnapshotDTO>();
   }
   // The owner's proposed revision, content hash included, is trusted.
   candidate.revision = proposed;

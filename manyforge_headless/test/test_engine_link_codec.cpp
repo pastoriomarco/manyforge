@@ -29,6 +29,7 @@
 #include <manyforge_link_schema/l1_encode.generated.hpp>
 #include <manyforge_link_schema/l1_values_encode.generated.hpp>
 #include <manyforge_link_schema/link_catalog.generated.hpp>
+#include <manyforge_link_schema/schema_json.hpp>
 #include <manyforge_private_stream/engine_link.hpp>
 
 #include "manyforge_headless/gateway_core.hpp"
@@ -74,26 +75,10 @@ std::string Request(const std::uint64_t request_id, const std::optional<std::uin
             link::L1Message::request, &frame);
 }
 
-/// The fallback details' text members of `error`, in order.
-std::vector<std::pair<std::string, std::string>> RestMembers(const link::LinkError &error) {
-  std::vector<std::pair<std::string, std::string>> members;
-  const auto *fallback = error.details_as_fallback();
-  if (fallback == nullptr || fallback->rest_members() == nullptr)
-    return members;
-  for (const auto *entry : *fallback->rest_members())
-    members.emplace_back(entry->key()->str(), entry->value()->str());
-  return members;
-}
-
-/// The carried error is the one sent: code, message, producer, details.
-void ExpectSameError(const link::LinkError &carried, const std::string_view code, const std::string_view message,
-                     const std::string_view producer,
-                     const std::vector<std::pair<std::string, std::string>> &members) {
-  EXPECT_EQ(carried.code()->string_view(), code);
-  EXPECT_EQ(carried.message()->string_view(), message);
-  EXPECT_EQ(carried.producer()->string_view(), producer);
-  EXPECT_EQ(carried.details_type(), link::HistErrorDetails::fallback);
-  EXPECT_EQ(RestMembers(carried), members);
+/// The carried error is the one sent: its canonical JSON (code, reason,
+/// details arm and members, producer, cause, external text) is `expected`.
+void ExpectSameError(const link::LinkError &carried, const std::string_view expected) {
+  EXPECT_EQ(link::schema_json::CanonicalJsonOf(&carried, "LinkError"), expected);
 }
 
 TEST(EngineLinkEnvelope, AHelloNamesTheRoleThisApplicationStartTheSchemaVersionAndTheOwnerRoutes) {
@@ -149,18 +134,22 @@ TEST(EngineLinkEnvelope, OnlyAMessageOfTheLinksRootVerifies) {
 }
 
 TEST(EngineLinkEnvelope, AnErrorFrameAndARefusalCarryTheirTypedError) {
-  const link::ExecutionErrorDetailEntryIn reason{std::string_view("reason"), std::string_view("x")};
-  const el::PlainError error("participant_engine_busy", "busy", "kernel",
-                             link::Seq<link::ExecutionErrorDetailEntryIn>{&reason, 1U});
-  const std::vector<std::pair<std::string, std::string>> members{{"reason", "x"}};
-  const auto frame = el::EncodeErrorFrame(el::Link::kL1, error.in());
+  link::ErrorDetailsSizeLimitIn capacity;
+  capacity.bound = 0;
+  capacity.element = link::ErrorDetailsSizeLimitElement::robot;
+  auto error = el::CodeError("engine_link_capacity_exceeded", link::ErrorReason::run_routes_full, "kernel");
+  error.details = {link::ErrorDetails::size_limit, &capacity};
+  const std::string_view expected =
+      R"({"code":"engine_link_capacity_exceeded","details":{"bound":0,"element":"robot"},)"
+      R"("producer":"kernel","reason":"run_routes_full"})";
+  const auto frame = el::EncodeErrorFrame(el::Link::kL1, error);
   ASSERT_TRUE(frame.has_value());
   ASSERT_TRUE(el::Verify(el::Link::kL1, *frame));
   const auto *carried = el::ErrorOf(el::Link::kL1, *frame);
   ASSERT_NE(carried, nullptr);
-  ExpectSameError(*carried, "participant_engine_busy", "busy", "kernel", members);
+  ExpectSameError(*carried, expected);
 
-  auto refusal = el::EncodeRefusal(el::Link::kL1, 4U, error.in());
+  auto refusal = el::EncodeRefusal(el::Link::kL1, 4U, error);
   ASSERT_TRUE(refusal.has_value());
   ASSERT_TRUE(el::Verify(el::Link::kL1, *refusal));
   EXPECT_EQ(el::ErrorOf(el::Link::kL1, *refusal), nullptr);  // a result, not an error frame
@@ -169,13 +158,14 @@ TEST(EngineLinkEnvelope, AnErrorFrameAndARefusalCarryTheirTypedError) {
   EXPECT_EQ(result->request_id(), 4U);
   EXPECT_EQ(result->value(), nullptr);
   ASSERT_NE(result->error(), nullptr);
-  ExpectSameError(*result->error(), "participant_engine_busy", "busy", "kernel", members);
+  ExpectSameError(*result->error(), expected);
 
-  // Over the link's answer bound: nothing to send.
+  // External text past its capacity is the producer's defect: nothing to send.
   const std::string text(el::kMaximumHostFrameBytes, 'x');
-  const el::PlainError large("c", text, "kernel");
-  EXPECT_FALSE(el::EncodeErrorFrame(el::Link::kL1, large.in()).has_value());
-  EXPECT_FALSE(el::EncodeRefusal(el::Link::kL1, 1U, large.in()).has_value());
+  link::ExternalTextIn over{text, false, std::nullopt};
+  error.external_text = &over;
+  EXPECT_FALSE(el::EncodeErrorFrame(el::Link::kL1, error).has_value());
+  EXPECT_FALSE(el::EncodeRefusal(el::Link::kL1, 1U, error).has_value());
 }
 
 TEST(EngineLinkEnvelope, AReceivedRequestGivesItsTypedViews) {
@@ -260,7 +250,7 @@ TEST(EngineLinkProfiles, CodesAreTheContractsAndEveryOneIsCatalogued) {
   for (const auto &receiver :
        {el::kExecutionHostReceiver, el::kManagerReceiver, el::kModelReceiverReceiver})
     for (const auto code : {receiver.frame_invalid_code, receiver.frame_oversized_code,
-                            receiver.frame_too_large_code})
+                            receiver.frame_too_large_code, receiver.own_frame_invalid_code})
       codes.emplace(code);
   for (const auto &code : codes)
     EXPECT_TRUE(catalogued.contains(code)) << code;

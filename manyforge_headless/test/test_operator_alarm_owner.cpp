@@ -181,12 +181,21 @@ protected:
 
   template <typename Callback>
   static void ExpectAlarmError(Callback &&callback,
-                               const std::string_view expected_code) {
+                               const std::string_view expected_code,
+                               const std::string_view expected_path,
+                               const manyforge::core::ProblemKind expected_kind) {
     try {
       callback();
       FAIL() << "expected OperatorAlarmError " << expected_code;
     } catch (const OperatorAlarmError &error) {
       EXPECT_EQ(error.code(), expected_code);
+      const auto *details =
+          manyforge::core::DetailsOf<
+              manyforge::link::ErrorDetailsValidationProblemT>(error.error());
+      ASSERT_NE(details, nullptr);
+      ASSERT_NE(details->problem, nullptr);
+      EXPECT_EQ(details->problem->path, expected_path);
+      EXPECT_EQ(details->problem->problem, expected_kind);
     }
   }
 
@@ -313,23 +322,27 @@ TEST_F(AlarmOwnerTest,
 
   ExpectAlarmError(
       [&]() { static_cast<void>(owner->Submit(SceneUpdate(10U, false))); },
-      "operator_alarm_source_sequence_conflict");
+      "operator_alarm_source_sequence_conflict", "source_sequence",
+      manyforge::core::ProblemKind::duplicate);
   ExpectAlarmError(
       [&]() { static_cast<void>(owner->Submit(SceneUpdate(9U, true))); },
-      "operator_alarm_source_sequence_stale");
+      "operator_alarm_source_sequence_stale", "source_sequence",
+      manyforge::core::ProblemKind::stale);
   ExpectAlarmError(
       [&]() {
         static_cast<void>(owner->Submit(
             SceneUpdate(11U, false, "box", std::string(kSceneEpoch),
                         AlarmConditionQuality::kUnknown)));
       },
-      "operator_alarm_clear_quality_unknown");
+      "operator_alarm_clear_quality_unknown", "quality",
+      manyforge::core::ProblemKind::invalid_value);
 
   owner->RegisterSource("scene", std::string(kSceneSource),
                         std::string(kSceneAdapter), "scene.epoch.2", 2U);
   ExpectAlarmError(
       [&]() { static_cast<void>(owner->Submit(SceneUpdate(11U, true))); },
-      "operator_alarm_source_epoch_stale");
+      "operator_alarm_source_epoch_stale", "source_epoch",
+      manyforge::core::ProblemKind::stale);
   const auto cleared =
       owner->Submit(SceneUpdate(0U, false, "box", "scene.epoch.2"));
   EXPECT_EQ(cleared.records.front().lifecycle_state,
@@ -351,13 +364,16 @@ TEST_F(AlarmOwnerTest, AcknowledgementsAreExactlyRevisionAndMembershipFenced) {
             first.condition_id, first.activation_id, first.record_revision,
             Caller(), std::nullopt, true));
       },
-      "operator_alarm_record_revision_stale");
+      "operator_alarm_record_revision_stale", "record_revision",
+      manyforge::core::ProblemKind::stale);
   ExpectAlarmError(
       [&]() {
         static_cast<void>(owner->AcknowledgeAll(
-            original.unacknowledged_membership, original.generation, Caller(), std::nullopt, true));
+            original.unacknowledged_membership, original.generation, Caller(),
+            std::nullopt, true));
       },
-      "operator_alarm_owner_generation_stale");
+      "operator_alarm_owner_generation_stale", "expected_generation",
+      manyforge::core::ProblemKind::stale);
   EXPECT_EQ(owner->Snapshot().unacknowledged_count, 2U);
 
   const auto current = owner->Snapshot();
@@ -644,7 +660,8 @@ TEST_F(AlarmOwnerTest,
         static_cast<void>(owner->Submit(
             MotionUpdate(1U, true, "operation.a", {"resource.arm.a"})));
       },
-      "operator_alarm_scope_inactive");
+      "operator_alarm_scope_inactive", "subject.resource_ids",
+      manyforge::core::ProblemKind::unknown_reference);
   EXPECT_TRUE(owner->Snapshot().reconciled);
   EXPECT_EQ(owner->Snapshot().live_count, 0U);
 
@@ -679,7 +696,8 @@ TEST_F(AlarmOwnerTest,
         static_cast<void>(owner->Submit(
             MotionUpdate(3U, true, "operation.stale", {"resource.arm.a"})));
       },
-      "operator_alarm_scope_inactive");
+      "operator_alarm_scope_inactive", "subject.resource_ids",
+      manyforge::core::ProblemKind::unknown_reference);
   const auto replacement =
       owner->Submit(MotionUpdate(4U, true, "operation.b", {"resource.arm.b"}))
           .records.front();
@@ -720,7 +738,8 @@ TEST_F(AlarmOwnerTest, CapacityAndTerminalRetentionNeverEvictLiveAttention) {
       [&]() {
         static_cast<void>(owner->Submit(SceneUpdate(1U, true, "box.c")));
       },
-      "operator_alarm_condition_capacity_exhausted");
+      "operator_alarm_condition_capacity_exhausted", "live_alarm_capacity",
+      manyforge::core::ProblemKind::cardinality);
   auto snapshot = owner->Snapshot();
   EXPECT_EQ(snapshot.live_count, 2U);
   EXPECT_FALSE(snapshot.health_errors.empty());
@@ -755,7 +774,8 @@ TEST_F(AlarmOwnerTest, LiveCapacityIsIndependentFromTerminalCursorCapacity) {
       [&]() {
         static_cast<void>(owner->Submit(SceneUpdate(1U, true, "box.c")));
       },
-      "operator_alarm_condition_capacity_exhausted");
+      "operator_alarm_condition_capacity_exhausted", "live_alarm_capacity",
+      manyforge::core::ProblemKind::cardinality);
   EXPECT_EQ(owner->Snapshot().live_count, 2U);
   EXPECT_EQ(owner->Metrics().live_condition_points, 2U);
 }
@@ -772,7 +792,8 @@ TEST_F(AlarmOwnerTest, BulkAcknowledgementCardinalityIsBounded) {
         static_cast<void>(owner->AcknowledgeAll(std::move(members), 1U,
                                                 Caller(), std::nullopt, true));
       },
-      "operator_alarm_acknowledge_all_members_invalid");
+      "operator_alarm_acknowledge_all_members_invalid", "members",
+      manyforge::core::ProblemKind::cardinality);
 }
 
 TEST_F(AlarmOwnerTest, SubjectAndRegistryCardinalityAreBounded) {
@@ -787,7 +808,8 @@ TEST_F(AlarmOwnerTest, SubjectAndRegistryCardinalityAreBounded) {
         owner->ReplaceResourceRegistry(
             Registry("bundle.oversized", std::move(oversized_registry)));
       },
-      "operator_alarm_configuration_invalid");
+      "operator_alarm_configuration_invalid", "resource_ids",
+      manyforge::core::ProblemKind::cardinality);
   EXPECT_EQ(owner->Metrics().totals.at("resource_registry_replacements"), 1U);
   owner->RegisterSource("motion", "motion.source",
                         "manyforge.alarm_adapter.kernel_condition",
@@ -800,7 +822,8 @@ TEST_F(AlarmOwnerTest, SubjectAndRegistryCardinalityAreBounded) {
   auto update = MotionUpdate(1U, true, "operation.a", std::move(resources));
   ExpectAlarmError(
       [&]() { static_cast<void>(owner->Submit(std::move(update))); },
-      "operator_alarm_scope_invalid");
+      "operator_alarm_scope_invalid", "subject.resource_ids",
+      manyforge::core::ProblemKind::cardinality);
 }
 
 TEST_F(AlarmOwnerTest, RejectedNewConditionCannotEvictATerminalSourceCursor) {
@@ -818,11 +841,13 @@ TEST_F(AlarmOwnerTest, RejectedNewConditionCannotEvictATerminalSourceCursor) {
   auto invalid = SceneUpdate(3U, true, "box.b");
   invalid.details = Object("blob", std::string(33U * 1024U, 'x'));
   ExpectAlarmError([&]() { static_cast<void>(owner->Submit(invalid)); },
-                   "operator_alarm_condition_update_invalid");
+                   "operator_alarm_condition_update_invalid", "details",
+                   manyforge::core::ProblemKind::too_large);
 
   auto conflicting = SceneUpdate(2U, true, "box.a");
   ExpectAlarmError([&]() { static_cast<void>(owner->Submit(conflicting)); },
-                   "operator_alarm_source_sequence_conflict");
+                   "operator_alarm_source_sequence_conflict", "source_sequence",
+                   manyforge::core::ProblemKind::duplicate);
   EXPECT_EQ(owner->Snapshot().live_count, 0U);
 }
 
@@ -909,7 +934,8 @@ TEST_F(AlarmOwnerTest,
   }
   ExpectAlarmError(
       [&]() { static_cast<void>(owner->Submit(SceneUpdate(20U, true))); },
-      "operator_alarm_source_sequence_stale");
+      "operator_alarm_source_sequence_stale", "source_sequence",
+      manyforge::core::ProblemKind::stale);
   const auto active = owner->Snapshot().alarms.front();
   static_cast<void>(
       owner->Acknowledge(active.condition_id, active.activation_id,
@@ -967,12 +993,14 @@ TEST_F(AlarmOwnerTest, BoundedCanonicalInputsAndSnapshotShapeAreEnforced) {
   auto unsorted = SceneUpdate(1U, true);
   unsorted.subject.resource_ids = {"resource.arm.b", "resource.arm.a"};
   ExpectAlarmError([&]() { static_cast<void>(owner->Submit(unsorted)); },
-                   "operator_alarm_scope_invalid");
+                   "operator_alarm_scope_invalid", "subject.resource_ids",
+                   manyforge::core::ProblemKind::not_canonical);
 
   auto oversized = SceneUpdate(1U, true);
   oversized.details = Object("blob", std::string(33U * 1024U, 'x'));
   ExpectAlarmError([&]() { static_cast<void>(owner->Submit(oversized)); },
-                   "operator_alarm_condition_update_invalid");
+                   "operator_alarm_condition_update_invalid", "details",
+                   manyforge::core::ProblemKind::too_large);
   EXPECT_EQ(owner->Snapshot().live_count, 0U);
 
   const auto record = owner->Submit(SceneUpdate(1U, true)).records.front();
@@ -987,7 +1015,8 @@ TEST_F(AlarmOwnerTest, BoundedCanonicalInputsAndSnapshotShapeAreEnforced) {
       [&]() {
         static_cast<void>(owner->Snapshot(kMaximumAlarmSnapshotPage + 1U));
       },
-      "operator_alarm_limit_invalid");
+      "operator_alarm_limit_invalid", "limit",
+      manyforge::core::ProblemKind::out_of_range);
 }
 
 } // namespace

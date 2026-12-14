@@ -77,6 +77,7 @@ namespace contract = manyforge::deployment::ros2_control_execution_runtime_contr
 namespace core = manyforge::core;
 namespace deployment = manyforge::deployment;
 namespace scene = manyforge::scene;
+
 using content_identity::CanonicalValue;
 
 // One application-start identity for every adapter in this suite.
@@ -208,13 +209,13 @@ TEST(RetainedExecutionHostExit,
      ShutdownIncompleteStatusUsesDedicatedCatalogReasonOnly) {
   EXPECT_EQ(component_manager::execution_host_child_exit_reason(
                 component_manager::kExecutionHostShutdownIncompleteExitStatus),
-            "execution_host_shutdown_incomplete");
+            core::ErrorReason::execution_host_shutdown_incomplete);
   EXPECT_EQ(component_manager::execution_host_child_exit_reason(0),
-            "execution_host_child_exited");
+            core::ErrorReason::execution_host_child_exited);
   EXPECT_EQ(component_manager::execution_host_child_exit_reason(1),
-            "execution_host_child_exited");
+            core::ErrorReason::execution_host_child_exited);
   EXPECT_EQ(component_manager::execution_host_child_exit_reason(std::nullopt),
-            "execution_host_child_exited");
+            core::ErrorReason::execution_host_child_exited);
 }
 
 // The prepare builder stores a construction throw as the typed refusal. The
@@ -256,29 +257,32 @@ TEST(ManagedRuntimeCompositionRefusal, BuilderThrowRefusesApplyKeepsRuntimeAndCa
   EXPECT_TRUE(host_detail::IsScenarioCompositionRefusal(refused));
   const auto error = reply(refused);
   EXPECT_EQ(error.code, component_manager::kScenarioCompositionRefusedCode);
-  EXPECT_EQ(error.message,
-            "Scenario refused: RoboPlan addressed planner construction is inconsistent");
-  EXPECT_EQ(error.details,
-            (std::map<std::string, std::string>{
-                {"cause", "RoboPlan addressed planner construction is inconsistent"},
-                {"component_id", "arm.1"}}));
+  EXPECT_EQ(error.producer, component_manager::kExecutionHostProducer);
+  const auto *details = core::DetailsOf<link::ErrorDetailsApplyT>(error);
+  ASSERT_NE(details, nullptr);
+  EXPECT_EQ(details->component_id, "arm.1");
+  ASSERT_NE(error.cause, nullptr);
+  EXPECT_EQ(error.cause->code, component_manager::kScenarioCompositionRefusedCode);
+  ASSERT_NE(error.cause->external_text, nullptr);
+  EXPECT_EQ(error.cause->external_text->text,
+            "RoboPlan addressed planner construction is inconsistent");
 
-  // A typed inner cause keeps its own code; a long cause fits the Manager's
-  // retained bounds on a UTF-8 boundary.
+  // A typed inner cause keeps its own code; a long cause travels whole as
+  // the refusal's typed cause (its own external_text is not truncated here).
   std::string utf8_cause = "x";
   for (int index = 0; index < 400; ++index) utf8_cause += "\xC3\xA9";
   const auto typed = build([&] {
-    throw core::TypedError("pneumatic_io_unsupported_on_isaac", utf8_cause);
+    auto inner = core::MakeError("pneumatic_io_unsupported_on_isaac");
+    core::SetExternalText(inner, utf8_cause);
+    throw core::TypedError(std::move(inner));
   });
   const auto bounded = reply(typed);
-  EXPECT_EQ(bounded.details.at("cause_code"), "pneumatic_io_unsupported_on_isaac");
-  EXPECT_LE(bounded.details.at("cause").size(),
-            component_manager::kMaximumManagerApplyFailureCauseDetailValueBytes);
-  EXPECT_EQ(bounded.details.at("cause"),
-            utf8_cause.substr(0U, bounded.details.at("cause").size()));
-  EXPECT_EQ(bounded.details.at("cause").size() % 2U, 1U);
-  EXPECT_LE(bounded.message.size(),
-            component_manager::kMaximumManagerApplyFailureMessageBytes);
+  EXPECT_EQ(bounded.code, component_manager::kScenarioCompositionRefusedCode);
+  ASSERT_NE(bounded.cause, nullptr);
+  EXPECT_EQ(bounded.cause->code, "pneumatic_io_unsupported_on_isaac");
+  ASSERT_NE(bounded.cause->external_text, nullptr);
+  EXPECT_EQ(bounded.cause->external_text->text, utf8_cause);
+  EXPECT_FALSE(bounded.cause->external_text->cut);
 
   // Any other stored failure stays fatal and keeps the generic RPC code.
   const auto fatal = std::make_exception_ptr(
@@ -287,24 +291,25 @@ TEST(ManagedRuntimeCompositionRefusal, BuilderThrowRefusesApplyKeepsRuntimeAndCa
   EXPECT_FALSE(host_detail::IsScenarioCompositionRefusal(nullptr));
   const auto generic = reply(fatal);
   EXPECT_EQ(generic.code, "selected_runtime_composition_request_failed");
-  EXPECT_EQ(generic.message,
+  ASSERT_NE(generic.cause, nullptr);
+  ASSERT_NE(generic.cause->external_text, nullptr);
+  EXPECT_EQ(generic.cause->external_text->text,
             "actual_installed_state_unknown: restart ManyForge");
-  EXPECT_TRUE(generic.details.empty());
 }
 
 TEST(ManagedRuntimeCompositionRefusal, DirectControlTargetCodesSurviveRpcCodec) {
   namespace rpc = component_manager::detail;
   for (const std::string code : {"direct_control_primary_target_missing",
                                  "direct_control_primary_target_ambiguous"}) {
-    const core::TypedError failure(code, "direct-control target unavailable");
+    const core::TypedError failure(core::MakeError(code));
     const auto mapped = host_detail::SelectedRuntimeCompositionRpcError(failure);
     const auto decoded = rpc::DecodeSelectedRuntimeCompositionRpcResponse(
         rpc::EncodeSelectedRuntimeCompositionRpcResponse(
             rpc::SelectedRuntimeCompositionRpcFailure{mapped}));
     const auto &error = std::get<rpc::SelectedRuntimeCompositionRpcFailure>(decoded).error;
     EXPECT_EQ(error.code, "selected_runtime_composition_request_failed");
-    ASSERT_TRUE(error.details.contains("code"));
-    EXPECT_EQ(error.details.at("code"), code);
+    ASSERT_NE(error.cause, nullptr);
+    EXPECT_EQ(error.cause->code, code);
   }
 }
 
@@ -321,13 +326,18 @@ TEST(ManagedRuntimeCompositionRefusal, FailureBeforeEffectSaysEffectNoneOverTheC
   const auto &result = std::get<component_manager::HostApplyResult>(decoded);
   ASSERT_TRUE(result.error.has_value());
   EXPECT_EQ(result.error->code, "selected_runtime_composition_request_failed");
-  EXPECT_EQ(result.error->message, "retained native owner differs from the planned predecessor");
-  EXPECT_EQ(result.error->details,
-            (std::map<std::string, std::string>{{"effect", "none"}}));
+  const auto *result_details =
+      core::DetailsOf<link::ErrorDetailsApplyT>(*result.error);
+  ASSERT_NE(result_details, nullptr);
+  EXPECT_EQ(result_details->effect, "none");
+  ASSERT_NE(result.error->cause, nullptr);
+  ASSERT_NE(result.error->cause->external_text, nullptr);
+  EXPECT_EQ(result.error->cause->external_text->text,
+            "retained native owner differs from the planned predecessor");
   // A non-standard throw keeps the generic code and still says so.
   const auto unknown = host_detail::HostApplyFailureBeforeEffect(std::make_exception_ptr(7));
   EXPECT_EQ(unknown.code, "selected_runtime_composition_request_failed");
-  EXPECT_EQ(unknown.details.at("effect"), "none");
+  EXPECT_EQ(core::DetailsOf<link::ErrorDetailsApplyT>(unknown)->effect, "none");
 }
 
 // A leaving component still enabled because its Disable failed is
@@ -374,39 +384,46 @@ TEST(ManagedRuntimeCompositionRefusal, LeavingSimulatorNeverRefusesTheApply) {
 // refused before any effect, typed, and known to have changed nothing.
 TEST(ManagedRuntimeCompositionRefusal, KeptOwnerNotIdleRefusesTheApplyWithoutEffect) {
   const auto refusal = host_detail::KeptOwnerNotIdleApplyRefusal(
-      "lite6_arm", core::ErrorDTO{"invalid_state_transition",
-                                  "Collision resources can change only while the Kernel is Idle",
-                                  {{"reason", "collision_resource_kernel_not_idle"}}});
+      "lite6_arm",
+      core::MakeError("invalid_state_transition",
+                      core::ErrorReason::collision_resource_kernel_not_idle));
   EXPECT_EQ(refusal.code, "apply_requires_idle_kept_component");
-  EXPECT_EQ(refusal.details,
-            (std::map<std::string, std::string>{
-                {"component_id", "lite6_arm"},
-                {"kernel_reason", "collision_resource_kernel_not_idle"},
-                {"effect", "none"}}));
+  const auto *refusal_details =
+      core::DetailsOf<link::ErrorDetailsApplyT>(refusal);
+  ASSERT_NE(refusal_details, nullptr);
+  EXPECT_EQ(refusal_details->component_id, "lite6_arm");
+  EXPECT_EQ(refusal_details->effect, "none");
+  ASSERT_NE(refusal.cause, nullptr);
+  EXPECT_EQ(refusal.cause->code, "invalid_state_transition");
+  ASSERT_TRUE(refusal.cause->reason.has_value());
+  EXPECT_EQ(*refusal.cause->reason,
+            core::ErrorReason::collision_resource_kernel_not_idle);
 }
 
 // An unresolved site address is typed and names its component; the
 // composition refusal keeps its code and that component.
 TEST(ManagedRuntimeCompositionRefusal, SiteAddressRefusalKeepsCodeAndComponent) {
-  const auto site = host_detail::SiteAddressRefusal(
-      core::ErrorDTO{"site_settings_unavailable",
-                     "no site settings file is configured for this machine",
-                     {{"device_address_ref", "lite6_main"}}},
-      "lite6_robot");
+  auto inner = core::MakeError("site_settings_unavailable");
+  auto *const inner_problem =
+      core::DetailsOf<link::ErrorDetailsValidationProblemT>(inner);
+  ASSERT_NE(inner_problem, nullptr);
+  inner_problem->problem = std::make_unique<link::ValidationProblemT>(
+      core::ProblemError::Problem("device_address_ref",
+                                  core::ProblemKind::missing));
+  const auto site = host_detail::SiteAddressRefusal(inner, "lite6_robot");
   EXPECT_EQ(site.code(), "site_settings_unavailable");
-  EXPECT_STREQ(site.what(),
-               "component lite6_robot: no site settings file is configured for this machine");
-  EXPECT_EQ(site.details().at("component_id"), "lite6_robot");
-  EXPECT_EQ(site.details().at("device_address_ref"), "lite6_main");
+  const auto *site_problem =
+      core::DetailsOf<link::ErrorDetailsValidationProblemT>(site.error());
+  ASSERT_NE(site_problem, nullptr);
+  ASSERT_NE(site_problem->problem, nullptr);
+  EXPECT_EQ(site_problem->problem->path, "lite6_robot.device_address_ref");
+  EXPECT_EQ(site_problem->problem->problem, core::ProblemKind::missing);
 
   const auto refusal = host_detail::ScenarioCompositionRefusal(site).error();
   EXPECT_EQ(refusal.code, component_manager::kScenarioCompositionRefusedCode);
-  EXPECT_EQ(refusal.details,
-            (std::map<std::string, std::string>{
-                {"cause",
-                 "component lite6_robot: no site settings file is configured for this machine"},
-                {"cause_code", "site_settings_unavailable"},
-                {"component_id", "lite6_robot"}}));
+  ASSERT_NE(refusal.cause, nullptr);
+  // The cause carries its code, not its details (OD-547 (3)).
+  EXPECT_EQ(refusal.cause->code, "site_settings_unavailable");
 }
 
 class FixedPlanningSceneSynchronizer final
@@ -441,21 +458,21 @@ public:
   capture_program_frame_resolution_context(
       core::ProgramFrameResolutionCaptureDTO) const override {
     return core::Result<core::ProgramFrameResolutionContextDTO>::Err(
-        core::ErrorDTO{tag_ + ".capture", "tagged resolver capture", {}});
+        core::MakeError(tag_ + ".capture"));
   }
 
   core::Result<core::Pose3DTO> resolve_reference_pose(
       const core::ReferenceDTO &,
       const core::ProgramFrameResolutionContextDTO &) const override {
     return core::Result<core::Pose3DTO>::Err(
-        core::ErrorDTO{tag_ + ".reference", "tagged resolver reference", {}});
+        core::MakeError(tag_ + ".reference"));
   }
 
   core::Result<core::ResolvedSceneFramePoseDTO> resolve_scene_frame(
       const core::SceneFrameRefDTO &,
       const core::SceneFrameResolutionContextDTO &) const override {
     return core::Result<core::ResolvedSceneFramePoseDTO>::Err(
-        core::ErrorDTO{tag_ + ".scene", "tagged resolver scene", {}});
+        core::MakeError(tag_ + ".scene"));
   }
 
 private:
@@ -993,7 +1010,7 @@ NativeProjectionBindings(const NativeFixture &fixture,
     }
     const auto required = adapter.ResolveProjection(required_binding);
     if (!required.ok()) {
-      ADD_FAILURE() << required.error().message;
+      ADD_FAILURE() << core::ErrorJson(required.error());
       return false;
     }
     const core::NativeProjectionBootstrapRebuildDTO required_request{
@@ -2181,7 +2198,7 @@ TEST(RetainedExecutionHostUnitAdapter,
   const auto binding = NativeProjectionBinding(fixture, epoch);
   ASSERT_EQ(binding, NativeProjectionBinding(successor, epoch));
   const auto resolved = adapter.ResolveProjection(binding);
-  ASSERT_TRUE(resolved.ok()) << resolved.error().message;
+  ASSERT_TRUE(resolved.ok()) << core::ErrorJson(resolved.error());
   auto &projection = *resolved.value();
   const auto initial_scene =
       MakeEmptyScene(fixture.bundle->value().cell_graph.cell_id, 1U);
@@ -2198,7 +2215,7 @@ TEST(RetainedExecutionHostUnitAdapter,
   const core::ProjectionLeaseId old_lease("failed-stage.published-lease");
   const auto old_retained =
       projection.RetainProjectionBinding(initial_revision, old_lease);
-  ASSERT_TRUE(old_retained.ok()) << old_retained.error().message;
+  ASSERT_TRUE(old_retained.ok()) << core::ErrorJson(old_retained.error());
 
   const auto prepared = adapter.EnsureRunning(*successor.query);
   ASSERT_EQ(prepared.state(),
@@ -2231,11 +2248,9 @@ TEST(RetainedExecutionHostUnitAdapter,
   ASSERT_EQ(failed_health.state, core::ProjectionHealthState::kUnavailable);
   EXPECT_EQ(failed_health.execution_host_binding, binding);
   ASSERT_TRUE(failed_health.error.has_value());
-  EXPECT_EQ(failed_health.error->details.at("reason"),
-            "native_projection_rebuild_worker_failed");
-  EXPECT_NE(failed_health.error->message.find(
-                "injected native projection construction failure"),
-            std::string::npos);
+  EXPECT_TRUE(core::HasReason(
+      *failed_health.error,
+      core::ErrorReason::native_projection_rebuild_worker_failed));
   EXPECT_FALSE(failed_health.active_projection_revision.has_value());
   EXPECT_FALSE(failed_health.healthy_for_target(candidate_revision));
   EXPECT_TRUE(projection.ProjectionHealthForRevision(initial_revision)
@@ -2245,7 +2260,7 @@ TEST(RetainedExecutionHostUnitAdapter,
             published_health.native_projection_generation);
   const auto retained_replay =
       projection.RetainProjectionBinding(initial_revision, old_lease);
-  ASSERT_TRUE(retained_replay.ok()) << retained_replay.error().message;
+  ASSERT_TRUE(retained_replay.ok()) << core::ErrorJson(retained_replay.error());
   EXPECT_EQ(retained_replay.value(), old_retained.value());
   const auto failed_replay = projection.RebuildProjection(rebuild);
   EXPECT_EQ(failed_replay.result,
@@ -2261,9 +2276,11 @@ TEST(RetainedExecutionHostUnitAdapter,
         << "failed staged slot silently replaced the retained predecessor";
   } catch (
       const component_manager::RetainedExecutionHostUnitAdapterError &error) {
-    EXPECT_NE(std::string(error.what()).find("predecessor is still retained"),
-              std::string::npos)
-        << error.what();
+    // The host's registry refused the model preparation: its predecessor
+    // is still retained (managed_projection_registry Require). The refusal
+    // is the typed cause; its problem stays in the peer's record, not on
+    // the cause (OD-547 (3)).
+    ASSERT_TRUE(error.cause().has_value()) << error.what();
   }
   EXPECT_EQ(adapter.ObserveProcess(*successor.query).process_incarnation(),
             started.process_incarnation());
@@ -2299,7 +2316,7 @@ TEST(RetainedExecutionHostUnitAdapter,
   const core::RuntimeEpoch first_epoch(started.process_incarnation());
   const auto binding = NativeProjectionBinding(fixture, first_epoch);
   const auto resolved = adapter.ResolveProjection(binding);
-  ASSERT_TRUE(resolved.ok()) << resolved.error().message;
+  ASSERT_TRUE(resolved.ok()) << core::ErrorJson(resolved.error());
 
   const auto initial_scene =
       MakeEmptyScene(fixture.bundle->value().cell_graph.cell_id, 1U);
@@ -2328,13 +2345,24 @@ TEST(RetainedExecutionHostUnitAdapter,
   const auto busy = adapter.ResolveProjection(binding);
   ASSERT_FALSE(busy.ok());
   EXPECT_EQ(busy.error().code, component_manager::kRuntimeUnitLaunchInProgressCode);
-  EXPECT_EQ(busy.error().details.at("phase"), "rebuilding");
+  {
+    const auto *details =
+        core::DetailsOf<link::ErrorDetailsPeerTransportT>(busy.error());
+    ASSERT_NE(details, nullptr);
+    EXPECT_EQ(details->operation, "rebuilding");
+    EXPECT_EQ(details->runtime_unit_id, fixture.query->plan.runtime_unit_id.value());
+  }
   try {
     static_cast<void>(adapter.ObserveAdmission(
         core::ConfigurationFenceAdmissionQueryDTO{{}}));
     ADD_FAILURE() << "fence observation waited for or passed the rebuild";
   } catch (const core::TypedError &error) {
     EXPECT_EQ(error.code(), component_manager::kRuntimeUnitLaunchInProgressCode);
+    const auto *details =
+        core::DetailsOf<link::ErrorDetailsPeerTransportT>(error.error());
+    ASSERT_NE(details, nullptr);
+    EXPECT_EQ(details->operation, "rebuilding");
+    EXPECT_EQ(details->runtime_unit_id, fixture.query->plan.runtime_unit_id.value());
   }
   EXPECT_TRUE(adapter.HasHostChild());
   EXPECT_LT(std::chrono::steady_clock::now() - entered, std::chrono::seconds(1));
@@ -2598,8 +2626,7 @@ public:
       const core::ActiveBundlePublicationGeneration generation) const override {
     if (generation != receipt_.publication_generation) {
       return core::Result<core::ActiveBundlePublicationReceiptDTO>::Err(
-          core::ErrorDTO{"publication_not_current",
-                         "publication is not current", {}});
+          core::MakeError("publication_not_current"));
     }
     return core::Result<core::ActiveBundlePublicationReceiptDTO>::Ok(receipt_);
   }
@@ -3052,13 +3079,12 @@ int RunSelectedAdapterPacketChild(const int argc, char **argv) {
                                                           std::monostate{})
               : rpc::EncodeKernelCellAdmissionRpcResponse(
                     request.command,
-                    core::ErrorDTO{"packet_peer_refused",
-                                   "fixture has no Kernel", {}});
+                    core::MakeError("packet_peer_refused"));
       hold_late_reply("cell_admission");
     } else if (rpc::IsKernelApplyFenceRpcPacket(packet)) {
       response = rpc::EncodeKernelApplyFenceRpcResponse(
           rpc::KernelApplyFenceRpcFailure{
-              {"packet_peer_refused", "fixture has no Kernel", {}}});
+              core::MakeError("packet_peer_refused")});
       hold_late_reply("fence");
     } else if (rpc::IsSelectedRuntimeCompositionRpcPacket(packet) &&
                std::holds_alternative<
@@ -3081,7 +3107,7 @@ int RunSelectedAdapterPacketChild(const int argc, char **argv) {
       }
       response = rpc::EncodeSelectedRuntimeCompositionRpcResponse(
           rpc::SelectedRuntimeCompositionRpcFailure{
-              {"packet_peer_failure", "fixture has no component processes", {}}});
+              core::MakeError("packet_peer_failure")});
     } else if (!rpc::IsSelectedRuntimeCompositionRpcPacket(packet)) {
       const auto request = rpc::DecodeNativeProjectionRpcRequest(packet);
       const auto *prepare =
@@ -3112,16 +3138,20 @@ int RunSelectedAdapterPacketChild(const int argc, char **argv) {
       if (marker == HostApplyMarker::kRpcFailure) {
         response = rpc::EncodeSelectedRuntimeCompositionRpcResponse(
             rpc::SelectedRuntimeCompositionRpcFailure{
-                {"packet_peer_failure", "response unavailable", {{"reason", "fixture"}}}});
+                core::MakeError("packet_peer_failure")});
       } else if (marker == HostApplyMarker::kMalformed) {
         response = "malformed selected response";
       } else if (marker == HostApplyMarker::kRefused) {
         response = rpc::EncodeSelectedRuntimeCompositionRpcResponse(
             component_manager::HostApplyResult{
                 component_manager::HostApplyOutcome::kFailed,
-                core::ErrorDTO{"apply_requires_inactive_component",
-                               "Disable selected.component before this Apply replaces it.",
-                               {{"component_id", "selected.component"}}}});
+                core::MakeError(
+                    "apply_requires_inactive_component",
+                    [&] {
+                      link::ErrorDetailsApplyT details;
+                      details.component_id = "selected.component";
+                      return details;
+                    }())});
       } else {
         response = rpc::EncodeSelectedRuntimeCompositionRpcResponse(
             component_manager::HostApplyResult{
@@ -3270,7 +3300,8 @@ TEST(RetainedExecutionHostUnitAdapter, ShutdownReaperDistinguishesCleanAndIncomp
         ? component_manager::kExecutionHostShutdownIncompleteExitStatus : 0;
     EXPECT_EQ(component_manager::execution_host_child_exit_reason(exit_code),
               std::string_view(mode) == "incomplete"
-                  ? "execution_host_shutdown_incomplete" : "execution_host_child_exited");
+                  ? core::ErrorReason::execution_host_shutdown_incomplete
+                  : core::ErrorReason::execution_host_child_exited);
   }
 }
 
@@ -3371,13 +3402,13 @@ TEST(RetainedExecutionHostUnitAdapter,
   const auto unit = fixture.query->plan.runtime_unit_id;
   const auto request = HostApplyAdapterRequest(fixture, HostApplyMarker::kSucceed);
   const auto applied = adapter.ApplyOnHost(unit, request);
-  ASSERT_TRUE(applied.ok()) << applied.error().message;
+  ASSERT_TRUE(applied.ok()) << core::ErrorJson(applied.error());
   EXPECT_EQ(applied.value().outcome, component_manager::HostApplyOutcome::kSucceeded);
   EXPECT_EQ(std::get<component_manager::HostApplyRequest>(ReadObservedSelectedRequest(fixture)),
             request);
   // A host refusal is a decision (known failure), not a transport error.
   const auto refused = adapter.ApplyOnHost(unit, HostApplyAdapterRequest(fixture, HostApplyMarker::kRefused));
-  ASSERT_TRUE(refused.ok()) << refused.error().message;
+  ASSERT_TRUE(refused.ok()) << core::ErrorJson(refused.error());
   EXPECT_EQ(refused.value().outcome, component_manager::HostApplyOutcome::kFailed);
   ASSERT_TRUE(refused.value().error.has_value());
   EXPECT_EQ(refused.value().error->code, "apply_requires_inactive_component");
@@ -3403,7 +3434,13 @@ TEST(RetainedExecutionHostUnitAdapter,
   const auto lost = adapter.ApplyOnHost(unit, HostApplyAdapterRequest(fixture, HostApplyMarker::kClose));
   ASSERT_FALSE(lost.ok());
   EXPECT_EQ(lost.error().code, component_manager::kExecutionHostExitedCode);
-  EXPECT_EQ(lost.error().details.at("exchange"), "host_apply");
+  {
+    const auto *details =
+        core::DetailsOf<link::ErrorDetailsPeerTransportT>(lost.error());
+    ASSERT_NE(details, nullptr);
+    EXPECT_EQ(details->operation, "host_apply");
+    EXPECT_FALSE(details->effect.has_value());
+  }
   EXPECT_TRUE(adapter.HostExit().has_value());
   EXPECT_EQ(adapter.EnsureStopped(*fixture.query).state(),
             component_manager::ProcessPresenceState::kAbsent);
@@ -3439,18 +3476,18 @@ TEST(RetainedExecutionHostUnitAdapter,
     ADD_FAILURE() << "fence observation waited for or passed the launch";
   } catch (const core::TypedError &error) {
     EXPECT_EQ(error.code(), component_manager::kRuntimeUnitLaunchInProgressCode);
-    EXPECT_EQ(error.details().at("phase"), "launching");
-    EXPECT_EQ(error.details().at("runtime_unit_id"),
-              fixture.query->plan.runtime_unit_id.value());
+    const auto *details =
+        core::DetailsOf<link::ErrorDetailsPeerTransportT>(error.error());
+    ASSERT_NE(details, nullptr);
+    EXPECT_EQ(details->operation, "launching");
+    EXPECT_EQ(details->runtime_unit_id, fixture.query->plan.runtime_unit_id.value());
   }
   try {
     static_cast<void>(adapter.GetAuthoringAdmission());
     ADD_FAILURE() << "cell-admission call waited for or passed the launch";
   } catch (const component_manager::RetainedExecutionHostUnitAdapterError &error) {
-    EXPECT_NE(std::string(error.what()).find(
-                  component_manager::kRuntimeUnitLaunchInProgressCode),
-              std::string::npos)
-        << error.what();
+    ASSERT_TRUE(error.cause().has_value()) << error.what();
+    EXPECT_EQ(error.cause()->code, component_manager::kRuntimeUnitLaunchInProgressCode);
   }
   EXPECT_THROW(static_cast<void>(adapter.ObserveProcess(*fixture.query)),
                core::TypedError);
@@ -3521,22 +3558,38 @@ void ExpectEveryManagementCallAnswersOutstanding(
       LateTestResetAuthorization());
   ASSERT_FALSE(reset.ok());
   EXPECT_EQ(reset.error().code, component_manager::kExecutionHostLateCode);
-  EXPECT_EQ(reset.error().details.at("exchange"), exchange);
+  {
+    const auto *details =
+        core::DetailsOf<link::ErrorDetailsPeerTransportT>(reset.error());
+    ASSERT_NE(details, nullptr);
+    EXPECT_EQ(details->operation, exchange);
+    EXPECT_EQ(details->effect, link::ErrorDetailsControllerCallEffect::none);
+  }
   // Nothing was sent, so the refusal is before any effect (the Apply
   // journal reads `effect: none` as known).
-  EXPECT_EQ(reset.error().details.at("effect"), "none");
   const auto apply = adapter.ApplyOnHost(
       fixture.query->plan.runtime_unit_id,
       HostApplyAdapterRequest(fixture, HostApplyMarker::kSucceed));
   ASSERT_FALSE(apply.ok());
   EXPECT_EQ(apply.error().code, component_manager::kExecutionHostLateCode);
-  EXPECT_EQ(apply.error().details.at("effect"), "none");
+  {
+    const auto *details =
+        core::DetailsOf<link::ErrorDetailsPeerTransportT>(apply.error());
+    ASSERT_NE(details, nullptr);
+    EXPECT_EQ(details->operation, exchange);
+    EXPECT_EQ(details->effect, link::ErrorDetailsControllerCallEffect::none);
+  }
   try {
     static_cast<void>(adapter.ObserveAdmission(
         core::ConfigurationFenceAdmissionQueryDTO{{}}));
     ADD_FAILURE() << "fence observation was sent behind an outstanding reply";
   } catch (const core::TypedError &error) {
     EXPECT_EQ(error.code(), component_manager::kExecutionHostLateCode);
+    const auto *details =
+        core::DetailsOf<link::ErrorDetailsPeerTransportT>(error.error());
+    ASSERT_NE(details, nullptr);
+    EXPECT_EQ(details->operation, exchange);
+    EXPECT_EQ(details->effect, link::ErrorDetailsControllerCallEffect::none);
   }
   // The status observation sends nothing and reports no new evidence.
   EXPECT_FALSE(adapter.ObserveProgress(*fixture.query, epoch).has_value());
@@ -3630,6 +3683,10 @@ TEST(RetainedExecutionHostUnitAdapter,
           static_cast<void>(adapter.ObserveAdmission(
               core::ConfigurationFenceAdmissionQueryDTO{{}}));
           return "answered";
+        } catch (const component_manager::RetainedExecutionHostUnitAdapterError
+                     &error) {
+          // The host's fence refusal is the error's typed cause.
+          return error.cause() ? error.cause()->code : error.what();
         } catch (const std::exception &error) {
           return error.what();
         }
@@ -3671,7 +3728,7 @@ TEST(RetainedExecutionHostUnitAdapter,
     const auto answer = answered.get();
     if (kind == "fence") {
       // The fixture's fence peer refuses; its refusal is the host's answer.
-      EXPECT_NE(answer.find("packet_peer_refused"), std::string::npos) << answer;
+      EXPECT_EQ(answer, "packet_peer_refused");
     } else {
       EXPECT_EQ(answer, "answered");
     }
@@ -3908,13 +3965,24 @@ TEST(RetainedExecutionHostUnitAdapter,
   ASSERT_FALSE(resolved.ok());
   EXPECT_EQ(resolved.error().code,
             component_manager::kRuntimeUnitLaunchInProgressCode);
-  EXPECT_EQ(resolved.error().details.at("phase"), "inspecting");
+  {
+    const auto *details =
+        core::DetailsOf<link::ErrorDetailsPeerTransportT>(resolved.error());
+    ASSERT_NE(details, nullptr);
+    EXPECT_EQ(details->operation, "inspecting");
+    EXPECT_EQ(details->runtime_unit_id, fixture.query->plan.runtime_unit_id.value());
+  }
   try {
     static_cast<void>(adapter.ObserveAdmission(
         core::ConfigurationFenceAdmissionQueryDTO{{}}));
     ADD_FAILURE() << "fence observation waited for or passed the inspection";
   } catch (const core::TypedError &error) {
     EXPECT_EQ(error.code(), component_manager::kRuntimeUnitLaunchInProgressCode);
+    const auto *details =
+        core::DetailsOf<link::ErrorDetailsPeerTransportT>(error.error());
+    ASSERT_NE(details, nullptr);
+    EXPECT_EQ(details->operation, "inspecting");
+    EXPECT_EQ(details->runtime_unit_id, fixture.query->plan.runtime_unit_id.value());
   }
   EXPECT_TRUE(adapter.HasHostChild());
   EXPECT_LT(std::chrono::steady_clock::now() - busy_started,
@@ -3926,9 +3994,13 @@ TEST(RetainedExecutionHostUnitAdapter,
   const auto abandoned = inspected.get();
   ASSERT_FALSE(abandoned.ok());
   EXPECT_EQ(abandoned.error().code, component_manager::kApplicationStoppingCode);
-  EXPECT_EQ(abandoned.error().details.at("exchange"),
-            "component_process_inspection");
-  EXPECT_FALSE(abandoned.error().details.contains("effect"));
+  {
+    const auto *details =
+        core::DetailsOf<link::ErrorDetailsPeerTransportT>(abandoned.error());
+    ASSERT_NE(details, nullptr);
+    EXPECT_EQ(details->operation, "component_process_inspection");
+    EXPECT_FALSE(details->effect.has_value());
+  }
   // Its reply is still outstanding (information only).
   const auto outstanding = adapter.HostReplyOutstanding();
   ASSERT_TRUE(outstanding.has_value());
@@ -3941,20 +4013,33 @@ TEST(RetainedExecutionHostUnitAdapter,
       LateTestResetAuthorization());
   ASSERT_FALSE(reset.ok());
   EXPECT_EQ(reset.error().code, component_manager::kApplicationStoppingCode);
-  EXPECT_EQ(reset.error().details.at("effect"), "none");
+  {
+    const auto *details =
+        core::DetailsOf<link::ErrorDetailsPeerTransportT>(reset.error());
+    ASSERT_NE(details, nullptr);
+    EXPECT_EQ(details->effect, link::ErrorDetailsControllerCallEffect::none);
+  }
   const auto apply = adapter.ApplyOnHost(
       fixture.query->plan.runtime_unit_id,
       HostApplyAdapterRequest(fixture, HostApplyMarker::kSucceed));
   ASSERT_FALSE(apply.ok());
   EXPECT_EQ(apply.error().code, component_manager::kApplicationStoppingCode);
-  EXPECT_EQ(apply.error().details.at("effect"), "none");
+  {
+    const auto *details =
+        core::DetailsOf<link::ErrorDetailsPeerTransportT>(apply.error());
+    ASSERT_NE(details, nullptr);
+    EXPECT_EQ(details->effect, link::ErrorDetailsControllerCallEffect::none);
+  }
   try {
     static_cast<void>(adapter.ObserveAdmission(
         core::ConfigurationFenceAdmissionQueryDTO{{}}));
     ADD_FAILURE() << "fence observation was sent behind the abandoned exchange";
   } catch (const core::TypedError &error) {
     EXPECT_EQ(error.code(), component_manager::kApplicationStoppingCode);
-    EXPECT_EQ(error.details().at("exchange"), "component_process_inspection");
+    const auto *details =
+        core::DetailsOf<link::ErrorDetailsPeerTransportT>(error.error());
+    ASSERT_NE(details, nullptr);
+    EXPECT_EQ(details->effect, link::ErrorDetailsControllerCallEffect::none);
   }
 
   // The reply that comes later is recognised and settled: the status read
@@ -3971,7 +4056,6 @@ TEST(RetainedExecutionHostUnitAdapter,
   const auto refused = adapter.InspectInstalledComponentProcesses(request);
   ASSERT_FALSE(refused.ok());
   EXPECT_EQ(refused.error().code, component_manager::kApplicationStoppingCode);
-  EXPECT_EQ(refused.error().details.at("effect"), "none");
   EXPECT_EQ(adapter.EnsureStopped(*fixture.query).state(),
             component_manager::ProcessPresenceState::kAbsent);
 }
@@ -4060,8 +4144,12 @@ TEST(RetainedExecutionHostUnitAdapter,
     try {
       call();
     } catch (const core::TypedError &error) {
-      if (error.code() == component_manager::kRuntimeUnitLaunchInProgressCode)
-        return error.details().at("phase");
+      if (error.code() == component_manager::kRuntimeUnitLaunchInProgressCode) {
+        if (const auto *details =
+                core::DetailsOf<link::ErrorDetailsPeerTransportT>(error.error());
+            details != nullptr)
+          return details->operation;
+      }
     }
     return {};
   };
@@ -4126,8 +4214,13 @@ TEST(RetainedExecutionHostUnitAdapter,
       adapter.InspectInstalledComponentProcesses(InspectionRequest(fixture, epoch));
   ASSERT_FALSE(result.ok());
   EXPECT_EQ(result.error().code, component_manager::kExecutionHostExitedCode);
-  EXPECT_EQ(result.error().details.at("exchange"),
-            "component_process_inspection");
+  {
+    const auto *details =
+        core::DetailsOf<link::ErrorDetailsPeerTransportT>(result.error());
+    ASSERT_NE(details, nullptr);
+    EXPECT_EQ(details->operation, "component_process_inspection");
+    EXPECT_FALSE(details->effect.has_value());
+  }
   const auto exit = adapter.HostExit();
   ASSERT_TRUE(exit.has_value());
   EXPECT_FALSE(exit->signaled);

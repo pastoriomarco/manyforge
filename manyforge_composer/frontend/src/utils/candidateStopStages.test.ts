@@ -18,8 +18,8 @@ describe('candidate Stop routes', () => {
     expect(candidateStopStages(target, route.capability_id, [{ ...row, stop_routes: [route, route] }]).reason)
       .toContain('Multiple');
   });
-  it('preserves a typed route refusal message', () => {
-    const failed = { ...route, available: false, stages: [], reason: { code: 'missing', message: 'No retained chain', details: {} } };
-    expect(candidateStopStages(target, route.capability_id, [{ ...row, stop_routes: [failed] }]).reason).toBe('No retained chain');
+  it('renders a typed route refusal from the catalog', () => {
+    const failed = { ...route, available: false, stages: [], reason: { code: 'missing', details: {}, producer: 'prepared_selector_facts' } };
+    expect(candidateStopStages(target, route.capability_id, [{ ...row, stop_routes: [failed] }]).reason).toBe('missing');
   });
 });

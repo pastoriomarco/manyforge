@@ -43,7 +43,7 @@ import type {
 import type { RuntimeScaleControlAccepted, RuntimeScaleControlStatus, ProgramRunAdmittedSpeeds } from '../../types/robotControl';
 import type { JsonObject } from './shared';
 import { isApplicationStartId, isRequestKey } from '../applicationIdentity';
-import { parseProgramRunEnd } from './components';
+import { parseProgramRunEnd, parseTypedError } from './components';
 import { parseRunnerCommands } from './commandRows';
 import {
   allowedKeysAt,
@@ -282,83 +282,12 @@ const PROGRAM_RUN_STATES = new Set<ProgramRunStateName>([
   'failed',
 ]);
 
-/**
- * Registered failure-detail keys. A run record
- * carries no other key; the message already names any other cause.
- */
-const FAILURE_DETAIL_KEYS: ReadonlySet<string> = new Set([
-  // Owner refusals.
-  'reason', 'reference_type', 'reference_id', 'reference',
-  // Node input failures.
-  'input_problem', 'path', 'source_kind', 'source_reference',
-  // Required ErrorDTO details a run may surface.
-  'retryable', 'required_action',
-  // Run end and readiness ids.
-  'rule_id', 'component_id',
-]);
-
 const FAILURE_DETAIL_MAX_ENTRIES = 16;
 const FAILURE_DETAIL_MAX_CANONICAL_BYTES = 2048;
 const FAILURE_TEXT_MAX_BYTES = 256;
 
 function utf8Length(text: string): number {
   return new TextEncoder().encode(text).length;
-}
-
-function failureDetailsAt(value: unknown, path: string): FailureDetails | null {
-  if (value === null) return null;
-  const record = objectAt(value, path);
-  const keys = Object.keys(record).sort();
-  if (keys.length > FAILURE_DETAIL_MAX_ENTRIES) {
-    return fail(path, `at most ${FAILURE_DETAIL_MAX_ENTRIES} failure details`);
-  }
-  const details: FailureDetails = {};
-  for (const key of keys) {
-    const item = record[key];
-    if (!FAILURE_DETAIL_KEYS.has(key)) {
-      return fail(`${path}.${key}`, 'a registered failure-detail key');
-    }
-    if (key === 'reference') {
-      const featureKeys: Record<string, string> = {
-        target: 'command_target_id', signal: 'signal_name', frame: 'frame_id',
-        collision_body: 'collision_body_id',
-      };
-      const feature = typeof record.reference_type === 'string'
-        && Object.prototype.hasOwnProperty.call(featureKeys, record.reference_type)
-        ? featureKeys[record.reference_type] : undefined;
-      if (feature === undefined) return fail(`${path}.reference_type`, 'a qualified reference type');
-      const ref = objectAt(item, `${path}.reference`);
-      exactKeysAt(ref, ['component_id', feature], `${path}.reference`);
-      const component = stringAt(ref.component_id, `${path}.reference.component_id`);
-      const identity = stringAt(ref[feature], `${path}.reference.${feature}`);
-      if (!/^[a-z][a-z0-9_.-]*$/.test(component) || utf8Length(component) > 128
-        || (feature === 'signal_name'
-          ? identity.length === 0 || identity.includes('\0') || utf8Length(identity) > 512
-            || /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/u.test(identity)
-          : !/^[A-Za-z0-9][A-Za-z0-9_.-]*$/.test(identity) || utf8Length(identity) > 128)) {
-        return fail(`${path}.reference`, 'a bounded qualified reference');
-      }
-      details[key] = { component_id: component, [feature]: identity };
-      continue;
-    }
-    if (
-      !(item === null || typeof item === 'boolean'
-        || (typeof item === 'number' && Number.isFinite(item)
-          && (!Number.isInteger(item) || Number.isSafeInteger(item)))
-        || (typeof item === 'string' && utf8Length(item) <= FAILURE_TEXT_MAX_BYTES))
-    ) {
-      return fail(
-        `${path}.${key}`,
-        `a scalar failure detail (text of at most ${FAILURE_TEXT_MAX_BYTES} bytes, safe integers)`,
-      );
-    }
-    details[key] = item;
-  }
-  // Property ordering does not change the encoded byte count.
-  if (utf8Length(JSON.stringify(details)) > FAILURE_DETAIL_MAX_CANONICAL_BYTES) {
-    return fail(path, `failure details of at most ${FAILURE_DETAIL_MAX_CANONICAL_BYTES} bytes`);
-  }
-  return details;
 }
 
 const FAILURE_MESSAGE_MAX_BYTES = 4096;
@@ -403,19 +332,6 @@ function failureOriginAt(value: unknown, path: string): FailureOrigin | null {
   return { kind: kind as FailureOrigin['kind'], nodeInstanceId, ownerApi };
 }
 
-/** The bounded `details` and `origin` of one run record (details need an origin). */
-function failureContextAt(
-  record: JsonObject,
-  path: string,
-): Pick<StructuredError, 'details' | 'origin'> {
-  const details = failureDetailsAt(record.details, `${path}.details`);
-  const origin = failureOriginAt(record.origin, `${path}.origin`);
-  if (details !== null && origin === null) {
-    return fail(`${path}.details`, 'null unless the record names a failure origin');
-  }
-  return { details, origin };
-}
-
 /**
  * The ErrorDTO (`{code, message, details}`) a refused Composer API request
  * returned in its `detail`, or null when the body carries none. The request
@@ -453,7 +369,14 @@ export function parseApiErrorDto(payload: unknown): StructuredError | null {
     details,
     origin: null,
     ...(typeof dto.producer === 'string' && dto.producer !== '' ? { producer: dto.producer } : {}),
+    ...causeOf(dto.cause),
   };
+}
+
+function causeOf(value: unknown): { cause?: { code: string } } {
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) return {};
+  const code = (value as JsonObject).code;
+  return typeof code === 'string' && code !== '' ? { cause: { code } } : {};
 }
 
 /** Known Run outcomes retain the closed ErrorDTO carrier and native flat facts. */
@@ -530,8 +453,6 @@ function programOperationFailuresAt(value: unknown, path: string): ProgramRunSta
       'operation', 'resource_ids', 'failure', 'recovery_class', 'terminal_facts'], key);
     const operation = objectAt(row.operation, `${key}.operation`);
     exactKeysAt(operation, ['operation_id', 'operation_revision'], `${key}.operation`);
-    const failure = objectAt(row.failure, `${key}.failure`);
-    exactKeysAt(failure, ['code', 'message'], `${key}.failure`);
     const resourceIds = boundedArrayAt(row.resource_ids, `${key}.resource_ids`, 4096)
       .map((value, index) => textAt(value, `${key}.resource_ids[${index}]`, 1024));
     if (resourceIds.length === 0 || resourceIds.some((value, index) => index > 0 && !before(resourceIds[index - 1], value))) {
@@ -552,8 +473,7 @@ function programOperationFailuresAt(value: unknown, path: string): ProgramRunSta
       operation: { operationId: positiveIntegerAt(operation.operation_id, `${key}.operation.operation_id`),
         operationRevision: positiveIntegerAt(operation.operation_revision, `${key}.operation.operation_revision`) },
       resourceIds,
-      failure: { code: textAt(failure.code, `${key}.failure.code`, 256),
-        message: textAt(failure.message, `${key}.failure.message`, 4096, true) },
+      failure: parseTypedError(row.failure, `${key}.failure`),
       recoveryClass: textAt(row.recovery_class, `${key}.recovery_class`, 128),
       terminalFacts,
     };
@@ -569,10 +489,9 @@ export function parseProgramRunStatus(value: unknown): ProgramRunStatus {
       'active_operation_count',
       'operation_failures',
       'capture',
-      'details',
+      'error',
       'halt',
       'look_ahead',
-      'message',
       'motion_marks',
       'node_status_revision',
       'node_running_since_utc_ns',
@@ -691,9 +610,12 @@ export function parseProgramRunStatus(value: unknown): ProgramRunStatus {
     return fail(`${path}.active_operation_count`, 'an integer from 0 through 4096');
   }
   const reasonCode = nullableStringAt(record.reason_code, `${path}.reason_code`);
-  const message = stringAt(record.message, `${path}.message`);
-  const failureContext = failureContextAt(record, path);
-  if (reasonCode === null && failureContext.origin !== null) {
+  const error = record.error === null ? null : parseTypedError(record.error, `${path}.error`);
+  if (error !== null && reasonCode !== null) {
+    return fail(`${path}.reason_code`, 'null when the run has an error');
+  }
+  const origin = failureOriginAt(record.origin, `${path}.origin`);
+  if (reasonCode === null && error === null && origin !== null) {
     return fail(`${path}.origin`, 'null when the run names no reason');
   }
   // The Stop that froze the run, exactly while it is halting or halted.
@@ -758,10 +680,9 @@ export function parseProgramRunStatus(value: unknown): ProgramRunStatus {
     valuesRevision: integerAt(record.values_revision, `${path}.values_revision`),
     activeOperationCount,
     operationFailures: programOperationFailuresAt(record.operation_failures, `${path}.operation_failures`),
-    reason: reasonCode === null
-      ? null
-      : { code: reasonCode, message, ...failureContext },
-    message,
+    error,
+    reasonCode,
+    origin,
     runEnd: record.run_end === undefined || record.run_end === null
       ? null : parseProgramRunEnd(record.run_end, `${path}.run_end`),
     halt,
@@ -1179,7 +1100,7 @@ function parseCycleRecoveryOffer(
   path: string,
 ): CycleRecoveryOffer {
   const record = objectAt(value, path);
-  exactKeysAt(record, [
+  allowedKeysAt(record, [
     'schema_version', 'offer_id', 'offer_revision', 'generated_at_ns',
     'kernel_assessment_revision', 'control_command_epoch',
     'operation_id', 'operation_revision', 'program_run_id',
@@ -1187,13 +1108,13 @@ function parseCycleRecoveryOffer(
     'participants', 'graph_revision', 'retained_bundle_id', 'cycle_generation',
     'program_generation', 'deployment_generation', 'scene_admission_epoch',
     'pose_source_apply_generation', 'status',
-    'recovery_class', 'actions', 'reason_code', 'message',
+    'recovery_class', 'actions', 'reason_code',
     'details', 'origin', 'evidence_refs', 'manual_result', 'policy',
     'retries_used',
-  ], path);
+  ], ['reason'], path);
   const schemaVersion = stringAt(record.schema_version, `${path}.schema_version`);
-  if (schemaVersion !== 'manyforge.cycle_recovery_offer.v6') {
-    return fail(`${path}.schema_version`, 'manyforge.cycle_recovery_offer.v6');
+  if (schemaVersion !== 'manyforge.cycle_recovery_offer.v7') {
+    return fail(`${path}.schema_version`, 'manyforge.cycle_recovery_offer.v7');
   }
   const policy = objectAt(record.policy, `${path}.policy`);
   allowedKeysAt(policy, ['allow_intervention', 'max_retries'], ['intervention_stop_scope'], `${path}.policy`);
@@ -1304,8 +1225,9 @@ function parseCycleRecoveryOffer(
     },
     reason: {
       code: stringAt(record.reason_code, `${path}.reason_code`),
-      message: failureMessageAt(record.message, `${path}.message`),
-      ...failureContextAt(record, path),
+      ...(record.reason === undefined ? {} : { reason: nonEmptyStringAt(record.reason, `${path}.reason`) }),
+      details: record.details === null ? null : jsonRecordAt(record.details, `${path}.details`),
+      origin: failureOriginAt(record.origin, `${path}.origin`),
     },
     evidenceRefs: stringArrayAt(record.evidence_refs, `${path}.evidence_refs`),
     policy: {
@@ -2078,14 +2000,8 @@ export function runtimeScaleControlStatusAt(
   if (applicationState !== null && !RUNTIME_SCALE_STATES.has(applicationState)) {
     return fail(`${path}.application_state`, 'a known runtime-scale state or null');
   }
-  let reason: string | null = null;
-  if (status.reason !== null) {
-    const error = objectAt(status.reason, `${path}.reason`);
-    exactKeysAt(error, ['code', 'details', 'message'], `${path}.reason`);
-    objectAt(error.details, `${path}.reason.details`);
-    stringAt(error.code, `${path}.reason.code`);
-    reason = stringAt(error.message, `${path}.reason.message`);
-  }
+  // The owner's typed error (C19); its text is rendered at presentation.
+  const reason = status.reason === null ? null : parseTypedError(status.reason, `${path}.reason`);
   const controlDomainId = nullableStringAt(
     status.control_domain_id,
     `${path}.control_domain_id`,

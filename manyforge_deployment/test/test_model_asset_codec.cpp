@@ -1,4 +1,5 @@
 #include <gtest/gtest.h>
+#include <manyforge_core/types/typed_error.hpp>
 
 #include <algorithm>
 #include <array>
@@ -256,14 +257,24 @@ struct AssetSpec final {
       reference_for(spec.asset_id, document, store_key), store_key, document);
 }
 
-void expect_semantic_rejection(const AssetSpec& spec) {
+constexpr std::string_view kRoot = "manyforge.model_asset.v1.";
+
+/// The semantic stage refuses `spec` with one typed problem at `path`
+/// (relative to the normalized document root).
+void expect_semantic_rejection(const AssetSpec& spec, std::string_view path,
+                               const core::ProblemKind kind) {
   const auto document = model_asset_document(spec);
   const core::ContentAddressedStoreKey store_key{
       "sha256/model-asset-semantic-negative"};
-  EXPECT_THROW(resolve_and_qualify_model_asset(
-                   reference_for(spec.asset_id, document, store_key),
-                   store_key, document),
-               ModelAssetCodecError);
+  try {
+    (void)resolve_and_qualify_model_asset(
+        reference_for(spec.asset_id, document, store_key), store_key,
+        document);
+    ADD_FAILURE() << "accepted; expected a refusal at " << path;
+  } catch (const core::ProblemError& error) {
+    EXPECT_EQ(error.problem().path, std::string(kRoot) + std::string(path));
+    EXPECT_EQ(error.problem().problem, kind) << path;
+  }
 }
 
 [[nodiscard]] std::string replace_once(std::string source,
@@ -287,7 +298,20 @@ void expect_closed_schema_rejection(std::string_view asset_id,
       core::ContentDigest(sha256_digest(mutated_document));
   EXPECT_THROW(resolve_and_qualify_model_asset(
                    reference, store_key, mutated_document),
-               ClosedSchemaError);
+               core::ProblemError);
+}
+
+/// Run `call` and assert it refuses with one typed problem.
+template <typename Call>
+void ExpectProblem(Call call, std::string_view path,
+                   const manyforge::core::ProblemKind kind) {
+  try {
+    call();
+    ADD_FAILURE() << "accepted; expected a refusal at " << path;
+  } catch (const manyforge::core::ProblemError &error) {
+    EXPECT_EQ(error.problem().path, std::string(path));
+    EXPECT_EQ(error.problem().problem, kind);
+  }
 }
 
 TEST(ModelAssetCodec,
@@ -379,7 +403,8 @@ TEST(ModelAssetCodec, EnforcesTheSoleClosureLocalUriGrammar) {
     AssetSpec spec;
     spec.urdf_uri = uri;
     spec.artifacts[0].logical_uri = uri;
-    expect_semantic_rejection(spec);
+    expect_semantic_rejection(spec, "expanded_source.urdf_logical_uri",
+                              core::ProblemKind::invalid_identifier);
   }
 
   AssetSpec safe_segments;
@@ -398,7 +423,9 @@ TEST(ModelAssetCodec, EnforcesExactNormalizedMediaTypeGrammar) {
   for (const auto& media_type : invalid) {
     AssetSpec spec;
     spec.artifacts[0].media_type = media_type;
-    expect_semantic_rejection(spec);
+    // The URDF row sorts last of the three artifacts.
+    expect_semantic_rejection(spec, "expanded_source.artifacts[2].media_type",
+                              core::ProblemKind::invalid_identifier);
   }
 
   AssetSpec supporting;
@@ -410,20 +437,25 @@ TEST(ModelAssetCodec, RequiresDistinctExactXmlEntrypointRows) {
   AssetSpec missing_urdf;
   missing_urdf.urdf_uri =
       "asset://lite6_aggregate/urdf/missing.urdf";
-  expect_semantic_rejection(missing_urdf);
+  expect_semantic_rejection(missing_urdf, "expanded_source.urdf_logical_uri",
+                            core::ProblemKind::unknown_reference);
 
   AssetSpec wrong_urdf_media;
   wrong_urdf_media.artifacts[0].media_type = "text/xml";
-  expect_semantic_rejection(wrong_urdf_media);
+  expect_semantic_rejection(wrong_urdf_media,
+                            "expanded_source.urdf_logical_uri",
+                            core::ProblemKind::mismatch);
 
   AssetSpec missing_srdf;
   missing_srdf.srdf_uri =
       "asset://lite6_aggregate/srdf/missing.srdf";
-  expect_semantic_rejection(missing_srdf);
+  expect_semantic_rejection(missing_srdf, "expanded_source.srdf_logical_uri",
+                            core::ProblemKind::unknown_reference);
 
   AssetSpec same_entry;
   same_entry.srdf_uri = same_entry.urdf_uri;
-  expect_semantic_rejection(same_entry);
+  expect_semantic_rejection(same_entry, "expanded_source.srdf_logical_uri",
+                            core::ProblemKind::duplicate);
 }
 
 TEST(ModelAssetCodec, EnforcesSafeAggregateDeclaredByteSize) {
@@ -432,11 +464,11 @@ TEST(ModelAssetCodec, EnforcesSafeAggregateDeclaredByteSize) {
   const auto zero_document = model_asset_document(zero);
   const core::ContentAddressedStoreKey zero_store_key{
       "sha256/zero-source-size"};
-  EXPECT_THROW(resolve_and_qualify_model_asset(
+  ExpectProblem([&] { (void)resolve_and_qualify_model_asset(
                    reference_for(zero.asset_id, zero_document,
                                  zero_store_key),
-                   zero_store_key, zero_document),
-               ClosedSchemaError);
+                   zero_store_key, zero_document); },
+                "manyforge.model_asset.v1.expanded_source.artifacts[2].byte_size", core::ProblemKind::out_of_range);
 
   AssetSpec exact;
   exact.srdf_uri = std::nullopt;
@@ -450,45 +482,56 @@ TEST(ModelAssetCodec, EnforcesSafeAggregateDeclaredByteSize) {
   AssetSpec overflow = exact;
   overflow.artifacts.push_back(
       {"asset://lite6_aggregate/meshes/one.stl", "model/stl", 1U});
-  expect_semantic_rejection(overflow);
+  expect_semantic_rejection(overflow, "expanded_source.artifacts[1].byte_size",
+                            core::ProblemKind::too_large);
 }
 
 TEST(ModelAssetCodec, EnforcesRootAndSrdfLocalInvariants) {
   AssetSpec missing_root;
   missing_root.root_frame_role = "missing";
-  expect_semantic_rejection(missing_root);
+  expect_semantic_rejection(missing_root, "root_frame_role_id",
+                            core::ProblemKind::unknown_reference);
 
   AssetSpec no_srdf_with_group;
   no_srdf_with_group.srdf_uri = std::nullopt;
-  expect_semantic_rejection(no_srdf_with_group);
+  expect_semantic_rejection(no_srdf_with_group, "model_group_role_bindings",
+                            core::ProblemKind::invalid_value);
 
   AssetSpec no_frames;
   no_frames.frames.clear();
   const auto no_frames_document = model_asset_document(no_frames);
   const core::ContentAddressedStoreKey store_key{"sha256/no-frames"};
-  EXPECT_THROW(resolve_and_qualify_model_asset(
-                   reference_for(no_frames.asset_id, no_frames_document,
-                                 store_key),
-                   store_key, no_frames_document),
-               ClosedSchemaError);
+  // The closed-schema stage refuses the empty array (its kind is the
+  // closed-schema owner's; only the location is asserted here).
+  try {
+    (void)resolve_and_qualify_model_asset(
+        reference_for(no_frames.asset_id, no_frames_document, store_key),
+        store_key, no_frames_document);
+    ADD_FAILURE() << "accepted an asset without frame bindings";
+  } catch (const core::ProblemError& error) {
+    EXPECT_EQ(error.problem().path,
+              std::string(kRoot) + "frame_role_bindings");
+  }
 }
 
 TEST(ModelAssetCodec,
      RejectsOrderedDuplicatesButAllowsIntentionalCrossRoleOverlap) {
   AssetSpec duplicate_joint;
   duplicate_joint.resources[1].source_joints = {"joint1", "joint1"};
-  expect_semantic_rejection(duplicate_joint);
+  expect_semantic_rejection(duplicate_joint,
+                            "resource_role_bindings[0].source_joint_names[1]",
+                            core::ProblemKind::duplicate);
 
   AssetSpec duplicate_collision;
   duplicate_collision.collision_bodies[0].source_links = {"tool0", "tool0"};
   const auto document = model_asset_document(duplicate_collision);
   const core::ContentAddressedStoreKey store_key{
       "sha256/duplicate-collision"};
-  EXPECT_THROW(resolve_and_qualify_model_asset(
+  ExpectProblem([&] { (void)resolve_and_qualify_model_asset(
                    reference_for(duplicate_collision.asset_id, document,
                                  store_key),
-                   store_key, document),
-               ClosedSchemaError);
+                   store_key, document); },
+                "manyforge.model_asset.v1.collision_body_role_bindings[0].source_link_names", core::ProblemKind::duplicate);
 
   AssetSpec overlapping;
   overlapping.resources.push_back({"secondary_arm", {"joint1"}});
@@ -507,7 +550,8 @@ TEST(ModelAssetCodec, RejectsWhitespaceControlAndFormatSourceSymbols) {
   for (const auto& symbol : invalid) {
     AssetSpec spec;
     spec.frames[0].source_link = symbol;
-    expect_semantic_rejection(spec);
+    expect_semantic_rejection(spec, "frame_role_bindings[1].source_link_name",
+                              core::ProblemKind::invalid_value);
   }
 
   AssetSpec exact;
@@ -520,10 +564,10 @@ TEST(ModelAssetCodec, RejectsWhitespaceControlAndFormatSourceSymbols) {
   const auto document = model_asset_document(too_long);
   const core::ContentAddressedStoreKey store_key{
       "sha256/source-symbol-overflow"};
-  EXPECT_THROW(resolve_and_qualify_model_asset(
+  ExpectProblem([&] { (void)resolve_and_qualify_model_asset(
                    reference_for(too_long.asset_id, document, store_key),
-                   store_key, document),
-               ClosedSchemaError);
+                   store_key, document); },
+                "manyforge.model_asset.v1.frame_role_bindings[1].source_link_name", core::ProblemKind::invalid_value);
 }
 
 TEST(ModelAssetCodec, RejectsOpenShapeNullAndStaleSemanticIdentity) {
@@ -567,9 +611,10 @@ TEST(ModelAssetCodec, RejectsOpenShapeNullAndStaleSemanticIdentity) {
   auto stale_reference = reference_for(spec.asset_id, valid, store_key);
   stale_reference.content_digest =
       core::ContentDigest(sha256_digest(stale));
-  EXPECT_THROW(resolve_and_qualify_model_asset(
-                   stale_reference, store_key, stale),
-               ModelAssetCodecError);
+  ExpectProblem([&] { (void)resolve_and_qualify_model_asset(
+                     stale_reference, store_key, stale); },
+                "manyforge.model_asset.v1.model_revision",
+                core::ProblemKind::stale);
 }
 
 // TOOLCTX: a model's own payload is optional; an asset without one keeps
@@ -599,12 +644,15 @@ TEST(ModelAssetCodec, PayloadIsOptionalAndRoundTrips) {
 }
 
 TEST(ModelAssetCodec, RefusesAPayloadOutsideTheControllerBounds) {
-  const std::vector<core::ModelAssetPayloadDTO> invalid{
-      {-0.001, {0.0, 0.0, 0.0}}, {100.5, {0.0, 0.0, 0.0}},
-      {1.0, {2.01, 0.0, 0.0}},   {1.0, {0.0, -2.5, 0.0}},
-      {1.0, {0.0, 0.0, 3.0}},
-  };
-  for (const auto& payload : invalid) {
+  const std::vector<std::pair<core::ModelAssetPayloadDTO, std::string>>
+      invalid{
+          {{-0.001, {0.0, 0.0, 0.0}}, "payload.mass_kg"},
+          {{100.5, {0.0, 0.0, 0.0}}, "payload.mass_kg"},
+          {{1.0, {2.01, 0.0, 0.0}}, "payload.center_of_mass_m[0]"},
+          {{1.0, {0.0, -2.5, 0.0}}, "payload.center_of_mass_m[1]"},
+          {{1.0, {0.0, 0.0, 3.0}}, "payload.center_of_mass_m[2]"},
+      };
+  for (const auto& [payload, path] : invalid) {
     AssetSpec spec;
     spec.payload = payload;
     const auto document = model_asset_document(spec);
@@ -614,10 +662,14 @@ TEST(ModelAssetCodec, RefusesAPayloadOutsideTheControllerBounds) {
           reference_for(spec.asset_id, document, store_key), store_key,
           document);
       ADD_FAILURE() << "payload accepted: " << payload.mass_kg;
-    } catch (const ModelAssetCodecError& error) {
-      EXPECT_TRUE(std::string_view(error.what())
-                      .starts_with("model_asset_payload_invalid:"))
-          << error.what();
+    } catch (const core::TypedError& error) {
+      EXPECT_EQ(error.code(), "model_asset_payload_invalid");
+      const auto* details =
+          core::DetailsOf<link::ErrorDetailsValidationProblemT>(error.error());
+      ASSERT_NE(details, nullptr);
+      ASSERT_NE(details->problem, nullptr);
+      EXPECT_EQ(details->problem->path, std::string(kRoot) + path);
+      EXPECT_EQ(details->problem->problem, core::ProblemKind::out_of_range);
     }
   }
 
@@ -649,34 +701,35 @@ TEST(ModelAssetCodec, EnforcesTheCompleteTypedReferentBoundary) {
 
   auto wrong_digest = reference;
   wrong_digest.content_digest = core::ContentDigest(std::string(kZeroDigest));
-  EXPECT_THROW(resolve_and_qualify_model_asset(wrong_digest, store_key,
-                                              document),
-               ModelAssetCodecError);
+  ExpectProblem([&] { (void)resolve_and_qualify_model_asset(wrong_digest, store_key,
+                                              document); },
+                "model_asset", core::ProblemKind::invalid_value);
 
   auto wrong_schema = reference;
   wrong_schema.schema_revision =
       core::SchemaRevision(std::string(kZeroDigest));
-  EXPECT_THROW(resolve_and_qualify_model_asset(wrong_schema, store_key,
-                                              document),
-               ModelAssetCodecError);
+  ExpectProblem([&] { (void)resolve_and_qualify_model_asset(wrong_schema, store_key,
+                                              document); },
+                "model_asset", core::ProblemKind::invalid_value);
 
   auto wrong_id = reference;
   wrong_id.record_id = core::ModelAssetId("other_asset");
-  EXPECT_THROW(resolve_and_qualify_model_asset(wrong_id, store_key, document),
-               ModelAssetCodecError);
+  ExpectProblem([&] { (void)resolve_and_qualify_model_asset(
+                     wrong_id, store_key, document); },
+                "model_asset.record_id", core::ProblemKind::mismatch);
 
   auto wrong_revision = reference;
   wrong_revision.record_revision =
       core::ModelRevision(std::string(kZeroDigest));
-  EXPECT_THROW(resolve_and_qualify_model_asset(wrong_revision, store_key,
-                                              document),
-               ModelAssetCodecError);
+  ExpectProblem([&] { (void)resolve_and_qualify_model_asset(
+                     wrong_revision, store_key, document); },
+                "model_asset.record_revision", core::ProblemKind::mismatch);
 
-  EXPECT_THROW(resolve_and_qualify_model_asset(
+  ExpectProblem([&] { (void)resolve_and_qualify_model_asset(
                    reference,
                    core::ContentAddressedStoreKey("sha256/wrong-key"),
-                   document),
-               ModelAssetCodecError);
+                   document); },
+                "model_asset", core::ProblemKind::invalid_value);
 }
 
 TEST(ModelAssetCodec,

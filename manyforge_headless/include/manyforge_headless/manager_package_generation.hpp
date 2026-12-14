@@ -47,7 +47,7 @@ public:
   void RequireCurrent();
 
 private:
-  [[noreturn]] void LatchAndThrow(std::string reason);
+  [[noreturn]] void LatchAndThrow(manyforge::core::ErrorReason reason);
 
   std::filesystem::path package_root_;
   manyforge::core::RuntimeContractManifestSetDTO manifest_set_;

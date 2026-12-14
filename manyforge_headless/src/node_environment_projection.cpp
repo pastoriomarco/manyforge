@@ -26,6 +26,7 @@ namespace manyforge::headless {
 namespace {
 
 using content_identity::CanonicalValue;
+namespace core = manyforge::core;
 
 constexpr std::size_t kMaximumProjectionInputBytes = 16U * 1024U * 1024U;
 constexpr std::size_t kMaximumTextBytes = 1024U;
@@ -36,29 +37,41 @@ constexpr std::string_view kManifestApiVersion =
     "manyforge.node_environment_manifest.v1";
 constexpr std::string_view kCatalogApiVersion = "manyforge.node_catalog.v4";
 
-[[noreturn]] void Fail(const std::string &detail) {
-  throw NodeEnvironmentProjectionError("node environment projection: " +
-                                       detail);
+/// The document path of a file this projection reads, for its byte-level
+/// failures; the parsed documents are `node_environment.catalog` and
+/// `node_environment_manifest`.
+constexpr std::string_view kReadDocument = "node_environment.read";
+
+/// One projection refusal: the document path that failed and the problem,
+/// plus text from outside ManyForge when the failure came from it (the
+/// operating system).
+[[noreturn]] void Fail(std::string path, const core::ProblemKind kind,
+                       std::string external_text = {}) {
+  throw NodeEnvironmentProjectionError(
+      core::ProblemError::Problem(std::move(path), kind),
+      std::move(external_text));
 }
 
-void Require(const bool condition, const std::string &detail) {
+void Require(const bool condition, const std::string_view path,
+             const core::ProblemKind kind) {
   if (!condition) {
-    Fail(detail);
+    Fail(std::string(path), kind);
   }
 }
 
 const CanonicalValue &RequiredMember(const CanonicalValue &root,
                                      const std::string_view name) {
   const auto *member = root.find_object_member(name);
-  Require(member != nullptr, "missing field " + std::string(name));
+  if (member == nullptr)
+    Fail(std::string(name), core::ProblemKind::missing);
   return *member;
 }
 
 void RequireClosedObject(const CanonicalValue &root,
                          const std::initializer_list<std::string_view> fields,
-                         const std::string_view label) {
-  Require(root.is_object() && root.as_object().size() == fields.size(),
-          std::string(label) + " is not the closed shape");
+                         const std::string_view path) {
+  Require(root.is_object() && root.as_object().size() == fields.size(), path,
+          core::ProblemKind::cardinality);
   for (const auto field : fields) {
     static_cast<void>(RequiredMember(root, field));
   }
@@ -67,23 +80,30 @@ void RequireClosedObject(const CanonicalValue &root,
 std::string
 RequiredString(const CanonicalValue &root, const std::string_view name,
                const std::size_t maximum_bytes = kMaximumTextBytes) {
-  const auto *value =
-      std::get_if<std::string>(&RequiredMember(root, name).storage());
-  Require(value != nullptr && !value->empty() &&
-              value->size() <= maximum_bytes &&
-              content_identity::is_utf8_nfc(*value),
-          "field " + std::string(name) + " must be one bounded NFC string");
+  const auto &member = RequiredMember(root, name);
+  const auto *value = std::get_if<std::string>(&member.storage());
+  if (value == nullptr)
+    Fail(std::string(name), core::ProblemKind::wrong_type);
+  if (value->empty())
+    Fail(std::string(name), core::ProblemKind::empty);
+  if (value->size() > maximum_bytes)
+    Fail(std::string(name), core::ProblemKind::too_large);
+  if (!content_identity::is_utf8_nfc(*value))
+    Fail(std::string(name), core::ProblemKind::not_canonical);
   return *value;
 }
 
 const CanonicalValue::Array &RequiredArray(const CanonicalValue &root,
                                            const std::string_view name,
                                            const std::size_t maximum_rows) {
-  const auto *values =
-      std::get_if<CanonicalValue::Array>(&RequiredMember(root, name).storage());
-  Require(values != nullptr && !values->empty() &&
-              values->size() <= maximum_rows,
-          "field " + std::string(name) + " violates its array bound");
+  const auto &member = RequiredMember(root, name);
+  const auto *values = std::get_if<CanonicalValue::Array>(&member.storage());
+  if (values == nullptr)
+    Fail(std::string(name), core::ProblemKind::wrong_type);
+  if (values->empty())
+    Fail(std::string(name), core::ProblemKind::cardinality);
+  if (values->size() > maximum_rows)
+    Fail(std::string(name), core::ProblemKind::too_large);
   return *values;
 }
 
@@ -100,24 +120,22 @@ bool IsPortableIdentifier(const std::string_view value) noexcept {
 std::string RequiredIdentifier(const CanonicalValue &root,
                                const std::string_view name) {
   auto value = RequiredString(root, name);
-  Require(IsPortableIdentifier(value),
-          "field " + std::string(name) +
-              " must be a portable lowercase identifier");
+  Require(IsPortableIdentifier(value), name,
+          core::ProblemKind::invalid_identifier);
   return value;
 }
 
 std::string RequiredDigest(const CanonicalValue &root,
                            const std::string_view name) {
   auto value = RequiredString(root, name, 71U);
-  Require(content_identity::is_sha256_digest(value),
-          "field " + std::string(name) +
-              " must be an exact lowercase SHA-256 digest");
+  Require(content_identity::is_sha256_digest(value), name,
+          core::ProblemKind::invalid_value);
   return value;
 }
 
 CanonicalValue WithoutMember(const CanonicalValue &root,
                              const std::string_view excluded) {
-  Require(root.is_object(), "identity root is not an object");
+  Require(root.is_object(), "identity_root", core::ProblemKind::wrong_type);
   CanonicalValue::Object result;
   result.reserve(root.as_object().size() - 1U);
   bool found = false;
@@ -128,7 +146,7 @@ CanonicalValue WithoutMember(const CanonicalValue &root,
       result.emplace_back(name, value);
     }
   }
-  Require(found, "identity root is missing " + std::string(excluded));
+  Require(found, excluded, core::ProblemKind::missing);
   return CanonicalValue(std::move(result));
 }
 
@@ -136,7 +154,7 @@ std::string ReadRegularFile(const std::filesystem::path &path) {
   const int descriptor =
       ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
   if (descriptor < 0) {
-    Fail("cannot open " + path.string() + ": " +
+    Fail(std::string(kReadDocument) + ".open", core::ProblemKind::unavailable,
          std::system_error(errno, std::generic_category()).what());
   }
   struct Descriptor final {
@@ -145,13 +163,15 @@ std::string ReadRegularFile(const std::filesystem::path &path) {
   } file{descriptor};
   struct stat status {};
   if (::fstat(file.value, &status) != 0) {
-    Fail("cannot inspect " + path.string() + ": " +
+    Fail(std::string(kReadDocument) + ".fstat", core::ProblemKind::unavailable,
          std::system_error(errno, std::generic_category()).what());
   }
-  Require(S_ISREG(status.st_mode) && status.st_size > 0 &&
-              static_cast<std::uint64_t>(status.st_size) <=
-                  kMaximumProjectionInputBytes,
-          path.string() + " must be one bounded regular file");
+  Require(S_ISREG(status.st_mode), kReadDocument,
+          core::ProblemKind::wrong_type);
+  Require(status.st_size != 0, kReadDocument, core::ProblemKind::empty);
+  Require(static_cast<std::uint64_t>(status.st_size) <=
+              kMaximumProjectionInputBytes,
+          kReadDocument, core::ProblemKind::too_large);
   std::string bytes;
   bytes.reserve(static_cast<std::size_t>(status.st_size));
   char buffer[8192];
@@ -161,30 +181,36 @@ std::string ReadRegularFile(const std::filesystem::path &path) {
       continue;
     }
     if (count < 0) {
-      Fail("cannot read " + path.string() + ": " +
+      Fail(std::string(kReadDocument) + ".read",
+           core::ProblemKind::unavailable,
            std::system_error(errno, std::generic_category()).what());
     }
     if (count == 0) {
       break;
     }
     bytes.append(buffer, static_cast<std::size_t>(count));
-    Require(bytes.size() <= kMaximumProjectionInputBytes,
-            path.string() + " exceeded its byte bound while reading");
+    Require(bytes.size() <= kMaximumProjectionInputBytes, kReadDocument,
+            core::ProblemKind::too_large);
   }
   Require(bytes.size() == static_cast<std::size_t>(status.st_size),
-          path.string() + " changed size while being read");
+          kReadDocument, core::ProblemKind::integrity_failed);
   return bytes;
 }
 
-CanonicalValue LoadStrictFile(const std::filesystem::path &path) {
+CanonicalValue LoadStrictFile(const std::filesystem::path &path,
+                              const std::string_view document) {
   try {
     return manyforge::deployment::parse_strict_json_model_yaml(
                ReadRegularFile(path))
         .root();
   } catch (const NodeEnvironmentProjectionError &) {
     throw;
-  } catch (const std::exception &error) {
-    Fail("cannot decode " + path.string() + ": " + error.what());
+  } catch (const core::ProblemError &error) {
+    throw NodeEnvironmentProjectionError(error.Within("node_environment").problem());
+  } catch (const std::exception &) {
+    // A strict-decode refusal of the document itself: its message is
+    // ManyForge prose, not outside text.
+    Fail(std::string(document), core::ProblemKind::syntax);
   }
 }
 
@@ -214,9 +240,9 @@ CatalogIdentity VerifyCatalog(const CanonicalValue &catalog) {
                       {"api_version", "content_version", "catalog_id",
                        "catalog_digest", "schema_types", "entries",
                        "skill_cross_references"},
-                      "node catalog");
+                      "node_catalog");
   Require(RequiredString(catalog, "api_version") == kCatalogApiVersion,
-          "node catalog api_version is unsupported");
+          "node_catalog.api_version", core::ProblemKind::version_unsupported);
   const auto catalog_id = RequiredIdentifier(catalog, "catalog_id");
   const auto content_version = RequiredString(catalog, "content_version");
   const auto declared_digest = RequiredDigest(catalog, "catalog_digest");
@@ -226,8 +252,8 @@ CatalogIdentity VerifyCatalog(const CanonicalValue &catalog) {
   for (const auto &entry :
        RequiredArray(catalog, "entries", kMaximumRegistryRows)) {
     const auto node_id = RequiredIdentifier(entry, "id");
-    Require(node_ids.insert(node_id).second,
-            "node catalog contains a duplicate node ID");
+    Require(node_ids.insert(node_id).second, "node_catalog.entries.id",
+            core::ProblemKind::duplicate);
     const auto &execution = RequiredMember(entry, "execution");
     const auto owner_api = RequiredIdentifier(execution, "owner_api");
     if (IsOwnerNeutralOwnerApi(owner_api)) {
@@ -236,8 +262,8 @@ CatalogIdentity VerifyCatalog(const CanonicalValue &catalog) {
   }
   const auto *cross_references = std::get_if<CanonicalValue::Array>(
       &RequiredMember(catalog, "skill_cross_references").storage());
-  Require(cross_references != nullptr,
-          "skill_cross_references must be an array");
+  Require(cross_references != nullptr, "node_catalog.skill_cross_references",
+          core::ProblemKind::wrong_type);
   // The identity is the digest computed from the content; a stale stored
   // digest is not a refusal (the Python loader reports it).
   static_cast<void>(declared_digest);
@@ -269,18 +295,20 @@ ManifestIdentity VerifyManifest(const CanonicalValue &manifest) {
                       {"api_version", "environment_digest", "catalog",
                        "executable_registry", "executable_packages",
                        "source_coverage"},
-                      "node environment manifest");
+                      "node_environment_manifest");
   Require(RequiredString(manifest, "api_version") == kManifestApiVersion,
-          "node environment manifest api_version is unsupported");
+          "node_environment_manifest.api_version",
+          core::ProblemKind::version_unsupported);
   const auto environment_digest =
       RequiredDigest(manifest, "environment_digest");
   const auto &catalog = RequiredMember(manifest, "catalog");
   RequireClosedObject(
       catalog,
       {"api_version", "catalog_id", "content_version", "catalog_digest"},
-      "node environment manifest catalog");
+      "node_environment_manifest.catalog");
   Require(RequiredString(catalog, "api_version") == kCatalogApiVersion,
-          "node environment manifest catalog api_version is unsupported");
+          "node_environment_manifest.catalog.api_version",
+          core::ProblemKind::version_unsupported);
   CatalogIdentity catalog_identity{
       RequiredIdentifier(catalog, "catalog_id"),
       RequiredString(catalog, "content_version"),
@@ -297,7 +325,7 @@ ManifestIdentity VerifyManifest(const CanonicalValue &manifest) {
     RequireClosedObject(
         value,
         {"node_id", "engine_id", "implementation_id", "executable_package_id"},
-        "executable registry row");
+        "node_environment_manifest.executable_registry");
     RegistryRow row{
         RequiredIdentifier(value, "node_id"),
         RequiredIdentifier(value, "engine_id"),
@@ -305,11 +333,13 @@ ManifestIdentity VerifyManifest(const CanonicalValue &manifest) {
         RequiredIdentifier(value, "executable_package_id"),
     };
     Require(node_engine_keys.emplace(row.node_id, row.engine_id).second,
-            "executable registry contains a duplicate node/engine key");
+            "node_environment_manifest.executable_registry",
+            core::ProblemKind::duplicate);
     registry.push_back(std::move(row));
   }
   Require(std::is_sorted(registry.begin(), registry.end()),
-          "executable registry is not canonical");
+          "node_environment_manifest.executable_registry",
+          core::ProblemKind::not_canonical);
 
   std::set<std::string> package_ids;
   std::vector<std::tuple<std::string, std::string, std::string, std::string>>
@@ -319,18 +349,20 @@ ManifestIdentity VerifyManifest(const CanonicalValue &manifest) {
     RequireClosedObject(value,
                         {"executable_package_id", "package_version",
                          "package_format", "content_digest"},
-                        "executable package row");
+                        "node_environment_manifest.executable_packages");
     auto row =
         std::make_tuple(RequiredIdentifier(value, "executable_package_id"),
                         RequiredString(value, "package_version"),
                         RequiredString(value, "package_format"),
                         RequiredDigest(value, "content_digest"));
     Require(package_ids.insert(std::get<0>(row)).second,
-            "executable package table contains a duplicate ID");
+            "node_environment_manifest.executable_packages",
+            core::ProblemKind::duplicate);
     packages.push_back(std::move(row));
   }
   Require(std::is_sorted(packages.begin(), packages.end()),
-          "executable package table is not canonical");
+          "node_environment_manifest.executable_packages",
+          core::ProblemKind::not_canonical);
 
   std::set<std::pair<std::string, std::string>> source_keys;
   std::vector<std::tuple<std::string, std::string, std::string>> sources;
@@ -338,17 +370,19 @@ ManifestIdentity VerifyManifest(const CanonicalValue &manifest) {
        RequiredArray(manifest, "source_coverage", kMaximumSourceRows)) {
     RequireClosedObject(
         value, {"executable_package_id", "source_id", "content_digest"},
-        "source coverage row");
+        "node_environment_manifest.source_coverage");
     auto row =
         std::make_tuple(RequiredIdentifier(value, "executable_package_id"),
                         RequiredString(value, "source_id"),
                         RequiredDigest(value, "content_digest"));
     Require(source_keys.emplace(std::get<0>(row), std::get<1>(row)).second,
-            "source coverage contains a duplicate package/source key");
+            "node_environment_manifest.source_coverage",
+            core::ProblemKind::duplicate);
     sources.push_back(std::move(row));
   }
   Require(std::is_sorted(sources.begin(), sources.end()),
-          "source coverage is not canonical");
+          "node_environment_manifest.source_coverage",
+          core::ProblemKind::not_canonical);
   std::set<std::string> referenced_packages;
   for (const auto &row : registry) {
     referenced_packages.insert(row.executable_package_id);
@@ -357,13 +391,15 @@ ManifestIdentity VerifyManifest(const CanonicalValue &manifest) {
     referenced_packages.insert(std::get<0>(row));
   }
   Require(referenced_packages == package_ids,
-          "node environment package join is not exact and total");
+          "node_environment_manifest.source_coverage",
+          core::ProblemKind::cardinality);
 
   const auto computed = content_identity::framed_sha256(
       "node-environment-digest", kManifestApiVersion,
       WithoutMember(manifest, "environment_digest"));
   Require(content_identity::digest_equal(computed, environment_digest),
-          "node environment digest verification failed");
+          "node_environment_manifest.environment_digest",
+          core::ProblemKind::integrity_failed);
   return {environment_digest, std::move(catalog_identity), std::move(registry)};
 }
 
@@ -477,21 +513,25 @@ struct ActiveNodeEnvironmentProjection::Storage final {
   explicit Storage(std::filesystem::path package,
                    std::filesystem::path catalog_path,
                    std::filesystem::path environment_manifest_path)
-      : package_root(std::move(package)), catalog(LoadStrictFile(catalog_path)),
+      : package_root(std::move(package)),
+        catalog(LoadStrictFile(catalog_path, "node_environment.catalog")),
         catalog_identity(VerifyCatalog(catalog)),
-        current_manifest(LoadStrictFile(environment_manifest_path)),
+        current_manifest(
+            LoadStrictFile(environment_manifest_path,
+                           "node_environment_manifest")),
         current_identity(VerifyManifest(current_manifest)) {
     const auto status = std::filesystem::symlink_status(package_root);
     Require(std::filesystem::is_directory(status) &&
                 !std::filesystem::is_symlink(status),
-            "package root must be one existing non-symlink directory");
+            "package_root", core::ProblemKind::not_allowed);
     Require(current_identity.catalog.catalog_id == catalog_identity.catalog_id &&
                 current_identity.catalog.content_version ==
                     catalog_identity.content_version &&
                 content_identity::digest_equal(
                     current_identity.catalog.catalog_digest,
                     catalog_identity.catalog_digest),
-            "current node environment manifest and catalog disagree");
+            "node_environment_manifest.catalog",
+            core::ProblemKind::mismatch);
   }
 
   const CanonicalValue &Manifest(const std::string &environment_digest) const {
@@ -501,7 +541,7 @@ struct ActiveNodeEnvironmentProjection::Storage final {
       return found->second;
     }
     Require(content_identity::is_sha256_digest(environment_digest),
-            "active environment digest is invalid");
+            "environment_digest", core::ProblemKind::invalid_value);
     const auto path = package_root / "build-manifests" / "node_environment" /
                       (environment_digest.substr(7U) + ".json");
     const auto bytes = ReadRegularFile(path);
@@ -509,16 +549,22 @@ struct ActiveNodeEnvironmentProjection::Storage final {
     try {
       manifest =
           manyforge::deployment::parse_strict_json_model_yaml(bytes).root();
-    } catch (const std::exception &error) {
-      Fail("cannot decode retained node environment manifest: " +
-           std::string(error.what()));
+    } catch (const core::ProblemError &error) {
+      throw NodeEnvironmentProjectionError(
+          error.Within("node_environment_manifest").problem());
+    } catch (const std::exception &) {
+      // A strict-decode refusal of the document itself: its message is
+      // ManyForge prose, not outside text.
+      Fail("node_environment_manifest", core::ProblemKind::syntax);
     }
     Require(content_identity::canonical_json(manifest) == bytes,
-            "retained node environment manifest is not canonical JSON");
+            "node_environment_manifest",
+            core::ProblemKind::not_canonical);
     const auto identity = VerifyManifest(manifest);
     Require(content_identity::digest_equal(identity.environment_digest,
                                            environment_digest),
-            "retained node environment manifest key/content mismatch");
+            "node_environment_manifest.environment_digest",
+            core::ProblemKind::mismatch);
     return manifests.emplace(environment_digest, std::move(manifest))
         .first->second;
   }
@@ -550,7 +596,7 @@ CanonicalValue ActiveNodeEnvironmentProjection::Project(
     const manyforge::deployment::RetainedBundle &active_bundle,
     const bool manager_runtime_converged) const {
   Require(manyforge::deployment::verify_retained_bundle_identity(active_bundle),
-          "active retained bundle failed identity verification");
+          "active_bundle", core::ProblemKind::integrity_failed);
   const auto &environment = active_bundle.value().catalogs.node_environment;
   const auto &manifest =
       storage_->Manifest(environment.environment_digest.value());
@@ -561,7 +607,8 @@ CanonicalValue ActiveNodeEnvironmentProjection::Project(
               content_identity::digest_equal(
                   manifest_identity.catalog.catalog_digest,
                   environment.catalog_digest.value()),
-          "active retained bundle and node environment manifest disagree");
+          "node_environment_manifest.catalog",
+          core::ProblemKind::mismatch);
 
   return CanonicalValue(CanonicalValue::Object{
       {"availability",

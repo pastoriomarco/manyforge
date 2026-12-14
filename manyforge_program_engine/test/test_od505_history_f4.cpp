@@ -48,8 +48,7 @@ TEST(Od505HistoryF4, AFailedMotionsAttemptCarriesItsDecidingAssessmentTyped) {
   ASSERT_NE(submit, 0U);
   rig.Assessment(submit, "failed", "none", false, 0, "no_effect", "", false);
   rig.Result(submit, {{"outcome", Text("failed")},
-                      {"terminal_error",
-                       Obj({{"code", Text("planning_failed")}, {"message", Text("no path")}, {"details", Obj({})}})}});
+                      {"terminal_error", Obj({{"code", Text("planning_failed")}, {"details", Obj({})}})}});
   const CanonicalValue *attempt = AttemptOf(rig.records.attempts, "tool_move");
   ASSERT_NE(attempt, nullptr);
   EXPECT_EQ(*attempt->find_object_member("outcome"), Text("failed"));
@@ -95,7 +94,7 @@ TEST(Od505HistoryF4, AnAttemptWithoutAnAssessmentCarriesNull) {
   facts.finished_at_utc_ns = 1'700'000'000'250'000'000;
   facts.duration_ms = 250.5;
   facts.outcome = link::P4AttemptOutcome::failed;
-  facts.error = TypedError::Plain("planning_failed", "");
+  facts.error = TypedError::Make("planning_failed");
   const LinkFrame &frame = f4.frame();
   facts.assessment.Keep(frame.message(), frame.l1_fact()->fact_as_operation_assessment()->value());
   return facts;
@@ -180,6 +179,7 @@ TEST(Od505HistoryF4, EntriesThatDoNotFitOneFrameTogetherGoInSeparateFramesWhole)
     writer.SubmitAttempt(second);
     channel.Open();
     ASSERT_TRUE(channel.Await(3U));
+    ASSERT_TRUE(history_test::AwaitAttemptsSent(writer, 3U));
     EXPECT_EQ(writer.AttemptHealth().lost_count, 0U);
     EXPECT_EQ(writer.AttemptHealth().sent_count, 3U);
   }

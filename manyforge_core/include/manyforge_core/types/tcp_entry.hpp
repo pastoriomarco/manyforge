@@ -76,42 +76,44 @@ using TcpSelectorDTO = std::variant<CurrentTcpDTO, DefaultTcpOfTargetDTO, TcpEnt
 /// selection alike.
 [[nodiscard]] inline ErrorDTO tcp_tool_not_mounted_error(const ControllableComponentId& robot,
                                                          const TcpEntryDTO& entry) {
-  return ErrorDTO{std::string(to_string(ErrorCode::kExecutionRejected)),
-                  "tool not mounted on " + robot.value(),
-                  {{"reason", "tcp_tool_not_mounted"},
-                   {"robot", robot.value()},
-                   {"tool", entry.component_id.value()}}};
+  link::ErrorDetailsKernelRefusalT details;
+  details.robot = robot.value();
+  details.tool = entry.component_id.value();
+  return MakeError(ErrorCode::kExecutionRejected, ErrorReason::tcp_tool_not_mounted,
+                   std::move(details));
 }
 
 /// Set TCP named an entry (from a key) that is not in the robot's TCP list.
 [[nodiscard]] inline ErrorDTO active_tcp_unknown_error(const ControllableComponentId& robot,
                                                        const TcpEntryDTO& entry) {
-  return ErrorDTO{std::string(to_string(ErrorCode::kExecutionRejected)),
-                  "TCP not on " + robot.value(),
-                  {{"reason", "active_tcp_unknown"},
-                   {"robot", robot.value()},
-                   {"component_id", entry.component_id.value()},
-                   {"target_id", entry.target_id.value()},
-                   {"frame_role_id", entry.frame_role_id.value()}}};
+  link::ErrorDetailsKernelRefusalT details;
+  details.robot = robot.value();
+  details.component_id = entry.component_id.value();
+  details.target_id = entry.target_id.value();
+  details.frame_role_id = entry.frame_role_id.value();
+  return MakeError(ErrorCode::kExecutionRejected, ErrorReason::active_tcp_unknown,
+                   std::move(details));
 }
 
 [[nodiscard]] inline ErrorDTO tcp_tool_not_mounted_error(
     const ControllableComponentId& robot, const TcpEntryReferenceDTO& entry) {
-  return ErrorDTO{std::string(to_string(ErrorCode::kExecutionRejected)),
-                  "tool not mounted on " + robot.value(),
-                  {{"reason", "tcp_tool_not_mounted"}, {"robot", robot.value()},
-                   {"tool", entry.frame.component_id.value()}}};
+  link::ErrorDetailsKernelRefusalT details;
+  details.robot = robot.value();
+  details.tool = entry.frame.component_id.value();
+  return MakeError(ErrorCode::kExecutionRejected, ErrorReason::tcp_tool_not_mounted,
+                   std::move(details));
 }
 
 [[nodiscard]] inline ErrorDTO active_tcp_unknown_error(
     const ControllableComponentId& robot, const TcpEntryReferenceDTO& entry) {
-  return ErrorDTO{std::string(to_string(ErrorCode::kExecutionRejected)),
-                  "TCP not on " + robot.value(),
-                  {{"reason", "active_tcp_unknown"}, {"robot", robot.value()},
-                   {"component_id", entry.target.component_id.value()},
-                   {"command_target_id", entry.target.command_target_id.value()},
-                   {"frame_component_id", entry.frame.component_id.value()},
-                   {"frame_id", entry.frame.frame_id.value()}}};
+  link::ErrorDetailsKernelRefusalT details;
+  details.robot = robot.value();
+  details.component_id = entry.target.component_id.value();
+  details.command_target_id = entry.target.command_target_id.value();
+  details.frame_component_id = entry.frame.component_id.value();
+  details.frame_id = entry.frame.frame_id.value();
+  return MakeError(ErrorCode::kExecutionRejected, ErrorReason::active_tcp_unknown,
+                   std::move(details));
 }
 
 /// Active TCP: what made a confirmed Active TCP change. A Set TCP

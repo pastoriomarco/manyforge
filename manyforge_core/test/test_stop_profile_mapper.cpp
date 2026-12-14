@@ -2,6 +2,7 @@
 
 #include <limits>
 #include <manyforge_core/motion_interrupt/stop_profile_mapper.hpp>
+#include <manyforge_core/types/typed_error.hpp>
 #include <optional>
 #include <string>
 #include <type_traits>
@@ -48,7 +49,7 @@ std::vector<HardStopResourceLimitDTO> defaults() {
 }
 
 std::string reason(const ErrorDTO& error) {
-  return error.details.at("reason");
+  return error.reason ? std::string(link::EnumNameErrorReason(*error.reason)) : std::string();
 }
 
 TEST(StopProfileMapper, ExplicitJerkActivationResolvesOnceWithMatchingUnits) {
@@ -56,7 +57,7 @@ TEST(StopProfileMapper, ExplicitJerkActivationResolvesOnceWithMatchingUnits) {
   profile.jerk_limits_enabled = true;
   profile.per_joint_max_jerk = {{"joint_1", AngularJerkDTO{12.0}}};
   auto frozen = resolve_motion_interrupt_stop_jerk_limits(profile);
-  ASSERT_TRUE(frozen.ok()) << frozen.error().message;
+  ASSERT_TRUE(frozen.ok()) << ErrorJson(frozen.error());
   EXPECT_DOUBLE_EQ(
       std::get<AngularJerkDTO>(frozen.value().per_joint_max_jerk.at("joint_1")).value_rad_s3, 12.0);
   // Only the authored value is frozen; the missing one is derived per
@@ -124,10 +125,10 @@ TEST(StopProfileMapper, CompiledAuthoredJerkReplacesThePresetForItsJointOnly) {
   const auto decoded =
       map_motion_controlled_stop_contract_parameters_to_profile(parameters(authored), scope,
                                                                 "authored.jerk.profile");
-  ASSERT_TRUE(decoded.ok()) << decoded.error().message;
+  ASSERT_TRUE(decoded.ok()) << ErrorJson(decoded.error());
   ASSERT_EQ(decoded.value().per_joint_max_jerk.size(), 1U);
   const auto resolved = resolve_motion_interrupt_stop_jerk_limits(decoded.value());
-  ASSERT_TRUE(resolved.ok()) << resolved.error().message;
+  ASSERT_TRUE(resolved.ok()) << ErrorJson(resolved.error());
   EXPECT_DOUBLE_EQ(
       std::get<AngularJerkDTO>(resolved.value().per_joint_max_jerk.at("joint_1")).value_rad_s3,
       12.5);
@@ -193,7 +194,7 @@ TEST(StopProfileMapper, LoadFreezesNoDefaultJerkForEitherMode) {
     if (mode == MotionInterruptStopMode::kSpringBackHold)
       profile.allow_natural_completion_on_short_path = false;
     const auto frozen = resolve_motion_interrupt_stop_jerk_limits(profile);
-    ASSERT_TRUE(frozen.ok()) << frozen.error().message;
+    ASSERT_TRUE(frozen.ok()) << ErrorJson(frozen.error());
     EXPECT_EQ(frozen.value().per_joint_max_jerk, profile.per_joint_max_jerk);
   }
 }
@@ -209,7 +210,7 @@ TEST(StopProfileMapper, SpringDecelerationTimeDefaultIsFilledOnceAtLoad) {
     SCOPED_TRACE(jerk);
     profile.jerk_limits_enabled = jerk;
     const auto frozen = resolve_motion_interrupt_stop_jerk_limits(profile);
-    ASSERT_TRUE(frozen.ok()) << frozen.error().message;
+    ASSERT_TRUE(frozen.ok()) << ErrorJson(frozen.error());
     ASSERT_TRUE(frozen.value().deceleration_time_s.has_value());
     EXPECT_DOUBLE_EQ(*frozen.value().deceleration_time_s, kDefaultDecelerationTimeS);
     EXPECT_EQ(resolve_motion_interrupt_stop_jerk_limits(frozen.value()).value(), frozen.value());
@@ -236,7 +237,7 @@ TEST(StopProfileMapper, MapsTypedMixedCoordinatesToCanonicalResources) {
   auto result = map_motion_interrupt_stop_profile_to_contract_parameters(
       profile, MotionInterruptNodeCategory::kGeneric, resource_rows, default_rows);
 
-  ASSERT_TRUE(result.ok()) << result.error().message;
+  ASSERT_TRUE(result.ok()) << ErrorJson(result.error());
   ASSERT_TRUE(std::holds_alternative<SoftOnPathStopParametersDTO>(result.value()));
   const auto& mapped = std::get<SoftOnPathStopParametersDTO>(result.value());
   EXPECT_DOUBLE_EQ(mapped.deceleration_time_s, 0.25);
@@ -270,7 +271,7 @@ TEST(StopProfileMapper, SpringBackUsesHistoricalDefaultAndDropsSoftFields) {
   auto result = map_motion_interrupt_stop_profile_to_contract_parameters(
       profile, MotionInterruptNodeCategory::kGeneric, resource_rows, default_rows);
 
-  ASSERT_TRUE(result.ok()) << result.error().message;
+  ASSERT_TRUE(result.ok()) << ErrorJson(result.error());
   ASSERT_TRUE(std::holds_alternative<SpringBackHoldStopParametersDTO>(result.value()));
   const auto& mapped = std::get<SpringBackHoldStopParametersDTO>(result.value());
   EXPECT_DOUBLE_EQ(mapped.deceleration_time_s, kDefaultDecelerationTimeS);
@@ -294,7 +295,7 @@ TEST(StopProfileMapper, HardDecelerationUsesOnlyRetainedSettleTable) {
   auto result = map_motion_interrupt_stop_profile_to_contract_parameters(
       profile, MotionInterruptNodeCategory::kGeneric, resource_rows, default_rows);
 
-  ASSERT_TRUE(result.ok()) << result.error().message;
+  ASSERT_TRUE(result.ok()) << ErrorJson(result.error());
   ASSERT_TRUE(std::holds_alternative<HardDecelerationStopParametersDTO>(result.value()));
   EXPECT_EQ(std::get<HardDecelerationStopParametersDTO>(result.value()).per_resource_limits.size(),
             2U);
@@ -401,7 +402,7 @@ TEST(StopProfileMapper, PreservesPrecisionContactNaturalCompletionAndQualifiedSu
   precision.fallback_stop_modes = {MotionInterruptStopMode::kSpringBackHold};
   auto result = map_motion_interrupt_stop_profile_to_contract_parameters(
       precision, MotionInterruptNodeCategory::kPrecisionContact, resources(), defaults());
-  ASSERT_TRUE(result.ok()) << result.error().message;
+  ASSERT_TRUE(result.ok()) << ErrorJson(result.error());
   const auto& soft = std::get<SoftOnPathStopParametersDTO>(result.value());
   EXPECT_TRUE(soft.allow_natural_completion_on_short_path);
   EXPECT_EQ(soft.fallback_stop_modes, (std::vector{MotionControlledStopMode::kSpringBackHold}));
@@ -415,8 +416,8 @@ TEST(StopProfileMapper, PreservesPrecisionContactNaturalCompletionAndQualifiedSu
         precision, MotionInterruptNodeCategory::kPrecisionContact, resources(), defaults());
     const auto generic = map_motion_interrupt_stop_profile_to_contract_parameters(
         precision, MotionInterruptNodeCategory::kGeneric, resources(), defaults());
-    ASSERT_TRUE(result.ok()) << result.error().message;
-    ASSERT_TRUE(generic.ok()) << generic.error().message;
+    ASSERT_TRUE(result.ok()) << ErrorJson(result.error());
+    ASSERT_TRUE(generic.ok()) << ErrorJson(generic.error());
     EXPECT_EQ(result.value(), generic.value());
     if (mode == MotionInterruptStopMode::kSoftOnPath) {
       EXPECT_TRUE(std::get<SoftOnPathStopParametersDTO>(result.value())
@@ -439,7 +440,7 @@ TEST(StopProfileMapper, ReconstructsExactPreparedBackendProfile) {
   const auto default_rows = defaults();
   auto mapped = map_motion_interrupt_stop_profile_to_contract_parameters(
       profile, MotionInterruptNodeCategory::kGeneric, resource_rows, default_rows);
-  ASSERT_TRUE(mapped.ok()) << mapped.error().message;
+  ASSERT_TRUE(mapped.ok()) << ErrorJson(mapped.error());
 
   const auto& selected = std::get<SoftOnPathStopParametersDTO>(mapped.value());
   JsonValueDTO::Array limits;
@@ -478,7 +479,7 @@ TEST(StopProfileMapper, ReconstructsExactPreparedBackendProfile) {
 
   auto reconstructed = map_motion_controlled_stop_contract_parameters_to_profile(
       prepared, resource_rows, "operator_soft_on_path");
-  ASSERT_TRUE(reconstructed.ok()) << reconstructed.error().message;
+  ASSERT_TRUE(reconstructed.ok()) << ErrorJson(reconstructed.error());
   EXPECT_EQ(reconstructed.value().profile_id, "operator_soft_on_path");
   EXPECT_EQ(reconstructed.value().stop_mode, MotionInterruptStopMode::kSoftOnPath);
   EXPECT_EQ(reconstructed.value().deceleration_time_s, 0.25);
@@ -499,7 +500,7 @@ TEST(StopProfileMapper, ProjectsPortableProfileToExactCompiledJointNames) {
   auto projected =
       project_motion_interrupt_stop_profile_to_compiled_resources(profile, resource_rows);
 
-  ASSERT_TRUE(projected.ok()) << projected.error().message;
+  ASSERT_TRUE(projected.ok()) << ErrorJson(projected.error());
   EXPECT_EQ(projected.value().profile_id, profile.profile_id);
   EXPECT_EQ(projected.value().stop_mode, profile.stop_mode);
   EXPECT_EQ(projected.value().per_joint_max_deceleration.size(), 2U);
@@ -572,7 +573,7 @@ TEST(StopProfileMapper, OrderedFallbacksMapEveryStrictControlledSubsequence) {
     profile.fallback_stop_modes = modes;
     const auto mapped = map_motion_interrupt_stop_profile_to_contract_parameters(
         profile, MotionInterruptNodeCategory::kGeneric, resources(), defaults());
-    ASSERT_TRUE(mapped.ok()) << mapped.error().message;
+    ASSERT_TRUE(mapped.ok()) << ErrorJson(mapped.error());
     std::vector<C> expected;
     for (const auto mode : modes)
       expected.push_back(mode == I::kSpringBackHold ? C::kSpringBackHold : C::kSpringBackFast);

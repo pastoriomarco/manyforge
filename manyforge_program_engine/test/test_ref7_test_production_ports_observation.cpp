@@ -170,7 +170,8 @@ TEST(ProductionObservationReference, ChangedOutsideReadsTheCapturedOutputWithRun
 // The held failure uses the operation's own terminal cause and evidence.
 TEST(ProductionObservationReference, FailedOperationCarriesItsExactFailureFacts) {
   const Object identity{{"operation_id", Int(101)}, {"operation_revision", Int(2)}};
-  const auto error = Obj({{"code", Text("planning_failed")}, {"message", Text("no path")}, {"details", Obj({})}});
+  const auto error =
+      Obj({{"code", Text("planning_failed")}, {"details", Obj({})}, {"producer", Text("kernel")}});
   const auto resources = Arr({Text("robot.arm"), Text("robot.arm.joints")});
   const auto fact = Obj({{"kind", Text("local_failure")}, {"effect", Text("no_effect")}});
   const auto participant = Obj({{"state", Text("failed")}, {"resources", resources},
@@ -201,7 +202,7 @@ TEST(ProductionObservationReference, FailedOperationCarriesItsExactFailureFacts)
   EXPECT_EQ(CanonicalValue(resource_ids), resources);
   ASSERT_NE(snapshot->cause, nullptr);
   EXPECT_EQ(snapshot->cause->code()->string_view(), "planning_failed");
-  EXPECT_EQ(snapshot->cause->message()->string_view(), "no path");
+  EXPECT_EQ(snapshot->cause->details_type(), link::ErrorDetails::planning_failure);
   CanonicalValue::Array terminal_facts;
   ForEachTerminalFact(*snapshot->operation, [&](const TerminalFact terminal) {
     terminal_facts.push_back(Obj({{"kind", Text(link::EnumNameParticipantExecutionFactKind(terminal.kind))},

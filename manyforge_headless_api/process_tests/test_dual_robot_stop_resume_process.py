@@ -378,7 +378,8 @@ def _runner_command(
             if end["outcome"] == "succeeded":
                 return {"outcome": "succeeded", "row": row, "attempts": attempt}
             refusal = {"outcome": end["outcome"], "stage": "row_end",
-                       "code": end["code"], "details": end["details"]}
+                       "code": end["error"]["code"],
+                       "details": end["error"]["details"]}
         if "stale" not in str(refusal.get("code")):
             break
     return {**refusal, "attempts": attempt}

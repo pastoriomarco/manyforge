@@ -9,14 +9,15 @@
 #include <mutex>
 #include <optional>
 #include <set>
-#include <stdexcept>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include <manyforge_content_identity/canonical_value.hpp>
 
 #include <manyforge_core/time/host_boot_identity.hpp>
+#include <manyforge_core/types/error_code.hpp>
 #include <manyforge_core/types/typed_error.hpp>
 #include <manyforge_headless/operator_alarm_catalog.hpp>
 
@@ -50,8 +51,8 @@ inline constexpr std::size_t kMaximumAlarmBulkMembers =
 
 class OperatorAlarmError : public manyforge::core::TypedError {
 public:
-  OperatorAlarmError(std::string code, std::string message);
-  [[nodiscard]] const std::string &code() const noexcept;
+  explicit OperatorAlarmError(manyforge::core::ErrorDTO error)
+      : manyforge::core::TypedError(std::move(error)) {}
 };
 
 enum class AlarmConditionQuality {
@@ -434,6 +435,11 @@ public:
   /// Read one existing condition point under the owner lock; no new state is created.
   [[nodiscard]] std::optional<AlarmPointState>
   ConditionPoint(std::string_view definition_id, const AlarmSubject &subject) const;
+  /// The catalog `version` of `definition_id`, or nullopt when the catalog
+  /// has no such definition. The catalog is immutable after construction, so
+  /// this read takes no lock and allocates nothing.
+  [[nodiscard]] std::optional<std::uint64_t>
+  DefinitionVersion(std::string_view definition_id) const noexcept;
   [[nodiscard]] std::vector<OperatorAlarmRecord>
   TerminalRecords(std::optional<std::size_t> limit = std::nullopt) const;
   /// The latest published motion-attention projection. The owner rebuilds

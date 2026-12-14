@@ -35,12 +35,13 @@ from .activity_history import (
     unbind_request_caller,
 )
 from .client import TRANSPORT_HEADER
-from .component_model import RunReadinessRequest
+from .component_model import RunReadinessRequest, rendered_readiness
 from .error_http_status import DEFAULT_HTTP_STATUS, HTTP_STATUS
 from .execution import ExecutionCommandClient, ExecutionEventPump
 from .manager_status_stream import ManagerStatusChanges, ManagerStatusFollower
 from .control_dispatch import HeadlessExecutionControlDispatch
 from .identity import (
+    HISTORY_EVENT_ID_PATTERN,
     RequestKeyInvalid,
     RequestKeyRequired,
     StartIdentityMismatch,
@@ -517,7 +518,7 @@ def create_app(
             on_control_change=manager_control_changed,
             on_viewer_change=manager_status_changes.notify,
             on_disconnect=service.manager_status_disconnected,
-            on_scene_changes=scene_change_recorder.observe,
+            on_scene_change=scene_change_recorder.observe,
         )
         viewer_pose_sources = core.viewer_pose_sources
         event_pump = ExecutionEventPump(
@@ -991,18 +992,16 @@ def create_app(
         request: Request,
         error: HeadlessApiError,
     ) -> JSONResponse:
-        return JSONResponse(
-            status_code=_error_status(error.code),
-            content={
-                "detail": {
-                    "code": error.code,
-                    "details": error.details,
-                    "message": str(error),
-                    "producer": error.producer,
-                    "request_id": getattr(request.state, "request_id", None),
-                }
-            },
-        )
+        detail = {
+            "code": error.code,
+            "details": error.details,
+            "message": str(error),
+            "producer": error.producer,
+            "request_id": getattr(request.state, "request_id", None),
+        }
+        if error.cause is not None:
+            detail["cause"] = error.cause
+        return JSONResponse(status_code=_error_status(error.code), content={"detail": detail})
 
     @app.exception_handler(Exception)
     async def internal_error_handler(
@@ -1192,7 +1191,7 @@ def create_app(
     def program_readiness() -> dict[str, Any]:
         """RunReadiness: can_execute, can_resume, blocked_reasons; the
         Manager's, from its own inputs (S1.10, M3)."""
-        return service.manager.run_start_read("run_readiness")
+        return rendered_readiness(service.manager.run_start_read("run_readiness"))
 
     @app.post("/api/program/readiness")
     def program_runner_readiness(body: RunReadinessRequest) -> dict[str, Any]:
@@ -2356,6 +2355,14 @@ def create_app(
         sequence: Annotated[int, Path(ge=1, le=_MAXIMUM_SAFE_INTEGER)],
     ) -> dict[str, Any]:
         return service.history_detail(sequence)
+
+    @app.get("/api/execution/history/events/{event_id}")
+    def history_event(
+        event_id: Annotated[str, Path(pattern=HISTORY_EVENT_ID_PATTERN)],
+    ) -> dict[str, Any]:
+        """One record by its `event_id` (OD-547 (1)): the record an error's
+        History id names, whole."""
+        return service.history_event(event_id)
 
     @app.post("/api/execution/history/apply-outcomes")
     def history_apply_outcome(body: ApplyOutcomeRequest) -> dict[str, Any]:

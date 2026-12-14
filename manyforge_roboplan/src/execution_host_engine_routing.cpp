@@ -19,7 +19,7 @@ constexpr std::string_view kInvalidCode = "execution_command_invalid";
 constexpr std::string_view kCapacityExceededCode = "engine_link_capacity_exceeded";
 constexpr std::string_view kDeviceStalledCode = "io_device_stalled";
 
-using CapacityElement = link::HistErrorDetailsEngineLinkCapacityExceededElement;
+using CapacityElement = link::ErrorDetailsSizeLimitElement;
 
 /// The details' element name for a capacity row's kind (today's
 /// L1ElementName text, typed).
@@ -87,59 +87,55 @@ std::string CloseRunAccepted(const std::uint64_t request_id) {
 
 }  // namespace
 
-Refusal Refusal::Invalid(std::string message, const std::string_view command, const std::string_view element) {
+Refusal Refusal::Invalid(std::string path, const link::ProblemKind problem) {
   Refusal refusal;
   refusal.code_ = kInvalidCode;
-  refusal.message_ = std::move(message);
-  refusal.command_ = command;
-  refusal.element_name_ = element;
+  refusal.arm_ = link::ErrorDetails::program_run;
+  refusal.text_ = std::move(path);
+  refusal.problem_kind_ = problem;
   return refusal;
 }
 
-Refusal Refusal::CapacityExceeded(std::string message, const std::int64_t bound, const ElementKind element) {
+Refusal Refusal::CapacityExceeded(const link::ErrorReason reason, const std::int64_t bound,
+                                  const ElementKind element) {
   Refusal refusal;
   refusal.code_ = kCapacityExceededCode;
-  refusal.message_ = std::move(message);
-  refusal.kind_ = link::HistErrorDetails::engine_link_capacity_exceeded;
+  refusal.reason_ = reason;
+  refusal.arm_ = link::ErrorDetails::size_limit;
   refusal.number_ = bound;
   refusal.element_ = element;
   return refusal;
 }
 
-Refusal Refusal::DeviceStalled(std::string message, std::string component_id, const std::int64_t outstanding) {
+Refusal Refusal::DeviceStalled(std::string component_id, const std::int64_t outstanding) {
   Refusal refusal;
   refusal.code_ = kDeviceStalledCode;
-  refusal.message_ = std::move(message);
-  refusal.kind_ = link::HistErrorDetails::io_device_stalled;
-  refusal.component_id_ = std::move(component_id);
+  refusal.arm_ = link::ErrorDetails::io_signal;
+  refusal.text_ = std::move(component_id);
   refusal.number_ = outstanding;
   return refusal;
 }
 
 const LinkErrorIn &Refusal::in() {
   error_.code = code_;
-  error_.message = message_;
+  error_.reason = reason_;
   error_.producer = engine_link::kExecutionHostReceiver.producer;
-  switch (kind_) {
-    case link::HistErrorDetails::engine_link_capacity_exceeded:
+  switch (arm_) {
+    case link::ErrorDetails::size_limit:
       capacity_.bound = number_;
       capacity_.element = CapacityElementOf(element_);
-      error_.details = {kind_, &capacity_};
+      error_.details = {arm_, &capacity_};
       break;
-    case link::HistErrorDetails::io_device_stalled:
-      stalled_.component_id = component_id_;
+    case link::ErrorDetails::io_signal:
+      stalled_.component_id = text_;
       stalled_.outstanding = number_;
-      error_.details = {kind_, &stalled_};
+      error_.details = {arm_, &stalled_};
       break;
     default:
-      fallback_ = {};
-      if (!command_.empty()) {
-        // Today's members, in RFC 8785 order (command, element).
-        members_[0] = {"command", command_};
-        members_[1] = {"element", element_name_};
-        fallback_.rest_members = link::Seq<link::ExecutionErrorDetailEntryIn>{members_.data(), members_.size()};
-      }
-      error_.details = {link::HistErrorDetails::fallback, &fallback_};
+      problem_.path = text_;
+      problem_.problem = problem_kind_;
+      invalid_.problem = &problem_;
+      error_.details = {link::ErrorDetails::program_run, &invalid_};
       break;
   }
   return error_;
@@ -149,7 +145,7 @@ std::variant<RoutedRequest, Refusal> ParseRoutedRequest(ReceivedRequest request)
   const link::L1RequestFrame &frame = *request.l1();
   const auto *row = link::catalog::L1RowOf(frame.body_type());
   if (row == nullptr)
-    return Refusal::Invalid("the element serves no such engine-link command");
+    return Refusal::Invalid("body", link::ProblemKind::unsupported);
   const ElementKind kind = row->element;
   const std::string_view element_name = link::catalog::L1ElementName(kind);
   ElementKey element{kind, {}, {}};
@@ -164,11 +160,12 @@ std::variant<RoutedRequest, Refusal> ParseRoutedRequest(ReceivedRequest request)
   };
   if (!take(frame.element()->component_id(), component, element.component_id) ||
       !take(frame.element()->command_target_id(), targeted, element.command_target_id))
-    return Refusal::Invalid("the engine-link request's element has an invalid member", row->command,
-                            element_name);
+    return Refusal::Invalid(std::string(row->command) + "." + std::string(element_name),
+                            link::ProblemKind::invalid_value);
   if ((component && element.component_id.empty()) ||
       (targeted && element.command_target_id.empty()))
-    return Refusal::Invalid("the engine-link request's element misses a member", row->command, element_name);
+    return Refusal::Invalid(std::string(row->command) + "." + std::string(element_name),
+                            link::ProblemKind::missing);
   return RoutedRequest{std::move(request), std::move(element), row};
 }
 
@@ -287,9 +284,7 @@ struct RouterState {
       const auto row = writes.find(*writer);
       if (row != writes.end() && row->second >= kOutstandingWritesPerWriter) {
         if (stalled.insert(writer->device).second) newly_stalled = writer->device;
-        return Refusal::DeviceStalled(
-            "the I/O device has two writes of this node outstanding; it counts as stalled", writer->device,
-            static_cast<std::int64_t>(row->second));
+        return Refusal::DeviceStalled(writer->device, static_cast<std::int64_t>(row->second));
       }
     }
     if (ticket.capacity) {
@@ -298,7 +293,7 @@ struct RouterState {
       if (ticket.program_run_id) {
         const auto run = runs.find(*ticket.program_run_id);
         if (run == runs.end()) {
-          return Refusal::CapacityExceeded("the run has no open capacities on this host", 0,
+          return Refusal::CapacityExceeded(link::ErrorReason::run_capacities_not_open, 0,
                                            ticket.capacity->kind);
         }
         bound = CapacityOf(run->second.capacities, ticket.capacity_class, *ticket.capacity);
@@ -307,7 +302,7 @@ struct RouterState {
       const auto row = rows->find(*ticket.capacity);
       const std::size_t outstanding = row == rows->end() ? 0U : row->second;
       if (outstanding >= bound) {
-        return Refusal::CapacityExceeded("the request is beyond its element's capacity for this run",
+        return Refusal::CapacityExceeded(link::ErrorReason::element_capacity_reached,
                                          static_cast<std::int64_t>(bound), ticket.capacity->kind);
       }
       ++(*rows)[*ticket.capacity];

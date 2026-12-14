@@ -20,9 +20,11 @@ namespace {
   return {{"signal", RefOutputSignal()}, {"value", Flag(value)}};
 }
 
+/// A failed result's error: the host's code, its empty details arm and its
+/// producer (a LinkError carries no text).
 [[nodiscard]] CanonicalValue::Object Failed(const std::string &code) {
   return {{"outcome", Text("failed")},
-          {"error", Obj({{"code", Text(code)}, {"message", Text("no")}, {"details", Obj({})}})}};
+          {"error", Obj({{"code", Text(code)}, {"details", Obj({})}, {"producer", Text("kernel")}})}};
 }
 
 [[nodiscard]] CanonicalValue::Object Succeeded() { return {{"outcome", Text("succeeded")}}; }
@@ -85,7 +87,9 @@ void Accept(RequestTree &tree, const std::uint64_t request_id, CanonicalValue::O
 
 [[nodiscard]] CanonicalValue::Object IoFailed(const std::string &code) {
   return {{"result", Obj({{"outcome", Text("failed")},
-                          {"error", Obj({{"code", Text(code)}, {"message", Text("no")}})}})}};
+                          {"error", Obj({{"code", Text(code)},
+                                         {"details", Obj({})},
+                                         {"producer", Text("kernel")}})}})}};
 }
 
 [[nodiscard]] std::string OutcomeOf(const ValueStore &store, const std::string &id) {
@@ -615,7 +619,8 @@ TEST(RunSenderReference, AFailedMotionEndsWithItsFailureAndIsClosed) {
                                    CompleteResultOf(context, context.LastRef(),
                                                     {{"outcome", Text("failed")},
                                                      {"terminal_error", Obj({{"code", Text("planning_failed")},
-                                                                             {"message", Text("no")}, {"details", Obj({})}})}}));
+                                                                             {"details", Obj({})},
+                                                                             {"producer", Text("kernel")}})}}));
   ASSERT_TRUE(failed.failed());
   EXPECT_EQ(failed.failure()->code(), "planning_failed");
   EXPECT_EQ(OutcomeOf(*rig.store, "n1"), "failed");

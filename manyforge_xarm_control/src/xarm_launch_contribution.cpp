@@ -13,6 +13,7 @@
 // limitations under the License.
 
 #include <manyforge_xarm_control/xarm_launch_contribution.hpp>
+#include <manyforge_core/types/typed_error.hpp>
 
 #include <algorithm>
 #include <cmath>
@@ -28,26 +29,18 @@ namespace {
 
 constexpr std::string_view kInvalid = "adapter_configuration_invalid";
 
-[[nodiscard]] core::ErrorDTO invalid(const std::string &what) {
-  return {std::string(kInvalid), "xArm adapter configuration: " + what, {}};
+[[nodiscard]] core::ErrorDTO invalid() { return core::MakeError(kInvalid); }
+
+/// The configuration refusal of a failed parse: the parser's text is outside
+/// text.
+[[nodiscard]] core::ErrorDTO invalid_with(const std::string_view text) {
+  auto error = invalid();
+  core::SetExternalText(error, text);
+  return error;
 }
 
 /// The only command interface the xArm arm controller may claim.
 constexpr std::string_view kArmControllerCommandInterface = "position";
-constexpr std::string_view kArmCommandInterfacesRefused =
-    "xarm_arm_controller_command_interfaces_refused";
-
-/// A generated arm controller that claims anything but `position`.
-class ArmCommandInterfacesRefused final : public std::invalid_argument {
- public:
-  using std::invalid_argument::invalid_argument;
-};
-
-[[nodiscard]] core::ErrorDTO refused(const ArmCommandInterfacesRefused &error) {
-  auto dto = invalid(error.what());
-  dto.details.emplace("reason", std::string(kArmCommandInterfacesRefused));
-  return dto;
-}
 
 [[nodiscard]] std::string read_file(const std::filesystem::path &path) {
   std::ifstream stream(path);
@@ -115,18 +108,19 @@ core::Result<XArmModelLaneRow> parse_xarm_lane_row(const std::string &component_
   try {
     const auto real = YAML::Load(component_yaml)["lanes"]["real"];
     if (!real || !real.IsMap() || !real["adapter"] || real["adapter"].as<std::string>() != "xarm")
-      return core::Result<XArmModelLaneRow>::Err(invalid("no lanes.real row with adapter xarm"));
+      return core::Result<XArmModelLaneRow>::Err(invalid());
     XArmModelLaneRow row;
     row.dof = real["dof"].as<int>();
     if (real["joint_agreement_tolerance_rad"])
       row.joint_agreement_tolerance_rad = real["joint_agreement_tolerance_rad"].as<double>();
     if (row.dof < 1 || row.dof > 7 || !(row.joint_agreement_tolerance_rad > 0.0) ||
         !std::isfinite(row.joint_agreement_tolerance_rad))
-      return core::Result<XArmModelLaneRow>::Err(
-          invalid("lanes.real needs 1-7 joints and a positive joint agreement tolerance"));
+      return core::Result<XArmModelLaneRow>::Err(invalid());
     return core::Result<XArmModelLaneRow>::Ok(std::move(row));
-  } catch (const std::exception &error) {
-    return core::Result<XArmModelLaneRow>::Err(invalid(error.what()));
+  } catch (const YAML::Exception &error) {
+    return core::Result<XArmModelLaneRow>::Err(invalid_with(error.what()));
+  } catch (const std::exception &) {
+    return core::Result<XArmModelLaneRow>::Err(invalid());
   }
 }
 
@@ -134,16 +128,21 @@ core::Result<XArmIoRow> parse_xarm_io_row(const std::string &row_yaml) {
   try {
     const auto row = YAML::Load(row_yaml);
     if (!row.IsMap() || !row["adapter"] || row["adapter"].as<std::string>() != "xarm")
-      return core::Result<XArmIoRow>::Err(invalid("an I/O row needs adapter xarm"));
+      return core::Result<XArmIoRow>::Err(invalid());
     const auto bank = row["bank"].as<std::string>();
     if (bank != "controller" && bank != "tool")
-      return core::Result<XArmIoRow>::Err(invalid("an I/O row's bank is controller or tool"));
+      return core::Result<XArmIoRow>::Err(invalid());
+    // The xArm sends once per I/O stream period (IO_BANK_DESIGN.md §11.0).
+    if (row["send_period_factor"])
+      return core::Result<XArmIoRow>::Err(invalid());
     XArmIoRow made;
     made.bank = bank == "tool" ? XArmIoBank::kTool : XArmIoBank::kController;
     made.signals = io_bank(row, made.bank);
     return core::Result<XArmIoRow>::Ok(std::move(made));
-  } catch (const std::exception &error) {
-    return core::Result<XArmIoRow>::Err(invalid(error.what()));
+  } catch (const YAML::Exception &error) {
+    return core::Result<XArmIoRow>::Err(invalid_with(error.what()));
+  } catch (const std::exception &) {
+    return core::Result<XArmIoRow>::Err(invalid());
   }
 }
 
@@ -162,8 +161,10 @@ core::Result<XArmVendorSettings> load_xarm_vendor_settings(const std::filesystem
     loaded.reboot_probe_interval =
         std::chrono::milliseconds(settings["reboot"]["probe_interval_ms"].as<int>());
     return core::Result<XArmVendorSettings>::Ok(std::move(loaded));
-  } catch (const std::exception &error) {
-    return core::Result<XArmVendorSettings>::Err(invalid(error.what()));
+  } catch (const YAML::Exception &error) {
+    return core::Result<XArmVendorSettings>::Err(invalid_with(error.what()));
+  } catch (const std::exception &) {
+    return core::Result<XArmVendorSettings>::Err(invalid());
   }
 }
 
@@ -225,7 +226,7 @@ namespace {
   const auto claimed = parameters["command_interfaces"];
   if (!claimed || !claimed.IsSequence() || claimed.size() != 1U ||
       claimed[0].as<std::string>() != kArmControllerCommandInterface)
-    throw ArmCommandInterfacesRefused(
+    throw std::invalid_argument(
         "the arm controller " + row.controller +
         " must claim exactly the [position] command interface; stock JTC accepts "
         "speed scaling only with a position-only claim");
@@ -268,10 +269,10 @@ core::Result<std::string> make_xarm_controllers(const roboplan_backend::ModelLan
     const auto settings = YAML::LoadFile((vendor_dir / "manyforge_settings.yaml").string());
     return Made::Ok(
         emit(controllers_template(row, vendor.value(), settings, driver_share)));
-  } catch (const ArmCommandInterfacesRefused &error) {
-    return Made::Err(refused(error));
-  } catch (const std::exception &error) {
-    return Made::Err(invalid(error.what()));
+  } catch (const YAML::Exception &error) {
+    return Made::Err(invalid_with(error.what()));
+  } catch (const std::exception &) {
+    return Made::Err(invalid());
   }
 }
 
@@ -331,10 +332,10 @@ make_xarm_launch_contribution(const roboplan_backend::ModelLaneRow &row,
     for (const auto &remap : settings["remappings"])
       made.remappings.push_back({remap["from"].as<std::string>(), remap["to"].as<std::string>()});
     return Made::Ok(std::move(made));
-  } catch (const ArmCommandInterfacesRefused &error) {
-    return Made::Err(refused(error));
-  } catch (const std::exception &error) {
-    return Made::Err(invalid(error.what()));
+  } catch (const YAML::Exception &error) {
+    return Made::Err(invalid_with(error.what()));
+  } catch (const std::exception &) {
+    return Made::Err(invalid());
   }
 }
 

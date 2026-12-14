@@ -12,9 +12,8 @@ using content_identity::CanonicalValue;
 constexpr std::uint64_t kMaximumSafeCounter = 9'007'199'254'740'991ULL;
 
 template <typename Value>
-[[nodiscard]] Result<Value> Invalid(std::string reason) {
-  return Result<Value>::Err(
-      ErrorDTO{"invalid_request", "cell-admission value is invalid", {{"reason", reason}}});
+[[nodiscard]] Result<Value> Invalid(ErrorReason reason) {
+  return Result<Value>::Err(MakeError("invalid_request", reason));
 }
 
 [[nodiscard]] bool BoundedIdentity(std::string_view value) noexcept {
@@ -273,7 +272,7 @@ Result<void> ValidateCellAdmissionScope(const CellAdmissionScopeDTO& scope) {
                   [](const auto& value) {
                     return !BoundedIdentity(value.value());
                   })) {
-    return Invalid<void>("resource_scope_not_canonical");
+    return Invalid<void>(ErrorReason::resource_scope_not_canonical);
   }
   const auto less = [](const auto& left, const auto& right) {
     return std::tie(left.control_domain_id, left.active_configuration_id,
@@ -290,7 +289,7 @@ Result<void> ValidateCellAdmissionScope(const CellAdmissionScopeDTO& scope) {
                !row.active_configuration_generation.nonzero() ||
                row.active_configuration_generation.value() > kMaximumSafeCounter;
       })) {
-    return Invalid<void>("configuration_scope_not_canonical");
+    return Invalid<void>(ErrorReason::configuration_scope_not_canonical);
   }
   return Result<void>::Ok();
 }
@@ -312,7 +311,7 @@ Result<void> ValidateCellAdmissionClaimIntent(const CellAdmissionClaimIntentDTO&
       !TransactionIdFits(intent.owner_role, intent.owner_transaction_id) ||
       !intent.expected_admission_generation.nonzero() ||
       intent.expected_admission_generation.value() > kMaximumSafeCounter) {
-    return Invalid<void>("claim_identity_invalid");
+    return Invalid<void>(ErrorReason::claim_identity_invalid);
   }
   auto scope = ValidateCellAdmissionScope(intent.scope);
   if (!scope.ok()) {
@@ -322,13 +321,13 @@ Result<void> ValidateCellAdmissionClaimIntent(const CellAdmissionClaimIntentDTO&
       (!intent.scope.resources.empty() || !intent.scope.configurations.empty() ||
        intent.program_cycle_evidence || intent.intervention_evidence ||
        intent.program_node_evidence)) {
-    return Invalid<void>("program_reset_claim_shape_invalid");
+    return Invalid<void>(ErrorReason::program_reset_claim_shape_invalid);
   }
   const bool intervention = intent.claim_kind == CellAdmissionClaimKindDTO::kInterventionOrRecovery;
   const bool held_manual = intent.claim_kind == CellAdmissionClaimKindDTO::kManualOperation &&
                            intent.intervention_evidence.has_value();
   if ((intervention || held_manual) != intent.intervention_evidence.has_value()) {
-    return Invalid<void>("intervention_evidence_presence_invalid");
+    return Invalid<void>(ErrorReason::intervention_evidence_presence_invalid);
   }
   const bool program_cycle = intent.claim_kind == CellAdmissionClaimKindDTO::kProgramCycle;
   if (program_cycle != intent.program_cycle_evidence.has_value() ||
@@ -337,7 +336,7 @@ Result<void> ValidateCellAdmissionClaimIntent(const CellAdmissionClaimIntentDTO&
         intent.program_cycle_evidence->applied_program_revision.empty() ||
         intent.program_cycle_evidence->draft_program_revision !=
             intent.program_cycle_evidence->applied_program_revision))) {
-    return Invalid<void>("program_cycle_draft_applied_mismatch");
+    return Invalid<void>(ErrorReason::program_cycle_draft_applied_mismatch);
   }
   if (intent.intervention_evidence.has_value()) {
     const auto& evidence = *intent.intervention_evidence;
@@ -346,13 +345,13 @@ Result<void> ValidateCellAdmissionClaimIntent(const CellAdmissionClaimIntentDTO&
         !Digest(evidence.offer_digest) ||
         (evidence.parent_program_cycle_claim_generation.has_value() &&
          !evidence.parent_program_cycle_claim_generation->nonzero())) {
-      return Invalid<void>("intervention_evidence_invalid");
+      return Invalid<void>(ErrorReason::intervention_evidence_invalid);
     }
     if (held_manual &&
         (evidence.offering_owner_role != ApplicationRole::kManualOperationOwner ||
          evidence.offer_transaction_id != intent.owner_transaction_id ||
          !evidence.parent_program_cycle_claim_generation || intent.scope.resources.empty())) {
-      return Invalid<void>("manual_handover_evidence_invalid");
+      return Invalid<void>(ErrorReason::manual_handover_evidence_invalid);
     }
   }
   if (intent.program_node_evidence.has_value()) {
@@ -362,7 +361,7 @@ Result<void> ValidateCellAdmissionClaimIntent(const CellAdmissionClaimIntentDTO&
                         evidence.owner_api == "scene.carried_attachment");
     if (!scene || intent.program_cycle_evidence.has_value() ||
         intent.intervention_evidence.has_value() || !evidence.locally_valid()) {
-      return Invalid<void>("program_node_evidence_invalid");
+      return Invalid<void>(ErrorReason::program_node_evidence_invalid);
     }
   }
   return Result<void>::Ok();
@@ -376,7 +375,7 @@ Result<void> ValidateCellAdmissionClaimRelease(const CellAdmissionClaimReleaseDT
       release.claim_generation.value() > kMaximumSafeCounter ||
       to_string(release.settlement.settlement_kind).empty() ||
       !Digest(release.settlement.evidence_digest)) {
-    return Invalid<void>("release_identity_invalid");
+    return Invalid<void>(ErrorReason::release_identity_invalid);
   }
   return Result<void>::Ok();
 }
@@ -391,13 +390,13 @@ Result<void> ValidateCellAdmissionRecoveryReceiptQuery(
     const auto& claim = *query.expected_claim;
     if (claim.intent != query.intent || !claim.claim_generation.nonzero() ||
         !claim.acquired_admission_generation.nonzero() || claim.accepted_at_ns < 0) {
-      return Invalid<void>("recovery_expected_claim_invalid");
+      return Invalid<void>(ErrorReason::recovery_expected_claim_invalid);
     }
   }
   if (query.expected_release.has_value()) {
     if (!query.expected_claim.has_value() ||
         !ValidateCellAdmissionClaimRelease(*query.expected_release).ok()) {
-      return Invalid<void>("recovery_expected_release_invalid");
+      return Invalid<void>(ErrorReason::recovery_expected_release_invalid);
     }
     const auto& claim = *query.expected_claim;
     const auto& release = *query.expected_release;
@@ -406,7 +405,7 @@ Result<void> ValidateCellAdmissionRecoveryReceiptQuery(
         claim.acquired_admission_generation !=
             release.acquired_admission_generation ||
         claim.claim_generation != release.claim_generation) {
-      return Invalid<void>("recovery_expected_release_not_exact");
+      return Invalid<void>(ErrorReason::recovery_expected_release_not_exact);
     }
   }
   return Result<void>::Ok();
@@ -425,14 +424,14 @@ Result<void> ValidateCellAdmissionRecoveryReceipt(
                          [](const auto& left, const auto& right) {
                            return left.claim_generation == right.claim_generation;
                          }) != receipt.held_claims.end()) {
-    return Invalid<void>("recovery_receipt_inventory_invalid");
+    return Invalid<void>(ErrorReason::recovery_receipt_inventory_invalid);
   }
   for (const auto& claim : receipt.held_claims) {
     if (!ValidateCellAdmissionClaimIntent(claim.intent).ok() ||
         !claim.claim_generation.nonzero() ||
         !claim.acquired_admission_generation.nonzero() ||
         claim.accepted_at_ns < 0) {
-      return Invalid<void>("recovery_receipt_held_claim_invalid");
+      return Invalid<void>(ErrorReason::recovery_receipt_held_claim_invalid);
     }
   }
   const bool exact =
@@ -442,18 +441,18 @@ Result<void> ValidateCellAdmissionRecoveryReceipt(
       (receipt.status == CellAdmissionRecoveryReceiptStatusDTO::kReleasedExact) !=
           receipt.matched_release.has_value() ||
       (!exact && receipt.matched_release.has_value())) {
-    return Invalid<void>("recovery_receipt_status_shape_invalid");
+    return Invalid<void>(ErrorReason::recovery_receipt_status_shape_invalid);
   }
   if (receipt.matched_claim.has_value() &&
       (!ValidateCellAdmissionClaimIntent(receipt.matched_claim->intent).ok() ||
        !receipt.matched_claim->claim_generation.nonzero() ||
        !receipt.matched_claim->acquired_admission_generation.nonzero() ||
        receipt.matched_claim->accepted_at_ns < 0)) {
-    return Invalid<void>("recovery_receipt_claim_invalid");
+    return Invalid<void>(ErrorReason::recovery_receipt_claim_invalid);
   }
   if (receipt.matched_release.has_value() &&
       !ValidateCellAdmissionClaimRelease(*receipt.matched_release).ok()) {
-    return Invalid<void>("recovery_receipt_release_invalid");
+    return Invalid<void>(ErrorReason::recovery_receipt_release_invalid);
   }
   if (receipt.matched_claim.has_value()) {
     const bool held_inventory_contains_match =
@@ -461,7 +460,7 @@ Result<void> ValidateCellAdmissionRecoveryReceipt(
                   *receipt.matched_claim) != receipt.held_claims.end();
     if ((receipt.status == CellAdmissionRecoveryReceiptStatusDTO::kHeldExact) !=
         held_inventory_contains_match) {
-      return Invalid<void>("recovery_receipt_held_inventory_mismatch");
+      return Invalid<void>(ErrorReason::recovery_receipt_held_inventory_mismatch);
     }
   }
   if (receipt.matched_claim.has_value() && receipt.matched_release.has_value() &&
@@ -469,7 +468,7 @@ Result<void> ValidateCellAdmissionRecoveryReceipt(
            {receipt.matched_claim->intent,
             receipt.matched_claim, receipt.matched_release})
            .ok()) {
-    return Invalid<void>("recovery_receipt_release_not_exact");
+    return Invalid<void>(ErrorReason::recovery_receipt_release_not_exact);
   }
   return Result<void>::Ok();
 }
@@ -481,7 +480,7 @@ ComputeCellAdmissionRecoveryFootprint(
   if (!admission_generation.nonzero() ||
       entries.size() > kMaximumCellAdmissionClaims) {
     return Invalid<CellAdmissionRecoveryFootprintDTO>(
-        "recovery_footprint_input_invalid");
+        ErrorReason::recovery_footprint_input_invalid);
   }
   std::size_t held_inventory_binary = sizeof(std::uint64_t);
   for (const auto& entry : entries) {
@@ -493,7 +492,7 @@ ComputeCellAdmissionRecoveryFootprint(
          (!ValidateCellAdmissionClaimRelease(*entry.release).ok() ||
           entry.release->claim_generation != entry.claim.claim_generation))) {
       return Invalid<CellAdmissionRecoveryFootprintDTO>(
-          "recovery_footprint_entry_invalid");
+          ErrorReason::recovery_footprint_entry_invalid);
     }
     if (!entry.release.has_value()) {
       held_inventory_binary += BinaryClaim(entry.claim);
@@ -550,13 +549,12 @@ Result<void> ValidateProgramRunnerContactLoss(const ProgramRunnerContactLossDTO&
        loss.failure_predicate != "program_runner_liveness_renewal" &&
        loss.failure_predicate != "program_runner_reconciliation_renewal" &&
        loss.failure_predicate != "program_runner_fault") ||
-      !loss.fault_code || loss.fault_code->empty() || loss.fault_code->size() > 128U ||
+      loss.error.code.empty() || loss.error.code.size() > 128U ||
       // A Runner fault carries its own code; a lost contact carries
       // program_runner_contact_lost (OD-296 (a)).
       ((loss.failure_predicate == "program_runner_fault") ==
-       (*loss.fault_code == kProgramRunnerContactLostCode)) ||
-      loss.message.size() > 1024U || !content_identity::is_utf8_nfc(loss.message)) {
-    return Invalid<void>("program_runner_contact_loss_invalid");
+       (loss.error.code == kProgramRunnerContactLostCode))) {
+    return Invalid<void>(ErrorReason::program_runner_contact_loss_invalid);
   }
   return Result<void>::Ok();
 }
@@ -564,7 +562,7 @@ Result<void> ValidateProgramRunnerContactLoss(const ProgramRunnerContactLossDTO&
 Result<void> ValidateProgramCycleStatus(const ProgramCycleStatusDTO& status) {
   if (status.cycle_generation == 0U || status.cycle_generation > kMaximumSafeCounter ||
       to_string(status.state).empty()) {
-    return Invalid<void>("program_cycle_status_identity_invalid");
+    return Invalid<void>(ErrorReason::program_cycle_status_identity_invalid);
   }
   const bool idle = status.state == ProgramCycleStateDTO::kIdleAfterReset;
   const bool recovery =
@@ -581,7 +579,7 @@ Result<void> ValidateProgramCycleStatus(const ProgramCycleStatusDTO& status) {
         (!status.program_run_id &&
          ((!reset.reload_initial_scene && !reset.reset_robot_position) ||
           status.cycle_claim_generation || status.terminal_or_settlement_reference))) {
-      return Invalid<void>("program_cycle_accepted_reset_invalid");
+      return Invalid<void>(ErrorReason::program_cycle_accepted_reset_invalid);
     }
   }
   const bool reset_claim = status.state == ProgramCycleStateDTO::kResetting &&
@@ -590,6 +588,11 @@ Result<void> ValidateProgramCycleStatus(const ProgramCycleStatusDTO& status) {
   // claim (K-6; contract 1.15.5), so `starting` may name no run and no claim.
   const bool unannounced_start = status.state == ProgramCycleStateDTO::kStarting &&
                                  !status.program_run_id && !status.cycle_claim_generation;
+  // OD-494 (5), C24: a failed idle Reset ends terminal with no run, no claim
+  // and no evidence (the engine's ResetFailed); no evidence is invented.
+  const bool failed_idle_reset = status.state == ProgramCycleStateDTO::kTerminalAwaitingReset &&
+                                 !status.program_run_id && !status.cycle_claim_generation &&
+                                 !status.terminal_or_settlement_reference;
   const bool pending_acquire =
       (status.state == ProgramCycleStateDTO::kStarting ||
        status.state == ProgramCycleStateDTO::kStopping ||
@@ -603,17 +606,18 @@ Result<void> ValidateProgramCycleStatus(const ProgramCycleStatusDTO& status) {
                 status.cycle_claim_generation.has_value() ||
                 status.terminal_or_settlement_reference.has_value())) ||
       (!idle &&
-       ((!recovery && !reset_claim && !unannounced_start && !status.program_run_id.has_value()) ||
+       ((!recovery && !reset_claim && !unannounced_start && !failed_idle_reset &&
+         !status.program_run_id.has_value()) ||
         (status.cycle_claim_generation.has_value() && !status.program_run_id.has_value()) ||
-        (!pending_acquire &&
+        (!pending_acquire && !failed_idle_reset &&
          (!status.cycle_claim_generation.has_value() ||
           !status.cycle_claim_generation->nonzero() ||
           status.cycle_claim_generation->value() > kMaximumSafeCounter)))) ||
       (status.terminal_or_settlement_reference.has_value() &&
        !Digest(*status.terminal_or_settlement_reference)) ||
       (status.state == ProgramCycleStateDTO::kTerminalAwaitingReset &&
-       !status.terminal_or_settlement_reference.has_value())) {
-    return Invalid<void>("program_cycle_status_shape_invalid");
+       status.program_run_id.has_value() && !status.terminal_or_settlement_reference.has_value())) {
+    return Invalid<void>(ErrorReason::program_cycle_status_shape_invalid);
   }
   return Result<void>::Ok();
 }
@@ -621,7 +625,7 @@ Result<void> ValidateProgramCycleStatus(const ProgramCycleStatusDTO& status) {
 Result<RequestKey> ProgramResetClaimRequestKey(const ProgramCycleStatusDTO& status) {
   if (!ValidateProgramCycleStatus(status).ok() || !status.accepted_reset ||
       status.cycle_claim_generation) {
-    return Invalid<RequestKey>("program_reset_claim_context_invalid");
+    return Invalid<RequestKey>(ErrorReason::program_reset_claim_context_invalid);
   }
   // The Reset's claim is the Reset request's part 2 (contract 1.4, 1.15.2).
   return Result<RequestKey>::Ok(status.accepted_reset->request_key.WithPart(2U));
@@ -637,7 +641,7 @@ Result<void> ValidateProgramResetSceneAuthorization(
         !Digest(reset.request_payload_digest) ||
         !reset.reset_claim_generation.nonzero() ||
         reset.reset_claim_generation.value() > kMaximumSafeCounter) {
-      return Invalid<void>("program_reset_scene_authorization_invalid");
+      return Invalid<void>(ErrorReason::program_reset_scene_authorization_invalid);
     }
     return Result<void>::Ok();
   }
@@ -646,7 +650,7 @@ Result<void> ValidateProgramResetSceneAuthorization(
       !authorization.cycle_claim_generation.nonzero() ||
       authorization.cycle_claim_generation.value() > kMaximumSafeCounter ||
       !Digest(authorization.terminal_or_settlement_reference)) {
-    return Invalid<void>("program_reset_scene_authorization_invalid");
+    return Invalid<void>(ErrorReason::program_reset_scene_authorization_invalid);
   }
   return Result<void>::Ok();
 }
@@ -669,7 +673,7 @@ Result<void> ValidateProgramResetPositionAuthorization(
              !counter(authorization.cycle_claim_generation) ||
              !authorization.terminal_or_settlement_reference ||
              !Digest(*authorization.terminal_or_settlement_reference)))) {
-    return Invalid<void>("program_reset_position_authorization_invalid");
+    return Invalid<void>(ErrorReason::program_reset_position_authorization_invalid);
   }
   return Result<void>::Ok();
 }

@@ -112,13 +112,15 @@ template <typename Send>
 /// kMore: a packet of the message was read and more follow; kLast: the
 /// message's last packet was read; kEnd: the peer ended its sending (or
 /// closed) first; kTruncated: it did so in the middle of a message; kFailed:
-/// a socket error or a packet without a valid marker.
+/// a socket error (errno names it); kMalformed: a packet without a valid
+/// marker (dequeued; errno says nothing about it: OD-518 G-9).
 enum class PacketRead {
   kMore,
   kLast,
   kEnd,
   kTruncated,
   kFailed,
+  kMalformed,
   kStopped,
   kTimedOut
 };
@@ -127,7 +129,7 @@ enum class PacketRead {
 /// none). Appends its message bytes to `out` unless they would pass `limit`
 /// in all; a packet over the limit is dropped and `over` set. On kFailed,
 /// `failure` (when given) is the failing call's errno, or 0 for a packet
-/// without a valid marker or read short.
+/// read short.
 [[nodiscard]] inline PacketRead ReadPacket(const int fd, const int wake,
                                            std::string &out,
                                            const std::size_t limit, bool &over,
@@ -166,9 +168,9 @@ enum class PacketRead {
     }
     if (marker != kMorePacket && marker != kLastPacket) {
       // Malformed: dequeue it (a one-byte read with MSG_TRUNC takes the
-      // whole packet) and fail the read.
+      // whole packet) and report it as such.
       static_cast<void>(::recv(fd, &marker, sizeof(marker), MSG_TRUNC | MSG_DONTWAIT));
-      return failed(0);
+      return PacketRead::kMalformed;
     }
     const bool more = marker == kMorePacket;
     const auto bytes = static_cast<std::size_t>(size) - 1U;

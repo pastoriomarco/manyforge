@@ -17,6 +17,7 @@ import pytest
 
 import manyforge_headless_py as core
 
+from manyforge_headless_api.program_cycle import ProgramCycleFrameDTO
 from manyforge_headless_api.program_runner_client import (
     ProgramRunnerClient,
     ProgramRunnerClientError,
@@ -143,7 +144,6 @@ def test_program_runner_client_preserves_stable_remote_errors() -> None:
             "error": {
                 "code": "program_run_already_active",
                 "details": {"active_run": 1},
-                "message": "one active Program run is already present",
                 "producer": "kernel",
             },
         }
@@ -153,7 +153,6 @@ def test_program_runner_client_preserves_stable_remote_errors() -> None:
         client.start_run({"request_key": "1" * 32})
 
     assert captured.value.code == "program_run_already_active"
-    assert str(captured.value) == "one active Program run is already present"
     assert captured.value.details == {"active_run": 1}
     assert captured.value.producer == "kernel"
 
@@ -225,8 +224,8 @@ def test_program_runner_client_returns_a_replayed_ended_row_as_answered() -> Non
         "step": "releasing",
         "end": {
             "outcome": "refused",
-            "code": "program_run_request_conflict",
-            "details": {"program_run_id": 3},
+            "error": {"code": "program_run_request_conflict",
+                      "details": {"program_run_id": 3}, "producer": "program_runner"},
             "finished_at_ns": "1763112345678909999",
         },
     }
@@ -294,7 +293,7 @@ def test_a_missing_runner_is_unavailable_with_its_cause(socket_root: Path) -> No
         client.cycle_status()
     assert captured.value.code == "program_runner_unavailable"
     assert captured.value.producer == "program_runner"
-    assert captured.value.details == {"transport_error": "connect_failed"}
+    assert captured.value.reason == "connect_failed"
     with pytest.raises(ProgramRunnerClientError) as subscribed:
         client.subscribe_status()
     assert subscribed.value.code == "program_runner_unavailable"
@@ -328,7 +327,6 @@ def test_a_refusal_keeps_its_typed_error(socket_root: Path) -> None:
     failures: list[ProgramRunnerClientError] = []
     error = {
         "code": "program_engine_request_invalid",
-        "message": "the Program engine refused a malformed request",
         "details": {},
         "producer": "program_runner",
     }
@@ -348,8 +346,8 @@ def test_a_refusal_keeps_its_typed_error(socket_root: Path) -> None:
         caller.join()
     finally:
         server.close()
-    assert [(failure.code, str(failure), failure.details, failure.producer) for failure in failures] == [
-        (error["code"], error["message"], {}, "program_runner")
+    assert [(failure.code, failure.details, failure.producer) for failure in failures] == [
+        (error["code"], {}, "program_runner")
     ]
 
 
@@ -370,7 +368,7 @@ def test_a_runner_that_ends_before_its_reply_is_unavailable(socket_root: Path) -
     server.close()
     caller.join()
     assert [failure.code for failure in failures] == ["program_runner_unavailable"]
-    assert failures[0].details == {"transport_error": "closed_without_reply"}
+    assert failures[0].reason == "closed_without_reply"
 
 
 @contextlib.contextmanager
@@ -447,7 +445,7 @@ def test_a_runner_that_ends_in_the_middle_of_its_reply_is_unavailable(
             client.runs()
     assert not runner.is_alive()
     assert captured.value.code == "program_runner_unavailable"
-    assert captured.value.details == {"transport_error": "closed_mid_reply"}
+    assert captured.value.reason == "closed_mid_reply"
 
 
 def test_a_read_ends_at_its_limit_while_a_command_waits_on(socket_root: Path) -> None:
@@ -468,7 +466,7 @@ def test_a_read_ends_at_its_limit_while_a_command_waits_on(socket_root: Path) ->
         with pytest.raises(ProgramRunnerClientError) as captured:
             client.runs()
         assert captured.value.code == "program_runner_unavailable"
-        assert captured.value.details == {"transport_error": "read_timeout"}
+        assert captured.value.reason == "read_timeout"
         # The command has now waited longer than the read limit.
         assert caller.is_alive()
         server.reply(token, {"ok": True, "value": _command_reply(key)})
@@ -566,6 +564,27 @@ def test_status_subscription_delivers_frames_and_typed_loss(socket_root: Path) -
         with pytest.raises(ProgramRunnerClientError) as captured:
             subscription.next(10.0)
         assert captured.value.code == "program_runner_unavailable"
+        subscription.close()
+    finally:
+        status.close()
+
+
+def test_status_frames_leave_out_the_managers_own_members(socket_root: Path) -> None:
+    """Live regression: the P2 stream carries `claimed_program_run_id` and
+    `accepted_reset` for the Manager only (p2.fbs P2CycleScalars); the frame's
+    `program_cycle` is the view without them, as the M1 `cycle_status`
+    answer (OD-515 (A3)), so Headless's strict cycle model accepts it."""
+
+    status = core.ManagerRunStatusStandIn(str(socket_root), _START)
+    client = _client(socket_root, 1.0)
+    cycle = _idle_cycle()
+    try:
+        subscription = client.subscribe_status()
+        assert status.accept(_snapshot({**cycle, "claimed_program_run_id": 1}, 1), 10.0)
+        frame = subscription.next(10.0)
+        assert frame is not None
+        assert frame["program_cycle"] == cycle
+        ProgramCycleFrameDTO.model_validate(frame["program_cycle"])
         subscription.close()
     finally:
         status.close()

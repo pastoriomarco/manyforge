@@ -89,8 +89,6 @@ struct Build {
 constexpr double kMaximumSafeInteger = 9007199254740991.0;
 /// models.py MAX_IDENTITY_BYTES.
 constexpr std::size_t kMaximumIdentityBytes = 256U;
-/// runtime.py `_record_reset`: a Reset outcome keeps 2 KiB of each text.
-constexpr std::size_t kAttemptMessageBytes = 2048U;
 
 [[nodiscard]] bool Identity(const std::string_view text) {
   return !text.empty() && text.size() <= kMaximumIdentityBytes && content_identity::is_utf8_nfc(text);
@@ -111,16 +109,6 @@ constexpr std::size_t kAttemptMessageBytes = 2048U;
 }
 
 [[nodiscard]] bool ErrorCode(const TypedError &error) { return Identity(error.code()); }
-
-/// The first `limit` bytes of `text`, without a cut character.
-[[nodiscard]] std::string Cut(std::string text, const std::size_t limit) {
-  if (text.size() <= limit)
-    return text;
-  text.resize(limit);
-  while (!text.empty() && !content_identity::is_utf8_nfc(text))
-    text.pop_back();
-  return text;
-}
 
 /// The enum value named `text` among flatc's EnumNames (a C++ keyword's
 /// trailing `_` left out); nullopt when none is.
@@ -220,37 +208,6 @@ constexpr std::size_t kNullBytes = 4U;
   return link::schema_json::CanonicalJson(reinterpret_cast<const flatbuffers::Table *>(&error.error()),
                                           LinkErrorTable())
       .size();
-}
-
-/// A flight-recorder attempt's error: the first kFlightRecorderMessageBytes
-/// of its message, marked `truncated` when cut (OD-491: the attempt's own
-/// batch entry keeps it whole). Cold: only a longer message is re-encoded;
-/// one the schema refuses stays whole.
-[[nodiscard]] TypedError FlightRecorderError(const TypedError &error) {
-  if (error.message().size() <= kFlightRecorderMessageBytes)
-    return error;
-  namespace sj = link::schema_json;
-  const CanonicalValue json = sj::ToCanonicalValue(reinterpret_cast<const flatbuffers::Table *>(&error.error()),
-                                                   LinkErrorTable());
-  Object object = json.as_object();
-  bool marked = false;
-  for (auto &[name, value] : object) {
-    if (name == "message")
-      value = CanonicalValue(Cut(std::string(error.message()), kFlightRecorderMessageBytes));
-    else if (name == "truncated")
-      value = CanonicalValue(true), marked = true;
-  }
-  if (!marked)
-    object.emplace_back("truncated", CanonicalValue(true));
-  flatbuffers::FlatBufferBuilder builder(1024U);
-  try {
-    builder.Finish(flatbuffers::Offset<link::LinkError>(
-        sj::FromCanonicalValue(builder, LinkErrorTable(), CanonicalValue(std::move(object))).o));
-  } catch (const sj::SchemaJsonError &) {
-    return error;
-  }
-  const std::string_view bytes(reinterpret_cast<const char *>(builder.GetBufferPointer()), builder.GetSize());
-  return TypedError::Of(bytes, *flatbuffers::GetRoot<link::LinkError>(builder.GetBufferPointer()));
 }
 
 [[nodiscard]] std::size_t AttemptEntryBytes(const AttemptRecordFacts &facts) {
@@ -802,13 +759,8 @@ std::span<const std::uint8_t> HistoryEncoder::ResetOutcome(const ResetOutcomeFac
     auto *record = b.arena.Make<lk::P4ResetOutcomeRecordIn>(1U);
     record->outcome = *Named<lk::P4ResetOutcome>(facts.outcome, lk::EnumNamesP4ResetOutcome());
     record->reset = reset;
-    if (facts.error.has_value()) {
-      // History keeps the first 2 KiB of each text (runtime.py `_record_reset`).
-      auto *error = b.arena.Make<lk::P4ResetErrorIn>(1U);
-      error->code = facts.error->code();
-      error->message = s.arena.Copy(Cut(PresentedMessage(*facts.error), kAttemptMessageBytes));
-      record->error = error;
-    }
+    if (facts.error.has_value())
+      record->error = Storage::Error(b, encoder_, *facts.error);
     return Finish(lk::P4Record::reset_outcome, record);
   } catch (const std::exception &) {
     return {};
@@ -922,8 +874,6 @@ void HistoryRecorder::AttemptFinished(AttemptRecordFacts facts, const bool count
   // attempt's own batch entry carries it; p4.fbs `assessment`), nor its
   // bytes.
   facts.assessment = KeptFact{};
-  if (facts.error.has_value())
-    facts.error = FlightRecorderError(*facts.error);
   // The flight recorder keeps every attempt, the last 200 (memory only; its
   // record is built only when it is saved).
   if (records->ring.size() < kFlightRecorderAttempts) {

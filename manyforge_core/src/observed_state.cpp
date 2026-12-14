@@ -5,10 +5,8 @@
 namespace manyforge::core {
 namespace {
 
-[[nodiscard]] ErrorDTO invalid_publication(std::string reason) {
-  return ErrorDTO{std::string(to_string(ErrorCode::kInvalidRequest)),
-                  "observed-state publication is invalid",
-                  {{"reason", std::move(reason)}}};
+[[nodiscard]] ErrorDTO invalid_publication(ErrorReason reason) {
+  return MakeError(ErrorCode::kInvalidRequest, reason);
 }
 
 }  // namespace
@@ -37,7 +35,7 @@ Result<void> validate_observed_state_publication(const ObservedStatePublicationD
       publication.authority_generation != snapshot.authority_generation ||
       publication.publication_sequence != snapshot.sequence ||
       publication.received_timestamp_ns != snapshot.received_timestamp_ns) {
-    return Result<void>::Err(invalid_publication("publication_snapshot_identity_mismatch"));
+    return Result<void>::Err(invalid_publication(ErrorReason::publication_snapshot_identity_mismatch));
   }
   return validate_observed_state_snapshot(snapshot, now_ns);
 }

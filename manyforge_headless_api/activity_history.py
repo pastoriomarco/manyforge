@@ -8,8 +8,9 @@ terminal, one per Program Reset terminal (OD-305), one per finished Program
 node attempt, one per scene change made outside a Program node
 (OD-375, OD-378), one per operator command at its answer (identical
 refusals counted into one row) and one per manual output write. Each record
-carries the typed outcome and error code; ``message`` is the History list's
-display line, built here from those typed fields. A record built while a
+carries the typed outcome and the typed error (code, reason, typed details,
+typed cause, external text; no text: the History list renders its line from
+the typed members at presentation, OD-516 (3.7)). A record built while a
 request is served may name its caller (request id, transport, request key,
 source label, principal). The native historian validates the record and
 stores it in the existing bounded History (no store of its own).
@@ -19,7 +20,6 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from contextvars import ContextVar, Token
-import json
 import logging
 import math
 from threading import Lock
@@ -31,6 +31,7 @@ import rfc8785
 from manyforge_behavior.failure_details import MAX_FAILURE_DETAILS_BYTES
 
 from .control_protocol import is_stop_command
+from .error_render import cut_to_ceiling
 from .execution_control import ExecutionControlBusyError
 from .identity import format_request_key, http_request_key, websocket_request_key
 
@@ -88,7 +89,11 @@ STOP_ROUTE_COMMANDS: Final = {
     "/api/execution/stop-all": "stop_all",
     "/api/execution/halt": "halt",
 }
-_ERROR_FIELDS: Final = ("code", "message", "vendor_code", "vendor_text")
+# The typed error's members a record keeps (history_records.cpp, the v5
+# error): strings, then objects (the code's details, the cause, the outside
+# text).
+_ERROR_STRINGS: Final = ("code", "reason", "vendor_code")
+_ERROR_OBJECTS: Final = ("cause", "external_text")
 _SAFE_INTEGER: Final = 9_007_199_254_740_991
 _LOGGER = logging.getLogger(__name__)
 # The request being served (Headless's HTTP middleware): its id and transport.
@@ -106,43 +111,28 @@ def _bounded(value: Any, limit: int = _TEXT_BYTES) -> str:
     return str(value).encode("utf-8")[:limit].decode("utf-8", errors="ignore")
 
 
-def _error(error: Any) -> dict[str, str] | None:
+def _error(error: Any) -> dict[str, Any] | None:
+    """A typed error as History keeps it: code, reason, vendor code, cause,
+    external text and the structured details when they fit the run records'
+    failure-details bound."""
+
     if not isinstance(error, Mapping) or not error.get("code"):
         return None
-    return {
-        name: _bounded(error[name]) for name in _ERROR_FIELDS if error.get(name)
+    kept: dict[str, Any] = {
+        name: _bounded(error[name], 256) for name in _ERROR_STRINGS if error.get(name)
     }
-
-
-def _typed_error(error: Any) -> dict[str, Any] | None:
-    """A typed error with its structured details, kept when they fit the run
-    records' failure-details bound."""
-
-    typed = _error(error)
-    details = error.get("details") if typed is not None else None
+    for name in _ERROR_OBJECTS:
+        if isinstance(error.get(name), Mapping) and error[name]:
+            kept[name] = dict(error[name])
+    details = error.get("details")
     if isinstance(details, Mapping) and details:
         try:
             fits = len(rfc8785.dumps(dict(details))) <= MAX_FAILURE_DETAILS_BYTES
         except (rfc8785.CanonicalizationError, TypeError, ValueError):
             fits = False
         if fits:
-            typed["details"] = dict(details)
-    return typed
-
-
-def _words(identifier: str) -> str:
-    return identifier.replace("_", " ")
-
-
-def _line(subject: str, outcome: str, error: dict[str, str] | None) -> str:
-    line = f"{subject} {outcome}"
-    if error is not None:
-        line += f": {error['code']}"
-        if error.get("message"):
-            line += f": {error['message']}"
-        if error.get("vendor_code"):
-            line += f" (vendor {error['vendor_code']})"
-    return line
+            kept["details"] = dict(details)
+    return kept
 
 
 def component_action_record(
@@ -161,9 +151,6 @@ def component_action_record(
         "outcome": outcome,
         "error": typed,
         "components": [],
-        "message": _bounded(
-            _line(f"{_words(action).capitalize()} {component_id}", outcome, typed), 4096
-        ),
     }
 
 
@@ -187,12 +174,6 @@ def apply_record(
         if (row_error := _error(row.get("error"))) is not None:
             kept["error"] = row_error
         rows.append(kept)
-    failed_rows = [row for row in rows if "error" in row]
-    message = _line(_words(apply_kind).capitalize(), outcome, typed)
-    if failed_rows:
-        message += "; " + "; ".join(
-            f"{row['component_id']}: {row['error']['code']}" for row in failed_rows
-        )
     return {
         "schema_version": SCHEMA_VERSION,
         "kind": "apply",
@@ -201,17 +182,7 @@ def apply_record(
         "outcome": outcome,
         "error": typed,
         "components": rows,
-        "message": _bounded(message, 4096),
     }
-
-
-def _duration(duration_ms: float) -> str:
-    return f"{duration_ms:.0f} ms" if duration_ms < 1000 else f"{duration_ms / 1000:.2f} s"
-
-
-def _scene_target(operation: str | None, resource_id: str | None) -> str:
-    return " ".join(part for part in (
-        _words(operation) if operation else None, resource_id) if part)
 
 
 def scene_change_record(
@@ -223,14 +194,8 @@ def scene_change_record(
     Manager's stream, the Manager start and the change's sequence in it
     (OD-400)."""
 
-    typed = _typed_error(error) if outcome != "succeeded" else None
+    typed = _error(error) if outcome != "succeeded" else None
     facts = {name: scene_change.get(name) for name in SCENE_CHANGE_FIELDS}
-    parts = [_line(
-        f"Scene {_scene_target(operation_kind, facts['scene_resource_id'])}", outcome, typed
-    )]
-    if facts["source_label"]:
-        parts.append(facts["source_label"])
-    parts.append(_duration(facts["duration_ms"]))
     return {
         "schema_version": SCHEMA_VERSION,
         "kind": "scene_change",
@@ -239,7 +204,6 @@ def scene_change_record(
         "outcome": outcome,
         "error": typed,
         "components": [],
-        "message": _bounded(" · ".join(parts), 4096),
         "scene_change": facts,
     }
 
@@ -247,7 +211,7 @@ def scene_change_record(
 def scene_change_stream_record(
     manager_start_id: str, change: Mapping[str, Any]
 ) -> dict[str, Any]:
-    """One record of the Manager's ``scene_changes`` section (OD-400) as its
+    """One record of the Manager's ``scene_change`` events (OD-400) as its
     History event: the event its caller's scene commit recorded before,
     with the caller the commit carried (request id and transport for an HTTP
     caller), the Manager's commit time, the Manager start and the
@@ -324,15 +288,8 @@ def command_finished_record(
     refused; ``facts`` carry ``repeat_count`` (identical refusals counted
     into this row)."""
 
-    typed = _typed_error(error) if outcome not in {"succeeded", "accepted"} else None
+    typed = _error(error) if outcome not in {"succeeded", "accepted"} else None
     kept = _scalar_facts(facts)
-    parts = [_line(_words(command).capitalize(), outcome, typed)]
-    if kept.get("program_run_id") is not None:
-        parts.append(f"run {kept['program_run_id']}")
-    if kept.get("scale") is not None:
-        parts.append(f"scale {kept['scale']:g}")
-    if kept["repeat_count"] > 1:
-        parts.append(f"{kept['repeat_count']} times")
     return {
         "schema_version": SCHEMA_VERSION,
         "kind": "command_finished",
@@ -341,7 +298,6 @@ def command_finished_record(
         "outcome": outcome,
         "error": typed,
         "components": [],
-        "message": _bounded(" · ".join(parts), 4096),
         "command": kept,
     }
 
@@ -352,13 +308,8 @@ def io_output_record(
     """One manual output write: the output, the value asked for, where it
     came from and the time it took."""
 
-    typed = _typed_error(error) if outcome != "succeeded" else None
+    typed = _error(error) if outcome != "succeeded" else None
     facts = _scalar_facts(io_output)
-    parts = [_line(
-        f"Output {signal_id} set to {json.dumps(facts.get('value'))}", outcome, typed
-    )]
-    if "duration_ms" in facts:
-        parts.append(_duration(facts["duration_ms"]))
     return {
         "schema_version": SCHEMA_VERSION,
         "kind": "io_output_written",
@@ -367,8 +318,18 @@ def io_output_record(
         "outcome": outcome,
         "error": typed,
         "components": [],
-        "message": _bounded(" · ".join(parts), 4096),
         "io_output": facts,
+    }
+
+
+def typed_members(error: BaseException) -> dict[str, Any]:
+    """A carrier's typed error members, for a record: its code, reason,
+    details, cause and outside text (no text: the line renders at
+    presentation)."""
+
+    return {
+        name: getattr(error, name, None)
+        for name in ("code", "reason", "details", "cause", "external_text")
     }
 
 
@@ -380,13 +341,15 @@ def _exception_error(error: BaseException) -> tuple[str, dict[str, Any]]:
         if isinstance(error, ExecutionControlBusyError)
         else getattr(error, "code", None)
     )
-    message = str(error) or type(error).__name__
     if not isinstance(code, str) or not code:
-        # As the control session answers it: the effect is not known.
-        return "unknown", {"code": "execution_control_delivery_uncertain", "message": message}
-    return "refused", {
-        "code": code, "message": message, "details": getattr(error, "details", None),
-    }
+        # As the control session answers it: the effect is not known. The
+        # exception's text is outside text (an unexpected failure).
+        text = cut_to_ceiling(str(error) or type(error).__name__)
+        return "unknown", {
+            "code": "execution_control_delivery_uncertain",
+            "external_text": {"text": text.text, "cut": text.cut},
+        }
+    return "refused", {**typed_members(error), "code": code}
 
 
 def _end_outcome(end: Mapping[str, Any]) -> tuple[str, dict[str, Any] | None]:
@@ -395,7 +358,7 @@ def _end_outcome(end: Mapping[str, Any]) -> tuple[str, dict[str, Any] | None]:
     if end["outcome"] == "succeeded":
         return "succeeded", None
     outcome = "failed" if end["outcome"] == "interrupted" else end["outcome"]
-    return outcome, {"code": end["code"], "details": end.get("details")}
+    return outcome, end["error"]
 
 
 def runner_reply_outcome(reply: Mapping[str, Any]) -> tuple[str, dict[str, Any] | None]:

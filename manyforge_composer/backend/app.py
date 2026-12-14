@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import re
 import time
 import uuid
@@ -303,6 +304,9 @@ def create_app(
     """
 
     security = security or SecurityConfig()
+    discovery_file = os.environ.get("MANYFORGE_ROS_DISCOVERY_STATUS")
+    discovery_status = ({"ros_discovery": json.loads(Path(discovery_file).read_text(encoding="utf-8"))}
+                        if discovery_file else {})
     state.allowed_fs_roots = list(security.allowed_fs_roots)
 
     execution_controls = ExecutionControlClient(
@@ -499,6 +503,7 @@ def create_app(
             try:
                 headless = state.headless_client.health()
                 return {
+                    **discovery_status,
                     "status": headless.get("status", "degraded"),
                     "startup_scenario_notice": state.startup_scenario_notice,
                     "mode": "headless_client",
@@ -521,6 +526,7 @@ def create_app(
                 }
             except HeadlessClientError as error:
                 return {
+                    **discovery_status,
                     "status": "degraded",
                     "startup_scenario_notice": state.startup_scenario_notice,
                     "mode": "headless_client",
@@ -546,6 +552,7 @@ def create_app(
                     "timestamp": time.time(),
                 }
         return {
+            **discovery_status,
             "status": "degraded",
             "startup_scenario_notice": state.startup_scenario_notice,
             "mode": "structural_only",

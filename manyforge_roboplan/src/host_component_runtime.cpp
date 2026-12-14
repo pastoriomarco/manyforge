@@ -1,10 +1,25 @@
 #include "host_component_runtime.hpp"
 
+#include <manyforge_core/types/typed_error.hpp>
+
 #include <algorithm>
 #include <atomic>
 #include <utility>
 
 namespace manyforge::roboplan_backend::host_detail {
+namespace {
+
+/// `error` as one component action's failure: its code, reason and outside
+/// text, with the whole error as the typed cause (C18).
+[[nodiscard]] core::ActionError ActionFailure(const core::ErrorDTO &error) {
+  return core::ActionError{
+      error.code, error.reason, std::nullopt,
+      error.external_text ? std::optional<core::ExternalText>(*error.external_text)
+                          : std::nullopt,
+      core::AsCause(error)};
+}
+
+}  // namespace
 
 /// Opens the component's command routes inside its `enable`, after the adapter
 /// succeeded, so `enabled` is never published with closed routes.
@@ -22,7 +37,7 @@ class HostComponentRuntime::RouteOpeningAdapter final : public core::IComponentA
         core::ComponentState state;
         state.lifecycle = core::ComponentLifecycle::kFault;
         state.activity = core::ComponentActivity::kUnknown;
-        state.fault = std::move(fault);
+        state.fault = std::make_shared<const core::Fault>(std::move(*fault));
         state.observed_at_ns = now_ns;
         return state;
       }
@@ -31,7 +46,7 @@ class HostComponentRuntime::RouteOpeningAdapter final : public core::IComponentA
     if (hooks_.shared_transport_fault) {
       if (auto fault = hooks_.shared_transport_fault(component_id_)) {
         state.lifecycle = core::ComponentLifecycle::kFault;
-        state.fault = std::move(fault);
+        state.fault = std::make_shared<const core::Fault>(std::move(*fault));
         state.reason.reset();
         state.activity = core::ComponentActivity::kUnknown;
       }
@@ -80,8 +95,8 @@ class HostComponentRuntime::RouteOpeningAdapter final : public core::IComponentA
       core::ActionResult refused;
       refused.action = action;
       refused.outcome = core::ActionOutcome::kFailed;
-      refused.error = core::ActionError{"stale_generation", "Configuration changed; confirm again",
-                                        std::nullopt, std::nullopt};
+      refused.error = core::ActionError{"stale_generation", std::nullopt, std::nullopt,
+                                        std::nullopt, {}};
       return refused;
     }
     return RunWithConfirmation(action, stop, current);
@@ -97,8 +112,7 @@ class HostComponentRuntime::RouteOpeningAdapter final : public core::IComponentA
         core::ActionResult refused;
         refused.action = action;
         refused.outcome = core::ActionOutcome::kFailed;
-        refused.error = core::ActionError{admitted.error().code, admitted.error().message,
-                                          std::nullopt, std::nullopt};
+        refused.error = ActionFailure(admitted.error());
         return refused;
       }
       transport_admission = std::move(admitted.value());
@@ -107,8 +121,8 @@ class HostComponentRuntime::RouteOpeningAdapter final : public core::IComponentA
       core::ActionResult refused;
       refused.action = action;
       refused.outcome = core::ActionOutcome::kFailed;
-      refused.error = core::ActionError{"stale_generation", "Configuration changed; confirm again",
-                                        std::nullopt, std::nullopt};
+      refused.error = core::ActionError{"stale_generation", std::nullopt, std::nullopt,
+                                        std::nullopt, {}};
       return refused;
     }
     if (action != core::ComponentAction::kDisable && hooks_.transport_effect_fault) {
@@ -116,7 +130,7 @@ class HostComponentRuntime::RouteOpeningAdapter final : public core::IComponentA
         core::ActionResult refused;
         refused.action = action;
         refused.outcome = core::ActionOutcome::kFailed;
-        refused.error = core::ActionError{fault->code, fault->message, std::nullopt, std::nullopt};
+        refused.error = ActionFailure(*fault);
         return refused;
       }
     }
@@ -125,9 +139,8 @@ class HostComponentRuntime::RouteOpeningAdapter final : public core::IComponentA
       core::ActionResult refused;
       refused.action = action;
       refused.outcome = core::ActionOutcome::kFailed;
-      refused.error = core::ActionError{"component_action_in_progress",
-                                       "The shared transport recovery is not settled",
-                                       std::nullopt, std::nullopt};
+      refused.error = core::ActionError{"component_action_in_progress", std::nullopt,
+                                       std::nullopt, std::nullopt, {}};
       return refused;
     }
     // The component's routes open before its adapter enables it (as route
@@ -139,8 +152,7 @@ class HostComponentRuntime::RouteOpeningAdapter final : public core::IComponentA
         core::ActionResult refused;
         refused.action = action;
         refused.outcome = core::ActionOutcome::kFailed;
-        refused.error = core::ActionError{opened.error().code, opened.error().message,
-                                          std::nullopt, std::nullopt};
+        refused.error = ActionFailure(opened.error());
         return refused;
       }
     }

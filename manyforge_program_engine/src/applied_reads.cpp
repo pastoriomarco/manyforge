@@ -9,8 +9,19 @@ namespace {
 
 namespace codes = core::error_codes;
 
-[[nodiscard]] TypedError Error(const std::string_view code, const std::string_view message) {
-  return TypedError::Plain(code, message);
+[[nodiscard]] TypedError Failure(const std::string_view code, const ErrorReason reason) {
+  return TypedError::Make(code, reason);
+}
+
+/// The Applied selection read answered a capture without the artifact a
+/// later step needs.
+[[nodiscard]] TypedError NotSelected(const std::string_view path) {
+  link::ValidationProblemIn problem;
+  problem.path = path;
+  problem.problem = ProblemKind::missing;
+  link::ErrorDetailsValidationProblemIn details;
+  details.problem = &problem;
+  return TypedError::Encode(codes::kProgramNotSelected, details);
 }
 
 [[nodiscard]] std::string Text(const flatbuffers::String *text) {
@@ -69,7 +80,7 @@ void AppliedReads::Next() {
     case Step::kSelection:
     case Step::kProgram: {
       if (identities.program_revision.empty()) {
-        Finish(Error(codes::kProgramNotSelected, "the Applied selection names no Program"));
+        Finish(NotSelected("applied_selection.program_revision"));
         return;
       }
       const link::ManagerAppliedProgramCommandIn command{identities.program_revision};
@@ -78,7 +89,7 @@ void AppliedReads::Next() {
     }
     case Step::kBinding: {
       if (identities.program_binding_id.empty()) {
-        Finish(Error(codes::kProgramNotSelected, "the Applied selection names no Program binding"));
+        Finish(NotSelected("applied_selection.program_binding_id"));
         return;
       }
       const link::ManagerAppliedBindingCommandIn command{identities.program_binding_id};
@@ -149,7 +160,7 @@ void AppliedReads::OnAnswer(const RequestRef, const LinkFrame &frame) {
   using Part = AppliedProgram::Part;
   const auto keep = [&](const Part part, const void *value, const Step next) {
     if (value == nullptr) {
-      Finish(Error(codes::kExecutionCommandResponseInvalid, "the Manager answered another read"));
+      Finish(Failure(codes::kExecutionCommandResponseInvalid, ErrorReason::other_read_answered));
       return false;
     }
     result_.applied.Keep(part, frame.message(), value);
@@ -165,7 +176,7 @@ void AppliedReads::OnAnswer(const RequestRef, const LinkFrame &frame) {
       // selection's; the artifacts and the selection's own members (the
       // assistant projection) then come from that one selection.
       if (kept && expected_.has_value() && Identities() != *expected_) {
-        Finish(Error(codes::kProgramRunAppliedSelectionStale, "Applied Program changed before the node availability check"));
+        Finish(Failure(codes::kProgramRunAppliedSelectionStale, ErrorReason::changed_before_admission));
         return;
       }
       break;
@@ -210,7 +221,7 @@ void AppliedReads::OnLinkLost(const RequestRef, const LinkLost &lost) {
     return;
   }
   // OD-405: a broken L2 is a component fault; the read's outcome is it.
-  Finish(Error(LinkConnectionLostCode(lost.link), "the Manager connection was lost"));
+  Finish(Failure(LinkConnectionLostCode(lost.link), ErrorReason::connection_lost));
 }
 
 void AppliedReads::Finish(std::variant<Result, TypedError> outcome) {

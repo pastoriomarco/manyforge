@@ -101,7 +101,8 @@ table P3Heartbeat {
 }
 
 /// engine_liveness.hpp:60-61 kLivenessStatusSchema.
-enum P3StatusSchema : ubyte { v3 (json: "manyforge.program_runner_liveness_status.v3") }
+/// v4: the runner fault is typed, no `message` (OD-517 E-2).
+enum P3StatusSchema : ubyte { v4 (json: "manyforge.program_runner_liveness_status.v4") }
 enum P3PresenceState : ubyte { current, unreconciled }
 /// The two runner faults (engine_liveness.hpp:66-69; the Manager accepts only
 /// these, PF:19-90).
@@ -118,12 +119,14 @@ enum P3RunnerFaultCode : ubyte {
 table P3FaultDetails {}
 
 /// The latched fault (engine_liveness.cpp:328-372, I-119).
+/// Typed (OD-517 E-2): code, reason, details and the cause; the `message`
+/// (FaultMessage engine_liveness.cpp:55-70, :190, :232) is deleted.
 table P3RunnerFault {
   code:P3RunnerFaultCode;
-  /// NFC, <= 1024 bytes cut on a character boundary, fallback text when not
-  /// NFC (FaultMessage engine_liveness.cpp:55-70; the Manager checks <= 1024).
-  message:string (required);
   details:P3FaultDetails (required);
+  reason:ErrorReason = null (omittable);
+  /// The publication or link error behind the fault, typed (C18).
+  cause:ErrorCause (omittable);
 }
 
 /// engine -> Manager: 10 members (StatusLocked engine_liveness.cpp:289-298
@@ -133,7 +136,8 @@ table P3HeartbeatAck {
   receiver_status_sequence:ulong;
   state:P3PresenceState;
   command_fenced:bool;
-  /// sha256 of the canonical form of `runner_fault`; null without a fault.
+  /// sha256 of the canonical form of `runner_fault` (its typed code, reason,
+  /// details and cause, OD-517 E-2); null without a fault.
   fault_reference:string (nullable);
   runner_fault:P3RunnerFault (nullable);
   // `program_cycle_status`: derived by the Manager from P2 (see P3ProbeAck).

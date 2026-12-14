@@ -1,4 +1,5 @@
 #include <gtest/gtest.h>
+#include <manyforge_core/types/typed_error.hpp>
 
 #include <limits>
 #include <string>
@@ -58,7 +59,7 @@ bool Contains(const std::string& bytes, const std::string& text) {
 
 TEST(PreparedPlanningCodecTest, EncodesTrajectoryWithAbsentDerivativeArrays) {
   const auto encoded = EncodePreparedTrajectory(Trajectory());
-  ASSERT_TRUE(encoded.ok()) << encoded.error().message;
+  ASSERT_TRUE(encoded.ok()) << ErrorJson(encoded.error());
   // The first waypoint carries no derivative arrays.
   EXPECT_EQ(encoded.value(),
             R"({"joint_names":["joint_1","joint_2"],"resources":["joint.1","joint.2"],)"
@@ -69,7 +70,7 @@ TEST(PreparedPlanningCodecTest, EncodesTrajectoryWithAbsentDerivativeArrays) {
 }
 
 TEST(PreparedPlanningCodecTest, RejectsInvalidPlanResultPresence) {
-  PlanResultDTO failure{std::nullopt, ErrorDTO{"planning_failed", "failed", {}}, {}};
+  PlanResultDTO failure{std::nullopt, MakeError("planning_failed"), {}};
   const auto failed_bytes = EncodePreparedPlanResult(failure);
   ASSERT_TRUE(failed_bytes.ok());
   EXPECT_FALSE(Contains(failed_bytes.value(), "projection_revision"));
@@ -86,7 +87,7 @@ TEST(PreparedPlanningCodecTest, RuntimeScaleBoundsAreIdentityBoundAndRequireComp
   ASSERT_TRUE(plain.ok());
   trajectory.runtime_scale_bounds = TrajectoryRuntimeScaleBoundsDTO{2.0, 8.0};
   const auto encoded = EncodePreparedTrajectory(trajectory);
-  ASSERT_TRUE(encoded.ok()) << encoded.error().message;
+  ASSERT_TRUE(encoded.ok()) << ErrorJson(encoded.error());
   EXPECT_NE(encoded.value(), plain.value());
   // The default stop-path rate and an absent multiplier are not written.
   EXPECT_TRUE(Contains(encoded.value(),
@@ -127,7 +128,7 @@ TEST(PreparedPlanningCodecTest, CartesianMilestonesAreClosedAndIdentityBound) {
   ASSERT_TRUE(plain.ok());
   trajectory.cartesian_waypoint_times_s = {0.0, end / 2.0, end / 2.0, end};
   const auto encoded = EncodePreparedTrajectory(trajectory);
-  ASSERT_TRUE(encoded.ok()) << encoded.error().message;
+  ASSERT_TRUE(encoded.ok()) << ErrorJson(encoded.error());
   EXPECT_NE(encoded.value(), plain.value());
   EXPECT_TRUE(Contains(encoded.value(), "\"cartesian_waypoint_times_s\":[0,0.5,0.5,1]"));
   for (const auto& invalid :
@@ -148,7 +149,7 @@ TEST(PreparedPlanningCodecTest, CartesianFidelityEvidenceIsClosedValidatedAndIde
   trajectory.cartesian_fidelity_metrics = CartesianFidelityMetricsDTO{
       0.005, 0.05, 0.001, 0.01, 0.0005, 0.002, 0.0015, 0.012};
   const auto encoded = EncodePreparedTrajectory(trajectory);
-  ASSERT_TRUE(encoded.ok()) << encoded.error().message;
+  ASSERT_TRUE(encoded.ok()) << ErrorJson(encoded.error());
   EXPECT_TRUE(Contains(encoded.value(), "\"cartesian_fidelity_metrics\":{"));
 
   trajectory.cartesian_fidelity_metrics->certified_max_translation_error_m = 0.006;
@@ -166,7 +167,7 @@ TEST(PreparedPlanningCodecTest, EncodesCompletePlanRequestWithoutPrivateHandles)
                                      {"joint1", "joint2"},
                                      {0.5, -0.5}});
   const auto encoded = EncodePreparedPlanRequest(request);
-  ASSERT_TRUE(encoded.ok()) << encoded.error().message;
+  ASSERT_TRUE(encoded.ok()) << ErrorJson(encoded.error());
   EXPECT_EQ(encoded.value().find("retained_collision_world"), std::string::npos);
   EXPECT_EQ(encoded.value().find("retained_collision_policy"), std::string::npos);
   EXPECT_TRUE(Contains(encoded.value(), "\"planning_attempt_index\":0"));
@@ -177,7 +178,7 @@ TEST(PreparedPlanningCodecTest, PoseGoalEncodesJointAndLinearMotionTypes) {
   const Pose3DTO goal{{0.3, 0.0, 0.2}, {0.0, 0.0, 0.0, 1.0}};
   auto request = testing::make_test_plan_request("pose.joint", PoseGoalDTO{goal});
   const auto joint = EncodePreparedPlanRequest(request);
-  ASSERT_TRUE(joint.ok()) << joint.error().message;
+  ASSERT_TRUE(joint.ok()) << ErrorJson(joint.error());
   EXPECT_EQ(joint.value().find("linear_pose_goal"), std::string::npos);
 
   LinearPoseMotionDTO linear;
@@ -189,7 +190,7 @@ TEST(PreparedPlanningCodecTest, PoseGoalEncodesJointAndLinearMotionTypes) {
     linear.speed_mode = mode;
     request.motion = PoseGoalDTO{goal, linear};
     const auto encoded = EncodePreparedPlanRequest(request);
-    ASSERT_TRUE(encoded.ok()) << encoded.error().message;
+    ASSERT_TRUE(encoded.ok()) << ErrorJson(encoded.error());
     EXPECT_TRUE(Contains(encoded.value(), "\"linear_pose_goal\":{"));
     EXPECT_EQ(Contains(encoded.value(), "\"speed_mode\""), mode.has_value());
     linear_bytes.push_back(encoded.value());
@@ -205,12 +206,12 @@ TEST(PreparedPlanningCodecTest, RejectsDiagnosticPlanRequests) {
   request.collision_mode = PlannerCollisionMode::kDiagnosticDisabled;
   auto result = EncodePreparedPlanRequest(request);
   ASSERT_FALSE(result.ok());
-  EXPECT_EQ(result.error().details.at("reason"), "diagnostic_planning_not_preparable");
+  EXPECT_TRUE(HasReason(result.error(), ErrorReason::diagnostic_planning_not_preparable));
   request.collision_mode = PlannerCollisionMode::kEnforced;
   request.diagnostic_qualified_target = request.start_state;
   result = EncodePreparedPlanRequest(request);
   ASSERT_FALSE(result.ok());
-  EXPECT_EQ(result.error().details.at("reason"), "diagnostic_planning_not_preparable");
+  EXPECT_TRUE(HasReason(result.error(), ErrorReason::diagnostic_planning_not_preparable));
 }
 
 TEST(PreparedPlanningCodecTest, MovingPlanningBudgetIsOptionalAndIdentityBound) {
@@ -237,7 +238,7 @@ TEST(PreparedPlanningCodecTest, MovingRequestBindsSourceTimeFramesAndClosedConte
   std::visit([](auto& frame) { frame.compiled_frame_name += "_old"; },
              request.moving_replacement->source_tcp_frame);
   const auto encoded = EncodePreparedPlanRequest(request);
-  ASSERT_TRUE(encoded.ok()) << encoded.error().details.at("reason");
+  ASSERT_TRUE(encoded.ok()) << ErrorJson(encoded.error());
   // The source TCP frame is part of the identity, apart from the request's TCP frame.
   EXPECT_NE(encoded.value(), unchanged_frame.value());
   EXPECT_TRUE(Contains(encoded.value(), "\"source_cursor_s\":2"));
@@ -266,7 +267,7 @@ TEST(PreparedPlanningCodecTest, MovingRequestBindsSourceTimeFramesAndClosedConte
   request.moving_replacement->source_prefix_trajectory.runtime_scale_bounds =
       TrajectoryRuntimeScaleBoundsDTO{2.0, 8.0, 1.1, 1.2};
   const auto retained = EncodePreparedPlanRequest(request);
-  ASSERT_TRUE(retained.ok()) << retained.error().details.at("reason");
+  ASSERT_TRUE(retained.ok()) << ErrorJson(retained.error());
   EXPECT_TRUE(Contains(retained.value(), "\"max_stop_path_rate\":1.1"));
   EXPECT_TRUE(Contains(retained.value(), "\"nominal_time_multiplier\":1.2"));
   // Nonzero moving PVA is valid only in the internal retained-prefix role.
@@ -288,7 +289,7 @@ TEST(PreparedPlanningCodecTest,
   auto trajectory = MovingTrajectory(request);
   EXPECT_FALSE(EncodePreparedTrajectory(trajectory).ok());
   const auto encoded = EncodePreparedTrajectory(trajectory, &context);
-  ASSERT_TRUE(encoded.ok()) << encoded.error().details.at("reason");
+  ASSERT_TRUE(encoded.ok()) << ErrorJson(encoded.error());
   PlanResultDTO result{trajectory, std::nullopt, request.projection_binding.projection_revision};
   EXPECT_FALSE(EncodePreparedPlanResult(result).ok());
   const auto result_bytes = EncodePreparedPlanResult(result, &context);

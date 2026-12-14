@@ -19,10 +19,10 @@ inline constexpr std::size_t kMaximumOperatorAlarmAttentionMembers = 256U;
 /// Matches the owner's per-subject resource bound.
 inline constexpr std::size_t kMaximumOperatorAlarmSubjectResources = 16U;
 inline constexpr std::size_t kMaximumOperatorAlarmAttentionTextBytes = 2048U;
-/// Bound on each refusal membership detail's canonical JSON. Whole entries
-/// beyond it are omitted, never shortened, and the refusal then carries
-/// `alarm_membership_truncated = "true"`.
-inline constexpr std::size_t kMaximumOperatorAlarmRefusalMembershipBytes = 4096U;
+/// Bound on the interlocks an `operator_alarm_interlock_active` refusal names
+/// (member `interlock_alarms`, condition ids in order); `interlock_alarms_total`
+/// counts all of them.
+inline constexpr std::size_t kMaximumOperatorAlarmRefusalInterlocks = 16U;
 /// Kernel freshness bound F. The Headless publisher runs on its own thread and
 /// starts a publication every P = 250 ms, each ending by its monotonic
 /// deadline D = 200 ms < P, so consecutive receipts are at most P + D = 450 ms
@@ -32,7 +32,7 @@ inline constexpr std::size_t kMaximumOperatorAlarmRefusalMembershipBytes = 4096U
 /// Program motion closed.
 inline constexpr Duration kOperatorAlarmAttentionMaximumSnapshotAgeNs = 2'000'000'000;
 
-/// Stable refusal reasons.
+/// Stable refusal codes.
 inline constexpr std::string_view kOperatorAlarmInterlockActiveReason =
     "operator_alarm_interlock_active";
 /// OD-215: refusals while the disk cannot keep ManyForge's records.
@@ -134,8 +134,8 @@ struct RetainedOperatorAlarmAttentionDTO final {
 /// reserved resource set is
 /// `reserved_resources`. Returns the refusal, or nothing when this attention
 /// input admits the operation. A matching condition interlock reports
-/// `operator_alarm_interlock_active` with its membership (bounded, see
-/// `kMaximumOperatorAlarmRefusalMembershipBytes`).
+/// `operator_alarm_interlock_active` with its interlocks (bounded, see
+/// `kMaximumOperatorAlarmRefusalInterlocks`).
 /// A missing, unreconciled, foreign-cell, stale snapshot, or one judged
 /// against another active configuration than `active_configuration` (the
 /// Kernel's own), reports `operator_alarm_state_unavailable`.
@@ -145,13 +145,13 @@ struct RetainedOperatorAlarmAttentionDTO final {
     const std::optional<OperatorAlarmAttentionConfigurationDTO>& active_configuration,
     TimePoint now_ns, const std::vector<ResourceId>& reserved_resources);
 
-/// OD-215: the refusal `reason` (one of the two disk reasons above) while the
+/// OD-215: the refusal `code` (one of the two disk codes above) while the
 /// retained, current (not stale) projection of this cell says the disk cannot
 /// keep ManyForge's records; nothing otherwise. Manual moves are not
 /// attention-gated, so a missing or stale projection refuses nothing here.
 [[nodiscard]] std::optional<ErrorDTO> evaluate_disk_cannot_keep_records_refusal(
     const std::optional<RetainedOperatorAlarmAttentionDTO>& retained,
     const OperatorAlarmAttentionPolicyDTO& policy, const CellId& cell_id,
-    TimePoint now_ns, std::string_view reason, std::string message);
+    TimePoint now_ns, std::string_view code);
 
 }  // namespace manyforge::core

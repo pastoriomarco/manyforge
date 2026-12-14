@@ -187,7 +187,7 @@ struct ExecutionBackendStatusDTO final {
 /// readiness or repository work. The caller still supplies only a participant
 /// produced by the sealed Make/Verify boundary; this check prevents an adapter
 /// instance from accepting a participant for another binding or payload kind.
-[[nodiscard]] std::optional<std::string_view> prepared_participant_backend_binding_field_error(
+[[nodiscard]] std::optional<ErrorReason> prepared_participant_backend_binding_field_error(
     const PreparedOperationParticipantDTO& participant,
     const RuntimeParticipantBinding& backend_binding,
     PreparedParticipantPayloadKindDTO expected_payload_kind) noexcept;
@@ -197,7 +197,7 @@ struct ExecutionBackendStatusDTO final {
 /// retained product, model/frame scope, resources, route, provider occurrence,
 /// runtime epochs, and Stop evidence remain fail-closed. This is the adapter
 /// counterpart of product-scoped startup plus operation-scoped Program Binding.
-[[nodiscard]] std::optional<std::string_view>
+[[nodiscard]] std::optional<ErrorReason>
 prepared_participant_backend_physical_binding_field_error(
     const PreparedOperationParticipantDTO& participant,
     const RuntimeParticipantBinding& physical_backend_binding,
@@ -205,7 +205,7 @@ prepared_participant_backend_physical_binding_field_error(
 
 /// Validate one backend result against the exact already-verified prepared
 /// participant that was supplied to the backend.
-[[nodiscard]] std::optional<std::string_view> prepare_participant_result_field_error(
+[[nodiscard]] std::optional<ErrorReason> prepare_participant_result_field_error(
     const PrepareParticipantResultDTO& result,
     const PreparedOperationParticipantDTO& participant) noexcept;
 
@@ -219,13 +219,13 @@ prepared_participant_backend_physical_binding_field_error(
 /// prepared dispatch is not admitted into runtime observation unless the
 /// backend echoes the exact Kernel goal generation and prepared-contract
 /// digest and supplies both bounded observation callbacks.
-[[nodiscard]] std::optional<std::string_view> prepared_execution_handle_field_error(
+[[nodiscard]] std::optional<ErrorReason> prepared_execution_handle_field_error(
     const ExecutionHandle& handle, const PreparedOperationParticipantDTO& participant,
     const ControllerGoalId& controller_goal_id) noexcept;
 
 /// Validate one status publication against the exact prepared participant and
 /// Kernel-minted goal identity for that dispatch.
-[[nodiscard]] std::optional<std::string_view> execution_backend_status_field_error(
+[[nodiscard]] std::optional<ErrorReason> execution_backend_status_field_error(
     const ExecutionBackendStatusDTO& status, const PreparedOperationParticipantDTO& participant,
     const ControllerGoalId& controller_goal_id) noexcept;
 

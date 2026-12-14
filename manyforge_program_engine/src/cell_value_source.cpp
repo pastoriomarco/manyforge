@@ -31,7 +31,7 @@ class RegisterMirror final : public PersistentValues {
     return std::nullopt;
   }
   std::optional<TypedError> Forget(const KeyDeclaration &, const WriteOrigin &) override { return std::nullopt; }
-  void Drop(const KeyDeclaration &, std::string_view, std::string) override {}
+  void Drop(const KeyDeclaration &, std::string_view, const TypedError &) override {}
 };
 
 }  // namespace
@@ -102,7 +102,7 @@ void CellValueSource::Applied(std::variant<AppliedReads::Result, TypedError> out
     const bool expected = refused->code() == codes::kProgramAppliedSelectionNotFound ||
                           refused->code() == codes::kProgramNotSelected;
     Line(expected ? core::LogSeverity::kInfo : core::LogSeverity::kWarning, refused->code(),
-         "between-runs value source not established: " + std::string(refused->message()) +
+         "between-runs value source not established: " + ErrorJson(*refused) +
              "; the next Apply or Reset establishes it");
     EndFollow();
     return;
@@ -115,8 +115,7 @@ void CellValueSource::Applied(std::variant<AppliedReads::Result, TypedError> out
   auto sent = requests_.Send(0U, request, *this);
   if (auto *refused = std::get_if<TypedError>(&sent)) {
     Line(core::LogSeverity::kWarning, refused->code(),
-         "between-runs value source not established: the host's targets cannot be read: " +
-             std::string(refused->message()));
+         "between-runs value source not established: the host's targets cannot be read: " + ErrorJson(*refused));
     read_.reset();
     EndFollow();
     return;
@@ -191,7 +190,7 @@ void CellValueSource::Install(const AppliedProgram &applied, const std::uint64_t
   auto read = applied_.FromApplied(applied);
   if (auto *refused = std::get_if<TypedError>(&read)) {
     Line(core::LogSeverity::kWarning, refused->code(),
-         "between-runs value source not established: " + std::string(refused->message()));
+         "between-runs value source not established: " + ErrorJson(*refused));
     return;
   }
   AppliedValues values = std::move(std::get<AppliedValues>(read));
@@ -208,7 +207,7 @@ void CellValueSource::Install(const AppliedProgram &applied, const std::uint64_t
   auto compiled = CompileCapturedProgram(*program, CatalogParameterRules::Build());
   if (auto *refused = std::get_if<TypedError>(&compiled)) {
     Line(core::LogSeverity::kWarning, refused->code(),
-         "between-runs value source not established: " + std::string(refused->message()));
+         "between-runs value source not established: " + ErrorJson(*refused));
     return;
   }
   // The fixed union: the Program's node-rule keys and the Program keys the
@@ -238,7 +237,7 @@ void CellValueSource::Install(const AppliedProgram &applied, const std::uint64_t
   auto opened = ValueStore::Open(values.activation.program, std::nullopt, source->mirror.get(), restored, nullptr, this);
   if (auto *refused = std::get_if<TypedError>(&opened)) {
     Line(core::LogSeverity::kWarning, refused->code(),
-         "between-runs value source not established: " + std::string(refused->message()));
+         "between-runs value source not established: " + ErrorJson(*refused));
     Prune();
     return;
   }
@@ -291,7 +290,7 @@ void CellValueSource::Publish(Source &source, const std::set<std::string, std::l
            std::to_string(source.cycle_generation) + ", " + std::to_string(keys.size()) + " keys");
   if (auto refused = source.store->Subscribe(keys, *source.publisher)) {
     Line(core::LogSeverity::kWarning, refused->code(),
-         "between-runs value source not established: " + std::string(refused->message()));
+         "between-runs value source not established: " + ErrorJson(*refused));
     if (current_.get() == &source)
       RetireCurrent();
   }
@@ -333,7 +332,7 @@ void CellValueSource::SendFrame(const ValuePublisher &publisher, PublicationFram
   if (auto *refused = std::get_if<TypedError>(&sent)) {
     // Not sent: its outcome is unknown, so source loss.
     std::vector<PublicationFrame> next;
-    static_cast<void>(source->publisher->OnUnknown(frame, refused->code(), next));
+    static_cast<void>(source->publisher->OnUnknown(frame, refused->error(), next));
     for (auto &following : next)
       SendFrame(*source->publisher, std::move(following));
     Answered(source, frame.sequence);
@@ -349,13 +348,11 @@ void CellValueSource::Mirror(std::vector<InputEdit> edits, const WriteOrigin &or
   if (source != nullptr && !edits.empty()) {
     // One store write and one publication update for all edits (OD-494 (4):
     // a Clear is all-or-nothing on the wire).
-    const std::string named = edits.size() == 1U ? "between-runs edit of '" + edits.front().key + "'"
-                                                 : "between-runs edit of " + std::to_string(edits.size()) + " keys";
     auto written = source->store->WriteInputs(std::move(edits), origin);
     if (auto *refused = std::get_if<TypedError>(&written)) {
       // No source to lose: the store only mirrors.
       if (source->publisher != nullptr)
-        for (auto &frame : source->publisher->Fail(named + " cannot be published: " + std::string(refused->message())))
+        for (auto &frame : source->publisher->Fail(*refused))
           SendFrame(*source->publisher, std::move(frame));
     } else {
       const auto &sent = std::get<InputWrite>(written).sequences;
@@ -499,10 +496,9 @@ void CellValueSource::OnLinkLost(const RequestRef request, const LinkLost &lost)
   if (const auto found = sent_.find(request); found != sent_.end()) {
     Sent sent = std::move(found->second);
     sent_.erase(found);
+    const TypedError failure = LinkClosedError(lost);
     std::vector<PublicationFrame> next;
-    static_cast<void>(sent.source->publisher->OnUnknown(
-        sent.frame, lost.closed != nullptr ? std::string_view(lost.closed->code) : LinkConnectionLostCode(lost.link),
-        next));
+    static_cast<void>(sent.source->publisher->OnUnknown(sent.frame, failure.error(), next));
     for (auto &following : next)
       SendFrame(*sent.source->publisher, std::move(following));
     Answered(sent.source, sent.frame.sequence);
@@ -525,9 +521,9 @@ void CellValueSource::OnPublicationFault(const ValuePublisher &publisher, const 
   Source *source = SourceOf(publisher);
   if (source == nullptr)
     return;
-  Line(core::LogSeverity::kError, fault.code(), "between-runs value source lost: " + std::string(fault.message()));
+  Line(core::LogSeverity::kError, fault.code(), "between-runs value source lost: " + ErrorJson(fault));
   if (latch_ != nullptr)
-    if (auto reference = latch_->LatchPublicationFault(std::string(fault.message())))
+    if (auto reference = latch_->LatchPublicationFault(fault))
       fence_reference_ = std::move(*reference);
   open_losses_.insert(source->ordinal);
   if (source == current_.get())

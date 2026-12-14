@@ -34,13 +34,26 @@
 
 // failure_hold, operator_stop_hold and question re-recorded 2026-12-09
 // (E-fix round 3). Each History attempt entry:
-// - drops `triggers` (OD-508);
 // - carries its error as the whole typed LinkError (OD-511 (c): `producer`,
-//   `details` {} for a code without details, `message` "" where it was null);
+//   `details` {} for a code without details, no `message`);
 // - names the rig leaf's catalog node type `motion.move_to_pose` (OD-511:
 //   the rig's node types).
 // Nothing else differs (a member-by-member diff of the records). Stable over
 // 3 runs. Digests replaced: 0bcd4683…, 09eca97f…, 3296a19e….
+
+// All four re-recorded 2026-12-13 (typed errors batch 1). The records of the
+// committed tree (b1-base) and of this build differ member by member only in:
+// - a P2 command row's `end` (frames, `now`, `read`, accepted replies) is
+//   {outcome, error, finished_at_ns}, its error the whole LinkError or null
+//   (was {outcome, code, details, finished_at_ns}; C19, status_stream.cpp Row,
+//   cycle_owner.cpp StatusRow);
+// - a recovery offer without a reason omits `reason` (was `"reason":null`;
+//   p2.fbs P2RecoveryOffer `reason` omittable, C20; run_owner.cpp offer
+//   material and wire), and so each such offer's `offer_id` (the digest of
+//   that material) and the audit and History facts naming it.
+// The committed tree's own digests (b08f563e…, a344712c…, 4495fa11…,
+// 6579c458…) already differed from the ones pinned before (e9eb0371…,
+// 41fec205…, 390d5ea0…, 0f2dfeb0…).
 
 #include "cycle_rig_support.hpp"
 #include "real_producer_fixtures.hpp"
@@ -152,10 +165,7 @@ std::string Record(Rig &rig) {
   for (const auto &[reply, row] : rig.replies.accepted)
     Add(out, "accepted " + std::to_string(reply), CanonicalValue(row));
   for (const auto &[reply, refusal] : rig.replies.refused)
-    Add(out, "refused " + std::to_string(reply),
-        CanonicalValue(Object{{"code", Text(std::string(refusal.code()))},
-                              {"message", Text(std::string(refusal.message()))},
-                              {"details", CanonicalValue(PresentedDetails(refusal))}}));
+    Add(out, "refused " + std::to_string(reply), ErrorValue(refusal));
   for (const auto &[reply, value] : rig.replies.answered)
     Add(out, "answered " + std::to_string(reply), value);
   for (const auto &attempt : rig.records.attempts)
@@ -538,7 +548,7 @@ TEST(FrameBytes, AFailureHoldsOfferRetryAndContinue) {
   ApplyAction(rig, 3U, FocusedOffer(FrameOf(rig.owner)), "continue_with_failure", "40000000000000040000000000000003");
   rig.engine.AdvanceAndSettle(kDefaultMinimumBackgroundCycle, 2);
   EXPECT_EQ(Digest("failure_hold", Record(rig)),
-            "sha256:e9eb0371af0dea9d590fd8a9a9908abde87eca6b33d3d5bada262035e1c6ebbc");
+            "sha256:37a2000cfa22b1f866ca2175b0e75addb6d6df9d443a2ac23ee2c19779cf1fc1");
 }
 
 // An operator Stop's hold: its offer, a newer assessment (a new revision),
@@ -569,7 +579,7 @@ TEST(FrameBytes, AnOperatorStopHoldsOfferAndItsReset) {
   EXPECT_TRUE(rig.replies.refused.empty());
   EXPECT_EQ(rig.owner.state(), CycleState::kIdleAfterReset);
   EXPECT_EQ(Digest("operator_stop_hold", Record(rig)),
-            "sha256:41fec205e1f98bdd22513bb838e969dd71ca3d6eaee538c36d0ee59397d0246b");
+            "sha256:2695fe9d77d7b65c8e245cd72d502f5daa7b50a6bd3fc3fee96ba29480162698");
 }
 
 // An operator question: asked, asked again unchanged, changed, answered.
@@ -600,7 +610,7 @@ TEST(FrameBytes, AnOperatorQuestionAskedChangedAndAnswered) {
   ApplyAction(rig, 2U, questions.front().as_object(), "continue", "40000000000000040000000000000005");
   turn(4);
   EXPECT_EQ(Digest("question", Record(rig)),
-            "sha256:390d5ea0fde96b5c7943f0cbe6078cfe5c03a38629cdfbc44404da53b7ea1901");
+            "sha256:3c736f876203810a6d9fb0cdfea276bfeffe21dff8519e04627f94a4841f8495");
 }
 
 // 203 nodes in two named groups: reactions, an operator Stop's hold with its
@@ -654,7 +664,8 @@ TEST(FrameBytes, AWideRunsReactionsHoldsAndOffers) {
   // The refusal, then its F4 (the link rules refuse an F4 of an open
   // request before its `accepted`, event_loop.cpp Admit; before S9b: F4
   // first).
-  Deliver(rig.engine.loop, RefusalFrame(LinkId::kExecutionHost, failed, "planning_failed", {}, "original failure"));
+  Deliver(rig.engine.loop, RefusalFrame(LinkId::kExecutionHost, failed, "planning_failed", {}, std::nullopt,
+                                        "kernel", "original failure"));
   rig.engine.Settle();
   FailedAssessment(rig.engine, failed);
   rig.answered.insert(failed);
@@ -664,13 +675,12 @@ TEST(FrameBytes, AWideRunsReactionsHoldsAndOffers) {
   }
   ApplyAction(rig, 2U, FocusedOffer(FrameOf(rig.owner)), "continue_with_failure", "40000000000000040000000000000006");
   EXPECT_TRUE(rig.replies.refused.empty())  // OD-499 (63) R1: the Continue was taken
-      << (rig.replies.refused.empty() ? std::string() : std::string(rig.replies.refused.front().second.code()) + ": " +
-                                                         std::string(rig.replies.refused.front().second.message()));
+      << (rig.replies.refused.empty() ? std::string() : ErrorJson(rig.replies.refused.front().second));
   for (int i = 9; i < 12; ++i)
     rig.React(i);
   rig.React(12);
   EXPECT_EQ(Digest("wide", Record(rig)),
-            "sha256:0f2dfeb0424862c803a765c1da446c48f0c0974904353d50d04dfb6a56897d2e");
+            "sha256:b3883b1605a9a9cb9ec23d7619336b7917a0ea1acc525363764808273329e7ab");
 }
 
 }  // namespace

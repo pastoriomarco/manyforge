@@ -61,8 +61,14 @@ class Applied final : public AppliedValueSource {
     values.program_revision = kRevision;
     values.check = [this](const KeyDeclaration &, const CanonicalValue &value)
         -> std::optional<TypedError> {
-      if (value == Text("refused-by-the-program"))
-        return TypedError::Plain("persistent_key_value_invalid", "refused");
+      if (value == Text("refused-by-the-program")) {
+        link::ValidationProblemIn problem;
+        problem.path = "blackboard key count";
+        problem.problem = link::ProblemKind::wrong_type;
+        link::ErrorDetailsPersistentKeyIn details;
+        details.problem = &problem;
+        return TypedError::Encode("persistent_key_value_invalid", details);
+      }
       ++checks;
       return std::nullopt;
     };
@@ -176,7 +182,7 @@ TEST_F(StoredValuesTest, AnEditIsFencedByTheProgramTheKeyAndTheProjectItNames) {
             "persistent_key_scenario_conflict");
   EXPECT_EQ(Code(Run(StoredValueCommand::Action::kSet, Edit({{"value", Text("refused-by-the-program")}}))),
             "persistent_key_value_invalid");
-  applied_.refusal = TypedError::Plain("persistent_key_program_unavailable", "no Program");
+  applied_.refusal = TypedError::Make("persistent_key_program_unavailable", ErrorReason::program_missing);
   EXPECT_EQ(Code(Run(StoredValueCommand::Action::kSet, Edit({{"value", Int(3)}}))),
             "persistent_key_program_unavailable");
   EXPECT_TRUE(register_->Values("/projects/cell").empty());

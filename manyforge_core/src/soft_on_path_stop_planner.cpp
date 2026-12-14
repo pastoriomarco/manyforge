@@ -86,21 +86,31 @@ const char* source_string(SoftOnPathStateSource source) {
   return "unknown";
 }
 
+using StopFailedDetails = link::ErrorDetailsStopFailureT;
+// Member enums are named by their members: the schema shares one generated
+// enum among members with the same values.
+using RecommendedDisposition = decltype(StopFailedDetails::recommended_disposition)::value_type;
+using SpringBackPhase = decltype(StopFailedDetails::spring_back_phase)::value_type;
+using InterpolationCheck = decltype(StopFailedDetails::interpolation_check)::value_type;
+using RecommendedFallback = decltype(StopFailedDetails::recommended_fallback)::value_type;
+using RequestedStopMode = decltype(StopFailedDetails::requested_stop_mode)::value_type;
+using InvalidRequestDetails = link::ErrorDetailsInvalidRequestT;
+using InvalidRequestRecommendedDisposition =
+    decltype(InvalidRequestDetails::recommended_disposition)::value_type;
+using InvalidRequestSpringBackPhase =
+    decltype(InvalidRequestDetails::spring_back_phase)::value_type;
+using InvalidRequestRequestedStopMode =
+    decltype(InvalidRequestDetails::requested_stop_mode)::value_type;
+
 template <typename T = SoftOnPathStopPlanDTO>
-Result<T> err(std::string reason, std::string message,
-              std::map<std::string, std::string> details = {}) {
-  details["reason"] = reason;
-  return Result<T>::Err(
-      ErrorDTO{std::string(to_string(ErrorCode::kMotionInterruptBackendStopFailed)),
-               std::move(message), std::move(details)});
+Result<T> err(const ErrorReason reason) {
+  return Result<T>::Err(MakeError(ErrorCode::kMotionInterruptBackendStopFailed, reason));
 }
 
-Result<SoftOnPathStopPlanDTO> err_structured(std::string reason, std::string message,
-                                             InterruptStructuredValue details) {
-  details["reason"] = interrupt_structured_string(reason);
-  return Result<SoftOnPathStopPlanDTO>::Err(
-      ErrorDTO{std::string(to_string(ErrorCode::kMotionInterruptBackendStopFailed)),
-               std::move(message), project_interrupt_structured_value_to_text(details)});
+template <typename T = SoftOnPathStopPlanDTO>
+Result<T> err(const ErrorReason reason, StopFailedDetails details) {
+  return Result<T>::Err(
+      MakeError(ErrorCode::kMotionInterruptBackendStopFailed, reason, std::move(details)));
 }
 
 bool finite_positive(double value) {
@@ -122,19 +132,12 @@ std::optional<std::map<std::string, double>> angular_deceleration_limits(
 
 // Every trajectory a Stop is planned for carries its prepared time-law bounds:
 // the spring-back return cap reads them.
-std::optional<std::pair<std::string, std::string>> runtime_scale_bounds_error(
-    const TrajectoryDTO& trajectory) {
-  if (!trajectory.runtime_scale_bounds) {
-    return std::pair<std::string, std::string>{
-        "runtime_scale_bounds_required",
-        "Stop planning requires the trajectory's prepared runtime_scale_bounds"};
-  }
+std::optional<ErrorReason> runtime_scale_bounds_error(const TrajectoryDTO& trajectory) {
+  if (!trajectory.runtime_scale_bounds) return ErrorReason::runtime_scale_bounds_required;
   const auto& bounds = *trajectory.runtime_scale_bounds;
   if (!finite_positive(bounds.max_rate_per_s) || !finite_positive(bounds.max_rate_change_per_s2) ||
       !std::isfinite(bounds.max_stop_path_rate) || bounds.max_stop_path_rate < 1.0) {
-    return std::pair<std::string, std::string>{
-        "runtime_scale_bounds_invalid",
-        "Stop planning requires finite positive runtime_scale_bounds with max_stop_path_rate >= 1"};
+    return ErrorReason::runtime_scale_bounds_invalid;
   }
   return std::nullopt;
 }
@@ -186,9 +189,8 @@ struct OrderedState {
 Result<OrderedState> order_state_for_trajectory(const RobotStateDTO& state,
                                                 const std::vector<std::string>& joint_names) {
   if (joint_names.empty()) {
-    return Result<OrderedState>::Err(ErrorDTO{std::string(to_string(ErrorCode::kInvalidRequest)),
-                                              "soft_on_path trajectory has no joint names",
-                                              {{"reason", "trajectory_joint_names_empty"}}});
+    return Result<OrderedState>::Err(
+        MakeError(ErrorCode::kInvalidRequest, ErrorReason::trajectory_joint_names_empty));
   }
   OrderedState ordered;
   ordered.positions.resize(joint_names.size(), 0.0);
@@ -197,25 +199,23 @@ Result<OrderedState> order_state_for_trajectory(const RobotStateDTO& state,
   if (state.joint_names.empty()) {
     if (state.positions_rad.size() != joint_names.size()) {
       return Result<OrderedState>::Err(
-          ErrorDTO{std::string(to_string(ErrorCode::kInvalidRequest)),
-                   "soft_on_path observed position size does not match trajectory joints",
-                   {{"reason", "observed_position_size_mismatch"},
-                    {"joint_count", std::to_string(joint_names.size())},
-                    {"position_count", std::to_string(state.positions_rad.size())}}});
+          MakeError(ErrorCode::kInvalidRequest, ErrorReason::observed_position_size_mismatch, [&] {
+            InvalidRequestDetails d;
+            d.joint_count = joint_names.size();
+            d.position_count = state.positions_rad.size();
+            return d;
+          }()));
     }
     ordered.positions = state.positions_rad;
     if (!all_finite(ordered.positions)) {
-      return Result<OrderedState>::Err(ErrorDTO{std::string(to_string(ErrorCode::kInvalidRequest)),
-                                                "soft_on_path observed positions must be finite",
-                                                {{"reason", "observed_position_not_finite"}}});
+      return Result<OrderedState>::Err(
+          MakeError(ErrorCode::kInvalidRequest, ErrorReason::observed_position_not_finite));
     }
     if (state.velocities_rad_s.size() == joint_names.size()) {
       ordered.velocities = state.velocities_rad_s;
       if (!all_finite(ordered.velocities)) {
         return Result<OrderedState>::Err(
-            ErrorDTO{std::string(to_string(ErrorCode::kInvalidRequest)),
-                     "soft_on_path observed velocities must be finite",
-                     {{"reason", "observed_velocity_not_finite"}}});
+            MakeError(ErrorCode::kInvalidRequest, ErrorReason::observed_velocity_not_finite));
       }
       ordered.has_velocity = true;
     }
@@ -224,35 +224,42 @@ Result<OrderedState> order_state_for_trajectory(const RobotStateDTO& state,
 
   if (state.positions_rad.size() != state.joint_names.size()) {
     return Result<OrderedState>::Err(
-        ErrorDTO{std::string(to_string(ErrorCode::kInvalidRequest)),
-                 "soft_on_path observed state joint/position sizes differ",
-                 {{"reason", "observed_state_size_mismatch"},
-                  {"state_joint_count", std::to_string(state.joint_names.size())},
-                  {"position_count", std::to_string(state.positions_rad.size())}}});
+        MakeError(ErrorCode::kInvalidRequest, ErrorReason::observed_state_size_mismatch, [&] {
+          InvalidRequestDetails d;
+          d.state_joint_count = state.joint_names.size();
+          d.position_count = state.positions_rad.size();
+          return d;
+        }()));
   }
   const bool state_has_velocity = state.velocities_rad_s.size() == state.joint_names.size();
   for (size_t i = 0; i < joint_names.size(); ++i) {
     const auto idx = find_joint(state.joint_names, joint_names[i]);
     if (!idx.has_value()) {
       return Result<OrderedState>::Err(
-          ErrorDTO{std::string(to_string(ErrorCode::kInvalidRequest)),
-                   "soft_on_path observed state is missing a trajectory joint",
-                   {{"reason", "observed_state_missing_joint"}, {"joint", joint_names[i]}}});
+          MakeError(ErrorCode::kInvalidRequest, ErrorReason::observed_state_missing_joint, [&] {
+            InvalidRequestDetails d;
+            d.joint = joint_names[i];
+            return d;
+          }()));
     }
     ordered.positions[i] = state.positions_rad[*idx];
     if (!std::isfinite(ordered.positions[i])) {
       return Result<OrderedState>::Err(
-          ErrorDTO{std::string(to_string(ErrorCode::kInvalidRequest)),
-                   "soft_on_path observed positions must be finite",
-                   {{"reason", "observed_position_not_finite"}, {"joint", joint_names[i]}}});
+          MakeError(ErrorCode::kInvalidRequest, ErrorReason::observed_position_not_finite, [&] {
+            InvalidRequestDetails d;
+            d.joint = joint_names[i];
+            return d;
+          }()));
     }
     if (state_has_velocity) {
       ordered.velocities[i] = state.velocities_rad_s[*idx];
       if (!std::isfinite(ordered.velocities[i])) {
         return Result<OrderedState>::Err(
-            ErrorDTO{std::string(to_string(ErrorCode::kInvalidRequest)),
-                     "soft_on_path observed velocities must be finite",
-                     {{"reason", "observed_velocity_not_finite"}, {"joint", joint_names[i]}}});
+            MakeError(ErrorCode::kInvalidRequest, ErrorReason::observed_velocity_not_finite, [&] {
+              InvalidRequestDetails d;
+              d.joint = joint_names[i];
+              return d;
+            }()));
       }
     }
   }
@@ -262,57 +269,61 @@ Result<OrderedState> order_state_for_trajectory(const RobotStateDTO& state,
 
 Result<void> validate_trajectory_shape(const TrajectoryDTO& trajectory) {
   if (trajectory.joint_names.empty()) {
-    return Result<void>::Err(ErrorDTO{std::string(to_string(ErrorCode::kInvalidRequest)),
-                                      "soft_on_path requires trajectory joint names",
-                                      {{"reason", "trajectory_joint_names_empty"}}});
+    return Result<void>::Err(
+        MakeError(ErrorCode::kInvalidRequest, ErrorReason::trajectory_joint_names_empty));
   }
   if (trajectory.waypoints.size() < 2) {
-    return Result<void>::Err(ErrorDTO{std::string(to_string(ErrorCode::kInvalidRequest)),
-                                      "soft_on_path requires at least two trajectory waypoints",
-                                      {{"reason", "trajectory_too_short"}}});
+    return Result<void>::Err(
+        MakeError(ErrorCode::kInvalidRequest, ErrorReason::trajectory_too_short));
   }
   double previous_time = -std::numeric_limits<double>::infinity();
   for (size_t i = 0; i < trajectory.waypoints.size(); ++i) {
     const auto& wp = trajectory.waypoints[i];
     if (!std::isfinite(wp.time_from_start_s) || wp.time_from_start_s <= previous_time) {
-      return Result<void>::Err(
-          ErrorDTO{std::string(to_string(ErrorCode::kInvalidRequest)),
-                   "soft_on_path trajectory waypoint times must be finite and increasing",
-                   {{"reason", "trajectory_time_not_strictly_increasing"},
-                    {"waypoint_index", std::to_string(i)}}});
+      return Result<void>::Err(MakeError(ErrorCode::kInvalidRequest,
+                                         ErrorReason::trajectory_time_not_strictly_increasing, [&] {
+                                           InvalidRequestDetails d;
+                                           d.waypoint_index = i;
+                                           return d;
+                                         }()));
     }
     if (wp.positions_rad.size() != trajectory.joint_names.size()) {
-      return Result<void>::Err(
-          ErrorDTO{std::string(to_string(ErrorCode::kInvalidRequest)),
-                   "soft_on_path waypoint position size does not match joint names",
-                   {{"reason", "trajectory_position_size_mismatch"},
-                    {"waypoint_index", std::to_string(i)}}});
+      return Result<void>::Err(MakeError(ErrorCode::kInvalidRequest,
+                                         ErrorReason::trajectory_position_size_mismatch, [&] {
+                                           InvalidRequestDetails d;
+                                           d.waypoint_index = i;
+                                           return d;
+                                         }()));
     }
     if (!wp.velocities_rad_s.empty() &&
         wp.velocities_rad_s.size() != trajectory.joint_names.size()) {
-      return Result<void>::Err(
-          ErrorDTO{std::string(to_string(ErrorCode::kInvalidRequest)),
-                   "soft_on_path waypoint velocity size does not match joint names",
-                   {{"reason", "trajectory_velocity_size_mismatch"},
-                    {"waypoint_index", std::to_string(i)}}});
+      return Result<void>::Err(MakeError(ErrorCode::kInvalidRequest,
+                                         ErrorReason::trajectory_velocity_size_mismatch, [&] {
+                                           InvalidRequestDetails d;
+                                           d.waypoint_index = i;
+                                           return d;
+                                         }()));
     }
     if (!wp.accelerations_rad_s2.empty() &&
         wp.accelerations_rad_s2.size() != trajectory.joint_names.size()) {
-      return Result<void>::Err(
-          ErrorDTO{std::string(to_string(ErrorCode::kInvalidRequest)),
-                   "soft_on_path waypoint acceleration size does not match joint names",
-                   {{"reason", "trajectory_acceleration_size_mismatch"},
-                    {"waypoint_index", std::to_string(i)}}});
+      return Result<void>::Err(MakeError(ErrorCode::kInvalidRequest,
+                                         ErrorReason::trajectory_acceleration_size_mismatch, [&] {
+                                           InvalidRequestDetails d;
+                                           d.waypoint_index = i;
+                                           return d;
+                                         }()));
     }
     // Non-finite values defeat every downstream limit check (NaN compares
     // false against any threshold), so a poisoned trajectory would pass the
     // accel/jerk gates and could reach dispatch. Reject it here instead.
     if (!all_finite(wp.positions_rad) || !all_finite(wp.velocities_rad_s) ||
         !all_finite(wp.accelerations_rad_s2)) {
-      return Result<void>::Err(ErrorDTO{
-          std::string(to_string(ErrorCode::kInvalidRequest)),
-          "soft_on_path waypoint values must be finite",
-          {{"reason", "trajectory_value_not_finite"}, {"waypoint_index", std::to_string(i)}}});
+      return Result<void>::Err(
+          MakeError(ErrorCode::kInvalidRequest, ErrorReason::trajectory_value_not_finite, [&] {
+            InvalidRequestDetails d;
+            d.waypoint_index = i;
+            return d;
+          }()));
     }
     previous_time = wp.time_from_start_s;
   }
@@ -375,6 +386,12 @@ struct SegmentLimitFailure {
     return std::string_view(reason) == "interpolated_acceleration_limit_exceeded";
   }
 };
+
+InterpolationCheck interpolation_check(const SegmentLimitFailure& failure) {
+  return failure.is_jerk()           ? InterpolationCheck::interpolated_jerk_limit_exceeded
+         : failure.is_acceleration() ? InterpolationCheck::interpolated_acceleration_limit_exceeded
+                                     : InterpolationCheck::emitted_trajectory_sample_invalid;
+}
 
 std::optional<SegmentLimitFailure> segment_limit_failure(const TrajectoryWaypointDTO& left,
                                                          const TrajectoryWaypointDTO& right,
@@ -799,38 +816,33 @@ Result<AliStopProfileDTO> compute_ali_backtracking_stop_profile(
   if (!valid_shape.ok()) {
     return Result<AliStopProfileDTO>::Err(valid_shape.error());
   }
-  auto invalid = [](std::string reason, std::string message) {
+  auto invalid = [](const ErrorReason reason, InvalidRequestDetails details = {}) {
     return Result<AliStopProfileDTO>::Err(
-        ErrorDTO{std::string(to_string(ErrorCode::kInvalidRequest)),
-                 std::move(message),
-                 {{"reason", std::move(reason)}}});
+        MakeError(ErrorCode::kInvalidRequest, reason, std::move(details)));
   };
   if (!std::isfinite(start_path_rate) || start_path_rate <= 0.0) {
-    return invalid("invalid_start_path_rate", "ALI retimer requires a positive start_path_rate");
+    return invalid(ErrorReason::invalid_start_path_rate);
   }
   if (!std::isfinite(start_path_rate_accel)) {
-    return invalid("invalid_start_path_rate_accel", "start_path_rate_accel must be finite");
+    return invalid(ErrorReason::invalid_start_path_rate_accel);
   }
   if (!finite_positive(target_stop_time_s) || !finite_positive(sample_period_s)) {
-    return invalid("invalid_ali_timing",
-                   "ALI retimer requires positive target_stop_time_s and "
-                   "sample_period_s");
+    return invalid(ErrorReason::invalid_ali_timing);
   }
   const double path_start_s = accepted_trajectory.waypoints.front().time_from_start_s;
   const double path_end_s = accepted_trajectory.waypoints.back().time_from_start_s;
   if (!std::isfinite(start_path_time_s) || start_path_time_s < path_start_s - kEpsilon ||
       start_path_time_s > path_end_s + kEpsilon) {
-    return invalid("invalid_start_path_time",
-                   "start_path_time_s must be finite and inside the accepted "
-                   "trajectory time range");
+    return invalid(ErrorReason::invalid_start_path_time);
   }
   for (const auto& joint_name : accepted_trajectory.joint_names) {
     const auto d_it = per_joint_max_deceleration_rad_s2.find(joint_name);
     const auto j_it = per_joint_max_jerk_rad_s3.find(joint_name);
     if (d_it == per_joint_max_deceleration_rad_s2.end() || !finite_positive(d_it->second) ||
         j_it == per_joint_max_jerk_rad_s3.end() || !finite_positive(j_it->second)) {
-      return invalid("missing_per_joint_limit",
-                     "per-joint deceleration and jerk limits are required for " + joint_name);
+      InvalidRequestDetails details;
+      details.joint = joint_name;
+      return invalid(ErrorReason::missing_per_joint_limit, std::move(details));
     }
   }
 
@@ -957,28 +969,25 @@ Result<ResolvedStopInitialState> resolve_stop_initial_state(
     const TrajectoryDTO& accepted_trajectory, const MotionInterruptStopProfileDTO& stop_profile,
     const SoftOnPathInitialStateDTO& initial_state, const SoftOnPathPlannerConfig& config) {
   if (stop_profile.stop_mode != MotionInterruptStopMode::kSoftOnPath) {
-    return err<ResolvedStopInitialState>(
-        "stop_mode_not_soft_on_path", "soft_on_path planner called for a non-soft_on_path profile");
+    return err<ResolvedStopInitialState>(ErrorReason::stop_mode_not_soft_on_path);
   }
   if (!stop_profile.deceleration_time_s || !finite_positive(*stop_profile.deceleration_time_s)) {
-    return err<ResolvedStopInitialState>("soft_on_path_deceleration_time_required",
-                                         "soft_on_path requires a positive deceleration_time_s");
+    return err<ResolvedStopInitialState>(ErrorReason::soft_on_path_deceleration_time_required);
   }
   if (!std::isfinite(config.stop_traj_delta_s) || config.stop_traj_delta_s < 0.0) {
-    return err<ResolvedStopInitialState>("invalid_stop_traj_delta_s",
-                                         "soft_on_path stop_traj_delta_s must be finite and >= 0");
+    return err<ResolvedStopInitialState>(ErrorReason::invalid_stop_traj_delta_s);
   }
   if (!finite_positive(config.sample_period_s)) {
-    return err<ResolvedStopInitialState>(
-        "invalid_sample_period_s", "soft_on_path sample_period_s must be finite and positive");
+    return err<ResolvedStopInitialState>(ErrorReason::invalid_sample_period_s);
   }
   const auto valid_shape = validate_trajectory_shape(accepted_trajectory);
   if (!valid_shape.ok()) {
     return Result<ResolvedStopInitialState>::Err(valid_shape.error());
   }
   if (const auto bounds_error = runtime_scale_bounds_error(accepted_trajectory)) {
-    return err<ResolvedStopInitialState>(bounds_error->first, bounds_error->second,
-                                         {{"recommended_disposition", "hard_stop"}});
+    StopFailedDetails details;
+    details.recommended_disposition = RecommendedDisposition::hard_stop;
+    return err<ResolvedStopInitialState>(*bounds_error, std::move(details));
   }
   const auto ordered_state_result =
       order_state_for_trajectory(initial_state.state, accepted_trajectory.joint_names);
@@ -994,46 +1003,44 @@ Result<ResolvedStopInitialState> resolve_stop_initial_state(
   // time, so the ramp itself lasts deceleration_time_s - stop_traj_delta_s.
   const double effective_ramp_s = *stop_profile.deceleration_time_s - config.stop_traj_delta_s;
   if (effective_ramp_s <= kEpsilon) {
-    return err<ResolvedStopInitialState>(
-        "deceleration_time_not_larger_than_handoff",
-        "soft_on_path deceleration_time_s must exceed stop_traj_delta_s",
-        {{"deceleration_time_s", format_double(*stop_profile.deceleration_time_s)},
-         {"stop_traj_delta_s", format_double(config.stop_traj_delta_s)},
-         {"recommended_disposition", "hard_stop"}});
+    StopFailedDetails details;
+    details.deceleration_time_s = *stop_profile.deceleration_time_s;
+    details.stop_traj_delta_s = config.stop_traj_delta_s;
+    details.recommended_disposition = RecommendedDisposition::hard_stop;
+    return err<ResolvedStopInitialState>(ErrorReason::deceleration_time_not_larger_than_handoff,
+                                         std::move(details));
   }
 
   auto typed_acceleration_limits = angular_deceleration_limits(stop_profile);
   if (!typed_acceleration_limits.has_value()) {
-    return err<ResolvedStopInitialState>(
-        "soft_on_path_coordinate_kind_unsupported",
-        "legacy angular planner cannot consume a linear coordinate");
+    return err<ResolvedStopInitialState>(ErrorReason::soft_on_path_coordinate_kind_unsupported);
   }
   const auto& per_joint_max_deceleration_rad_s2 = *typed_acceleration_limits;
   for (const auto& joint_name : accepted_trajectory.joint_names) {
     const auto it = per_joint_max_deceleration_rad_s2.find(joint_name);
     if (it == per_joint_max_deceleration_rad_s2.end() || !finite_positive(it->second)) {
-      return err<ResolvedStopInitialState>(
-          "missing_joint_deceleration_limit",
-          "soft_on_path requires positive per-joint acceleration limits", {{"joint", joint_name}});
+      StopFailedDetails details;
+      details.joint = joint_name;
+      return err<ResolvedStopInitialState>(ErrorReason::missing_joint_deceleration_limit,
+                                           std::move(details));
     }
   }
 
   const Projection projection = project_to_path(accepted_trajectory, ordered_state.positions);
   if (!std::isfinite(projection.distance_rad) || !std::isfinite(projection.time_from_start_s)) {
-    return err<ResolvedStopInitialState>(
-        "initial_path_projection_failed",
-        "soft_on_path could not project observed feedback onto the "
-        "accepted path; escalate to hard stop",
-        {{"recommended_disposition", "hard_stop"}});
+    StopFailedDetails details;
+    details.recommended_disposition = RecommendedDisposition::hard_stop;
+    return err<ResolvedStopInitialState>(ErrorReason::initial_path_projection_failed,
+                                         std::move(details));
   }
   if (config.max_initial_path_deviation_rad.has_value() &&
       projection.distance_rad > *config.max_initial_path_deviation_rad) {
-    return err<ResolvedStopInitialState>(
-        "initial_path_deviation_exceeds_limit",
-        "soft_on_path observed state is outside the configured path drift limit",
-        {{"initial_path_deviation_rad", format_double(projection.distance_rad)},
-         {"max_initial_path_deviation_rad", format_double(*config.max_initial_path_deviation_rad)},
-         {"recommended_disposition", "hard_stop"}});
+    StopFailedDetails details;
+    details.initial_path_deviation_rad = projection.distance_rad;
+    details.max_initial_path_deviation_rad = *config.max_initial_path_deviation_rad;
+    details.recommended_disposition = RecommendedDisposition::hard_stop;
+    return err<ResolvedStopInitialState>(ErrorReason::initial_path_deviation_exceeds_limit,
+                                         std::move(details));
   }
 
   PathCursor cursor(accepted_trajectory);
@@ -1042,9 +1049,7 @@ Result<ResolvedStopInitialState> resolve_stop_initial_state(
       !ordered_state.has_velocity ||
       initial_state.velocity_source == SoftOnPathStateSource::kModelDerived;
   if (use_model_velocity && !config.allow_model_velocity_fallback) {
-    return err<ResolvedStopInitialState>(
-        "model_velocity_not_authorized",
-        "soft_on_path requires measured velocity unless model fallback is authorized");
+    return err<ResolvedStopInitialState>(ErrorReason::model_velocity_not_authorized);
   }
 
   // Seam cursor: the lead-in and ramp anchor here, so it
@@ -1061,33 +1066,26 @@ Result<ResolvedStopInitialState> resolve_stop_initial_state(
   double seam_cursor_s = projection.time_from_start_s;
   if (command_anchor) {
     if (!initial_state.trajectory_time_from_start_s.has_value()) {
-      return err<ResolvedStopInitialState>(
-          "missing_command_cursor",
-          "soft_on_path model/command authority requires "
-          "trajectory_time_from_start_s (the active command cursor)");
+      return err<ResolvedStopInitialState>(ErrorReason::missing_command_cursor);
     }
     // A non-finite cursor would defeat every downstream guard (NaN compares
     // false), letting the planner emit a defensive zero-filled replacement
     // trajectory that commands all joints to zero. Reject it here.
     if (!std::isfinite(*initial_state.trajectory_time_from_start_s)) {
-      return err<ResolvedStopInitialState>(
-          "non_finite_command_cursor",
-          "soft_on_path command cursor (trajectory_time_from_start_s) "
-          "must be finite; escalate to hard stop",
-          {{"recommended_disposition", "hard_stop"}});
+      StopFailedDetails details;
+      details.recommended_disposition = RecommendedDisposition::hard_stop;
+      return err<ResolvedStopInitialState>(ErrorReason::non_finite_command_cursor,
+                                           std::move(details));
     }
     if (*initial_state.trajectory_time_from_start_s < path_start_s - kEpsilon ||
         *initial_state.trajectory_time_from_start_s > path_end_s + kEpsilon) {
-      return err<ResolvedStopInitialState>(
-          "command_cursor_out_of_range",
-          "soft_on_path command cursor (trajectory_time_from_start_s) "
-          "must be inside the accepted trajectory time range; escalate "
-          "to hard stop",
-          {{"trajectory_time_from_start_s",
-            format_double(*initial_state.trajectory_time_from_start_s)},
-           {"trajectory_start_time_s", format_double(path_start_s)},
-           {"trajectory_end_time_s", format_double(path_end_s)},
-           {"recommended_disposition", "hard_stop"}});
+      StopFailedDetails details;
+      details.trajectory_time_from_start_s = *initial_state.trajectory_time_from_start_s;
+      details.trajectory_start_time_s = path_start_s;
+      details.trajectory_end_time_s = path_end_s;
+      details.recommended_disposition = RecommendedDisposition::hard_stop;
+      return err<ResolvedStopInitialState>(ErrorReason::command_cursor_out_of_range,
+                                           std::move(details));
     }
     seam_cursor_s = *initial_state.trajectory_time_from_start_s;
   }
@@ -1097,9 +1095,7 @@ Result<ResolvedStopInitialState> resolve_stop_initial_state(
   if (use_model_velocity) {
     if (!std::isfinite(initial_state.runtime_velocity_scale_at_trip) ||
         initial_state.runtime_velocity_scale_at_trip < 0.0) {
-      return err<ResolvedStopInitialState>(
-          "invalid_runtime_velocity_scale_at_trip",
-          "soft_on_path runtime_velocity_scale_at_trip must be finite and >= 0");
+      return err<ResolvedStopInitialState>(ErrorReason::invalid_runtime_velocity_scale_at_trip);
     }
     path_time_rate = std::min(1.0, initial_state.runtime_velocity_scale_at_trip);
   } else {
@@ -1111,9 +1107,7 @@ Result<ResolvedStopInitialState> resolve_stop_initial_state(
       path_time_rate =
           dot(ordered_state.velocities, projected_sample.d_position_dt) / tangent_norm2;
       if (!std::isfinite(path_time_rate)) {
-        return err<ResolvedStopInitialState>(
-            "invalid_projected_velocity",
-            "soft_on_path could not project observed velocity onto the path");
+        return err<ResolvedStopInitialState>(ErrorReason::invalid_projected_velocity);
       }
       path_time_rate = std::max(0.0, path_time_rate);
     }
@@ -1127,13 +1121,12 @@ Result<ResolvedStopInitialState> resolve_stop_initial_state(
           : 0.0;
   if (config.max_initial_velocity_deviation_rad_s.has_value() &&
       initial_velocity_deviation > *config.max_initial_velocity_deviation_rad_s) {
-    return err<ResolvedStopInitialState>(
-        "initial_velocity_deviation_exceeds_limit",
-        "soft_on_path observed velocity is not coherent with the accepted path",
-        {{"initial_velocity_deviation_rad_s", format_double(initial_velocity_deviation)},
-         {"max_initial_velocity_deviation_rad_s",
-          format_double(*config.max_initial_velocity_deviation_rad_s)},
-         {"recommended_disposition", "hard_stop"}});
+    StopFailedDetails details;
+    details.initial_velocity_deviation_rad_s = initial_velocity_deviation;
+    details.max_initial_velocity_deviation_rad_s = *config.max_initial_velocity_deviation_rad_s;
+    details.recommended_disposition = RecommendedDisposition::hard_stop;
+    return err<ResolvedStopInitialState>(ErrorReason::initial_velocity_deviation_exceeds_limit,
+                                         std::move(details));
   }
   // A command-anchored lead-in on a measured trip state continues the command
   // at its own rate, the frozen runtime factor (as model authority); the
@@ -1141,9 +1134,7 @@ Result<ResolvedStopInitialState> resolve_stop_initial_state(
   if (command_anchor && !use_model_velocity) {
     if (!std::isfinite(initial_state.runtime_velocity_scale_at_trip) ||
         initial_state.runtime_velocity_scale_at_trip < 0.0) {
-      return err<ResolvedStopInitialState>(
-          "invalid_runtime_velocity_scale_at_trip",
-          "soft_on_path runtime_velocity_scale_at_trip must be finite and >= 0");
+      return err<ResolvedStopInitialState>(ErrorReason::invalid_runtime_velocity_scale_at_trip);
     }
     path_time_rate = std::min(1.0, initial_state.runtime_velocity_scale_at_trip);
   }
@@ -1165,8 +1156,8 @@ Result<SoftOnPathResolvedInitialStateDTO> resolve_soft_on_path_stop_initial_stat
   const double return_cursor =
       config.spring_back_return_path_time_s.value_or(value.command_path_time_s);
   if (!std::isfinite(return_cursor))
-    return Result<SoftOnPathResolvedInitialStateDTO>::Err(ErrorDTO{
-        "spring_back_return_cursor_invalid", "Spring-back return cursor must be finite", {}});
+    return Result<SoftOnPathResolvedInitialStateDTO>::Err(
+        MakeError("spring_back_return_cursor_invalid"));
   const auto at_return = value.cursor.sample(return_cursor);
   const auto joints = accepted_trajectory.joint_names.size();
   return Result<SoftOnPathResolvedInitialStateDTO>::Ok(
@@ -1212,12 +1203,10 @@ Result<SoftOnPathStopPlanDTO> plan_soft_on_path_stop(
       // completion (handled by the short-path check below).
       if (!min_stop.value().reaches_rest_on_path &&
           !stop_profile.allow_natural_completion_on_short_path) {
-        return err(
-            "soft_on_path_cannot_stop_on_path_within_budget",
-            "soft_on_path cannot bring the robot to rest on the remaining path "
-            "within the per-joint deceleration budget; escalate to hard stop",
-            {{"min_stop_distance_path_s", format_double(min_stop.value().stop_distance_path_s)},
-             {"recommended_disposition", "hard_stop"}});
+        StopFailedDetails details;
+        details.min_stop_distance_path_s = min_stop.value().stop_distance_path_s;
+        details.recommended_disposition = RecommendedDisposition::hard_stop;
+        return err(ErrorReason::soft_on_path_cannot_stop_on_path_within_budget, std::move(details));
       }
       // Requested time shorter than the fastest feasible on-path stop (T_min):
       // physically infeasible under these limits, so escalate to a hard stop
@@ -1226,12 +1215,11 @@ Result<SoftOnPathStopPlanDTO> plan_soft_on_path_stop(
       // profile.)
       if (min_stop.value().reaches_rest_on_path &&
           *stop_profile.deceleration_time_s + kEpsilon < min_stop.value().min_stop_time_s) {
-        return err("soft_on_path_deceleration_time_infeasible",
-                   "soft_on_path deceleration_time_s is shorter than the minimum "
-                   "budget-respecting on-path stop time; escalate to hard stop",
-                   {{"deceleration_time_s", format_double(*stop_profile.deceleration_time_s)},
-                    {"min_stop_time_s", format_double(min_stop.value().min_stop_time_s)},
-                    {"recommended_disposition", "hard_stop"}});
+        StopFailedDetails details;
+        details.deceleration_time_s = *stop_profile.deceleration_time_s;
+        details.min_stop_time_s = min_stop.value().min_stop_time_s;
+        details.recommended_disposition = RecommendedDisposition::hard_stop;
+        return err(ErrorReason::soft_on_path_deceleration_time_infeasible, std::move(details));
       }
     }
   }
@@ -1242,20 +1230,18 @@ Result<SoftOnPathStopPlanDTO> plan_soft_on_path_stop(
   const double handoff_path_time = seam_cursor_s + path_time_rate * config.stop_traj_delta_s;
   const double stop_path_time = handoff_path_time + 0.5 * path_time_rate * effective_ramp_s;
   if (stop_path_time > path_end_s + kEpsilon) {
-    InterruptStructuredValue details{
-        {"projected_time_from_start_s", format_double(projection.time_from_start_s)},
-        {"stop_path_time_s", format_double(stop_path_time)},
-        {"trajectory_end_time_s", format_double(path_end_s)}};
+    StopFailedDetails details;
+    details.projected_time_from_start_s = projection.time_from_start_s;
+    details.stop_path_time_s = stop_path_time;
+    details.trajectory_end_time_s = path_end_s;
     // main's natural-completion predicate: the ramp overruns the
     // accepted path end. Decided here, once; spring-back does not re-check it.
     if (stop_profile.allow_natural_completion_on_short_path) {
-      details["recommended_disposition"] = interrupt_structured_string("natural_completion");
+      details.recommended_disposition = RecommendedDisposition::natural_completion;
     } else {
-      details["recommended_fallback"] = interrupt_structured_string("spring_back_hold");
+      details.recommended_fallback = RecommendedFallback::spring_back_hold;
     }
-    return err_structured("soft_on_path_remaining_time_short",
-                          "soft_on_path stop ramp would pass the accepted trajectory end",
-                          std::move(details));
+    return err(ErrorReason::soft_on_path_remaining_time_short, std::move(details));
   }
 
   // Authored jerk verbatim, else main's default for this ramp, derived
@@ -1356,15 +1342,12 @@ Result<SoftOnPathStopPlanDTO> plan_soft_on_path_stop(
     return base;
   };
   auto try_jerk_limited_retimer =
-      [&](std::string trigger_reason,
-          InterruptStructuredValue trigger_details) -> Result<SoftOnPathStopPlanDTO> {
-    trigger_details["handoff_path_time_s"] = format_double(handoff_path_time);
+      [&](const ErrorReason trigger_reason,
+          StopFailedDetails trigger_details) -> Result<SoftOnPathStopPlanDTO> {
+    trigger_details.handoff_path_time_s = handoff_path_time;
     if (!config.jerk_limits_enabled) {
-      trigger_details["recommended_disposition"] = interrupt_structured_string("hard_stop");
-      return err_structured(std::move(trigger_reason),
-                            "Controlled Stop ramp cannot meet its path/acceleration constraints; "
-                            "advance the declared fallback chain",
-                            std::move(trigger_details));
+      trigger_details.recommended_disposition = RecommendedDisposition::hard_stop;
+      return err(trigger_reason, std::move(trigger_details));
     }
     auto retimed = compute_jerk_limited_stop_profile(
         accepted_trajectory, handoff_path_time, path_time_rate, 0.0, effective_ramp_s,
@@ -1386,7 +1369,8 @@ Result<SoftOnPathStopPlanDTO> plan_soft_on_path_stop(
         ali_plan.forward_stop_path_time_s = ali_profile.samples.back().path_time_s;
         ali_plan.diagnostics["soft_on_path_retimer"] =
             interrupt_structured_string("ali_backtracking");
-        ali_plan.diagnostics["retimer_trigger_reason"] = trigger_reason;
+        ali_plan.diagnostics["retimer_trigger_reason"] =
+            std::string(link::EnumNameErrorReason(trigger_reason));
         ali_plan.diagnostics["prior_retimer"] = interrupt_structured_string("jerk_limited");
         ali_plan.diagnostics["prior_retimer_validation_failure_reason"] =
             profile.validation_failure_reason;
@@ -1421,40 +1405,33 @@ Result<SoftOnPathStopPlanDTO> plan_soft_on_path_stop(
             std::to_string(ali_plan.replacement_trajectory.waypoints.size());
         return Result<SoftOnPathStopPlanDTO>::Ok(std::move(ali_plan));
       }
-      trigger_details["reason"] =
-          interrupt_structured_string("soft_on_path_retimer_not_dispatchable");
-      trigger_details["trigger_reason"] = trigger_reason;
-      trigger_details["retimer_validation_failure_reason"] = profile.validation_failure_reason;
-      trigger_details["retimer_achieved_stop_time_s"] = format_double(profile.achieved_stop_time_s);
-      trigger_details["retimer_used_backward_envelope"] =
-          interrupt_structured_bool(profile.used_backward_envelope);
-      trigger_details["retimer_reaches_rest_on_path"] =
-          interrupt_structured_bool(profile.reaches_rest_on_path);
-      trigger_details["retimer_hits_target_time"] =
-          interrupt_structured_bool(profile.hits_target_time);
-      trigger_details["ali_validation_failure_reason"] = ali_profile.validation_failure_reason;
-      trigger_details["ali_achieved_stop_time_s"] = format_double(ali_profile.achieved_stop_time_s);
-      trigger_details["ali_motion_stop_time_s"] = format_double(ali_profile.motion_stop_time_s);
-      trigger_details["ali_hold_time_s"] = format_double(
-          std::max(0.0, ali_profile.achieved_stop_time_s - ali_profile.motion_stop_time_s));
-      trigger_details["ali_backtracking_iterations"] =
-          std::to_string(ali_profile.backtracking_iterations);
-      trigger_details["ali_reaches_rest_on_path"] =
-          interrupt_structured_bool(ali_profile.reaches_rest_on_path);
-      trigger_details["ali_hits_target_time"] =
-          interrupt_structured_bool(ali_profile.hits_target_time);
-      trigger_details["recommended_disposition"] = interrupt_structured_string("hard_stop");
-      return err_structured("soft_on_path_retimer_not_dispatchable",
-                            "soft_on_path fixed ramp exceeded a limit and the jerk-limited "
-                            "retimer plus ALI backtracking could not prove a dispatchable "
-                            "replacement; escalate to hard stop",
-                            std::move(trigger_details));
+      trigger_details.trigger_reason = trigger_reason;
+      auto retimer = std::make_unique<link::ErrorDetailsStopFailureRetimerT>();
+      retimer->validation_failure_reason = profile.validation_failure_reason;
+      retimer->achieved_stop_time_s = profile.achieved_stop_time_s;
+      retimer->used_backward_envelope = profile.used_backward_envelope;
+      retimer->reaches_rest_on_path = profile.reaches_rest_on_path;
+      retimer->hits_target_time = profile.hits_target_time;
+      trigger_details.retimer = std::move(retimer);
+      auto ali_failure = std::make_unique<link::ErrorDetailsStopFailureAliT>();
+      ali_failure->validation_failure_reason = ali_profile.validation_failure_reason;
+      ali_failure->achieved_stop_time_s = ali_profile.achieved_stop_time_s;
+      ali_failure->motion_stop_time_s = ali_profile.motion_stop_time_s;
+      ali_failure->hold_time_s =
+          std::max(0.0, ali_profile.achieved_stop_time_s - ali_profile.motion_stop_time_s);
+      ali_failure->backtracking_iterations = ali_profile.backtracking_iterations;
+      ali_failure->reaches_rest_on_path = ali_profile.reaches_rest_on_path;
+      ali_failure->hits_target_time = ali_profile.hits_target_time;
+      trigger_details.ali = std::move(ali_failure);
+      trigger_details.recommended_disposition = RecommendedDisposition::hard_stop;
+      return err(ErrorReason::soft_on_path_retimer_not_dispatchable, std::move(trigger_details));
     }
 
     SoftOnPathStopPlanDTO retimed_plan = base_plan_before_ramp();
     retimed_plan.forward_stop_path_time_s = profile.samples.back().path_time_s;
     retimed_plan.diagnostics["soft_on_path_retimer"] = interrupt_structured_string("jerk_limited");
-    retimed_plan.diagnostics["retimer_trigger_reason"] = trigger_reason;
+    retimed_plan.diagnostics["retimer_trigger_reason"] =
+        std::string(link::EnumNameErrorReason(trigger_reason));
     retimed_plan.diagnostics["retimer_achieved_stop_time_s"] =
         format_double(profile.achieved_stop_time_s);
     retimed_plan.diagnostics["retimer_target_decel_path_rate"] =
@@ -1521,16 +1498,18 @@ Result<SoftOnPathStopPlanDTO> plan_soft_on_path_stop(
       const auto& previous = plan.replacement_trajectory.waypoints.back();
       if (const auto failure =
               segment_limit_failure(previous, wp, accel_limits, jerk_limits_by_index)) {
+        StopFailedDetails details;
+        details.joint = accepted_trajectory.joint_names[failure->joint];
+        details.interpolation_check = interpolation_check(*failure);
+        details.segment_start_s = previous.time_from_start_s;
+        details.segment_end_s = wp.time_from_start_s;
+        details.peak_value = failure->peak;
+        details.limit = failure->limit;
         return try_jerk_limited_retimer(
-            failure->is_jerk()           ? "soft_on_path_jerk_limit_exceeded"
-            : failure->is_acceleration() ? "soft_on_path_acceleration_limit_exceeded"
-                                         : "soft_on_path_interpolation_invalid",
-            {{"joint", accepted_trajectory.joint_names[failure->joint]},
-             {"interpolation_check", failure->reason},
-             {"segment_start_s", format_double(previous.time_from_start_s)},
-             {"segment_end_s", format_double(wp.time_from_start_s)},
-             {"peak_value", format_double(failure->peak)},
-             {"limit", format_double(failure->limit)}});
+            failure->is_jerk()           ? ErrorReason::soft_on_path_jerk_limit_exceeded
+            : failure->is_acceleration() ? ErrorReason::soft_on_path_acceleration_limit_exceeded
+                                         : ErrorReason::soft_on_path_interpolation_invalid,
+            std::move(details));
       }
     }
     plan.path_deviation_max_rad = std::max(plan.path_deviation_max_rad, projection.distance_rad);
@@ -1550,49 +1529,49 @@ Result<SoftOnPathStopPlanDTO> plan_spring_back_on_path_stop(
     const TrajectoryDTO& accepted_trajectory, const MotionInterruptStopProfileDTO& stop_profile,
     const SoftOnPathInitialStateDTO& initial_state, const SoftOnPathPlannerConfig& config) {
   if (stop_profile.stop_mode != MotionInterruptStopMode::kSpringBackHold) {
-    return err("stop_mode_not_spring_back_hold",
-               "spring_back_hold planner called for a non-spring_back_hold profile",
-               {{"recommended_disposition", "hard_stop"}});
+    StopFailedDetails details;
+    details.recommended_disposition = RecommendedDisposition::hard_stop;
+    return err(ErrorReason::stop_mode_not_spring_back_hold, std::move(details));
   }
   // As main: the deceleration time is required here. Its default is filled
   // in once, when the profile is loaded, not by the planner.
   if (!stop_profile.deceleration_time_s || !finite_positive(*stop_profile.deceleration_time_s)) {
-    return err("spring_back_deceleration_time_required",
-               "spring_back_hold requires a positive deceleration_time_s",
-               {{"recommended_disposition", "hard_stop"}});
+    StopFailedDetails details;
+    details.recommended_disposition = RecommendedDisposition::hard_stop;
+    return err(ErrorReason::spring_back_deceleration_time_required, std::move(details));
   }
   if (!std::isfinite(config.stop_traj_delta_s) || config.stop_traj_delta_s < 0.0) {
-    return err("invalid_stop_traj_delta_s",
-               "spring_back_hold stop_traj_delta_s must be finite and >= 0",
-               {{"recommended_disposition", "hard_stop"}});
+    StopFailedDetails details;
+    details.recommended_disposition = RecommendedDisposition::hard_stop;
+    return err(ErrorReason::invalid_stop_traj_delta_s, std::move(details));
   }
   if (!finite_positive(config.sample_period_s)) {
-    return err("invalid_sample_period_s",
-               "spring_back_hold sample_period_s must be finite and positive",
-               {{"recommended_disposition", "hard_stop"}});
+    StopFailedDetails details;
+    details.recommended_disposition = RecommendedDisposition::hard_stop;
+    return err(ErrorReason::invalid_sample_period_s, std::move(details));
   }
   if (config.stop_deadline_s.has_value() && !finite_positive(*config.stop_deadline_s)) {
-    return err("invalid_stop_deadline_s",
-               "spring_back_hold stop_deadline_s must be finite and positive when present",
-               {{"recommended_disposition", "hard_stop"}});
+    StopFailedDetails details;
+    details.recommended_disposition = RecommendedDisposition::hard_stop;
+    return err(ErrorReason::invalid_stop_deadline_s, std::move(details));
   }
 
   const auto valid_shape = validate_trajectory_shape(accepted_trajectory);
   if (!valid_shape.ok()) return Result<SoftOnPathStopPlanDTO>::Err(valid_shape.error());
   if (const auto bounds_error = runtime_scale_bounds_error(accepted_trajectory)) {
-    return err(bounds_error->first, bounds_error->second,
-               {{"recommended_disposition", "hard_stop"}});
+    StopFailedDetails details;
+    details.recommended_disposition = RecommendedDisposition::hard_stop;
+    return err(*bounds_error, std::move(details));
   }
   const double total_time_s = *stop_profile.deceleration_time_s;
   const double phase_time_s = 0.5 * total_time_s;
   if (phase_time_s <= config.stop_traj_delta_s + kEpsilon) {
-    return err("spring_back_phase_time_not_larger_than_handoff",
-               "spring_back_hold deceleration_time_s must leave room for the "
-               "command-frame lead-in inside the forward half",
-               {{"recommended_disposition", "hard_stop"},
-                {"deceleration_time_s", format_double(total_time_s)},
-                {"forward_phase_time_s", format_double(phase_time_s)},
-                {"stop_traj_delta_s", format_double(config.stop_traj_delta_s)}});
+    StopFailedDetails details;
+    details.recommended_disposition = RecommendedDisposition::hard_stop;
+    details.deceleration_time_s = total_time_s;
+    details.forward_phase_time_s = phase_time_s;
+    details.stop_traj_delta_s = config.stop_traj_delta_s;
+    return err(ErrorReason::spring_back_phase_time_not_larger_than_handoff, std::move(details));
   }
   const double deadline_s = config.stop_deadline_s.value_or(total_time_s);
 
@@ -1610,20 +1589,38 @@ Result<SoftOnPathStopPlanDTO> plan_spring_back_on_path_stop(
   auto forward =
       plan_soft_on_path_stop(accepted_trajectory, forward_profile, initial_state, config);
   if (!forward.ok()) {
+    // The forward phase's own error, marked as the spring-back's forward
+    // phase with the hard-stop recommendation (its code: the planner's, or
+    // invalid_request from the input checks).
     ErrorDTO error = forward.error();
-    error.message = "spring_back_hold forward on-path deceleration failed: " + error.message;
-    error.details["spring_back_phase"] = "forward_deceleration";
-    error.details["requested_stop_mode"] = "spring_back_hold";
-    error.details["recommended_disposition"] = "hard_stop";
-    error.details.erase("recommended_fallback");
+    if (auto* details = DetailsOf<StopFailedDetails>(error);
+        details != nullptr || error.code == kErrorMotionInterruptBackendStopFailed) {
+      if (details == nullptr) {
+        error.details.Set(StopFailedDetails{});
+        details = DetailsOf<StopFailedDetails>(error);
+      }
+      details->spring_back_phase = SpringBackPhase::forward_deceleration;
+      details->requested_stop_mode = RequestedStopMode::spring_back_hold;
+      details->recommended_disposition = RecommendedDisposition::hard_stop;
+      details->recommended_fallback.reset();
+    } else {
+      auto* request = DetailsOf<InvalidRequestDetails>(error);
+      if (request == nullptr) {
+        error.details.Set(InvalidRequestDetails{});
+        request = DetailsOf<InvalidRequestDetails>(error);
+      }
+      request->spring_back_phase = InvalidRequestSpringBackPhase::forward_deceleration;
+      request->requested_stop_mode = InvalidRequestRequestedStopMode::spring_back_hold;
+      request->recommended_disposition = InvalidRequestRecommendedDisposition::hard_stop;
+    }
     return Result<SoftOnPathStopPlanDTO>::Err(std::move(error));
   }
 
   SoftOnPathStopPlanDTO plan = std::move(forward.value());
   if (plan.replacement_trajectory.waypoints.empty()) {
-    return err("spring_back_forward_plan_empty",
-               "spring_back_hold forward phase produced no waypoints",
-               {{"recommended_disposition", "hard_stop"}});
+    StopFailedDetails details;
+    details.recommended_disposition = RecommendedDisposition::hard_stop;
+    return err(ErrorReason::spring_back_forward_plan_empty, std::move(details));
   }
 
   // At-rest join (fixes main's overlap of the two halves): braking
@@ -1639,9 +1636,9 @@ Result<SoftOnPathStopPlanDTO> plan_spring_back_on_path_stop(
              std::all_of(values.begin(), values.end(), [](double value) { return value == 0.0; });
     };
     if (!is_rest(forward_end.velocities_rad_s) || !is_rest(forward_end.accelerations_rad_s2)) {
-      return err("spring_back_forward_phase_not_at_rest",
-                 "spring_back_hold cannot join its return to an unsettled forward profile",
-                 {{"recommended_disposition", "hard_stop"}});
+      StopFailedDetails details;
+      details.recommended_disposition = RecommendedDisposition::hard_stop;
+      return err(ErrorReason::spring_back_forward_phase_not_at_rest, std::move(details));
     }
     if (forward_end.time_from_start_s < phase_time_s - kEpsilon) {
       auto hold = forward_end;
@@ -1658,14 +1655,13 @@ Result<SoftOnPathStopPlanDTO> plan_spring_back_on_path_stop(
   const auto checked_return_start =
       detail::spring_back_return_start_s(return_start_s, phase_time_s, phase_time_s, deadline_s);
   if (!checked_return_start) {
-    return err("spring_back_stop_deadline_exceeded",
-               "spring_back_hold forward braking ended too late for the return to finish "
-               "within the Stop deadline",
-               {{"recommended_disposition", "hard_stop"},
-                {"spring_back_phase", "forward_deceleration"},
-                {"forward_end_s", format_double(return_start_s)},
-                {"return_time_s", format_double(phase_time_s)},
-                {"stop_deadline_s", format_double(deadline_s)}});
+    StopFailedDetails details;
+    details.recommended_disposition = RecommendedDisposition::hard_stop;
+    details.spring_back_phase = SpringBackPhase::forward_deceleration;
+    details.forward_end_s = return_start_s;
+    details.return_time_s = phase_time_s;
+    details.stop_deadline_s = deadline_s;
+    return err(ErrorReason::spring_back_stop_deadline_exceeded, std::move(details));
   }
   return_start_s = *checked_return_start;
 
@@ -1675,27 +1671,28 @@ Result<SoftOnPathStopPlanDTO> plan_spring_back_on_path_stop(
   const double stop_path_time_s = plan.forward_stop_path_time_s;
   double return_distance_s = stop_path_time_s - trip_path_time_s;
   if (!std::isfinite(return_distance_s) || return_distance_s < -kEpsilon) {
-    return err("spring_back_invalid_return_distance",
-               "spring_back_hold forward stop point is behind the trip point",
-               {{"recommended_disposition", "hard_stop"},
-                {"trip_path_time_s", format_double(trip_path_time_s)},
-                {"stop_path_time_s", format_double(stop_path_time_s)}});
+    StopFailedDetails details;
+    details.recommended_disposition = RecommendedDisposition::hard_stop;
+    details.trip_path_time_s = trip_path_time_s;
+    details.stop_path_time_s = stop_path_time_s;
+    return err(ErrorReason::spring_back_invalid_return_distance, std::move(details));
   }
   return_distance_s = std::max(0.0, return_distance_s);
 
   const auto typed_acceleration_limits = angular_deceleration_limits(stop_profile);
   if (!typed_acceleration_limits.has_value()) {
-    return err("spring_back_coordinate_kind_unsupported",
-               "legacy angular planner cannot consume a linear coordinate",
-               {{"recommended_disposition", "hard_stop"}});
+    StopFailedDetails details;
+    details.recommended_disposition = RecommendedDisposition::hard_stop;
+    return err(ErrorReason::spring_back_coordinate_kind_unsupported, std::move(details));
   }
   const auto& per_joint_max_deceleration_rad_s2 = *typed_acceleration_limits;
   for (const auto& joint_name : accepted_trajectory.joint_names) {
     const auto accel_it = per_joint_max_deceleration_rad_s2.find(joint_name);
     if (accel_it == per_joint_max_deceleration_rad_s2.end() || !finite_positive(accel_it->second)) {
-      return err("missing_joint_deceleration_limit",
-                 "spring_back_hold requires positive per-joint acceleration limits",
-                 {{"recommended_disposition", "hard_stop"}, {"joint", joint_name}});
+      StopFailedDetails details;
+      details.recommended_disposition = RecommendedDisposition::hard_stop;
+      details.joint = joint_name;
+      return err(ErrorReason::missing_joint_deceleration_limit, std::move(details));
     }
   }
   // The return half uses main's own default reference, the half time.
@@ -1724,12 +1721,13 @@ Result<SoftOnPathStopPlanDTO> plan_spring_back_on_path_stop(
     const auto& points = plan.replacement_trajectory.waypoints;
     if (const auto failure =
             segment_limit_failure(points[*adjusted_forward_end - 1], points[*adjusted_forward_end],
-                                  accel_limits, forward_jerk_by_index))
-      return err("spring_back_forward_interpolation_invalid",
-                 "spring_back_hold forward phase is invalid at its exact return boundary",
-                 {{"recommended_disposition", "hard_stop"},
-                  {"spring_back_phase", "forward_deceleration"},
-                  {"interpolation_check", failure->reason}});
+                                  accel_limits, forward_jerk_by_index)) {
+      StopFailedDetails details;
+      details.recommended_disposition = RecommendedDisposition::hard_stop;
+      details.spring_back_phase = SpringBackPhase::forward_deceleration;
+      details.interpolation_check = interpolation_check(*failure);
+      return err(ErrorReason::spring_back_forward_interpolation_invalid, std::move(details));
+    }
   }
 
   // Return to the trip point in the same half-time. main's quintic peaks at
@@ -1743,13 +1741,12 @@ Result<SoftOnPathStopPlanDTO> plan_spring_back_on_path_stop(
     shape.ramp_s = phase_time_s - return_distance_s / max_stop_path_rate;
     shape.cruise_s = phase_time_s - 2.0 * shape.ramp_s;
     if (!std::isfinite(shape.ramp_s) || shape.ramp_s <= kEpsilon || shape.cruise_s < -kEpsilon) {
-      return err("spring_back_return_rate_cap_infeasible",
-                 "spring_back_hold cannot return to the trip point within its half-time at the "
-                 "certified Stop path rate",
-                 {{"recommended_disposition", "hard_stop"},
-                  {"spring_back_phase", "reverse_return"},
-                  {"return_distance_path_s", format_double(return_distance_s)},
-                  {"max_stop_path_rate", format_double(max_stop_path_rate)}});
+      StopFailedDetails details;
+      details.recommended_disposition = RecommendedDisposition::hard_stop;
+      details.spring_back_phase = SpringBackPhase::reverse_return;
+      details.return_distance_path_s = return_distance_s;
+      details.max_stop_path_rate = max_stop_path_rate;
+      return err(ErrorReason::spring_back_return_rate_cap_infeasible, std::move(details));
     }
     shape.cruise_s = std::max(0.0, shape.cruise_s);
   }
@@ -1801,18 +1798,20 @@ Result<SoftOnPathStopPlanDTO> plan_spring_back_on_path_stop(
     const auto& previous = plan.replacement_trajectory.waypoints.back();
     if (const auto failure =
             segment_limit_failure(previous, wp, accel_limits, jerk_limits_by_index)) {
-      return err(failure->is_jerk()           ? "spring_back_return_jerk_limit_exceeded"
-                 : failure->is_acceleration() ? "spring_back_return_acceleration_limit_exceeded"
-                                              : "spring_back_return_interpolation_invalid",
-                 "spring_back_hold return interpolation exceeds a per-joint limit",
-                 {{"recommended_disposition", "hard_stop"},
-                  {"spring_back_phase", "reverse_return"},
-                  {"joint", accepted_trajectory.joint_names[failure->joint]},
-                  {"interpolation_check", failure->reason},
-                  {"segment_start_s", format_double(previous.time_from_start_s)},
-                  {"segment_end_s", format_double(wp.time_from_start_s)},
-                  {"peak_value", format_double(failure->peak)},
-                  {"limit", format_double(failure->limit)}});
+      StopFailedDetails details;
+      details.recommended_disposition = RecommendedDisposition::hard_stop;
+      details.spring_back_phase = SpringBackPhase::reverse_return;
+      details.joint = accepted_trajectory.joint_names[failure->joint];
+      details.interpolation_check = interpolation_check(*failure);
+      details.segment_start_s = previous.time_from_start_s;
+      details.segment_end_s = wp.time_from_start_s;
+      details.peak_value = failure->peak;
+      details.limit = failure->limit;
+      return err(failure->is_jerk() ? ErrorReason::spring_back_return_jerk_limit_exceeded
+                 : failure->is_acceleration()
+                     ? ErrorReason::spring_back_return_acceleration_limit_exceeded
+                     : ErrorReason::spring_back_return_interpolation_invalid,
+                 std::move(details));
     }
     plan.replacement_trajectory.waypoints.push_back(std::move(wp));
     plan.replacement_path_time_s.push_back(path_time);
@@ -1843,16 +1842,18 @@ Result<SoftOnPathStopPlanDTO> plan_spring_back_on_path_stop(
 }
 
 bool soft_on_path_error_recommends_natural_completion(const ErrorDTO& error) {
-  const auto reason_it = error.details.find("reason");
-  const auto disposition_it = error.details.find("recommended_disposition");
-  return reason_it != error.details.end() &&
-         reason_it->second == "soft_on_path_remaining_time_short" &&
-         disposition_it != error.details.end() && disposition_it->second == "natural_completion";
+  const auto* details = DetailsOf<StopFailedDetails>(error);
+  return HasReason(error, ErrorReason::soft_on_path_remaining_time_short) && details != nullptr &&
+         details->recommended_disposition == RecommendedDisposition::natural_completion;
 }
 
 bool soft_on_path_error_recommends_hard_stop(const ErrorDTO& error) {
-  const auto disposition_it = error.details.find("recommended_disposition");
-  return disposition_it != error.details.end() && disposition_it->second == "hard_stop";
+  if (const auto* details = DetailsOf<StopFailedDetails>(error))
+    return details->recommended_disposition == RecommendedDisposition::hard_stop;
+  // The spring-back's forward phase marks its input-check failures too.
+  const auto* request = DetailsOf<InvalidRequestDetails>(error);
+  return request != nullptr &&
+         request->recommended_disposition == InvalidRequestRecommendedDisposition::hard_stop;
 }
 
 Result<double> measure_soft_on_path_path_deviation(const TrajectoryDTO& accepted_trajectory,
@@ -1869,10 +1870,8 @@ Result<double> measure_soft_on_path_path_deviation(const TrajectoryDTO& accepted
   const Projection projection =
       project_to_path(accepted_trajectory, ordered_state_result.value().positions);
   if (!std::isfinite(projection.distance_rad)) {
-    return Result<double>::Err(
-        ErrorDTO{std::string(to_string(ErrorCode::kMotionInterruptStopStateInvalid)),
-                 "soft_on_path could not project observed feedback onto the accepted path",
-                 {{"reason", "path_deviation_projection_failed"}}});
+    return Result<double>::Err(MakeError(ErrorCode::kMotionInterruptStopStateInvalid,
+                                         ErrorReason::path_deviation_projection_failed));
   }
   return Result<double>::Ok(projection.distance_rad);
 }
@@ -1885,26 +1884,24 @@ Result<SoftOnPathMinStopTimeDTO> compute_soft_on_path_min_stop_time(
   if (!valid_shape.ok()) {
     return Result<SoftOnPathMinStopTimeDTO>::Err(valid_shape.error());
   }
-  auto invalid = [](std::string reason, std::string message) {
+  auto invalid = [](const ErrorReason reason, InvalidRequestDetails details = {}) {
     return Result<SoftOnPathMinStopTimeDTO>::Err(
-        ErrorDTO{std::string(to_string(ErrorCode::kInvalidRequest)),
-                 std::move(message),
-                 {{"reason", std::move(reason)}}});
+        MakeError(ErrorCode::kInvalidRequest, reason, std::move(details)));
   };
   if (!std::isfinite(trip_path_rate) || trip_path_rate < 0.0) {
-    return invalid("invalid_trip_path_rate", "trip_path_rate must be finite and non-negative");
+    return invalid(ErrorReason::invalid_trip_path_rate);
   }
   if (!finite_positive(integration_step_s)) {
-    return invalid("invalid_integration_step_s", "integration_step_s must be finite and positive");
+    return invalid(ErrorReason::invalid_integration_step_s);
   }
   const size_t joint_count = accepted_trajectory.joint_names.size();
   std::vector<double> max_decel(joint_count, 0.0);
   for (size_t j = 0; j < joint_count; ++j) {
     const auto it = per_joint_max_deceleration_rad_s2.find(accepted_trajectory.joint_names[j]);
     if (it == per_joint_max_deceleration_rad_s2.end() || !finite_positive(it->second)) {
-      return invalid("missing_per_joint_max_deceleration",
-                     "per-joint max deceleration missing or non-positive for " +
-                         accepted_trajectory.joint_names[j]);
+      InvalidRequestDetails details;
+      details.joint = accepted_trajectory.joint_names[j];
+      return invalid(ErrorReason::missing_per_joint_max_deceleration, std::move(details));
     }
     max_decel[j] = it->second;
   }
@@ -1913,9 +1910,7 @@ Result<SoftOnPathMinStopTimeDTO> compute_soft_on_path_min_stop_time(
   const double path_end_s = accepted_trajectory.waypoints.back().time_from_start_s;
   if (!std::isfinite(trip_path_time_s) || trip_path_time_s < path_start_s - kEpsilon ||
       trip_path_time_s > path_end_s + kEpsilon) {
-    return invalid("invalid_trip_path_time",
-                   "trip_path_time_s must be finite and inside the accepted "
-                   "trajectory time range");
+    return invalid(ErrorReason::invalid_trip_path_time);
   }
   SoftOnPathMinStopTimeDTO out;
   out.stop_path_time_s = trip_path_time_s;
@@ -2024,31 +2019,24 @@ Result<JerkLimitedStopProfileDTO> compute_jerk_limited_stop_profile(
   if (!valid_shape.ok()) {
     return Result<JerkLimitedStopProfileDTO>::Err(valid_shape.error());
   }
-  auto invalid = [](std::string reason, std::string message) {
+  auto invalid = [](const ErrorReason reason, InvalidRequestDetails details = {}) {
     return Result<JerkLimitedStopProfileDTO>::Err(
-        ErrorDTO{std::string(to_string(ErrorCode::kInvalidRequest)),
-                 std::move(message),
-                 {{"reason", std::move(reason)}}});
+        MakeError(ErrorCode::kInvalidRequest, reason, std::move(details)));
   };
   if (!std::isfinite(start_path_rate) || start_path_rate <= 0.0) {
-    return invalid("invalid_start_path_rate",
-                   "jerk-limited retimer requires a positive start_path_rate");
+    return invalid(ErrorReason::invalid_start_path_rate);
   }
   if (!std::isfinite(start_path_rate_accel)) {
-    return invalid("invalid_start_path_rate_accel", "start_path_rate_accel must be finite");
+    return invalid(ErrorReason::invalid_start_path_rate_accel);
   }
   const double path_start_s = accepted_trajectory.waypoints.front().time_from_start_s;
   const double path_end_s = accepted_trajectory.waypoints.back().time_from_start_s;
   if (!std::isfinite(start_path_time_s) || start_path_time_s < path_start_s - kEpsilon ||
       start_path_time_s > path_end_s + kEpsilon) {
-    return invalid("invalid_start_path_time",
-                   "start_path_time_s must be finite and inside the accepted "
-                   "trajectory time range");
+    return invalid(ErrorReason::invalid_start_path_time);
   }
   if (!finite_positive(target_stop_time_s) || !finite_positive(sample_period_s)) {
-    return invalid("invalid_retimer_timing",
-                   "jerk-limited retimer requires positive target_stop_time_s "
-                   "and sample_period_s");
+    return invalid(ErrorReason::invalid_retimer_timing);
   }
   const size_t joint_count = accepted_trajectory.joint_names.size();
   std::vector<double> max_decel(joint_count, 0.0);
@@ -2059,8 +2047,9 @@ Result<JerkLimitedStopProfileDTO> compute_jerk_limited_stop_profile(
     const auto j_it = per_joint_max_jerk_rad_s3.find(name);
     if (d_it == per_joint_max_deceleration_rad_s2.end() || !finite_positive(d_it->second) ||
         j_it == per_joint_max_jerk_rad_s3.end() || !finite_positive(j_it->second)) {
-      return invalid("missing_per_joint_limit",
-                     "per-joint deceleration and jerk limits are required for " + name);
+      InvalidRequestDetails details;
+      details.joint = name;
+      return invalid(ErrorReason::missing_per_joint_limit, std::move(details));
     }
     max_decel[j] = d_it->second;
     max_jerk[j] = j_it->second;

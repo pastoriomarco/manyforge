@@ -64,6 +64,14 @@ enum class RuntimeContactRuleViolation {
 };
 
 const char* runtime_collision_tick_reason_name(RuntimeCollisionTickReason reason) noexcept;
+/// The tick reason as an error reason (`runtime_collision_reason`, OD-518
+/// C-3); nullopt for kNone.
+std::optional<ErrorReason> runtime_collision_tick_error_reason(
+    RuntimeCollisionTickReason reason) noexcept;
+/// The query failure as an error reason (`runtime_query_failure_reason`,
+/// OD-518 C-3); nullopt for kNone.
+std::optional<ErrorReason> runtime_collision_query_failure_error_reason(
+    RuntimeCollisionQueryFailureReason reason) noexcept;
 const char* runtime_collision_query_failure_reason_name(
     RuntimeCollisionQueryFailureReason reason) noexcept;
 const char* runtime_collision_query_prepare_status_name(

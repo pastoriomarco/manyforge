@@ -8,12 +8,14 @@
 #include <manyforge_core/component_coordinator.hpp>
 #include <manyforge_core/execution_event_change_signal.hpp>
 #include <manyforge_core/time/fake_clock.hpp>
+#include <manyforge_core/types/typed_error.hpp>
 #include <memory>
 #include <mutex>
 #include <shared_mutex>
 #include <thread>
 #include <optional>
 #include <string>
+#include <type_traits>
 #include <vector>
 
 namespace manyforge::core {
@@ -47,11 +49,18 @@ ActionResult Outcome(ActionOutcome outcome, std::optional<ActionError> error = s
   return result;
 }
 
-ActionError Error(std::string code, std::string message,
-                  std::optional<std::string> vendor_code = std::nullopt,
+/// Outside (controller) text as an adapter reports it.
+ExternalText Text(std::string text) {
+  ExternalText external;
+  external.text = std::move(text);
+  return external;
+}
+
+ActionError Error(std::string code, std::optional<std::string> vendor_code = std::nullopt,
                   std::optional<std::string> vendor_text = std::nullopt) {
-  return ActionError{std::move(code), std::move(message), std::move(vendor_code),
-                     std::move(vendor_text)};
+  return ActionError{std::move(code), std::nullopt, std::move(vendor_code),
+                     vendor_text ? std::optional(Text(std::move(*vendor_text))) : std::nullopt,
+                     std::nullopt};
 }
 
 ComponentState Observed(ComponentLifecycle lifecycle, ComponentActivity activity,
@@ -59,7 +68,7 @@ ComponentState Observed(ComponentLifecycle lifecycle, ComponentActivity activity
   ComponentState state;
   state.lifecycle = lifecycle;
   state.activity = activity;
-  state.fault = std::move(fault);
+  if (fault) state.fault = std::make_shared<const Fault>(std::move(*fault));
   return state;
 }
 
@@ -176,7 +185,12 @@ class FakeAdapter final : public IComponentAdapter {
   std::vector<ComponentAction> runs_;
   std::optional<ActionResult> finish_;
   ActionResult on_stop_ =
-      Outcome(ActionOutcome::kFailed, Error("adapter_stopped", "stopped", "C2", "e-stop"));
+      Outcome(ActionOutcome::kFailed, [] {
+        auto error = Error("adapter_stopped", "C2", "e-stop");
+        // HOST D-H6: the inner typed error the action failed on.
+        error.cause = AsCause(MakeError("late_cancel_handoff_failed"));
+        return error;
+      }());
   bool running_{};
   bool follows_{true};
   bool shared_owner_recovery_{};
@@ -251,7 +265,7 @@ ActionResult Succeeded() { return Outcome(ActionOutcome::kSucceeded); }
 TEST(ComponentCoordinator, RecoverCannotSucceedWhileStopRemainsObserved) {
   Fixture f;
   auto stopped = Observed(ComponentLifecycle::kPrepared, ComponentActivity::kIdle);
-  stopped.stop = ComponentStop{StopCode::kEstop, "E-stop", "C2", std::nullopt, 0};
+  stopped.stop = ComponentStop{StopCode::kEstop, "C2", std::nullopt, 0};
   f.robot->set_state(std::move(stopped));
   ASSERT_TRUE(f.coordinator.Submit("robot", ComponentAction::kRecover).ok());
   ASSERT_TRUE(f.robot->wait_running());
@@ -416,6 +430,9 @@ TEST(ComponentCoordinator, StopInterruptsTheActionInProgress) {
   ASSERT_TRUE(last->error);
   EXPECT_EQ(last->error->code, "component_action_interrupted_by_stop");
   EXPECT_EQ(last->error->vendor_code, "C2");
+  // The adapter's inner typed error stays the cause (HOST D-H6).
+  ASSERT_TRUE(last->error->cause);
+  EXPECT_EQ(last->error->cause->code, "late_cancel_handoff_failed");
   // Actions stay available after the Stop.
   EXPECT_TRUE(f.coordinator.Submit("robot", ComponentAction::kRecover).ok());
   f.robot->finish(Succeeded());
@@ -447,7 +464,7 @@ TEST(ComponentCoordinator, NamedStopInterruptsOnlyTheNamedComponentsActions) {
 TEST(ComponentCoordinator, UnknownOutcomeIsReportedAndNeverResent) {
   Fixture f;
   f.robot->set_on_stop(
-      Outcome(ActionOutcome::kUnknown, Error("enable_response_missing", "no reply")));
+      Outcome(ActionOutcome::kUnknown, Error("enable_response_missing")));
   ASSERT_TRUE(f.coordinator.Submit("robot", ComponentAction::kEnable).ok());
   ASSERT_TRUE(f.robot->wait_running());
   f.coordinator.InterruptActions();
@@ -483,12 +500,14 @@ TEST(ComponentCoordinator, RefusesUnsupportedActionsBeforeDispatch) {
 TEST(ComponentCoordinator, RefusesAResetPositionWhileTheSimulationIsNotPlaying) {
   Fixture f;
   auto state = Observed(ComponentLifecycle::kEnabled, ComponentActivity::kIdle);
-  state.reason = ComponentStateReason{"simulation_not_playing", "The simulation is not playing"};
+  state.reason = ComponentStateReason{"simulation_not_playing"};
   f.robot->set_state(state);
   const auto refused = f.coordinator.Submit("robot", ComponentAction::kResetPosition);
   ASSERT_FALSE(refused.ok());
   EXPECT_EQ(refused.error().code, "simulation_not_playing");
-  EXPECT_EQ(refused.error().details.at("action"), "reset_position");
+  ASSERT_NE(DetailsOf<link::ErrorDetailsComponentReferenceT>(refused.error()), nullptr);
+  EXPECT_EQ(DetailsOf<link::ErrorDetailsComponentReferenceT>(refused.error())->component_id,
+            "robot");
   EXPECT_TRUE(f.robot->runs().empty());
 
   ASSERT_TRUE(f.coordinator.Submit("robot", ComponentAction::kDisable).ok());
@@ -520,7 +539,7 @@ TEST(ComponentCoordinator, PublishesStatesOnlyOnChange) {
   EXPECT_EQ(f.publications.count(), initial);
 
   f.gripper->set_state(Observed(ComponentLifecycle::kFault, ComponentActivity::kUnknown,
-                                Fault{FaultCode::kCommunication, "link lost", true,
+                                Fault{FaultCode::kCommunication, std::nullopt, true,
                                       FaultOperatorAction::kRecover, std::nullopt, std::nullopt,
                                       {}, 0}));
   f.coordinator.Refresh();
@@ -548,12 +567,16 @@ TEST(ComponentCoordinator, StampsTheUtcTimeOfAFaultAndAStopOnceAndKeepsIt) {
         .count();
   };
   f.clock.set(5'000);
-  auto observed = Observed(ComponentLifecycle::kFault, ComponentActivity::kUnknown,
-                           Fault{FaultCode::kProcessExited, "exited", true,
-                                 FaultOperatorAction::kRecover, std::nullopt, std::nullopt,
-                                 {}, 4'000});
-  observed.fault->details = {{"output_tail", "last line"}};
-  observed.stop = ComponentStop{StopCode::kEstop, "E-stop", "C2", std::nullopt, 5'000};
+  Fault fault{FaultCode::kProcessExited, std::nullopt, true, FaultOperatorAction::kRecover,
+              std::nullopt, std::nullopt, {}, 4'000};
+  fault.external_text = Text("last line");
+  // HOST D-H10: the exit's typed details ride on the fault unchanged.
+  link::ErrorDetailsComponentFaultT exit;
+  exit.pid = 4242;
+  exit.core_dumped = true;
+  fault.details.Set(std::move(exit));
+  auto observed = Observed(ComponentLifecycle::kFault, ComponentActivity::kUnknown, std::move(fault));
+  observed.stop = ComponentStop{StopCode::kEstop, "C2", std::nullopt, 5'000};
   f.robot->set_state(observed);
   const auto before = utc_now();
   f.coordinator.Refresh();
@@ -566,7 +589,10 @@ TEST(ComponentCoordinator, StampsTheUtcTimeOfAFaultAndAStopOnceAndKeepsIt) {
   EXPECT_LE(first.fault->since_utc_ns, after - 1'000);
   EXPECT_GE(first.stop->since_utc_ns, before);
   EXPECT_LE(first.stop->since_utc_ns, after);
-  EXPECT_EQ(first.fault->details, observed.fault->details);
+  EXPECT_EQ(first.fault->external_text, observed.fault->external_text);
+  ASSERT_NE(first.fault->details.Ascomponent_fault(), nullptr);
+  EXPECT_EQ(first.fault->details.Ascomponent_fault()->pid, 4242);
+  EXPECT_EQ(first.fault->details.Ascomponent_fault()->core_dumped, true);
 
   // The same fault and stop keep their UTC times: nothing new is published.
   const auto published = f.publications.count();
@@ -801,7 +827,7 @@ TEST(ComponentCoordinator, ARefusalFromTheAdaptersFactsLeavesNoTrace) {
 
     Result<ComponentActionInProgress> RefusedEnable() {
       auto stopped = Observed(ComponentLifecycle::kPrepared, ComponentActivity::kIdle);
-      stopped.stop = ComponentStop{StopCode::kEstop, "E-stop", "C2", std::nullopt, 0};
+      stopped.stop = ComponentStop{StopCode::kEstop, "C2", std::nullopt, 0};
       robot->set_state(std::move(stopped));
       gated->gate.arm();
       auto submitted = std::async(std::launch::async, [this] {
@@ -817,7 +843,13 @@ TEST(ComponentCoordinator, ARefusalFromTheAdaptersFactsLeavesNoTrace) {
     const auto refused = c.RefusedEnable();
     ASSERT_FALSE(refused.ok());
     EXPECT_EQ(refused.error().code, "component_action_refused");
-    EXPECT_EQ(refused.error().message, "Recovery confirmation is required before Enable");
+    // CHANGED-BY: error-text slice (OD-516/518): the refusal's prose is gone;
+    // its code and its members (the component and the action) say it.
+    const auto* refusal = DetailsOf<link::ErrorDetailsComponentActionT>(refused.error());
+    ASSERT_NE(refusal, nullptr);
+    EXPECT_EQ(refusal->component_id, "robot");
+    EXPECT_EQ(refusal->action,
+              std::remove_cvref_t<decltype(refusal->action.value())>::enable);
     EXPECT_TRUE(c.coordinator.CloseAndDrainActions(std::chrono::steady_clock::now()));
   }
   Case c;
@@ -859,7 +891,7 @@ TEST(ComponentCoordinator, APassHoldingTheOldSetNeverPublishesALeavingComponent)
   static_cast<void>(coordinator.SetComponents({{"robot", gated}}));
   // The process stop: the leaving sensor's stream stops; the pass reads it next.
   sensor->set_state(Observed(ComponentLifecycle::kFault, ComponentActivity::kUnknown,
-                             Fault{FaultCode::kCommunication, "stream stopped", true,
+                             Fault{FaultCode::kCommunication, std::nullopt, true,
                                    FaultOperatorAction::kRecover, std::nullopt, std::nullopt,
                                    {}, 0}));
   gated->gate.open();
@@ -887,7 +919,7 @@ class SlowStopAdapter final : public IComponentAdapter {
     running_ = true;
     changed_.notify_all();
     changed_.wait(lock, stop, [] { return false; });
-    return Outcome(ActionOutcome::kFailed, Error("adapter_stopped", "stopped"));
+    return Outcome(ActionOutcome::kFailed, Error("adapter_stopped"));
   }
   std::vector<Capability> capabilities() const override { return {}; }
   bool wait_running() {
@@ -977,21 +1009,21 @@ TEST(ComponentCoordinator, ApplyAndOwnerRecoverExcludeEachOtherForAffectedMember
 }
 
 Fault RobotControllerFault() {
-  return Fault{FaultCode::kVendorFault, "system real time error", true,
-               FaultOperatorAction::kRecover, "C26", "System Real Time Error",
+  return Fault{FaultCode::kVendorFault, std::nullopt, true,
+               FaultOperatorAction::kRecover, "C26", Text("System Real Time Error"),
                {"lite6_robot", "lite6_io"}, 0};
 }
 
 TEST(ComponentCoordinator, RecoveryPreflightReadsMemberCauseWithoutOwnerMask) {
   RobotControllerFixture f;
   f.owner->set_state(Observed(ComponentLifecycle::kFault, ComponentActivity::kIdle, RobotControllerFault()));
-  Fault member_fault{FaultCode::kStreamStale, "measured joints stale", true,
+  Fault member_fault{FaultCode::kStreamStale, std::nullopt, true,
                      FaultOperatorAction::kRecover, std::nullopt, std::nullopt, {}, 0};
   f.arm->set_state(Observed(ComponentLifecycle::kFault, ComponentActivity::kUnknown, member_fault));
   f.coordinator.Refresh();
   ASSERT_FALSE(f.publications.last()[1].fault);
   const auto preflight = f.coordinator.RecoveryPreflight("lite6_robot");
-  ASSERT_TRUE(preflight.ok()) << preflight.error().message;
+  ASSERT_TRUE(preflight.ok()) << ErrorJson(preflight.error());
   ASSERT_TRUE(preflight.value().owner);
   ASSERT_TRUE(preflight.value().owner->fault);
   EXPECT_EQ(preflight.value().owner->fault->vendor_code, std::optional<std::string>("C26"));
@@ -1011,11 +1043,13 @@ TEST(ComponentCoordinator, RecoveryFactsExcludeSimulatorAndUnknownState) {
   EXPECT_EQ(RecoveryFact(state).eligibility, "excluded");
   state.capabilities.clear();
   state.lifecycle = ComponentLifecycle::kFault;
-  state.fault = RobotControllerFault();
-  state.fault->clearable = false;
+  auto fault = RobotControllerFault();
+  fault.clearable = false;
+  state.fault = std::make_shared<const Fault>(fault);
   EXPECT_EQ(RecoveryFact(state).eligibility, "blocked");
-  state.fault->clearable = true;
-  state.stop = ComponentStop{StopCode::kEstop, "E-stop", "C2", std::nullopt, 0};
+  fault.clearable = true;
+  state.fault = std::make_shared<const Fault>(std::move(fault));
+  state.stop = ComponentStop{StopCode::kEstop, "C2", std::nullopt, 0};
   const auto both = RecoveryFact(state);
   EXPECT_EQ(both.eligibility, "recover");
   EXPECT_EQ(both.stop_code, std::optional<std::string>("estop"));
@@ -1026,7 +1060,7 @@ TEST(ComponentCoordinator, ConfirmedRecoveryEnableRunsOrderedPhasesOnce) {
   RobotControllerFixture f;
   std::vector<std::string> reserved;
   f.owner->set_state(Observed(ComponentLifecycle::kFault, ComponentActivity::kIdle, RobotControllerFault()));
-  Fault fault{FaultCode::kStreamStale, "stale", true, FaultOperatorAction::kRecover,
+  Fault fault{FaultCode::kStreamStale, std::nullopt, true, FaultOperatorAction::kRecover,
               std::nullopt, std::nullopt, {}, 0};
   f.arm->set_state(Observed(ComponentLifecycle::kFault, ComponentActivity::kIdle, fault));
   const auto preflight = f.coordinator.RecoveryPreflight("lite6_robot");
@@ -1035,7 +1069,7 @@ TEST(ComponentCoordinator, ConfirmedRecoveryEnableRunsOrderedPhasesOnce) {
   std::atomic<bool> resnapshotted{false};
   const auto accepted = f.coordinator.SubmitRecoveryEnable(
       "lite6_robot", confirmed, [] { return true; }, [&] { resnapshotted.store(true); return true; });
-  ASSERT_TRUE(accepted.ok()) << accepted.error().message;
+  ASSERT_TRUE(accepted.ok()) << ErrorJson(accepted.error());
   ASSERT_TRUE(f.owner->wait_runs(1));
   EXPECT_EQ(f.coordinator.ReserveForApply({"lite6"}, reserved), std::optional<std::string>("lite6"));
   EXPECT_EQ(f.coordinator.ReserveForApply({"lite6_robot"}, reserved), std::optional<std::string>("lite6_robot"));
@@ -1097,7 +1131,7 @@ TEST(ComponentCoordinator, UnknownOwnerRecoveryNeverEnablesMember) {
 TEST(ComponentCoordinator, PlainEnableRefusesAStoppedRobotController) {
   RobotControllerFixture f;
   auto stopped = Observed(ComponentLifecycle::kPrepared, ComponentActivity::kIdle);
-  stopped.stop = ComponentStop{StopCode::kEstop, "E-stop", "C2", std::nullopt, 0};
+  stopped.stop = ComponentStop{StopCode::kEstop, "C2", std::nullopt, 0};
   f.owner->set_state(std::move(stopped));
   const auto accepted = f.coordinator.Submit("lite6_robot", ComponentAction::kEnable);
   ASSERT_FALSE(accepted.ok());
@@ -1111,7 +1145,7 @@ TEST(ComponentCoordinator, PlainEnableRefusesAStoppedRobotController) {
 TEST(ComponentCoordinator, AStoppedRobotControllersMemberStillPrepares) {
   RobotControllerFixture f;
   auto stopped = Observed(ComponentLifecycle::kPrepared, ComponentActivity::kIdle);
-  stopped.stop = ComponentStop{StopCode::kEstop, "E-stop", "C2", std::nullopt, 0};
+  stopped.stop = ComponentStop{StopCode::kEstop, "C2", std::nullopt, 0};
   f.owner->set_state(std::move(stopped));
   const auto accepted = f.coordinator.Submit("lite6_robot", ComponentAction::kPrepare);
   EXPECT_TRUE(accepted.ok()) << accepted.error().code;
@@ -1165,7 +1199,7 @@ TEST(ComponentCoordinator, ChangedCausesAtSubmitAreAConfirmationChangeNotAStaleG
   const auto stale = f.coordinator.SubmitRecoveryEnable("lite6_robot", confirmed, [] { return false; });
   ASSERT_FALSE(stale.ok());
   EXPECT_EQ(stale.error().code, "stale_generation");
-  Fault changed{FaultCode::kStreamStale, "stale", true, FaultOperatorAction::kRecover,
+  Fault changed{FaultCode::kStreamStale, std::nullopt, true, FaultOperatorAction::kRecover,
                 std::nullopt, std::nullopt, {}, 0};
   f.arm->set_state(Observed(ComponentLifecycle::kFault, ComponentActivity::kUnknown, changed));
   const auto refused = f.coordinator.SubmitRecoveryEnable("lite6_robot", confirmed, [] { return true; });
@@ -1183,7 +1217,7 @@ TEST(ComponentCoordinator, ChangedMemberCauseAfterOwnerRecoveryNeverRunsMember) 
   const auto confirmed = std::vector{RecoveryFact(*preflight.value().owner), RecoveryFact(preflight.value().member)};
   ASSERT_TRUE(f.coordinator.SubmitRecoveryEnable("lite6_robot", confirmed, [] { return true; }).ok());
   ASSERT_TRUE(f.owner->wait_runs(1));
-  Fault changed{FaultCode::kStreamStale, "stale", true, FaultOperatorAction::kRecover,
+  Fault changed{FaultCode::kStreamStale, std::nullopt, true, FaultOperatorAction::kRecover,
                 std::nullopt, std::nullopt, {}, 0};
   f.arm->set_state(Observed(ComponentLifecycle::kFault, ComponentActivity::kUnknown, changed));
   f.owner->finish(Succeeded());
@@ -1198,7 +1232,7 @@ TEST(ComponentCoordinator, ChangedMemberCauseAfterOwnerRecoveryNeverRunsMember) 
 TEST(ComponentCoordinator, MemberCauseClearedByOwnerRecoveryNeedsNoMemberRecover) {
   RobotControllerFixture f;
   f.owner->set_state(Observed(ComponentLifecycle::kFault, ComponentActivity::kIdle, RobotControllerFault()));
-  Fault fault{FaultCode::kStreamStale, "stale", true, FaultOperatorAction::kRecover,
+  Fault fault{FaultCode::kStreamStale, std::nullopt, true, FaultOperatorAction::kRecover,
               std::nullopt, std::nullopt, {}, 0};
   f.arm->set_state(Observed(ComponentLifecycle::kFault, ComponentActivity::kUnknown, fault));
   const auto preflight = f.coordinator.RecoveryPreflight("lite6_robot");
@@ -1235,10 +1269,10 @@ TEST(ComponentCoordinator, MembersCarryTheirOwnerAndRole) {
 TEST(ComponentCoordinator, MembersAreOfflineThroughAnUnusableOwner) {
   RobotControllerFixture f;
   auto offline = Observed(ComponentLifecycle::kOffline, ComponentActivity::kIdle);
-  offline.reason = ComponentStateReason{"shutdown_by_operator", "shut down by the operator"};
+  offline.reason = ComponentStateReason{"shutdown_by_operator"};
   f.owner->set_state(offline);
   f.io->set_state(Observed(ComponentLifecycle::kFault, ComponentActivity::kIdle,
-                           Fault{FaultCode::kStreamStale, "stale", true,
+                           Fault{FaultCode::kStreamStale, std::nullopt, true,
                                  FaultOperatorAction::kRecover, std::nullopt, std::nullopt, {},
                                  0}));
   f.coordinator.Refresh();
@@ -1248,18 +1282,23 @@ TEST(ComponentCoordinator, MembersAreOfflineThroughAnUnusableOwner) {
     EXPECT_FALSE(states[index].fault);
     ASSERT_TRUE(states[index].reason);
     EXPECT_EQ(states[index].reason->code, "owner_unavailable");
-    EXPECT_EQ(states[index].reason->message, "through lite6: shut down by the operator");
+    // CHANGED-BY: error-text slice (OD-516/518): the reason's "through <owner>: <why>"
+    // text is deleted; the reason code says it.
   }
 
   f.owner->set_state(Observed(ComponentLifecycle::kNotPrepared, ComponentActivity::kIdle));
   f.coordinator.Refresh();
-  EXPECT_EQ(f.publications.last()[1].reason->message, "through lite6: not prepared");
+  // CHANGED-BY: error-text slice (OD-516/518): the "through lite6: not prepared" text is
+  // deleted; the reason code stays owner_unavailable.
+  EXPECT_EQ(f.publications.last()[1].reason->code, "owner_unavailable");
 
   f.owner->set_state(Observed(ComponentLifecycle::kFault, ComponentActivity::kIdle, RobotControllerFault()));
   f.coordinator.Refresh();
   states = f.publications.last();
   EXPECT_EQ(states[0].fault->concerns, (std::vector<std::string>{"lite6_robot", "lite6_io"}));
-  EXPECT_EQ(states[1].reason->message, "through lite6: system real time error");
+  // CHANGED-BY: error-text slice (OD-516/518): the "through lite6: <fault>" text is
+  // deleted; the reason code stays owner_unavailable.
+  EXPECT_EQ(states[1].reason->code, "owner_unavailable");
 
   // Usable again: each member shows its own state, nothing to acknowledge.
   f.owner->set_state(Observed(ComponentLifecycle::kPrepared, ComponentActivity::kIdle));
@@ -1276,7 +1315,8 @@ TEST(ComponentCoordinator, MemberActionsWaitForAPreparedOwner) {
   const auto refused = f.coordinator.Submit("lite6_robot", ComponentAction::kEnable);
   ASSERT_FALSE(refused.ok());
   EXPECT_EQ(refused.error().code, "owner_not_prepared");
-  EXPECT_EQ(refused.error().details.at("owner_id"), "lite6");
+  ASSERT_NE(DetailsOf<link::ErrorDetailsOwnerStateT>(refused.error()), nullptr);
+  EXPECT_EQ(DetailsOf<link::ErrorDetailsOwnerStateT>(refused.error())->owner_id, "lite6");
   EXPECT_TRUE(f.arm->runs().empty());
 
   // The owner's own actions stay available.
@@ -1330,7 +1370,6 @@ TEST(ComponentCoordinator, RecoverableSharedOwnerFaultRemainsVisibleOnItsMember)
   f.owner->set_state(Observed(ComponentLifecycle::kNotPrepared, ComponentActivity::kIdle));
   auto fault = RobotControllerFault();
   fault.code = FaultCode::kProcessExited;
-  fault.message = "shared owner failed";
   f.arm->set_state(Observed(ComponentLifecycle::kFault, ComponentActivity::kUnknown, fault));
   f.arm->set_shared_owner_recovery(true);
   f.coordinator.Refresh();
@@ -1352,9 +1391,9 @@ TEST(ComponentCoordinator, StalledMemberKeepsItsOwnFaultWhenOwnerIsAlsoStalled) 
   RobotControllerFixture f;
   auto owner_fault = RobotControllerFault();
   owner_fault.code = FaultCode::kOwnerStalled;
-  owner_fault.message = "owner /robot_controller stalled in task one";
+  owner_fault.since_ns = 1'000;
   auto member_fault = owner_fault;
-  member_fault.message = "owner /epoch stalled in task two";
+  member_fault.since_ns = 2'000;
   f.owner->set_state(Observed(ComponentLifecycle::kFault, ComponentActivity::kUnknown, owner_fault));
   f.arm->set_state(Observed(ComponentLifecycle::kFault, ComponentActivity::kUnknown, member_fault));
   f.arm->set_shared_owner_recovery(false);
@@ -1366,7 +1405,7 @@ TEST(ComponentCoordinator, StalledMemberKeepsItsOwnFaultWhenOwnerIsAlsoStalled) 
   ASSERT_TRUE(arm->fault);
   EXPECT_EQ(arm->lifecycle, ComponentLifecycle::kFault);
   EXPECT_EQ(arm->fault->code, FaultCode::kOwnerStalled);
-  EXPECT_EQ(arm->fault->message, member_fault.message);
+  EXPECT_EQ(arm->fault->since_ns, member_fault.since_ns);
 }
 
 TEST(ComponentCoordinator, OwnersOfferNoEnableOrDisable) {
@@ -1441,7 +1480,7 @@ TEST(ComponentCoordinator, AFailedMemberDisableEndsTheOwnersPowerAction) {
   RobotControllerFixture f;
   ASSERT_TRUE(f.coordinator.Submit("lite6", ComponentAction::kReboot).ok());
   ASSERT_TRUE(f.arm->wait_running());
-  f.arm->finish(Outcome(ActionOutcome::kFailed, Error("ros2_control_refused", "refused")));
+  f.arm->finish(Outcome(ActionOutcome::kFailed, Error("ros2_control_refused")));
   const auto owner = f.publications.wait_last_action("lite6");
   ASSERT_TRUE(owner);
   EXPECT_EQ(owner->action, ComponentAction::kReboot);
@@ -1460,7 +1499,9 @@ TEST(ComponentCoordinator, AnOwnersPowerActionWaitsForItsMembersActions) {
   const auto refused = f.coordinator.Submit("lite6", ComponentAction::kPowerOff);
   ASSERT_FALSE(refused.ok());
   EXPECT_EQ(refused.error().code, "component_action_in_progress");
-  EXPECT_EQ(refused.error().details.at("member_id"), "lite6_io");
+  ASSERT_NE(DetailsOf<link::ErrorDetailsComponentActionT>(refused.error()), nullptr);
+  EXPECT_EQ(DetailsOf<link::ErrorDetailsComponentActionT>(refused.error())->member_id,
+            "lite6_io");
   EXPECT_TRUE(f.arm->runs().empty());
   f.io->finish(Succeeded());
 }
@@ -1485,7 +1526,7 @@ TEST(ComponentCoordinator, ASucceededActionWhoseStateDoesntShowItFails) {
     ComponentAction action;
     ComponentState before;
   };
-  const auto fault = Fault{FaultCode::kDriveFault, "drive", true, FaultOperatorAction::kRecover,
+  const auto fault = Fault{FaultCode::kDriveFault, std::nullopt, true, FaultOperatorAction::kRecover,
                            std::nullopt, std::nullopt, {}, 0};
   for (const auto& [action, before] :
        {Case{ComponentAction::kPrepare,
@@ -1590,7 +1631,7 @@ TEST(CellLatchCauses, ARobotControllerIsOneCauseThroughItsOwner) {
 
   // An unexpectedly offline owner is one `offline` cause for its members.
   auto lost = Observed(ComponentLifecycle::kOffline, ComponentActivity::kIdle);
-  lost.reason = ComponentStateReason{"process_exited", "the driver exited"};
+  lost.reason = ComponentStateReason{"process_exited"};
   f.owner->set_state(lost);
   f.coordinator.Refresh();
   const auto offline = cell_latch_causes(f.coordinator.States());
@@ -1617,7 +1658,7 @@ TEST(CellLatchCauses, OfflineByTheOperatorsPowerActionIsNoCause) {
     SCOPED_TRACE(code);
     RobotControllerFixture f;
     auto offline = Observed(ComponentLifecycle::kOffline, ComponentActivity::kIdle);
-    offline.reason = ComponentStateReason{code, "by the operator"};
+    offline.reason = ComponentStateReason{code};
     f.owner->set_state(offline);
     f.coordinator.Refresh();
     const auto states = f.coordinator.States();
@@ -1629,7 +1670,7 @@ TEST(CellLatchCauses, OfflineByTheOperatorsPowerActionIsNoCause) {
   lost.component_id = "camera";
   lost.lifecycle = ComponentLifecycle::kOffline;
   lost.activity = ComponentActivity::kIdle;
-  lost.reason = ComponentStateReason{"process_exited", "the driver exited"};
+  lost.reason = ComponentStateReason{"process_exited"};
   const auto causes = cell_latch_causes({lost});
   ASSERT_EQ(causes.size(), 1U);
   EXPECT_EQ(causes[0].kind, CellLatchCauseKind::kOffline);
@@ -1643,12 +1684,11 @@ TEST(CellLatchCauses, SimResetCapabilityExemptsOnlyTheSimulatorState) {
     simulator.component_id = "isaac_sim";
     simulator.capabilities = {Capability::kSimReset};
     if (lifecycle == ComponentLifecycle::kOffline)
-      simulator.reason = ComponentStateReason{"simulator_unreachable", "The simulator doesn't answer."};
+      simulator.reason = ComponentStateReason{"simulator_unreachable"};
     if (lifecycle == ComponentLifecycle::kFault) {
       Fault fault;
       fault.code = FaultCode::kProcessExited;
-      fault.message = "The simulator process exited.";
-      simulator.fault = fault;
+      simulator.fault = std::make_shared<const Fault>(std::move(fault));
     }
     EXPECT_TRUE(latch_exempt(simulator, {simulator}));
     EXPECT_TRUE(cell_latch_causes({simulator}).empty());
@@ -1657,21 +1697,21 @@ TEST(CellLatchCauses, SimResetCapabilityExemptsOnlyTheSimulatorState) {
     auto simulator = Observed(ComponentLifecycle::kPrepared, ComponentActivity::kIdle);
     simulator.component_id = "isaac_sim";
     simulator.capabilities = {Capability::kSimReset};
-    simulator.reason = ComponentStateReason{reason, "The simulation isn't playing."};
+    simulator.reason = ComponentStateReason{reason};
     EXPECT_TRUE(cell_latch_causes({simulator}).empty());
   }
 
   auto owner = Observed(ComponentLifecycle::kFault, ComponentActivity::kIdle);
   owner.component_id = "robot_owner";
-  owner.fault = RobotControllerFault();
+  owner.fault = std::make_shared<const Fault>(RobotControllerFault());
   auto arm = Observed(ComponentLifecycle::kOffline, ComponentActivity::kIdle);
   arm.component_id = "robot_arm";
   arm.owner_id = "robot_owner";
-  arm.reason = ComponentStateReason{std::string(kOwnerUnavailableReason), "through robot_owner: C2"};
+  arm.reason = ComponentStateReason{std::string(kOwnerUnavailableReason)};
   auto simulator = Observed(ComponentLifecycle::kOffline, ComponentActivity::kIdle);
   simulator.component_id = "isaac_sim";
   simulator.capabilities = {Capability::kSimReset};
-  simulator.reason = ComponentStateReason{"simulator_unreachable", "The simulator doesn't answer."};
+  simulator.reason = ComponentStateReason{"simulator_unreachable"};
 
   const std::vector states{simulator, arm, owner};
   EXPECT_TRUE(latch_exempt(simulator, states));
@@ -1689,9 +1729,9 @@ TEST(CellLatchCauses, SimulatorExemptionDoesNotExemptOtherMembersOfSharedOwner) 
     auto owner = Observed(lifecycle, ComponentActivity::kIdle);
     owner.component_id = "robot_owner";
     if (lifecycle == ComponentLifecycle::kFault) {
-      owner.fault = RobotControllerFault();
+      owner.fault = std::make_shared<const Fault>(RobotControllerFault());
     } else {
-      owner.reason = ComponentStateReason{"process_exited", "The owner exited."};
+      owner.reason = ComponentStateReason{"process_exited"};
     }
 
     auto simulator = Observed(ComponentLifecycle::kOffline,
@@ -1700,13 +1740,13 @@ TEST(CellLatchCauses, SimulatorExemptionDoesNotExemptOtherMembersOfSharedOwner) 
     simulator.owner_id = owner.component_id;
     simulator.capabilities = {Capability::kSimReset};
     simulator.reason = ComponentStateReason{
-        std::string(kOwnerUnavailableReason), "through robot_owner: unavailable"};
+        std::string(kOwnerUnavailableReason)};
 
     auto arm = Observed(ComponentLifecycle::kOffline, ComponentActivity::kIdle);
     arm.component_id = "isaac_arm";
     arm.owner_id = owner.component_id;
     arm.reason = ComponentStateReason{
-        std::string(kOwnerUnavailableReason), "through robot_owner: unavailable"};
+        std::string(kOwnerUnavailableReason)};
 
     const std::vector states{simulator, arm, owner};
     EXPECT_TRUE(latch_exempt(simulator, states));

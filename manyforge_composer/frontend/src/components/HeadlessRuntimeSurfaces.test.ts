@@ -194,7 +194,7 @@ describe('headless Composer presentation adapters', () => {
       sequence: 11,
       applicationStartId: '3f9a0000000000a1',
       event: {
-        schemaVersion: 'manyforge.historian_event_summary.v3',
+        schemaVersion: 'manyforge.historian_event_summary.v4',
         conditionSeverity: 'ERROR',
         clockOwner: 'headless:test-epoch',
         wallClockRegressed: false,
@@ -205,7 +205,6 @@ describe('headless Composer presentation adapters', () => {
         severity: 'INFO',
         occurredAtNs: '100',
         occurredAtWall: '2026-08-05T12:00:00Z',
-        message: 'operator alarm acknowledged',
         conditionId: 'condition-1',
         programRunId: 1,
         operationId: 1,
@@ -227,6 +226,42 @@ describe('headless Composer presentation adapters', () => {
       event: { ...stored.event, eventType: 'operator_alarms_acknowledged' },
     });
     expect(all.alarmPhase).toBe('acknowledgement');
+  });
+
+  it('renders a History row from its typed error by the catalogue, else from its event type', () => {
+    const stored: HistorianStoredEvent = {
+      sequence: 12,
+      applicationStartId: '3f9a0000000000a1',
+      event: {
+        schemaVersion: 'manyforge.historian_event_summary.v4',
+        conditionSeverity: 'ERROR',
+        clockOwner: null,
+        wallClockRegressed: false,
+        occurredAtUtcNs: null,
+        eventId: 'event-12',
+        component: 'manyforge.execution_host',
+        eventType: 'execution_event_stream_failed',
+        severity: 'ERROR',
+        occurredAtNs: '100',
+        occurredAtWall: '2026-08-05T12:00:00Z',
+        conditionId: null,
+        programRunId: null,
+        operationId: null,
+      },
+    };
+
+    // No typed error: today's humanized event type.
+    expect(historianEventView(stored).message).toBe('execution event stream failed');
+    // Code and reason: the catalogue's compact texts.
+    expect(historianEventView({
+      ...stored,
+      event: { ...stored.event, code: 'execution_event_stream_failed', reason: 'read_failed' },
+    }).message).toBe('Execution event stream failed: Motion trace read failed');
+    // A code without a reason: its text alone; an alarm row keeps its condition.
+    expect(historianEventView({
+      ...stored,
+      event: { ...stored.event, code: 'planning_failed', conditionId: 'condition-1' },
+    }).message).toBe('Planning failed: condition-1');
   });
 
   it('presents owner status, attention and standing alarms, history access, and reconnect together', () => {

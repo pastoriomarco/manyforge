@@ -36,8 +36,8 @@ def _parser() -> argparse.ArgumentParser:
     start.add_argument("--node-catalog-path", type=Path)
     start.add_argument("--alarm-catalog-path", type=Path)
     start.add_argument("--composer-static-dir", type=Path)
-    # Read only for its disk limits (standard profile); without it, the defaults.
-    start.add_argument("--site-settings", type=Path)
+    start.add_argument("--site-settings", type=Path,
+                       help="site document (on the remote runtime host for the Isaac profile)")
     start.add_argument(
         "--canonical-empty-admission-filename",
         default="canonical-empty-admission.json",
@@ -141,13 +141,10 @@ def _config(args: argparse.Namespace) -> NativeLauncherConfig:
 
 
 def _isaac_config(args: argparse.Namespace) -> IsaacLauncherConfig:
-    if args.site_settings is not None:
-        raise ValueError("--site-settings applies to the standard profile only")
     required = (
         "remote_target",
         "advertised_host",
         "simulator_host",
-        "static_peers",
         "remote_source_root",
         "remote_container_image_id",
         "remote_container_name",
@@ -166,12 +163,13 @@ def _isaac_config(args: argparse.Namespace) -> IsaacLauncherConfig:
         "compiler_build_manifest_sha256",
         "node_environment_sha256",
     )
-    flags = {"static_peers": "static-peer"}
     missing = [
-        flags.get(name, name.replace("_", "-"))
+        name.replace("_", "-")
         for name in required
         if getattr(args, name, None) is None
     ]
+    if args.static_peers is None and args.site_settings is None:
+        missing.append("static-peer or site-settings")
     if missing:
         raise ValueError(f"isaac profile requires: {', '.join(missing)}")
     remote = RemoteNativeConfig(
@@ -199,7 +197,7 @@ def _isaac_config(args: argparse.Namespace) -> IsaacLauncherConfig:
         compiler_build_manifest_sha256=args.compiler_build_manifest_sha256,
         node_environment_sha256=args.node_environment_sha256,
     )
-    peers = tuple(sorted(set(args.static_peers)))
+    peers = tuple(sorted(set(args.static_peers or ())))
     return IsaacLauncherConfig(
         source_root=args.source_root,
         joint_commands_topic=args.joint_commands_topic,
@@ -209,6 +207,7 @@ def _isaac_config(args: argparse.Namespace) -> IsaacLauncherConfig:
         simulator_host=args.simulator_host,
         control_host=args.control_host,
         static_peers=peers,
+        site_settings=str(args.site_settings) if args.site_settings is not None else None,
         expected_source_fingerprint=args.expected_source_fingerprint,
         expected_head_commit=args.expected_head_commit,
         expected_head_tree=args.expected_head_tree,

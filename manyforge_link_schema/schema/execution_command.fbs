@@ -453,8 +453,9 @@ table CellAdmissionClaimRelease {
 table ProgramRunnerContactLoss {
   established_cycle:ProgramCycleStatus (required);
   failure_predicate:ProgramRunnerLossPredicate;
-  message:string (required);
-  fault_code:string (nullable);
+  /// The Runner fault's own error for program_runner_fault, else
+  /// `program_runner_contact_lost` (OD-518 D-C4; producer MANAGER).
+  error:LinkError (required);
 }
 /// CAC:304 (exact 10, or 11 with `program_runner_loss`).
 table CellAdmissionReadinessSnapshot {

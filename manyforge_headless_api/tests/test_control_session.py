@@ -130,8 +130,7 @@ def _running_cycle(node_revision: int) -> dict[str, Any]:
         "motion_marks": {},
         "active_operation_count": 1,
         "reason_code": None,
-        "message": "",
-        "details": None,
+        "error": None,
         "origin": None,
         "operation_failures": [],
     }
@@ -1607,7 +1606,7 @@ def test_program_source_logs_typed_owner_error(monkeypatch, caplog) -> None:
             count += 1
             loop.call_soon_threadsafe(attempts.put_nowait, count)
             raise ProgramRunnerClientError(
-                "program_cycle_reset_phase_invalid", "secret-message",
+                "program_runner_unavailable", None,
                 details={"secret": "secret-detail"}, producer="program_runner",
             )
 
@@ -1621,10 +1620,9 @@ def test_program_source_logs_typed_owner_error(monkeypatch, caplog) -> None:
             assert await asyncio.wait_for(attempts.get(), 1) == 1
             assert await asyncio.wait_for(attempts.get(), 1) == 2
             assert (
-                "type=ProgramRunnerClientError code=program_cycle_reset_phase_invalid"
+                "type=ProgramRunnerClientError code=program_runner_unavailable"
                 in caplog.text
             )
-            assert "secret-message" not in caplog.text
             assert "secret-detail" not in caplog.text
             assert caplog.text.count("Program control source failure:") == 1
             assert source.semantic_context().status == "unavailable"

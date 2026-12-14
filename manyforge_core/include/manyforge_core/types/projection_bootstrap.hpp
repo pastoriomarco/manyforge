@@ -2,16 +2,16 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <manyforge_core/types/active_bundle_publication.hpp>
+#include <manyforge_core/types/logical_scene_snapshot.hpp>
+#include <manyforge_core/types/projection_common.hpp>
+#include <manyforge_core/types/retained_product.hpp>
+#include <manyforge_core/types/typed_error.hpp>
 #include <memory>
 #include <optional>
 #include <stdexcept>
 #include <utility>
 #include <vector>
-
-#include <manyforge_core/types/active_bundle_publication.hpp>
-#include <manyforge_core/types/logical_scene_snapshot.hpp>
-#include <manyforge_core/types/projection_common.hpp>
-#include <manyforge_core/types/retained_product.hpp>
 
 namespace manyforge::core {
 
@@ -26,12 +26,10 @@ class LogicalSceneSnapshotRoot final {
       std::shared_ptr<const LogicalSceneSnapshotDTO> snapshot)
       : snapshot_(std::move(snapshot)) {
     if (!snapshot_) {
-      throw std::invalid_argument(
-          "logical scene snapshot root must be non-null");
+      throw ProblemError("snapshot", ProblemKind::missing);
     }
     if (!snapshot_->locally_valid()) {
-      throw std::invalid_argument(
-          "logical scene snapshot root must be locally valid");
+      throw ProblemError("snapshot", ProblemKind::invalid_value);
     }
   }
 

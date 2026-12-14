@@ -10,7 +10,7 @@ import { runtimeStatusPresentation } from './runtimeStatus';
 const robot: ComponentState = {
   component_id: 'lite6_robot',
   lifecycle: 'fault',
-  fault: { code: 'fault_protective_stop', message: 'C31', clearable: true, operator_action: 'enable', since_ns: 1 },
+  fault: { code: 'fault_protective_stop', clearable: true, operator_action: 'enable', since_ns: 1 },
   activity: 'idle',
   streams: [],
   capabilities: [],

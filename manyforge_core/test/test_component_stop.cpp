@@ -12,8 +12,14 @@ ComponentState Owner() {
   return owner;
 }
 ComponentStop Estop() {
-  return {StopCode::kEstop, "E-stop pressed or not yet cleared (C2)",
-          "C2", "Emergency stop", 42};
+  ComponentStop stop;
+  stop.code = StopCode::kEstop;
+  stop.vendor_code = "C2";
+  ExternalText text;
+  text.text = "Emergency stop";
+  stop.external_text = text;
+  stop.since_ns = 42;
+  return stop;
 }
 ComponentState Member() {
   ComponentState member;
@@ -55,8 +61,9 @@ TEST(ComponentStopTest, StoppedOwnerDoesNotEraseIndependentFailures) {
   owner.stop = Estop();
   auto member = Member();
   member.lifecycle = ComponentLifecycle::kFault;
-  member.fault = Fault{FaultCode::kDriveFault, "power cycle", false,
-                       FaultOperatorAction::kNone, {}, {}, {}, 1};
+  member.fault = std::make_shared<const Fault>(
+      Fault{FaultCode::kDriveFault, std::nullopt, false, FaultOperatorAction::kNone, {}, {}, {},
+            1});
   EXPECT_EQ(presented_member_state(member, owner), member);
   owner.lifecycle = ComponentLifecycle::kOffline;
   EXPECT_EQ(presented_member_state(member, owner), member);
@@ -71,8 +78,9 @@ TEST(ComponentStopTest, LatchRetainsStopAndIndependentFault) {
   owner.stop = Estop();
   auto member = Member();
   member.lifecycle = ComponentLifecycle::kFault;
-  member.fault = Fault{FaultCode::kDriveFault, "power cycle", false,
-                       FaultOperatorAction::kNone, {}, {}, {}, 1};
+  member.fault = std::make_shared<const Fault>(
+      Fault{FaultCode::kDriveFault, std::nullopt, false, FaultOperatorAction::kNone, {}, {}, {},
+            1});
   const auto causes = cell_latch_causes({member, owner});
   ASSERT_EQ(causes.size(), 2U);
   const auto stop = std::find_if(causes.begin(), causes.end(), [](const auto& cause) {
@@ -107,8 +115,9 @@ TEST(ComponentStopTest, StopDoesNotHideUnknownActivityOrIndependentOwnerFault) {
   EXPECT_EQ(causes[0].kind, CellLatchCauseKind::kStop);
   EXPECT_EQ(causes[1].kind, CellLatchCauseKind::kActivityUnknown);
   owner.lifecycle = ComponentLifecycle::kFault;
-  owner.fault = Fault{FaultCode::kDriveFault, "power cycle", false,
-                      FaultOperatorAction::kNone, {}, {}, {}, 1};
+  owner.fault = std::make_shared<const Fault>(
+      Fault{FaultCode::kDriveFault, std::nullopt, false, FaultOperatorAction::kNone, {}, {}, {},
+            1});
   causes = cell_latch_causes({owner});
   ASSERT_EQ(causes.size(), 2U);
   EXPECT_EQ(causes[0].kind, CellLatchCauseKind::kStop);

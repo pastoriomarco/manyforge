@@ -6,7 +6,6 @@
 #include <cstdint>
 #include <filesystem>
 #include <limits>
-#include <map>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -22,11 +21,11 @@ namespace {
 constexpr std::size_t kHardMaximumCodecBytes = 256U * 1024U * 1024U;
 constexpr std::size_t kMaximumStringBytes = 16U * 1024U * 1024U;
 constexpr std::size_t kMaximumVectorElements = 1'000'000U;
-constexpr std::size_t kMaximumMapElements = 4096U;
 
+/// A codec refusal: a frame the protocol's rules do not allow. Its text is
+/// ManyForge prose for the log only; the peer frames it typed.
 [[noreturn]] void fail(std::string message) {
-  throw std::invalid_argument("RoboPlan worker protocol: " +
-                              std::move(message));
+  throw ProtocolViolation("RoboPlan worker protocol: " + std::move(message));
 }
 
 class Encoder final {
@@ -720,32 +719,32 @@ void write_shape(Encoder& encoder, const core::CollisionShapeDTO& shape) {
   }
 }
 
-void write_error(Encoder& encoder, const core::ErrorDTO& value) {
-  encoder.string(value.code);
-  encoder.string(value.message);
-  if (value.details.size() > kMaximumMapElements) {
-    fail("error details exceed their element bound");
+/// The producer named on an error this protocol frames: the worker is the
+/// only side that sends errors, so an error built without a producer is the
+/// worker's (the wire requires one).
+constexpr std::string_view kWorkerProducer = "candidate_worker";
+
+/// The one typed error as its generated `link::LinkError` bytes (OD-517
+/// H-4(a)): no message, no string map.
+void write_error(Encoder& encoder, core::ErrorDTO value) {
+  if (value.producer.empty()) {
+    value.producer = std::string(kWorkerProducer);
   }
-  encoder.u32(static_cast<std::uint32_t>(value.details.size()));
-  for (const auto& [key, detail] : value.details) {
-    encoder.string(key);
-    encoder.string(detail);
-  }
+  flatbuffers::FlatBufferBuilder builder;
+  builder.Finish(link::LinkError::Pack(builder, &value));
+  encoder.string({reinterpret_cast<const char*>(builder.GetBufferPointer()),
+                  builder.GetSize()});
 }
 
 [[nodiscard]] core::ErrorDTO read_error(Decoder& decoder) {
-  core::ErrorDTO value{decoder.string(), decoder.string(), {}};
-  const auto count = static_cast<std::size_t>(decoder.u32());
-  if (count > kMaximumMapElements) {
-    fail("error details exceed their element bound");
+  const auto bytes = decoder.string();
+  flatbuffers::Verifier verifier(
+      reinterpret_cast<const std::uint8_t*>(bytes.data()), bytes.size());
+  if (!verifier.VerifyBuffer<link::LinkError>(nullptr)) {
+    fail("error payload is not a typed error");
   }
-  for (std::size_t index = 0U; index < count; ++index) {
-    auto key = decoder.string();
-    auto detail = decoder.string();
-    if (!value.details.emplace(std::move(key), std::move(detail)).second) {
-      fail("error details repeat a key");
-    }
-  }
+  core::ErrorDTO value;
+  flatbuffers::GetRoot<link::LinkError>(bytes.data())->UnPackTo(&value);
   return value;
 }
 
@@ -1233,15 +1232,25 @@ core::Result<std::vector<double>> decode_ik_result(
   return core::Result<std::vector<double>>::Err(std::move(value));
 }
 
-std::string encode_protocol_error(std::string_view detail) {
+std::string encode_protocol_error(const ProtocolErrorDTO& value) {
   Encoder encoder;
-  encoder.string(detail);
+  encoder.u8(static_cast<std::uint8_t>(value.kind));
+  encoder.string(value.mesh);
+  write_error(encoder, value.error);
   return std::move(encoder).finish();
 }
 
-std::string decode_protocol_error(std::string_view bytes) {
+ProtocolErrorDTO decode_protocol_error(std::string_view bytes) {
   Decoder decoder(bytes);
-  auto value = decoder.string();
+  const auto kind = decoder.u8();
+  if (kind > static_cast<std::uint8_t>(
+                 ProtocolErrorKind::kSceneMeshUnavailable)) {
+    fail("protocol-error kind is invalid");
+  }
+  ProtocolErrorDTO value;
+  value.kind = static_cast<ProtocolErrorKind>(kind);
+  value.mesh = decoder.string();
+  value.error = read_error(decoder);
   decoder.require_end();
   return value;
 }

@@ -92,7 +92,7 @@ TEST(KernelFlightRecorderTest, DumpCarriesErrorCodeAndSnapshotNote) {
   KernelFlightRecorder recorder;
   recorder.record(make_event(
       7, KernelEventType::kErrorRaised, 123,
-      ErrorDTO{"planning_failed", "boom", {}}));
+      MakeError("planning_failed")));
   recorder.note_published_snapshot(41, 456, 7, ExecutionState::kFailed);
 
   const auto lines = dump_lines(recorder, "unit_test");
@@ -111,7 +111,7 @@ TEST(KernelFlightRecorderTest, ErrorCodeIsTruncatedNotOverrun) {
   KernelFlightRecorder recorder;
   const std::string long_code(200, 'x');
   recorder.record(make_event(1, KernelEventType::kErrorRaised, 1,
-                             ErrorDTO{long_code, "m", {}}));
+                             MakeError(long_code)));
   const auto lines = dump_lines(recorder, "unit_test");
   ASSERT_EQ(lines.size(), 2u);
   expect_line_valid(lines[1]);

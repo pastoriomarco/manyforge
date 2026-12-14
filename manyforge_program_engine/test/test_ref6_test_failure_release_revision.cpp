@@ -178,7 +178,7 @@ TEST(FailureReleaseRevisionRef6, ManualResultWithAFreshAtRestOwnerReleasesTheHol
 // pressing stage_manual_result checks the latest pushed F4 assessment's
 // observed_state_available, observed_state_fresh, observed_state_valid_until_ns
 // (against the engine clock), and observed_state_at_rest, refusing with
-// recovery_action_rejected {action: "manual_result", reason} without releasing
+// recovery_action_rejected (reason; details {action: "manual_result"}) without releasing
 // or advancing execution_control_revision. (owner_assessment_unavailable from a
 // failed press-time RPC read has no equivalent under D17.)
 TEST(FailureReleaseRevisionRef6, ManualResultRechecksTheObservedOwnerStateAtThePress) {
@@ -240,7 +240,7 @@ TEST(FailureReleaseRevisionRef6, ManualResultRechecksTheObservedOwnerStateAtTheP
     // failing case's assessment.
     const std::uint64_t req_b = commands[1]->request_id;
     for (const std::uint64_t req : {request, req_b})
-      Deliver(rig.engine.loop, RefusalFrame(LinkId::kExecutionHost, req, "planning_failed", {}, "original failure"));
+      Deliver(rig.engine.loop, RefusalFrame(LinkId::kExecutionHost, req, "planning_failed"));
     post_obs(true, true, true, 0, 1);
     const std::int64_t deadline = c.positive_deadline ? (rig.engine.clock.Now() + c.valid_until_offset_ns) : 0;
     post_obs(c.available, c.fresh, c.at_rest, deadline, 2);
@@ -289,10 +289,11 @@ TEST(FailureReleaseRevisionRef6, ManualResultRechecksTheObservedOwnerStateAtTheP
     ASSERT_FALSE(ended.empty());
     const Object &end = Member(ended[0].as_object(), "end").as_object();
     EXPECT_EQ(Member(end, "outcome"), Text("refused"));
-    EXPECT_EQ(Member(end, "code"), Text("recovery_action_rejected"));
-    const Object &details = Member(end, "details").as_object();
+    EXPECT_EQ(EndMember(end, "code"), Text("recovery_action_rejected"));
+    const Object &details = EndMember(end, "details").as_object();
     EXPECT_EQ(Member(details, "action"), Text("manual_result"));
-    EXPECT_EQ(Member(details, "reason"), Text(c.expected_reason));
+    // C19: the reason is the error's typed `reason`, not a details member.
+    EXPECT_EQ(EndMember(end, "reason"), Text(c.expected_reason));
   }
 }
 

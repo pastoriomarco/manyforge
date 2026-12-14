@@ -1,4 +1,5 @@
 #include <manyforge_core/testing/request_key_fixture.hpp>
+#include <manyforge_core/types/typed_error.hpp>
 #include <gtest/gtest.h>
 #include <sqlite3.h>
 #include <unistd.h>
@@ -209,7 +210,7 @@ TEST(KernelCellAdmissionSqlite, ConfigurationApplyClaimIsNeverRefusedForStorage)
   failure.armed = true;
   const auto result = owner.AcquireConfigurationApplyClaim(
       intent, [](const auto&, auto, const auto&) { return Result<void>::Ok(); });
-  ASSERT_TRUE(result.ok()) << result.error().message;
+  ASSERT_TRUE(result.ok()) << ErrorJson(result.error());
   EXPECT_EQ(failure.commit_failures, 1);
   ASSERT_EQ(written.failures.size(), 1U);
   EXPECT_TRUE(owner.has_unresolved_claims());

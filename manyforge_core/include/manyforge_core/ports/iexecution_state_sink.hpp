@@ -30,27 +30,6 @@ struct ExecutionStateSinkResult {
   }
 };
 
-inline constexpr std::string_view execution_state_sink_status_reason(
-    ExecutionStateSinkStatus status) noexcept {
-  switch (status) {
-    case ExecutionStateSinkStatus::kApplied:
-      return "applied";
-    case ExecutionStateSinkStatus::kBusy:
-      return "scene_sink_busy";
-    case ExecutionStateSinkStatus::kInvalidGroup:
-      return "invalid_group";
-    case ExecutionStateSinkStatus::kInvalidJoint:
-      return "invalid_joint";
-    case ExecutionStateSinkStatus::kInvalidPositions:
-      return "invalid_positions";
-    case ExecutionStateSinkStatus::kStateUnavailable:
-      return "scene_state_unavailable";
-    case ExecutionStateSinkStatus::kException:
-      return "scene_sink_exception";
-  }
-  return "unknown_execution_state_sink_status";
-}
-
 class IExecutionStateSink {
  public:
   virtual ~IExecutionStateSink() = default;

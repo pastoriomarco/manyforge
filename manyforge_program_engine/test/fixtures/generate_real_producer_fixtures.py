@@ -368,16 +368,22 @@ def _generate_l3_fixtures() -> dict[str, tuple[str, dict[str, Any]]]:
             self.answered.set()
             return True
 
+        # The real link's signature (engine_link_bindings.cpp SendRefusal):
+        # code, reason, details, the optional external text and the peer's typed
+        # cause (C13, C18).
         def send_refusal(
             self,
             request_id: int,
             command: str,
             code: str,
-            message: str,
+            reason: str | None,
             details: dict[str, Any],
-            history_event_id: str | None = None,
+            external_text: dict[str, Any] | None = None,
+            cause: dict[str, Any] | None = None,
         ) -> bool:
-            self.answers.setdefault(request_id, ("refusal", (code, message, details)))
+            self.answers.setdefault(
+                request_id, ("refusal", (code, reason, details, external_text, cause))
+            )
             self.answered.set()
             return True
 
@@ -456,18 +462,19 @@ def _generate_l3_fixtures() -> dict[str, tuple[str, dict[str, Any]]]:
     finally:
         receiver.close()
     assert kind == "refusal", answer
-    code, message, details = answer
+    code, reason, details, external_text, cause = answer
+    # The LinkError the real link encodes from it (RefusalError): code,
+    # reason, details, producer and the outside text, marked when cut.
+    error: dict[str, Any] = {"code": code, "details": details, "producer": "model_receiver"}
+    if reason is not None:
+        error["reason"] = reason
+    if external_text is not None:
+        error["external_text"] = {"text": external_text["text"], "cut": False}
+    if cause is not None:
+        error["cause"] = cause
     fixtures["model_refusal"] = (
         "manyforge_model_receiver/receiver.py:ModelReceiver._answer_failure",
-        {
-            "ok": False,
-            "error": {
-                "code": code,
-                "message": message,
-                "details": details,
-                "producer": "model_receiver",
-            },
-        },
+        {"ok": False, "error": error},
     )
 
     return fixtures

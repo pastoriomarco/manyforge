@@ -33,7 +33,7 @@ TEST(IoLivenessResponseTest,
     if (mode == core::IoSignalLivenessMode::kInProcess)
       catalog.authoritative_synthetic_sources.push_back(source);
     auto created = core::IoSignalSubsystem::Create(
-        catalog, {1, 1, 8, 8, 512, 1024}, clock);
+        catalog, {1, 1, 8, 8, 512}, clock);
     ASSERT_TRUE(created.ok());
     const auto observed = created.value()->ReadSignal(id);
     ASSERT_TRUE(observed.ok());
@@ -70,7 +70,7 @@ TEST(IoLivenessResponseTest, OutputHasNoInputLivenessDeclaration) {
       std::nullopt};
   auto created = core::IoSignalSubsystem::Create(
       {1U, {descriptor}, {}},
-      {1, 1, 8, 8, 512, 1024}, clock);
+      {1, 1, 8, 8, 512}, clock);
   ASSERT_TRUE(created.ok());
   const auto observed = created.value()->ReadSignal(id);
   ASSERT_TRUE(observed.ok());

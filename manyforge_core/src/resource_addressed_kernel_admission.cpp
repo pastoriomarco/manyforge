@@ -44,9 +44,7 @@ Result<AuthoringAdmissionDTO> ResourceAddressedExecutionKernel::UpdateCellAdmiss
           *snapshot.program_runner_loss);
       if (!valid.ok()) return Result<AuthoringAdmissionDTO>::Err(valid.error());
       if (snapshot.program_cycle_status_current)
-        return reject<AuthoringAdmissionDTO>("Runner loss must close currentness",
-                                             "program_runner_contact_loss_invalid",
-                                             ErrorCode::kInvalidRequest);
+        return reject<AuthoringAdmissionDTO>(ErrorReason::program_runner_contact_loss_invalid, ErrorCode::kInvalidRequest);
       std::lock_guard state_lock(state_mutex_);
       const auto& cycle = snapshot.program_runner_loss->established_cycle;
       const bool exact_replay = program_runner_loss_ == snapshot.program_runner_loss;
@@ -54,9 +52,7 @@ Result<AuthoringAdmissionDTO> ResourceAddressedExecutionKernel::UpdateCellAdmiss
           (!program_cycle_claim_run_ ||
            program_cycle_claim_run_->program_run_id != cycle.program_run_id ||
            program_cycle_claim_run_->claim_generation != cycle.cycle_claim_generation)) {
-        return reject<AuthoringAdmissionDTO>("Runner loss does not name the held Program owner",
-                                             "program_runner_contact_loss_stale",
-                                             ErrorCode::kInvalidRequest);
+        return reject<AuthoringAdmissionDTO>(ErrorReason::program_runner_contact_loss_stale, ErrorCode::kInvalidRequest);
       }
       // The current loss stays observable even if advancing ordinary
       // readiness fails its journal write. The host's rule pass re-evaluates
@@ -115,9 +111,7 @@ Result<CellAdmissionClaimDTO> ResourceAddressedExecutionKernel::acquire_cell_adm
     const CellAdmissionClaimIntentDTO& intent, const ProgramCycleStatusDTO* program_reset_status) {
   detail::AdmissionTiming timing(false, {});
   if (intent.claim_kind == CellAdmissionClaimKindDTO::kManualOperation) {
-    return reject<CellAdmissionClaimDTO>(
-        "manual claims are minted only by exact Kernel operation admission",
-        "manual_operation_claim_requires_execute", ErrorCode::kInvalidRequest);
+    return reject<CellAdmissionClaimDTO>(ErrorReason::manual_operation_claim_requires_execute, ErrorCode::kInvalidRequest);
   }
   if (intent.claim_kind == CellAdmissionClaimKindDTO::kProgramReset && program_reset_status) {
     // The run to clean up comes from the carried status, in memory (OD-139).
@@ -156,47 +150,44 @@ Result<CellAdmissionClaimDTO> ResourceAddressedExecutionKernel::acquire_cell_adm
   }
   if (physical_mutation) {
     std::lock_guard state_lock(state_mutex_);
-    // Every blocking condition and the identities it concerns, so a caller
-    // can tell exactly what must settle; nothing is retried or stopped.
-    std::vector<std::string> blocking;
-    if (pending_program_run_admission_.has_value()) blocking.emplace_back("program_run_admission_pending");
-    if (!active_operations_.empty()) blocking.emplace_back("operations_active");
-    if (operation_control_reconfiguration_busy_locked()) blocking.emplace_back("operation_control_busy");
-    std::vector<std::string> busy_resources;
+    // Every blocking condition and the identities it concerns (at most 16
+    // of each, with their totals), so a caller can tell exactly what must
+    // settle; nothing is retried or stopped.
+    using Blocking = link::ErrorDetailsKernelRefusalBlockingConditionsItem;
+    constexpr std::size_t kListedIdentities = 16U;
+    link::ErrorDetailsKernelRefusalT details;
+    if (pending_program_run_admission_.has_value())
+      details.blocking_conditions.push_back(Blocking::program_run_admission_pending);
+    if (!active_operations_.empty())
+      details.blocking_conditions.push_back(Blocking::operations_active);
+    if (operation_control_reconfiguration_busy_locked())
+      details.blocking_conditions.push_back(Blocking::operation_control_busy);
+    std::uint64_t busy_resources = 0U;
     for (const auto& slot : resource_slots_->snapshot()) {
       if (slot.state != ResourceSlotState::kFree || slot.owner.has_value()) {
-        busy_resources.push_back(slot.resource_id.value());
+        if (busy_resources++ < kListedIdentities)
+          details.busy_resource_ids.push_back(slot.resource_id.value());
       }
     }
-    if (!busy_resources.empty()) blocking.emplace_back("resources_not_free");
-    if (!blocking.empty()) {
-      const auto join = [](const auto& values) {
-        std::string joined;
-        for (std::size_t index = 0U; index < values.size() && index < 16U; ++index) {
-          if (!joined.empty()) joined += ',';
-          joined += values[index];
+    if (busy_resources != 0U) details.blocking_conditions.push_back(Blocking::resources_not_free);
+    if (!details.blocking_conditions.empty()) {
+      const auto reason =
+          intent.claim_kind == CellAdmissionClaimKindDTO::kProgramReset
+              ? ErrorReason::program_reset_effects_not_settled
+          : details.blocking_conditions.size() == 1U && busy_resources != 0U
+              ? ErrorReason::component_lifecycle_resources_not_settled
+              : ErrorReason::component_lifecycle_effects_not_settled;
+      if (!active_operations_.empty()) {
+        for (const auto& [operation_id, operation] : active_operations_) {
+          static_cast<void>(operation);
+          if (details.active_operation_ids.size() == kListedIdentities) break;
+          details.active_operation_ids.push_back(operation_id.value());
         }
-        return joined;
-      };
-      std::vector<std::string> operations;
-      for (const auto& [operation_id, operation] : active_operations_) {
-        static_cast<void>(operation);
-        operations.push_back(std::to_string(operation_id.value()));
+        details.active_operation_ids_total = active_operations_.size();
       }
-      auto rejected = reject<CellAdmissionClaimDTO>(
-          intent.claim_kind == CellAdmissionClaimKindDTO::kProgramReset
-              ? "Program Reset requires settled physical and Program work"
-              : "lifecycle mutation requires settled physical and Program work",
-          intent.claim_kind == CellAdmissionClaimKindDTO::kProgramReset
-              ? "program_reset_effects_not_settled"
-              : blocking.size() == 1U && !busy_resources.empty()
-              ? "component_lifecycle_resources_not_settled"
-              : "component_lifecycle_effects_not_settled");
-      auto error = rejected.error();
-      error.details["blocking_conditions"] = join(blocking);
-      if (!operations.empty()) error.details["active_operation_ids"] = join(operations);
-      if (!busy_resources.empty()) error.details["busy_resource_ids"] = join(busy_resources);
-      return Result<CellAdmissionClaimDTO>::Err(std::move(error));
+      if (busy_resources != 0U) details.busy_resource_ids_total = busy_resources;
+      return Result<CellAdmissionClaimDTO>::Err(
+          MakeError(ErrorCode::kExecutionRejected, reason, std::move(details)));
     }
   }
   auto acquired = program_reset_status
@@ -296,8 +287,7 @@ ResourceAddressedExecutionKernel::manual_operation_settlement_locked(
   using Evidence = std::optional<CellAdmissionSettlementEvidenceDTO>;
   const auto parsed_operation_id = manual_claim_operation(claim.intent.owner_transaction_id);
   if (!parsed_operation_id) {
-    return reject<Evidence>("manual claim names no operation number", "claim_identity_invalid",
-                            ErrorCode::kInvalidRequest);
+    return reject<Evidence>(ErrorReason::claim_identity_invalid, ErrorCode::kInvalidRequest);
   }
   const auto operation_id = *parsed_operation_id;
   if (pending_program_run_admission_.has_value() || active_operations_.contains(operation_id)) {
@@ -340,14 +330,12 @@ Result<void> ResourceAddressedExecutionKernel::validate_manual_operation_settlem
     const CellAdmissionClaimDTO& claim, const CellAdmissionClaimReleaseDTO& release) const {
   std::lock_guard state_lock(state_mutex_);
   if (!manual_operation_claim_.has_value() || *manual_operation_claim_ != claim) {
-    return reject<void>("manual claim differs from current Kernel authority",
-                        "manual_operation_claim_stale");
+    return reject<void>(ErrorReason::manual_operation_claim_stale);
   }
   const auto evidence = manual_operation_settlement_locked(claim);
   if (!evidence.ok()) return Result<void>::Err(evidence.error());
   if (!evidence.value().has_value() || *evidence.value() != release.settlement) {
-    return reject<void>("manual operation has not retired with exact settlement",
-                        "manual_operation_settlement_not_proven");
+    return reject<void>(ErrorReason::manual_operation_settlement_not_proven);
   }
   return Result<void>::Ok();
 }
@@ -401,15 +389,14 @@ Result<void> ResourceAddressedExecutionKernel::reconcile_manual_operation_admiss
         {}};
     const auto retired = apply_control(request, OperationControlKind::kReset, true);
     if (!retired.ok()) {
-      const auto reason = retired.error().details.find("reason");
       // The existing exact operation-control gate wins a concurrent Stop or
       // terminal transition. Reconsider only these races on the owner wake.
-      if (reason != retired.error().details.end() &&
-          (reason->second == "operation_not_resident" ||
-           reason->second == "operation_control_state_invalid" ||
-           reason->second == "operation_control_busy" ||
-           reason->second == "operation_effect_in_flight" ||
-           reason->second == "manual_operation_not_clean_terminal"))
+      const auto& refusal = retired.error();
+      if (HasReason(refusal, ErrorReason::operation_not_resident) ||
+          HasReason(refusal, ErrorReason::operation_control_state_invalid) ||
+          HasReason(refusal, ErrorReason::operation_control_busy) ||
+          HasReason(refusal, ErrorReason::operation_effect_in_flight) ||
+          HasReason(refusal, ErrorReason::manual_operation_not_clean_terminal))
         return Result<void>::Ok();
       return Result<void>::Err(retired.error());
     }
@@ -479,12 +466,10 @@ Result<void> ResourceAddressedExecutionKernel::ValidateProgramResetPositionAutho
     std::lock_guard state_lock(state_mutex_);
     if (pending_program_run_admission_ || !active_operations_.empty() ||
         operation_control_reconfiguration_busy_locked())
-      return reject<void>("Program Reset position effect requires settled work",
-                          "program_reset_effects_not_settled");
+      return reject<void>(ErrorReason::program_reset_effects_not_settled);
     for (const auto& slot : resource_slots_->snapshot()) {
       if (slot.state != ResourceSlotState::kFree || slot.owner)
-        return reject<void>("Program Reset position effect requires free resources",
-                            "program_reset_resources_not_settled");
+        return reject<void>(ErrorReason::program_reset_resources_not_settled);
     }
     // OD-215 (decided 1.i): the move back is motion; refused while the disk
     // cannot keep ManyForge's records. A Reset without it is unaffected.
@@ -508,8 +493,8 @@ Result<void> ResourceAddressedExecutionKernel::notify_io_rule_evidence_processin
     config_.io_rule_evidence_processing_notification(affected_service);
     return Result<void>::Ok();
   } catch (...) {
-    return Result<void>::Err({"internal_error", "Unable to queue affected I/O rule processing",
-        {{"reason", "io_rule_evidence_processing_notification_failed"}}});
+    return Result<void>::Err(MakeError(
+        "internal_error", ErrorReason::io_rule_evidence_processing_notification_failed));
   }
 }
 
@@ -527,8 +512,9 @@ Result<void> ResourceAddressedExecutionKernel::Publish(
   }();
   if (!notification.ok()) {
     if (result.ok()) return notification;
+    // The notification's failure is the cause, unless the error has one.
     auto error = result.error();
-    error.details.emplace("io_rule_notification_error", notification.error().code);
+    if (!error.cause) SetCause(error, notification.error());
     return Result<void>::Err(std::move(error));
   }
   return result;
@@ -542,18 +528,14 @@ ResourceAddressedExecutionKernel::PublishOperatorAlarmAttention(
   }
   if (snapshot.cell_id != config_.cell_id) {
     return Result<OperatorAlarmAttentionAcceptedDTO>::Err(
-        error("operator_alarm_attention_cell_mismatch",
-              "operator-alarm attention projection names another cell",
-              "operator_alarm_attention_cell_mismatch"));
+        MakeError("operator_alarm_attention_cell_mismatch", ErrorReason::operator_alarm_attention_cell_mismatch));
   }
   // Single-host precondition: a projection from another host or boot is
   // refused.
   if (config_.operator_alarm_attention.has_value() &&
       snapshot.owner_host_boot_id != config_.operator_alarm_attention->host_boot_id) {
     return Result<OperatorAlarmAttentionAcceptedDTO>::Err(
-        error("operator_alarm_attention_host_mismatch",
-              "operator-alarm attention was published from another host boot",
-              "operator_alarm_attention_host_mismatch"));
+        MakeError("operator_alarm_attention_host_mismatch", ErrorReason::operator_alarm_attention_host_mismatch));
   }
   // A small bounded copy under the state lock that admission reads; Stop
   // acceptance never waits on any I/O here.
@@ -568,15 +550,11 @@ ResourceAddressedExecutionKernel::PublishOperatorAlarmAttention(
     const auto& retained = operator_alarm_attention_->snapshot;
     if (snapshot.generation < retained.generation) {
       return Result<OperatorAlarmAttentionAcceptedDTO>::Err(
-          error("operator_alarm_attention_stale",
-                "operator-alarm attention generation precedes the retained one",
-                "operator_alarm_attention_generation_stale"));
+          MakeError("operator_alarm_attention_stale", ErrorReason::operator_alarm_attention_generation_stale));
     }
     if (snapshot.generation == retained.generation && snapshot != retained) {
       return Result<OperatorAlarmAttentionAcceptedDTO>::Err(
-          error("operator_alarm_attention_conflict",
-                "operator-alarm attention generation was republished with different content",
-                "operator_alarm_attention_generation_conflict"));
+          MakeError("operator_alarm_attention_conflict", ErrorReason::operator_alarm_attention_generation_conflict));
     }
   }
   const bool reset_position_refused = program_reset_position_disk_refusal_locked().has_value();
@@ -602,20 +580,20 @@ std::optional<ErrorDTO> ResourceAddressedExecutionKernel::operator_alarm_attenti
 }
 
 std::optional<ErrorDTO> ResourceAddressedExecutionKernel::disk_cannot_keep_records_refusal_locked(
-    const std::string_view reason, std::string message) const {
+    const ErrorReason reason) const {
   if (!config_.operator_alarm_attention.has_value()) return std::nullopt;
-  return evaluate_disk_cannot_keep_records_refusal(operator_alarm_attention_,
-                                                   *config_.operator_alarm_attention,
-                                                   config_.cell_id, clock_.now(), reason,
-                                                   std::move(message));
+  // The refusal's code is its reason's token.
+  auto refusal = evaluate_disk_cannot_keep_records_refusal(
+      operator_alarm_attention_, *config_.operator_alarm_attention, config_.cell_id,
+      clock_.now(), link::EnumNameErrorReason(reason));
+  if (refusal) refusal->reason = reason;
+  return refusal;
 }
 
 std::optional<ErrorDTO>
 ResourceAddressedExecutionKernel::program_reset_position_disk_refusal_locked() const {
   return disk_cannot_keep_records_refusal_locked(
-      kResetPositionDiskCannotKeepRecordsReason,
-      "the Reset's move back to the start position is refused while the disk "
-      "cannot keep ManyForge's records");
+      ErrorReason::reset_position_disk_cannot_keep_records);
 }
 
 std::vector<ResourceId> ResourceAddressedExecutionKernel::program_selection_resources_locked(
@@ -649,16 +627,14 @@ Result<void> ResourceAddressedExecutionKernel::check_program_node_motion_attenti
   if (!program_cycle_claim_run_.has_value() || !program_cycle_claim_run_->capture ||
       !program_cycle_claim_run_->capture->table ||
       request.program_run_id != program_cycle_claim_run_->program_run_id) {
-    return reject<void>("Program node check does not name the current captured owner/claim",
-                        "program_selection_stale", ErrorCode::kInvalidStateTransition);
+    return reject<void>(ErrorReason::program_selection_stale, ErrorCode::kInvalidStateTransition);
   }
   const auto& nodes = program_cycle_claim_run_->capture->table->nodes;
   const auto node = std::lower_bound(
       nodes.begin(), nodes.end(), request.node_instance_id,
       [](const auto& row, const auto& id) { return row.instance_id < id; });
   if (node == nodes.end() || node->instance_id != request.node_instance_id) {
-    return reject<void>("Program node is not present in the captured Program",
-                        "program_node_unknown", ErrorCode::kInvalidRequest);
+    return reject<void>(ErrorReason::program_node_unknown, ErrorCode::kInvalidRequest);
   }
   if (auto refusal = operator_alarm_attention_refusal_locked(program_selection_resources_locked(
           {static_cast<std::uint32_t>(node - nodes.begin())}))) {
@@ -690,22 +666,17 @@ Result<void> ResourceAddressedExecutionKernel::InstallProgramIoSignalService(
   if (!stop_retained_bundle_id_ || !stop_graph_revision_ ||
       *stop_retained_bundle_id_ != expected_retained_bundle_id ||
       *stop_graph_revision_ != expected_graph_revision) {
-    return reject<void>("I/O service does not name the current retained activation",
-                        "io_signal_service_context_stale", ErrorCode::kStaleGeneration);
+    return reject<void>(ErrorReason::io_signal_service_context_stale, ErrorCode::kStaleGeneration);
   }
   if (service == io_signal_service_) return Result<void>::Ok();
   if (global_io_rule_applied_context_) {
-    return reject<void>("Current global catalog requires its atomic Applied service transition",
-                        "io_signal_service_global_catalog_active",
-                        ErrorCode::kInvalidStateTransition);
+    return reject<void>(ErrorReason::io_signal_service_global_catalog_active, ErrorCode::kInvalidStateTransition);
   }
   if (has_active_io_rules_locked()) {
-    return reject<void>("Current interrupt rules must retire before I/O service replacement",
-                        "io_signal_service_rules_active", ErrorCode::kInvalidStateTransition);
+    return reject<void>(ErrorReason::io_signal_service_rules_active, ErrorCode::kInvalidStateTransition);
   }
   if (program_cycle_claim_run_ && program_cycle_claim_run_->capture) {
-    return reject<void>("Current Program capture must retire before I/O service replacement",
-                        "io_signal_service_program_active", ErrorCode::kInvalidStateTransition);
+    return reject<void>(ErrorReason::io_signal_service_program_active, ErrorCode::kInvalidStateTransition);
   }
   const auto retired = retire_program_blackboard_source_locked();
   if (!retired.ok()) return retired;
@@ -724,8 +695,7 @@ Result<void> ResourceAddressedExecutionKernel::validate_current_program_io_run_s
       request.program_run_id != program_cycle_claim_run_->program_run_id ||
       request.claim_generation != program_cycle_claim_run_->claim_generation ||
       request.program_binding_id != program_cycle_claim_run_->capture->program_binding_id) {
-    return reject<void>("I/O watch does not name the current captured Run/claim",
-                        "io_watch_scope_stale", ErrorCode::kStaleGeneration);
+    return reject<void>(ErrorReason::io_watch_scope_stale, ErrorCode::kStaleGeneration);
   }
   return Result<void>::Ok();
 }
@@ -736,16 +706,14 @@ Result<void> ResourceAddressedExecutionKernel::validate_current_program_io_node_
       {request.program_binding_id, request.claim_generation, request.program_run_id});
   if (!current.ok()) return current;
   if (!valid_program_node_execution_scope(request.node)) {
-    return reject<void>("I/O watch node scope is malformed", "io_watch_scope_invalid",
-                        ErrorCode::kInvalidRequest);
+    return reject<void>(ErrorReason::io_watch_scope_invalid, ErrorCode::kInvalidRequest);
   }
   const auto& nodes = program_cycle_claim_run_->capture->table->nodes;
   const auto node =
       std::lower_bound(nodes.begin(), nodes.end(), request.node.node_instance_id,
                        [](const auto& row, const auto& id) { return row.instance_id < id; });
   if (node == nodes.end() || node->instance_id != request.node.node_instance_id)
-    return reject<void>("Captured Program does not contain this node", "io_watch_node_unsupported",
-                        ErrorCode::kInvalidRequest);
+    return reject<void>(ErrorReason::io_watch_node_unsupported, ErrorCode::kInvalidRequest);
   return Result<void>::Ok();
 }
 
@@ -760,8 +728,7 @@ Result<void> ResourceAddressedExecutionKernel::validate_program_io_watch_scope_l
           node->target_effects.begin(), node->target_effects.end(), [](const auto& effect) {
             return effect.capability_id.value() == "io.gpio.wait_for_input" && !effect.effectful;
           })) {
-    return reject<void>("Captured node does not declare an I/O watch", "io_watch_node_unsupported",
-                        ErrorCode::kInvalidRequest);
+    return reject<void>(ErrorReason::io_watch_node_unsupported, ErrorCode::kInvalidRequest);
   }
   return Result<void>::Ok();
 }
@@ -774,24 +741,24 @@ Result<void> ResourceAddressedExecutionKernel::SetProgramRunMockSimulationPaused
   const auto current = validate_current_program_io_run_scope_locked(request.scope);
   if (!current.ok()) return current;
   if (request.run_revision == 0U)
-    return reject<void>("Mock simulation Run revision is unnumbered", "mock_simulation_invalid", ErrorCode::kInvalidRequest);
+    return reject<void>(ErrorReason::mock_simulation_invalid, ErrorCode::kInvalidRequest);
   if (program_cycle_claim_run_->io_watches_retired)
-    return reject<void>("Mock simulation Run has retired", "mock_simulation_scope_stale", ErrorCode::kStaleGeneration);
+    return reject<void>(ErrorReason::mock_simulation_scope_stale, ErrorCode::kStaleGeneration);
   const auto& nodes = program_cycle_claim_run_->capture->table->nodes;
   if (request.held_node_instance_ids.size() > nodes.size())
-    return reject<void>("Mock simulation held mask exceeds its actual capture", "mock_simulation_invalid", ErrorCode::kInvalidRequest);
+    return reject<void>(ErrorReason::mock_simulation_invalid, ErrorCode::kInvalidRequest);
   for (std::size_t index = 0U; index < request.held_node_instance_ids.size(); ++index) {
     const auto& id = request.held_node_instance_ids[index];
     if (id.empty() || id.value().size() > 128U || id.value().find('\0') != std::string::npos ||
         (index != 0U && !(request.held_node_instance_ids[index - 1U] < id)))
-      return reject<void>("Mock simulation held mask is not canonical", "mock_simulation_invalid", ErrorCode::kInvalidRequest);
+      return reject<void>(ErrorReason::mock_simulation_invalid, ErrorCode::kInvalidRequest);
     const auto found = std::lower_bound(nodes.begin(), nodes.end(), id,
         [](const auto& node, const auto& identity) { return node.instance_id < identity; });
     if (found == nodes.end() || found->instance_id != id)
-      return reject<void>("Mock simulation held node is absent from its actual capture", "mock_simulation_node_unknown", ErrorCode::kInvalidRequest);
+      return reject<void>(ErrorReason::mock_simulation_node_unknown, ErrorCode::kInvalidRequest);
   }
   if (!io_signal_service_)
-    return reject<void>("I/O signal service is not installed", "io_signal_service_unavailable", ErrorCode::kUnsupportedCapability);
+    return reject<void>(ErrorReason::io_signal_service_unavailable, ErrorCode::kUnsupportedCapability);
   return io_signal_service_->SetProgramRunMockSimulationPaused(request);
 }
 
@@ -802,10 +769,10 @@ Result<void> ResourceAddressedExecutionKernel::EndProgramNodeMockSimulation(
       {scope.program_binding_id, scope.claim_generation, scope.program_run_id, scope.node});
   if (!current.ok()) return current;
   if (scope.node_start_index == 0U)
-    return reject<void>("Mock simulation end is unnumbered", "mock_simulation_invalid", ErrorCode::kInvalidRequest);
+    return reject<void>(ErrorReason::mock_simulation_invalid, ErrorCode::kInvalidRequest);
   const auto& run = *program_cycle_claim_run_;
   if (!io_signal_service_)
-    return reject<void>("I/O signal service is not installed", "io_signal_service_unavailable", ErrorCode::kUnsupportedCapability);
+    return reject<void>(ErrorReason::io_signal_service_unavailable, ErrorCode::kUnsupportedCapability);
   if (run.io_watches_retired) {
     // Only this already owner-retired, still-exact captured Run can obtain
     // its cleanup receipt here. Retry the SAME service with retained IDs:
@@ -827,15 +794,12 @@ ResourceAddressedExecutionKernel::StartProgramNodeMockSimulation(
       {scope.program_binding_id, scope.claim_generation, scope.program_run_id, scope.node});
   if (!current.ok()) return Reply::Err(current.error());
   if (scope.node_start_index == 0U || request.signals.empty())
-    return reject<ProgramNodeMockSimulationAcknowledgementDTO>(
-        "Mock simulation start is empty or unnumbered", "mock_simulation_invalid", ErrorCode::kInvalidRequest);
+    return reject<ProgramNodeMockSimulationAcknowledgementDTO>(ErrorReason::mock_simulation_invalid, ErrorCode::kInvalidRequest);
   const auto& run = *program_cycle_claim_run_;
   if (run.io_watches_retired)
-    return reject<ProgramNodeMockSimulationAcknowledgementDTO>(
-        "Mock simulation Run has retired", "mock_simulation_scope_stale", ErrorCode::kStaleGeneration);
+    return reject<ProgramNodeMockSimulationAcknowledgementDTO>(ErrorReason::mock_simulation_scope_stale, ErrorCode::kStaleGeneration);
   if (!io_signal_service_)
-    return reject<ProgramNodeMockSimulationAcknowledgementDTO>(
-        "I/O signal service is not installed", "io_signal_service_unavailable", ErrorCode::kUnsupportedCapability);
+    return reject<ProgramNodeMockSimulationAcknowledgementDTO>(ErrorReason::io_signal_service_unavailable, ErrorCode::kUnsupportedCapability);
   const auto& capture = *run.capture;
   const auto node = std::lower_bound(capture.table->nodes.begin(), capture.table->nodes.end(),
       scope.node.node_instance_id, [](const auto& row, const auto& id) { return row.instance_id < id; });
@@ -852,15 +816,13 @@ ResourceAddressedExecutionKernel::StartProgramNodeMockSimulation(
   for (std::size_t index = 0; index < request.signals.size(); ++index) {
     const auto& row = request.signals[index];
     if (index != 0U && !(request.signals[index - 1U].signal < row.signal))
-      return reject<ProgramNodeMockSimulationAcknowledgementDTO>(
-          "Mock simulation selectors must be sorted and unique", "mock_simulation_invalid", ErrorCode::kInvalidRequest);
+      return reject<ProgramNodeMockSimulationAcknowledgementDTO>(ErrorReason::mock_simulation_invalid, ErrorCode::kInvalidRequest);
     const auto& signals = capture.binding->signal_bindings;
     const auto signal = std::lower_bound(signals.begin(), signals.end(), row.signal,
         [](const auto& value, const auto& id) { return value.reference < id; });
     if (signal == signals.end() || signal->reference != row.signal ||
         signal->direction != IoSignalDirection::kInput || signal->value_type != IoSignalValueType::kBoolean)
-      return reject<ProgramNodeMockSimulationAcknowledgementDTO>(
-          "Mock simulation requires a bound boolean input", "io_signal_unbound", ErrorCode::kInvalidRequest);
+      return reject<ProgramNodeMockSimulationAcknowledgementDTO>(ErrorReason::io_signal_unbound, ErrorCode::kInvalidRequest);
     const IoSignalId id{row.signal.component_id, row.signal.signal_name};
     const bool checked_condition_input = node_condition && node_condition->condition &&
         std::any_of(node_condition->condition->inputs().begin(), node_condition->condition->inputs().end(),
@@ -875,15 +837,13 @@ ResourceAddressedExecutionKernel::StartProgramNodeMockSimulation(
                effect.capability_id.value() == "io.gpio.wait_for_input");
         });
     if (!checked_condition_input && !direct_read_input)
-      return reject<ProgramNodeMockSimulationAcknowledgementDTO>(
-          "Mock simulation input is not referenced by the captured node", "mock_simulation_node_mismatch", ErrorCode::kInvalidRequest);
+      return reject<ProgramNodeMockSimulationAcknowledgementDTO>(ErrorReason::mock_simulation_node_mismatch, ErrorCode::kInvalidRequest);
     const auto observation = io_signal_service_->ReadSignal(id);
     if (!observation.ok()) return Reply::Err(observation.error());
     const auto digest = ComputeIoSignalDescriptorDigest(observation.value().descriptor);
     if (!digest.ok()) return Reply::Err(digest.error());
     if (observation.value().cursor.catalog_generation == 0U || digest.value() != signal->signal_descriptor_digest)
-      return reject<ProgramNodeMockSimulationAcknowledgementDTO>(
-          "Mock simulation source differs from the sealed binding", "io_signal_descriptor_stale", ErrorCode::kStaleGeneration);
+      return reject<ProgramNodeMockSimulationAcknowledgementDTO>(ErrorReason::io_signal_descriptor_stale, ErrorCode::kStaleGeneration);
     resolved.push_back({id, digest.value(), observation.value().cursor.catalog_generation,
                         observation.value().installed_incarnation});
   }
@@ -897,9 +857,7 @@ Result<IoWatchRegistrationDTO> ResourceAddressedExecutionKernel::RegisterProgram
       {request.program_binding_id, request.claim_generation, request.program_run_id, request.node});
   if (!scope_valid.ok()) return Result<IoWatchRegistrationDTO>::Err(scope_valid.error());
   if (program_cycle_claim_run_->io_watches_retired) {
-    return reject<IoWatchRegistrationDTO>("Program watch registration has retired",
-                                          "io_watch_run_retired",
-                                          ErrorCode::kInvalidStateTransition);
+    return reject<IoWatchRegistrationDTO>(ErrorReason::io_watch_run_retired, ErrorCode::kInvalidStateTransition);
   }
   const auto& capture = *program_cycle_claim_run_->capture;
   const auto node = std::lower_bound(
@@ -917,54 +875,38 @@ Result<IoWatchRegistrationDTO> ResourceAddressedExecutionKernel::RegisterProgram
   const auto signal = std::lower_bound(signals.begin(), signals.end(), base_signal,
       [](const auto& row, const auto& id) { return row.reference < id; });
   if (signal == signals.end() || signal->reference != base_signal) {
-    return reject<IoWatchRegistrationDTO>("I/O signal is absent from the captured binding",
-                                          "io_signal_unbound", ErrorCode::kInvalidRequest);
+    return reject<IoWatchRegistrationDTO>(ErrorReason::io_signal_unbound, ErrorCode::kInvalidRequest);
   }
   if (node == capture.table->nodes.end() || node->instance_id != request.node.node_instance_id ||
       !std::any_of(node->target_effects.begin(), node->target_effects.end(), [&](const auto& effect) {
         return effect.target == signal->target &&
                effect.capability_id.value() == "io.gpio.wait_for_input" && !effect.effectful;
       })) {
-    return reject<IoWatchRegistrationDTO>("Captured node does not declare this I/O watch target",
-                                          "io_watch_node_unsupported", ErrorCode::kInvalidRequest);
+    return reject<IoWatchRegistrationDTO>(ErrorReason::io_watch_node_unsupported, ErrorCode::kInvalidRequest);
   }
   if (changed_outside && signal->direction != IoSignalDirection::kOutput) {
-    return reject<IoWatchRegistrationDTO>("changed_outside names an output signal",
-                                          "io_signal_direction_mismatch",
-                                          ErrorCode::kInvalidRequest);
+    return reject<IoWatchRegistrationDTO>(ErrorReason::io_signal_direction_mismatch, ErrorCode::kInvalidRequest);
   }
   if (!changed_outside && signal->direction != IoSignalDirection::kInput) {
-    return reject<IoWatchRegistrationDTO>("I/O output has no qualified independent input readback",
-                                          "io_signal_direction_mismatch",
-                                          ErrorCode::kUnsupportedCapability);
+    return reject<IoWatchRegistrationDTO>(ErrorReason::io_signal_direction_mismatch, ErrorCode::kUnsupportedCapability);
   }
   if (!changed_outside && signal->value_type != IoSignalValueType::kBoolean) {
-    return reject<IoWatchRegistrationDTO>("Only boolean level watches are installed",
-                                          "io_signal_type_mismatch",
-                                          ErrorCode::kUnsupportedCapability);
+    return reject<IoWatchRegistrationDTO>(ErrorReason::io_signal_type_mismatch, ErrorCode::kUnsupportedCapability);
   }
   if (!io_signal_service_) {
-    return reject<IoWatchRegistrationDTO>("I/O signal service is not installed",
-                                          "io_signal_service_unavailable",
-                                          ErrorCode::kUnsupportedCapability);
+    return reject<IoWatchRegistrationDTO>(ErrorReason::io_signal_service_unavailable, ErrorCode::kUnsupportedCapability);
   }
   auto& run = *program_cycle_claim_run_;
   if (run.io_watch_admission_closed) {
-    return reject<IoWatchRegistrationDTO>("Uncertain watch cancellation exhausted this Run's bound",
-                                          "io_watch_scope_capacity_exhausted",
-                                          ErrorCode::kInvalidStateTransition);
+    return reject<IoWatchRegistrationDTO>(ErrorReason::io_watch_scope_capacity_exhausted, ErrorCode::kInvalidStateTransition);
   }
   if (std::any_of(run.io_watch_scopes.begin(), run.io_watch_scopes.end(), [&](const auto& scope) {
         return !scope.registration && scope.node == request.node;
       })) {
-    return reject<IoWatchRegistrationDTO>("This exact node attempt has ended",
-                                          "io_watch_scope_released",
-                                          ErrorCode::kInvalidStateTransition);
+    return reject<IoWatchRegistrationDTO>(ErrorReason::io_watch_scope_released, ErrorCode::kInvalidStateTransition);
   }
   if (run.io_watch_scopes.size() >= capture.table->nodes.size()) {
-    return reject<IoWatchRegistrationDTO>("I/O watch scope reservation bound reached",
-                                          "io_watch_scope_capacity_exhausted",
-                                          ErrorCode::kInvalidStateTransition);
+    return reject<IoWatchRegistrationDTO>(ErrorReason::io_watch_scope_capacity_exhausted, ErrorCode::kInvalidStateTransition);
   }
   // The sealed binding pins the bound signal (the output, for a
   // changed_outside watch); the watch then reads the core-held signal.
@@ -974,14 +916,10 @@ Result<IoWatchRegistrationDTO> ResourceAddressedExecutionKernel::RegisterProgram
   const auto digest = ComputeIoSignalDescriptorDigest(observation.value().descriptor);
   if (!digest.ok()) return Result<IoWatchRegistrationDTO>::Err(digest.error());
   if (digest.value() != signal->signal_descriptor_digest) {
-    return reject<IoWatchRegistrationDTO>(
-        "Installed I/O descriptor differs from the sealed binding", "io_signal_descriptor_stale",
-        ErrorCode::kStaleGeneration);
+    return reject<IoWatchRegistrationDTO>(ErrorReason::io_signal_descriptor_stale, ErrorCode::kStaleGeneration);
   }
   if (changed_outside && !HoldsChangedOutside(observation.value().descriptor)) {
-    return reject<IoWatchRegistrationDTO>(
-        "The output has no changed_outside signal (no read-back, or controller owned)",
-        "io_signal_changed_outside_unavailable", ErrorCode::kInvalidRequest);
+    return reject<IoWatchRegistrationDTO>(ErrorReason::io_signal_changed_outside_unavailable, ErrorCode::kInvalidRequest);
   }
   const IoSignalId id = changed_outside ? ChangedOutsideSignalId(bound) : bound;
   // Reserve cancellation capacity before the service can schedule any Mock
@@ -1004,9 +942,7 @@ Result<IoWatchResultDTO> ResourceAddressedExecutionKernel::ReadProgramIoWatch(
     const IoWatchRegistrationDTO& registration) const {
   std::lock_guard state_lock(state_mutex_);
   if (!io_signal_service_) {
-    return reject<IoWatchResultDTO>("I/O signal service is not installed",
-                                    "io_signal_service_unavailable",
-                                    ErrorCode::kUnsupportedCapability);
+    return reject<IoWatchResultDTO>(ErrorReason::io_signal_service_unavailable, ErrorCode::kUnsupportedCapability);
   }
   return io_signal_service_->ReadWatch(registration);
 }
@@ -1015,8 +951,7 @@ Result<void> ResourceAddressedExecutionKernel::ReleaseProgramIoWatch(
     const IoWatchRegistrationDTO& registration) {
   std::lock_guard state_lock(state_mutex_);
   if (!io_signal_service_) {
-    return reject<void>("I/O signal service is not installed", "io_signal_service_unavailable",
-                        ErrorCode::kUnsupportedCapability);
+    return reject<void>(ErrorReason::io_signal_service_unavailable, ErrorCode::kUnsupportedCapability);
   }
   const auto released = io_signal_service_->ReleaseWatch(registration);
   if (released.ok() && program_cycle_claim_run_) {
@@ -1037,8 +972,7 @@ Result<void> ResourceAddressedExecutionKernel::ReleaseProgramIoWatchScope(
   auto& run = *program_cycle_claim_run_;
   if (run.io_watches_retired) return Result<void>::Ok();
   if (!io_signal_service_) {
-    return reject<void>("I/O signal service is not installed", "io_signal_service_unavailable",
-                        ErrorCode::kUnsupportedCapability);
+    return reject<void>(ErrorReason::io_signal_service_unavailable, ErrorCode::kUnsupportedCapability);
   }
   // Install the end fence before service calls or allocations can fail. A
   // failed cancellation is not an ACK, but late registration stays closed.
@@ -1073,11 +1007,9 @@ Result<void> ResourceAddressedExecutionKernel::ReleaseProgramIoWatchScope(
   if (exhausted) {
     // Report the actual fault/fence instead of a false clean-cancel ACK.
     // Other watches are unchanged and no motion Stop is invented here.
-    return Result<void>::Err({"execution_rejected",
-                              "Uncertain watch scope cancellation exhausted this Run's bound",
-                              {{"reason", "io_watch_scope_capacity_exhausted"},
-                               {"watch_admission_fenced", "true"},
-                               {"matching_watches_released", "true"}}});
+    // The Run's watch admission is fenced; its matching watches are released.
+    return Result<void>::Err(
+        MakeError(ErrorCode::kExecutionRejected, ErrorReason::io_watch_scope_capacity_exhausted));
   }
   return Result<void>::Ok();
 }
@@ -1127,8 +1059,9 @@ Result<AuthoringAdmissionDTO> ResourceAddressedExecutionKernel::ReplaceManagerLi
   }();
   if (!notification.ok()) {
     if (result.ok()) return Result<AuthoringAdmissionDTO>::Err(notification.error());
+    // The notification's failure is the cause, unless the error has one.
     auto error = result.error();
-    error.details.emplace("io_rule_notification_error", notification.error().code);
+    if (!error.cause) SetCause(error, notification.error());
     return Result<AuthoringAdmissionDTO>::Err(std::move(error));
   }
   return result;

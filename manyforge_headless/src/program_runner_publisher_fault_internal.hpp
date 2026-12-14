@@ -4,22 +4,23 @@
 #include <manyforge_core/types/cell_admission.hpp>
 #include <manyforge_core/types/error_code.hpp>
 #include <manyforge_core/types/manager_liveness.hpp>
+#include <manyforge_core/types/typed_error.hpp>
 #include <manyforge_link_schema/p3_generated.h>
 
-#include <map>
 #include <optional>
-#include <string>
 #include <stdexcept>
+#include <string>
+#include <string_view>
 #include <utility>
 
 namespace manyforge::headless::detail {
 
-/// A Program engine fault (OD-267; liveness v3; p3.fbs P3RunnerFault): a
-/// failed value publication, the engine's internal error (OD-411 R19), or a
-/// lost engine link, latched with the link's existing connection-lost code
-/// (OD-405, OD-470 (bd) 99). The code is the typed enum P3RunnerFaultCode; a
-/// value outside it (the verifier does not check enum ranges) has no name and
-/// is refused like any other malformed fault.
+/// The producer of the engine's own latched fault, kept on the fault's error.
+inline constexpr std::string_view kRunnerFaultProducer = "program_runner";
+
+/// The fault's typed error: its code, reason, and the publication or link
+/// error behind it as the one-level cause (C18). A code outside the closed
+/// enum has no name and is refused like any other malformed fault.
 /// Decode only after the existing heartbeat receiver/set/sequence identity
 /// checks. The body supplies no predicate or operation/Run authority.
 [[nodiscard]] inline std::optional<core::ErrorDTO>
@@ -27,21 +28,26 @@ DecodeProgramRunnerFault(const link::P3RunnerFault *fault) {
   if (fault == nullptr)
     return std::nullopt;
   const std::string code = link::EnumNameP3RunnerFaultCode(fault->code());
-  const auto &message = *fault->message();
-  if (code.empty() || message.size() > 1024U ||
-      !content_identity::is_utf8_nfc(message.string_view()))
+  if (code.empty())
     throw std::invalid_argument(
         "Program Runner fault has an invalid closed shape");
-  // v3: an engine fault carries no details (P3FaultDetails is empty).
-  return core::ErrorDTO{code, message.str(), {}};
+  core::ErrorDTO error = core::MakeError(code);
+  if (fault->reason().has_value()) error.reason = fault->reason();
+  error.producer = std::string(kRunnerFaultProducer);
+  if (const link::ErrorCause *cause = fault->cause(); cause != nullptr) {
+    link::ErrorCauseT typed;
+    cause->UnPackTo(&typed);
+    core::SetCause(error, core::ErrorOf(typed));
+  }
+  return error;
 }
 
-/// The Runner fault keeps its typed error; the text is only the diagnostic.
+/// The Runner fault keeps its typed error; `what()` is that error's JSON.
 class ProgramRunnerFault final : public std::runtime_error {
 public:
   ProgramRunnerFault(core::ErrorDTO error,
                               core::ProgramCycleStatusDTO cycle)
-      : std::runtime_error(error.code + ": " + error.message),
+      : std::runtime_error(core::ErrorJson(error)),
         error_(std::move(error)), cycle_(std::move(cycle)) {}
   const core::ErrorDTO &error() const noexcept { return error_; }
   const core::ProgramCycleStatusDTO &cycle() const noexcept { return cycle_; }

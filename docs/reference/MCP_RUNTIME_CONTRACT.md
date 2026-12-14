@@ -3,7 +3,7 @@
   Regenerate with:
     cd <repository-root>
     python3 scripts/regen-public-contracts.py mcp
-  Last regenerated: 2026-11-30 13:47:14 UTC
+  Last regenerated: 2026-12-13 12:48:39 UTC
   Generator source: scripts/regen-public-contracts.py:gen_mcp_api
 -->
 
@@ -3183,6 +3183,18 @@ Thin ManyForge API adapter. Submit once; observe owner state. Bodies use the unc
                 ],
                 "title": "End Utc Ns"
               },
+              "error_reference": {
+                "anyOf": [
+                  {
+                    "pattern": "^[0-9a-f]{16}-[1-9][0-9]{0,19}$",
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Error Reference"
+              },
               "event_types": {
                 "default": [],
                 "items": {
@@ -3623,6 +3635,18 @@ Thin ManyForge API adapter. Submit once; observe owner state. Bodies use the unc
                   }
                 ],
                 "title": "End Utc Ns"
+              },
+              "error_reference": {
+                "anyOf": [
+                  {
+                    "pattern": "^[0-9a-f]{16}-[1-9][0-9]{0,19}$",
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Error Reference"
               },
               "event_types": {
                 "default": [],
@@ -4065,6 +4089,18 @@ Thin ManyForge API adapter. Submit once; observe owner state. Bodies use the unc
                 ],
                 "title": "End Utc Ns"
               },
+              "error_reference": {
+                "anyOf": [
+                  {
+                    "pattern": "^[0-9a-f]{16}-[1-9][0-9]{0,19}$",
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Error Reference"
+              },
               "event_types": {
                 "default": [],
                 "items": {
@@ -4332,6 +4368,35 @@ Thin ManyForge API adapter. Submit once; observe owner state. Bodies use the unc
             },
             "required": [
               "sequence"
+            ],
+            "type": "object"
+          }
+        },
+        "required": [
+          "action",
+          "path"
+        ],
+        "type": "object"
+      },
+      {
+        "additionalProperties": false,
+        "description": "GET /api/execution/history/events/{event_id}",
+        "properties": {
+          "action": {
+            "const": "event_by_id",
+            "type": "string"
+          },
+          "path": {
+            "additionalProperties": false,
+            "properties": {
+              "event_id": {
+                "maxLength": 512,
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": [
+              "event_id"
             ],
             "type": "object"
           }

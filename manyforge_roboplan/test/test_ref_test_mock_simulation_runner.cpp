@@ -56,11 +56,6 @@ constexpr std::uint64_t kRun = 7U;
 
 [[nodiscard]] std::string Str(const flatbuffers::String *text) { return text != nullptr ? text->str() : std::string{}; }
 
-[[nodiscard]] core::ErrorDTO Error(std::string code, std::string message,
-                                   std::map<std::string, std::string> details = {}) {
-  return core::ErrorDTO{std::move(code), std::move(message), std::move(details)};
-}
-
 // ---------------------------------------------------------------------------
 // Request frames (the engine's side)
 
@@ -491,7 +486,7 @@ class FakeHost final : public EngineHost {
   std::variant<Offset<link::PlanningJob>, core::ErrorDTO> PlanJob(link::Command, const void *, Builder &,
                                                                   const JobAccepted &,
                                                                   std::stop_token) noexcept override {
-    return Error("engine_request_not_available", "not wired");
+    return core::MakeError("engine_request_not_available");
   }
   std::variant<OpenRunRead, core::ErrorDTO> OpenRun(std::uint64_t, const link::OpenRunMembers &,
                                                     er::RunCapacities &capacities) noexcept override {
@@ -526,7 +521,7 @@ class FakeHost final : public EngineHost {
   }
   std::variant<PneumaticPlan, core::ErrorDTO> ResolvePneumatic(std::uint64_t,
                                                                const link::GripperCommandMembers &) noexcept override {
-    return Error("engine_request_not_available", "not wired");
+    return core::MakeError("engine_request_not_available");
   }
   std::optional<core::ErrorDTO> AdmitValves(const PneumaticPlan &) noexcept override { return std::nullopt; }
   bool NodeHeld(std::uint64_t, const NodeKey &) noexcept override { return false; }
@@ -552,7 +547,7 @@ class FakeHost final : public EngineHost {
   }
   std::variant<SimulationEnd, core::ErrorDTO> Simulate(link::L1Request, const void *,
                                                        std::stop_token) noexcept override {
-    return Error("engine_request_not_available", "not wired");
+    return core::MakeError("engine_request_not_available");
   }
 
  private:
@@ -693,7 +688,7 @@ TEST_F(MockBench, TheAcknowledgedStartsAnswerRidesOnTheRequestsFirstAnswer) {
   Expect(4U, Frame::kResult);
 
   host.refusals[link::Command::start_mock_io_node_simulation] =
-      Error("mock_simulation_stale", "stale", {{"reason", "mock_simulation_stale"}});
+      core::MakeError("mock_simulation_stale");
   Route(5U, Row::io_query_target, Io(), Read(true));
   const Frame start_refused = Expect(5U, Frame::kRefusal);
   EXPECT_EQ(start_refused.code, "mock_simulation_refused");
@@ -703,7 +698,7 @@ TEST_F(MockBench, TheAcknowledgedStartsAnswerRidesOnTheRequestsFirstAnswer) {
   // A request refused after its START was acknowledged names the START on
   // its refusal.
   host.refusals.erase(link::Command::start_mock_io_node_simulation);
-  host.refusals[link::Command::query_target] = Error("io_source_unavailable", "no reading");
+  host.refusals[link::Command::query_target] = core::MakeError("io_source_unavailable");
   Route(6U, Row::io_query_target, Io(), Read(true));
   const Frame refused = Expect(6U, Frame::kRefusal);
   EXPECT_EQ(refused.code, "io_source_unavailable");
@@ -725,8 +720,7 @@ TEST_F(MockBench, ARequestWithoutAScriptMakesNoMockCall) {
 // done and nothing ended.
 TEST_F(MockBench, AClosedRefusalFailsTheRequestWithoutActing) {
   host.refusals[link::Command::start_mock_io_node_simulation] =
-      Error("mock_simulation_stale", "Node Mock simulation start conflicts with its current attempt",
-            {{"reason", "mock_simulation_stale"}});
+      core::MakeError("mock_simulation_stale");
   Route(2U, Row::io_query_target, Io(), Read(true));
   EXPECT_EQ(Refused(2U), "mock_simulation_refused");
   EXPECT_EQ(host.Commands(), (Commands_t{"start_mock_io_node_simulation"}));
@@ -738,8 +732,7 @@ TEST_F(MockBench, AClosedRefusalFailsTheRequestWithoutActing) {
 // the start; the request is `mock_simulation_refused` and nothing is read.
 TEST_F(MockBench, AServiceWithoutMockSimulationRefusesTheScriptAndReadsNothing) {
   host.refusals[link::Command::start_mock_io_node_simulation] =
-      Error("unsupported_capability", "this run's I/O has no Mock simulation",
-            {{"reason", "io_signal_service_unavailable"}});
+      core::MakeError("unsupported_capability", core::ErrorReason::io_signal_service_unavailable);
   Route(2U, Row::io_query_target, Io(), Read(true));
   EXPECT_EQ(Refused(2U), "mock_simulation_refused");
   EXPECT_EQ(host.Commands(), (Commands_t{"start_mock_io_node_simulation"}));

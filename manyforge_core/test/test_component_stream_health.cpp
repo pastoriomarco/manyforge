@@ -20,7 +20,7 @@ class ComponentStreamHealthTest : public ::testing::Test {
   ComponentStreamHealthTest() {
     clock_->set(1'000 * kMs);
     // One line per verdict change:
-    // "INFO manyforge component stream health: component=<id> condition=<message|none>\n".
+    // "INFO manyforge component stream health: component=<id> condition=<code|none>\n".
     health_.SetLog([this](const std::string& line) {
       const auto component_at = line.find("component=") + 10U;
       const auto condition_at = line.find(" condition=", component_at);
@@ -100,7 +100,7 @@ TEST_F(ComponentStreamHealthTest, MessageStampMustAdvanceWithinBudget) {
   EXPECT_EQ(Row("arm").state, StreamLivenessStateDTO::kStale);
   ASSERT_TRUE(Row("arm").error);
   EXPECT_EQ(Row("arm").error->code, kComponentStreamStaleCode);
-  EXPECT_EQ(conditions_["arm"], "Component arm stream measured_joints is stale (budget 100 ms).");
+  EXPECT_EQ(conditions_["arm"], "component_stream_stale" /* CHANGED-BY OD-518: the log shows the code, C++ keeps no text */);
   // Advancing again clears it by itself.
   recorder->Record(11);
   Run();
@@ -165,7 +165,7 @@ TEST_F(ComponentStreamHealthTest, AbsentIsClassifiedAfterOneBudget) {
   EXPECT_EQ(Row("arm").state, StreamLivenessStateDTO::kAbsent);
   ASSERT_TRUE(Row("arm").error);
   EXPECT_EQ(Row("arm").error->code, kComponentStreamAbsentCode);
-  EXPECT_EQ(conditions_["arm"], "Component arm stream measured_joints has no sample (budget 100 ms).");
+  EXPECT_EQ(conditions_["arm"], "component_stream_absent" /* CHANGED-BY OD-518: the log shows the code, C++ keeps no text */);
   // The first sample clears it.
   fault->Record(5);
   Run();
@@ -180,7 +180,7 @@ TEST_F(ComponentStreamHealthTest, AFirstSampleClassifiedAfterItsBudgetIsStale) {
   warning->Record(1);
   Advance(100 * kMs);
   EXPECT_EQ(Row("a").state, StreamLivenessStateDTO::kStale);
-  EXPECT_EQ(conditions_["a"], "Component a stream s is stale (budget 100 ms).");
+  EXPECT_EQ(conditions_["a"], "component_stream_stale" /* CHANGED-BY OD-518: the log shows the code, C++ keeps no text */);
   EXPECT_EQ(Row("c").state, StreamLivenessStateDTO::kStale);
   EXPECT_FALSE(conditions_.contains("c"));
   // The next sample in time is live again.

@@ -2,6 +2,7 @@
 // MANYFORGE_ISAAC_LANE_DIR is the source lane folder (set by CMake).
 #include <gtest/gtest.h>
 
+#include <manyforge_core/types/typed_error.hpp>
 #include <manyforge_isaac_adapter/isaac_lane.hpp>
 #include <manyforge_roboplan/controller_launch_artifacts.hpp>
 
@@ -17,6 +18,17 @@ namespace {
 const IsaacLaneSettings &settings() {
   static const auto loaded = load_isaac_lane_settings(MANYFORGE_ISAAC_LANE_DIR);
   return loaded;
+}
+
+template <class Call>
+void expect_problem(Call call, const std::string &path, const core::ProblemKind kind) {
+  try {
+    call();
+    ADD_FAILURE() << "expected a ProblemError at " << path;
+  } catch (const core::ProblemError &error) {
+    EXPECT_EQ(error.problem().path, path);
+    EXPECT_EQ(error.problem().problem, kind);
+  }
 }
 
 roboplan_backend::ModelLaneRow robotiq_row() {
@@ -138,9 +150,11 @@ TEST(IsaacRows, ArmFacts) {
   EXPECT_EQ(arm.controller, "isaac_arm_controller");
   EXPECT_DOUBLE_EQ(arm.hard_stop_completion_timeout_s, 1.5);
   row.adapter_keys = {{"hard_stop_completion_timeout_s", "0"}};
-  EXPECT_THROW(static_cast<void>(isaac_arm_facts(row)), std::invalid_argument);
+  expect_problem([&] { static_cast<void>(isaac_arm_facts(row)); },
+                 "lanes.isaac.hard_stop_completion_timeout_s", core::ProblemKind::out_of_range);
   row.adapter_keys.clear();
-  EXPECT_THROW(static_cast<void>(isaac_arm_facts(row)), std::invalid_argument);
+  expect_problem([&] { static_cast<void>(isaac_arm_facts(row)); },
+                 "lanes.isaac.hard_stop_completion_timeout_s", core::ProblemKind::missing);
 }
 
 TEST(IsaacRows, GripperCommandToolRunsItsBridge) {
@@ -163,21 +177,23 @@ TEST(IsaacRows, EffortToolHasNoBridge) {
   const auto facts = isaac_gripper_facts(row, settings());
   EXPECT_FALSE(facts.bridge_parameters_file.has_value());
   row.adapter_keys["gripper_bridge"] = "robotiq_2f_140.yaml";
-  EXPECT_THROW(static_cast<void>(isaac_gripper_facts(row, settings())), std::invalid_argument);
+  expect_problem([&] { static_cast<void>(isaac_gripper_facts(row, settings())); },
+                 "lanes.isaac.gripper_bridge", core::ProblemKind::not_allowed);
 }
 
 TEST(IsaacRows, InvalidToolRowsAreRefused) {
   auto unknown = robotiq_row();
   unknown.adapter_keys["gripper_transport"] = "teleport";
-  EXPECT_THROW(static_cast<void>(isaac_gripper_facts(unknown, settings())), std::invalid_argument);
+  expect_problem([&] { static_cast<void>(isaac_gripper_facts(unknown, settings())); },
+                 "lanes.isaac.gripper_transport", core::ProblemKind::unsupported);
   auto missing_bridge = robotiq_row();
   missing_bridge.adapter_keys["gripper_bridge"] = "absent.yaml";
-  EXPECT_THROW(static_cast<void>(isaac_gripper_facts(missing_bridge, settings())),
-               std::invalid_argument);
+  expect_problem([&] { static_cast<void>(isaac_gripper_facts(missing_bridge, settings())); },
+                 "lanes.isaac.gripper_bridge[absent.yaml]", core::ProblemKind::missing);
   auto relative_topic = robotiq_row();
   relative_topic.adapter_keys["state_topic"] = "isaac_joint_states";
-  EXPECT_THROW(static_cast<void>(isaac_gripper_facts(relative_topic, settings())),
-               std::invalid_argument);
+  expect_problem([&] { static_cast<void>(isaac_gripper_facts(relative_topic, settings())); },
+                 "lanes.isaac.state_topic", core::ProblemKind::invalid_value);
 }
 
 }  // namespace

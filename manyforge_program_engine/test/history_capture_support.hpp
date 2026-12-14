@@ -7,6 +7,7 @@
 // OD-496: the records are built typed; the stored bytes stay today's).
 
 #include "manyforge_program_engine/history_records.hpp"
+#include "manyforge_program_engine/records_writer.hpp"
 
 #include <manyforge_link_schema/link_catalog.generated.hpp>
 #include <manyforge_link_schema/p4_generated.h>
@@ -14,9 +15,12 @@
 
 #include <gtest/gtest.h>
 
+#include <chrono>
+#include <cstdint>
 #include <span>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 namespace manyforge::program_engine::history_test {
@@ -94,5 +98,19 @@ class HistoryCapture final : public RecordSubmitter {
   /// The Reset outcomes among them.
   std::vector<CanonicalValue> resets;
 };
+
+/// Waits (bounded) until the writer has counted `count` attempts sent. The
+/// writer counts a batch only after its last Send has returned, so a frame in
+/// the channel is not yet a counted one: a test reading the count right after
+/// the frame arrives races the writer (OD-505 F4 test, seen under load).
+[[nodiscard]] inline bool AwaitAttemptsSent(const RecordsWriter &writer, const std::uint64_t count) {
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+  while (writer.AttemptHealth().sent_count < count) {
+    if (std::chrono::steady_clock::now() >= deadline)
+      return false;
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+  return true;
+}
 
 }  // namespace manyforge::program_engine::history_test

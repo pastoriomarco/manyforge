@@ -21,6 +21,7 @@
 #include <vector>
 
 #include <manyforge_content_identity/canonical_value.hpp>
+#include <manyforge_core/types/typed_error.hpp>
 #include <manyforge_link_schema/l2_generated.h>
 #include <manyforge_scene/scene_transaction_rules.hpp>
 
@@ -33,16 +34,16 @@ namespace codec = manyforge::scene::transaction_rules;
 
 constexpr std::uint64_t kMaximumSafeIntegral = 9007199254740991ULL;
 
-[[noreturn]] void Fail(const std::string &detail) {
-  throw std::invalid_argument("logical-scene codec: " + detail);
+[[noreturn]] void Fail(const std::string &path, const core::ProblemKind kind) {
+  throw core::ProblemError(path, kind);
 }
 
 /// A required string (the verifier proved it present): NFC UTF-8, as every
 /// JSON string.
 std::string Text(const flatbuffers::String *value, const std::string_view label) {
-  if (value == nullptr) Fail("missing field " + std::string(label));
+  if (value == nullptr) Fail(std::string(label), core::ProblemKind::missing);
   if (!ci::is_utf8_nfc(value->string_view()))
-    Fail(std::string(label) + " must be NFC UTF-8 text");
+    Fail(std::string(label), core::ProblemKind::not_canonical);
   return value->str();
 }
 
@@ -52,19 +53,19 @@ std::optional<std::string> OptionalText(const flatbuffers::String *value,
 }
 
 double Number(const double value, const std::string_view label) {
-  if (!std::isfinite(value)) Fail(std::string(label) + " must be finite numeric data");
+  if (!std::isfinite(value)) Fail(std::string(label), core::ProblemKind::not_finite);
   return value;
 }
 
 std::uint64_t Unsigned(const std::uint64_t value, const std::string_view label) {
   if (value > kMaximumSafeIntegral)
-    Fail(std::string(label) + " must be an unsigned safe integer");
+    Fail(std::string(label), core::ProblemKind::out_of_range);
   return value;
 }
 
 template <typename T>
 const T &Required(const T *value, const std::string_view label) {
-  if (value == nullptr) Fail("missing field " + std::string(label));
+  if (value == nullptr) Fail(std::string(label), core::ProblemKind::missing);
   return *value;
 }
 
@@ -131,7 +132,7 @@ core::CollisionShapeDTO Shape(const link::RequestCollisionShape type, const void
     };
   }
   default:
-    Fail("shape.type is unsupported");
+    Fail("shape.type", core::ProblemKind::unsupported);
   }
 }
 
@@ -165,7 +166,7 @@ core::SceneTransactionFrameRefDTO Frame(const link::SceneTransactionFrameRef typ
             .scene_resource_id(),
         "scene_resource_id"))};
   default:
-    Fail("scene frame kind is unsupported");
+    Fail("scene_frame.kind", core::ProblemKind::unsupported);
   }
 }
 
@@ -316,7 +317,7 @@ core::SceneOperationRequestDTO Operation(const link::SceneTransactionRequest &re
     };
   }
   default:
-    Fail("scene operation kind is unsupported");
+    Fail("operation.kind", core::ProblemKind::unsupported);
   }
 }
 
@@ -332,7 +333,7 @@ core::ProjectionRevisionDTO Projection(const link::ProjectionRevision *value) {
           core::ContentDigest(Text(scene.content_hash(), "content_hash")),
       },
   };
-  if (!result.valid()) Fail("projection revision is invalid");
+  if (!result.valid()) Fail("projection_revision", core::ProblemKind::invalid_value);
   return result;
 }
 
@@ -375,7 +376,7 @@ ResetAuthorization(const link::ProgramResetSceneAuthorization &value) {
   if (const auto *reset = value.reset_claim(); reset != nullptr) {
     if (!value.cycle_generation().has_value() || value.cycle_claim_generation().has_value() ||
         value.program_run_id().has_value() || value.terminal_or_settlement_reference() != nullptr)
-      Fail("idle Program Reset scene authorization has an unknown or missing field");
+      Fail("reset_scene_authorization", core::ProblemKind::unknown_member);
     core::ProgramResetSceneAuthorizationDTO result{
         core::ProgramRunNumber(0U), core::CellAdmissionClaimGeneration(0U), core::ContentDigest(""),
         core::ProgramResetClaimSceneAuthorizationDTO{
@@ -390,7 +391,7 @@ ResetAuthorization(const link::ProgramResetSceneAuthorization &value) {
   }
   if (value.cycle_generation().has_value() || !value.cycle_claim_generation().has_value() ||
       !value.program_run_id().has_value() || value.terminal_or_settlement_reference() == nullptr)
-    Fail("Program Reset scene authorization has an unknown or missing field");
+    Fail("reset_scene_authorization", core::ProblemKind::unknown_member);
   core::ProgramResetSceneAuthorizationDTO result{
       core::ProgramRunNumber(Unsigned(*value.program_run_id(), "program_run_id")),
       core::CellAdmissionClaimGeneration(

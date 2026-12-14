@@ -4,6 +4,7 @@
 #include <manyforge_core/runtime_contract_manifest_codec.hpp>
 #include <manyforge_deployment/runtime_contract_registry.hpp>
 #include <set>
+#include <manyforge_core/types/typed_error.hpp>
 #include <stdexcept>
 
 namespace manyforge::component_manager {
@@ -53,28 +54,27 @@ Digest(const manyforge::core::ContentDigest &value) noexcept {
 
 void VerifyRuntimeContractAdmission(
     const RuntimeUnitConvergencePlanRowDTO &plan) {
-  if (plan.runtime_contract_offer_digest.empty() ||
-      plan.runtime_contract_requirement.requirement_digest.empty()) {
-    throw std::invalid_argument(
-        "runtime convergence plan has no sealed contract-manifest admission");
-  }
+  if (plan.runtime_contract_offer_digest.empty())
+    throw core::ProblemError("runtime_contract_offer_digest",
+                             core::ProblemKind::missing);
+  if (plan.runtime_contract_requirement.requirement_digest.empty())
+    throw core::ProblemError("runtime_contract_requirement.requirement_digest",
+                             core::ProblemKind::missing);
   const auto *contract =
       manyforge::deployment::runtime_contract_declaration_registry().find(
           plan.runtime_profile_id, plan.runtime_profile_revision,
           plan.product_contract_id, plan.product_contract_revision);
-  if (contract == nullptr ||
-      contract->offer().offer_digest != plan.runtime_contract_offer_digest) {
-    throw std::invalid_argument(
-        "runtime convergence plan selected offer differs from the immutable "
-        "component declaration registry");
-  }
+  if (contract == nullptr)
+    throw core::ProblemError("runtime_profile_id",
+                             core::ProblemKind::unknown_reference);
+  if (contract->offer().offer_digest != plan.runtime_contract_offer_digest)
+    throw core::ProblemError("runtime_contract_offer_digest",
+                             core::ProblemKind::mismatch);
   const auto compatible = manyforge::core::CheckRuntimeContractCompatibility(
       contract->offer(), plan.runtime_contract_requirement);
-  if (!compatible.ok()) {
-    throw std::invalid_argument(
-        "runtime convergence plan requirement is incompatible with its "
-        "selected offer");
-  }
+  if (!compatible.ok())
+    throw core::ProblemError("runtime_contract_requirement",
+                             core::ProblemKind::mismatch);
 }
 
 bool RuntimeUnitConvergencePlanRowDTO::valid() const noexcept {

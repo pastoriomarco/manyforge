@@ -137,9 +137,7 @@ using namespace std::chrono_literals;
     const RetainedRos2ControlSwitchResult &result) {
   std::ostringstream text;
   if (result.error) {
-    text << result.error->code << ": " << result.error->message;
-    for (const auto &[key, value] : result.error->details)
-      text << "\n" << key << '=' << value;
+    text << core::ErrorJson(*result.error);
   }
   return text.str();
 }
@@ -210,7 +208,7 @@ public:
       {core::RuntimeUnitEpochBindingDTO{core::RuntimeUnitId("runtime.ros2_control"),
                                         core::RuntimeEpoch("runtime-epoch.1")}}};
   auto sealed = core::verify_runtime_participant_binding(std::move(value));
-  if (!sealed.ok()) throw std::logic_error(sealed.error().message);
+  if (!sealed.ok()) throw core::TypedError(sealed.error());
   return std::move(sealed.value());
 }
 
@@ -290,14 +288,15 @@ struct ArmWorld final {
               std::move(config));
         },
         nullptr, binding, std::nullopt, owning_clock);
-    if (!bound.ok()) throw std::logic_error(bound.error().message);
+    if (!bound.ok()) throw core::TypedError(bound.error());
     if (mock_reset_position) {
       auto fault_source = process_fault ? std::move(process_fault)
           : std::function<std::optional<std::string>()>(
                 [] { return std::optional<std::string>{}; });
       handle->InstallControllerProcessFaultSource(
           fault_source, [fault_source] {
-            return core::Result<std::optional<std::string>>::Ok(fault_source());
+            return core::Result<std::optional<Ros2ControlProcessExit>>::Ok(
+                fault_source() ? std::optional(Ros2ControlProcessExit{}) : std::nullopt);
           });
     }
   }
@@ -372,8 +371,8 @@ TEST(RetainedRos2ControlRuntimeHandleTest, OwnerStallIsPublishedWhileOwnerTaskSt
   ASSERT_TRUE(states.front().fault);
   EXPECT_EQ(states.front().fault->code, core::FaultCode::kOwnerStalled);
   EXPECT_EQ(states.front().capabilities, expected_capabilities);
-  EXPECT_NE(states.front().fault->message.find(stalled->owner), std::string::npos);
-  EXPECT_NE(states.front().fault->message.find(stalled->task), std::string::npos);
+  // The stall's owner and task are on its fault line (stderr), not fault text.
+  EXPECT_FALSE(states.front().fault->external_text.has_value());
   // OD-245: no recovery is offered while it lasts.
   EXPECT_EQ(states.front().fault->operator_action, core::FaultOperatorAction::kNone);
   EXPECT_FALSE(states.front().fault->clearable);
@@ -543,7 +542,7 @@ core::RuntimeParticipantBinding GripperBinding() {
       core::ControlInterfaceContractId("interface.gripper");
   auto sealed = core::verify_runtime_participant_binding(std::move(value));
   if (!sealed.ok())
-    throw std::logic_error(sealed.error().message);
+    throw core::TypedError(sealed.error());
   return std::move(sealed.value());
 }
 
@@ -633,7 +632,7 @@ struct GripperWorld final {
         },
         std::move(gripper), motion, tool, owning_clock);
     if (!bound.ok())
-      throw std::logic_error(bound.error().message);
+      throw core::TypedError(bound.error());
   }
   std::shared_ptr<core::IClock> owning_clock;
   core::IClock &clock;
@@ -790,9 +789,8 @@ TEST(RetainedRos2ControlRuntimeHandleTest,
           // Containment cancellation bypasses the pending-motion gate.
           const auto cancelled = predecessor->Cancel(key);
           if (cancelled.error) {
-            const auto reason = cancelled.error->details.find("reason");
-            EXPECT_TRUE(reason == cancelled.error->details.end() ||
-                        reason->second != "mock_reset_position_pending");
+            EXPECT_FALSE(core::HasReason(*cancelled.error,
+                                         core::ErrorReason::mock_reset_position_pending));
           }
         }
         if (transition.phase == MockResetPositionPhase::kSwitchingToJtc) {
@@ -937,9 +935,11 @@ TEST(Ros2ControlComponentAdapterTest, AResetWhoseSwitchIsRefusedFailsWithTheRefu
   EXPECT_EQ(failed.outcome, core::ActionOutcome::kFailed);
   ASSERT_TRUE(failed.error.has_value());
   // The handle's refusal (reason `ros2_control_activation_refused`) is the
-  // component's refusal, with the manager's message.
+  // component's refusal. The fake manager refuses without a message, so no
+  // outside text rides along (the refusal itself is ManyForge's, typed).
   EXPECT_EQ(failed.error->code, "component_action_refused");
-  EXPECT_NE(failed.error->message.find("refused the controller switch"), std::string::npos);
+  EXPECT_EQ(failed.error->reason, core::ErrorReason::ros2_control_activation_refused);
+  EXPECT_FALSE(failed.error->external_text.has_value());
   EXPECT_TRUE(world.manager.reset_commands().empty());
   const auto switches = world.manager.switch_history();
   ASSERT_EQ(switches.size(), 3U);
@@ -997,7 +997,7 @@ TEST(RetainedRos2ControlRuntimeHandleTest,
   EXPECT_LT(elapsed, 8s);
   EXPECT_EQ(outcome.outcome, Outcome::kUncertain);
   ASSERT_TRUE(outcome.error.has_value());
-  EXPECT_EQ(outcome.error->details.at("reason"), "ros2_control_switch_timeout");
+  EXPECT_TRUE(core::HasReason(*outcome.error, core::ErrorReason::ros2_control_switch_timeout));
   // One request, never reported as a success (nothing is retried).
   EXPECT_EQ(unanswered.world.manager.switch_requests(), 1U);
 }
@@ -1042,10 +1042,8 @@ TEST(RetainedRos2ControlRuntimeHandleTest,
   EXPECT_TRUE(world.manager.reset_commands().empty());
   EXPECT_FALSE(world.handle->current_port()->ReadReadiness().controller_bound);
   ASSERT_TRUE(reset.error);
-  EXPECT_NE(reset.error->message.find("Robot position unknown"),
-            std::string::npos);
-  // The way out is the next position reset, not a restart.
-  EXPECT_EQ(reset.error->message.find("Restart ManyForge"), std::string::npos);
+  // Robot position unknown is the uncertain outcome; the way out is the next
+  // position reset (still pending), not a restart.
   EXPECT_TRUE(world.handle->mock_reset_position_pending());
 }
 
@@ -1082,7 +1080,7 @@ TEST(
   const auto reset = operation.get();
   EXPECT_EQ(reset.outcome, Outcome::kUncertain);
   ASSERT_TRUE(reset.error);
-  EXPECT_EQ(reset.error->details.at("reason"), "ros2_control_switch_timeout");
+  EXPECT_TRUE(core::HasReason(*reset.error, core::ErrorReason::ros2_control_switch_timeout));
   EXPECT_FALSE(saw_positive_ack.load());
   EXPECT_TRUE(world.manager.reset_commands().empty());
   EXPECT_FALSE(world.handle->current_port()->ReadReadiness().controller_bound);
@@ -1111,8 +1109,8 @@ TEST(RetainedRos2ControlRuntimeHandleTest,
       [&] { return world.handle->arm_activity().controller_active; }));
   const auto reset =
       world.handle->ResetMockPosition({}, [](const auto &, const auto &) {
-        return core::Result<void>::Err(
-            {"execution_rejected", "foreign Reset claim", {}});
+        return core::Result<void>::Err(core::MakeError(
+            "execution_rejected", core::ErrorReason::resource_scope_busy));
       });
   EXPECT_EQ(reset.outcome, Outcome::kNotSent);
   EXPECT_TRUE(world.handle->current_port()->ReadReadiness().controller_bound);
@@ -1141,14 +1139,14 @@ struct ResetStep final {
                             ? transition.target_published
                             : transition.switch_acknowledged;
     if (fail_at && fail_at->phase == transition.phase && fail_at->second == second)
-      return core::Result<void>::Err({"execution_rejected", "interrupted", {}});
+      return core::Result<void>::Err(core::MakeError(core::ErrorCode::kExecutionRejected, link::ErrorDetailsKernelRefusalT{}));
     if (transition.switch_acknowledged &&
         !fake::WaitUntil([&] {
           return transition.phase == MockResetPositionPhase::kSwitchingToWriter
                      ? world.handle->mock_reset_writer_active()
                      : world.handle->mock_reset_successor_ready();
         }, 900ms))
-      return core::Result<void>::Err({"execution_rejected", "not observed", {}});
+      return core::Result<void>::Err(core::MakeError(core::ErrorCode::kExecutionRejected, link::ErrorDetailsKernelRefusalT{}));
     return core::Result<void>::Ok();
   };
 }
@@ -1161,9 +1159,7 @@ struct ResetStep final {
   const auto submitted = world.handle->current_port()->Submit(
       core::ControllerGoalId{core::OperationNumber(902U), 1U, 1U}, empty);
   if (!submitted.error) return false;
-  const auto reason = submitted.error->details.find("reason");
-  return reason != submitted.error->details.end() &&
-         reason->second == "mock_reset_position_pending";
+  return core::HasReason(*submitted.error, core::ErrorReason::mock_reset_position_pending);
 }
 
 /// The state one clean position reset leaves: trajectory controller active
@@ -1287,7 +1283,7 @@ TEST(RetainedRos2ControlRuntimeHandleTest, StopDuringResetRerunLeavesItRetriable
       }));
   ASSERT_NE(stopped.outcome, Outcome::kSucceeded);
   ASSERT_TRUE(stopped.error);
-  EXPECT_EQ(stopped.error->details.at("reason"), "mock_reset_position_cancelled");
+  EXPECT_TRUE(core::HasReason(*stopped.error, core::ErrorReason::mock_reset_position_cancelled));
   EXPECT_TRUE(world.handle->mock_reset_position_pending());
   EXPECT_TRUE(MotionRefusedForPendingReset(world));
   // The Stop also ends the containment's wait; its switch still lands.
@@ -1355,7 +1351,7 @@ TEST(RetainedRos2ControlRuntimeHandleTest,
   EXPECT_FALSE(retained_bindings_preserve_physical_owner_after_product_reseal(
       survivor.binding, candidate.value()));
   auto rebound = survivor.handle->RebindMotionRoute(candidate.value(), {});
-  ASSERT_TRUE(rebound.ok()) << rebound.error().message;
+  ASSERT_TRUE(rebound.ok()) << core::ErrorJson(rebound.error());
   EXPECT_TRUE(survivor.handle->OwnsBinding(candidate.value()));
   EXPECT_TRUE(survivor.handle->OwnsBackend(participant.get(), candidate.value(), std::nullopt));
   EXPECT_EQ(survivor.handle->current_port(), port);
@@ -1374,7 +1370,7 @@ TEST(RetainedRos2ControlRuntimeHandleTest,
   candidate = core::verify_runtime_participant_binding(candidate_value);
   ASSERT_TRUE(candidate.ok());
   rebound = survivor.handle->RebindMotionRoute(candidate.value(), {});
-  ASSERT_TRUE(rebound.ok()) << rebound.error().message;
+  ASSERT_TRUE(rebound.ok()) << core::ErrorJson(rebound.error());
   EXPECT_TRUE(survivor.handle->OwnsBinding(candidate.value()));
   EXPECT_FALSE(survivor.handle->OwnsBinding(replaced_binding));
   EXPECT_EQ(survivor.handle->current_port(), port);
@@ -1409,7 +1405,12 @@ TEST(RetainedRos2ControlRuntimeHandleTest,
     ASSERT_TRUE(foreign.ok());
     const auto refused = survivor.handle->RebindMotionRoute(foreign.value(), {});
     ASSERT_FALSE(refused.ok());
-    EXPECT_NE(refused.error().message.find(field), std::string::npos);
+    // The differing binding field is the typed problem's path.
+    const auto *problem =
+        core::DetailsOf<link::ErrorDetailsValidationProblemT>(refused.error());
+    ASSERT_NE(problem, nullptr);
+    ASSERT_TRUE(problem->problem);
+    EXPECT_EQ(problem->problem->path, field);
     EXPECT_TRUE(survivor.handle->OwnsBinding(candidate.value()));
     EXPECT_EQ(survivor.handle->current_port(), port);
   }
@@ -1558,7 +1559,7 @@ MeasuredSourceDescriptor(const core::RuntimeParticipantBinding &binding,
           std::string(kMeasuredJointStateProfileId),
           core::StreamSeverityDTO::kFault, std::nullopt});
   if (!descriptor.ok())
-    throw std::logic_error(descriptor.error().message);
+    throw core::TypedError(descriptor.error());
   return descriptor.value();
 }
 
@@ -1581,7 +1582,7 @@ MeasuredRouteSuccessor(const core::RuntimeParticipantBinding &binding) {
       core::ActiveControlConfigurationGeneration(2U);
   auto candidate = core::verify_runtime_participant_binding(std::move(value));
   if (!candidate.ok())
-    throw std::logic_error(candidate.error().message);
+    throw core::TypedError(candidate.error());
   return std::move(candidate.value());
 }
 
@@ -1620,7 +1621,7 @@ TEST(RetainedRos2ControlRuntimeHandle,
   release.set_value();
   occupant.join();
   const auto result = staged.get();
-  ASSERT_TRUE(result.ok()) << result.error().message;
+  ASSERT_TRUE(result.ok()) << core::ErrorJson(result.error());
   ASSERT_TRUE(result.value());
   const auto arm_reader = result.value()->readers()[0];
   result.value()->EnablePublication();
@@ -1647,7 +1648,7 @@ TEST(RetainedRos2ControlRuntimeHandle,
   const auto tool = MeasuredSourceDescriptor(world.tool, world.prefix);
   const auto staged = world.handle->StageMeasuredStateSources(
       {motion, tool}, clock, world.motion, world.tool);
-  ASSERT_TRUE(staged.ok()) << staged.error().message;
+  ASSERT_TRUE(staged.ok()) << core::ErrorJson(staged.error());
   ASSERT_EQ(staged.value()->readers().size(), 2U);
   const auto arm_reader = staged.value()->readers()[0];
   const auto tool_reader = staged.value()->readers()[1];
@@ -1702,7 +1703,7 @@ TEST(RetainedRos2ControlRuntimeHandle,
                    .ok());
   const auto successor = world.handle->StageMeasuredStateSources(
       {next_motion, next_tool}, clock, candidate_motion, candidate_tool);
-  ASSERT_TRUE(successor.ok()) << successor.error().message;
+  ASSERT_TRUE(successor.ok()) << core::ErrorJson(successor.error());
   const auto next_arm_reader = successor.value()->readers()[0];
   const auto next_tool_reader = successor.value()->readers()[1];
   EXPECT_TRUE(world.handle->OwnsBinding(world.motion));
@@ -1760,7 +1761,7 @@ TEST(RetainedRos2ControlRuntimeHandle,
   const auto tool = MeasuredSourceDescriptor(world.tool, world.prefix);
   const auto staged = world.handle->StageMeasuredStateSources(
       {motion, tool}, clock, world.motion, world.tool);
-  ASSERT_TRUE(staged.ok()) << staged.error().message;
+  ASSERT_TRUE(staged.ok()) << core::ErrorJson(staged.error());
   const auto arm_reader = staged.value()->readers()[0];
   const auto tool_reader = staged.value()->readers()[1];
   staged.value()->EnablePublication();
@@ -1845,7 +1846,7 @@ TEST(RetainedRos2ControlRuntimeHandle,
   const auto descriptor = MeasuredSourceDescriptor(tool, prefix, 250'000'000);
   const auto staged = handle->StageMeasuredStateSources(
       {descriptor}, clock, std::nullopt, tool);
-  ASSERT_TRUE(staged.ok()) << staged.error().message;
+  ASSERT_TRUE(staged.ok()) << core::ErrorJson(staged.error());
   ASSERT_NE(staged.value(), nullptr);
   staged.value()->EnablePublication();
   const auto stream = [&](std::string_view id) -> std::optional<core::StreamHealthDTO> {
@@ -1924,7 +1925,7 @@ TEST(RetainedRos2ControlRuntimeHandle,
             core::StateAuthorityId(std::string(kMeasuredJointStateAuthorityId)),
             std::string(kMeasuredJointStateProfileId), core::StreamSeverityDTO::kFault,
             std::nullopt});
-    if (!bound.ok()) throw std::logic_error(bound.error().message);
+    if (!bound.ok()) throw core::TypedError(bound.error());
     return made;
   };
 
@@ -1937,7 +1938,7 @@ TEST(RetainedRos2ControlRuntimeHandle,
   {
     const auto staged = predecessor.handle->StageMeasuredStateSources(
         {descriptor}, clock, std::nullopt, tool);
-    ASSERT_TRUE(staged.ok()) << staged.error().message;
+    ASSERT_TRUE(staged.ok()) << core::ErrorJson(staged.error());
     sources = staged.value();
   }
   sources->EnablePublication();
@@ -2010,7 +2011,10 @@ TEST(RetainedRos2ControlRuntimeHandle, AProcessOnlyOwnersLaunchIsSettlingUntilIt
   const auto exited = std::make_shared<std::optional<std::string>>();
   handle->InstallControllerProcessFaultSource(
       [exited] { return *exited; },
-      [exited] { return core::Result<std::optional<std::string>>::Ok(*exited); });
+      [exited] {
+        return core::Result<std::optional<Ros2ControlProcessExit>>::Ok(
+            *exited ? std::optional(Ros2ControlProcessExit{}) : std::nullopt);
+      });
   EXPECT_FALSE(handle->ControllerLaunchSettling());  // no launch installed
   std::atomic<bool> settled{false};
   handle->InstallControllerLaunchSettle([&settled] { return settled.load(); },
@@ -2051,14 +2055,17 @@ TEST(RetainedRos2ControlRuntimeHandle, ControllerLaunchExitedReadsTheInstalledEx
   const auto exited = std::make_shared<std::optional<std::string>>();
   handle->InstallControllerProcessFaultSource(
       [exited] { return *exited; },
-      [exited] { return core::Result<std::optional<std::string>>::Ok(*exited); });
+      [exited] {
+        return core::Result<std::optional<Ros2ControlProcessExit>>::Ok(
+            *exited ? std::optional(Ros2ControlProcessExit{}) : std::nullopt);
+      });
   EXPECT_FALSE(handle->ControllerLaunchExited());
   *exited = "controller_launch_exited: pid=7";
   EXPECT_TRUE(handle->ControllerLaunchExited());
   // The restart re-points it to the restarted launch, which runs.
   handle->ReplaceControllerProcessFaultSource(
       [] { return std::optional<std::string>{}; },
-      [] { return core::Result<std::optional<std::string>>::Ok(std::nullopt); });
+      [] { return core::Result<std::optional<Ros2ControlProcessExit>>::Ok(std::nullopt); });
   EXPECT_FALSE(handle->ControllerLaunchExited());
 }
 
@@ -2079,9 +2086,9 @@ public:
                          ? core::ActionOutcome::kFailed
                          : core::ActionOutcome::kSucceeded;
     if (result.outcome == core::ActionOutcome::kFailed)
-      result.error = core::ActionError{"ros2_control_controller_not_loaded",
-                                       "the trajectory controller is not loaded", std::nullopt,
-                                       std::nullopt};
+      result.error = core::ActionError{"execution_rejected",
+                                       core::ErrorReason::ros2_control_controller_not_loaded,
+                                       std::nullopt, std::nullopt, std::nullopt};
     return result;
   }
   [[nodiscard]] std::vector<core::Capability> capabilities() const override {
@@ -2156,8 +2163,7 @@ TEST(Ros2ControlDriverRestartAdapterTest, OnlyAnExitedLaunchIsRestartedAndOnlyBy
 TEST(Ros2ControlDriverRestartAdapterTest, AFailedRestartFailsTheActionAndCanBeTriedAgain) {
   DriverRestartWorld world;
   world.exited = true;
-  world.refusal = core::ErrorDTO{"component_driver_restart_failed",
-                                 "The driver could not be restarted: spawn failed", {}};
+  world.refusal = core::MakeError("component_driver_restart_failed");
   const auto failed = world.adapter.Run(core::ComponentAction::kRecover, {});
   EXPECT_EQ(failed.outcome, core::ActionOutcome::kFailed);
   EXPECT_EQ(failed.action, core::ComponentAction::kRecover);
@@ -2182,7 +2188,8 @@ TEST(Ros2ControlDriverRestartAdapterTest, RecoverStopsAtAFailedPrepareOnTheNewLa
   EXPECT_EQ(failed.outcome, core::ActionOutcome::kFailed);
   EXPECT_EQ(failed.action, core::ComponentAction::kRecover);
   ASSERT_TRUE(failed.error.has_value());
-  EXPECT_EQ(failed.error->code, "ros2_control_controller_not_loaded");
+  EXPECT_EQ(failed.error->code, "execution_rejected");
+  EXPECT_EQ(failed.error->reason, core::ErrorReason::ros2_control_controller_not_loaded);
   EXPECT_EQ(world.lane->actions, (LaneActions{core::ComponentAction::kPrepare}));
 }
 
@@ -2213,10 +2220,18 @@ TEST(RetainedRos2ControlRuntimeHandle, AProcessOnlyBindingObservesTheProcessWith
     return ros2_control_component_state(handle->ReadObservation(clock->now()), clock->now());
   };
   const auto exited = std::make_shared<std::optional<std::string>>();
+  const Ros2ControlProcessExit exit{4242, true, "description.sha", "controllers.sha"};
   handle->InstallControllerProcessFaultSource(
       [exited] { return *exited; },
-      [exited] { return core::Result<std::optional<std::string>>::Ok(*exited); },
-      [] { return std::string("driver: connection refused"); });
+      [exited, exit] {
+        return core::Result<std::optional<Ros2ControlProcessExit>>::Ok(
+            *exited ? std::optional(exit) : std::nullopt);
+      },
+      [] {
+        core::ExternalText tail;
+        tail.text = "driver: connection refused";
+        return tail;
+      });
   handle->StartBackend();
   EXPECT_EQ(observe().lifecycle, core::ComponentLifecycle::kOffline);
   fake::FakeControllerManager manager(prefix + "/controller_manager", "arm_controller",
@@ -2226,13 +2241,17 @@ TEST(RetainedRos2ControlRuntimeHandle, AProcessOnlyBindingObservesTheProcessWith
   const auto running = handle->ReadObservation(clock->now());
   EXPECT_FALSE(running.controller_loaded);
   EXPECT_FALSE(running.process_fault.has_value());
-  EXPECT_TRUE(running.process_output_tail.empty());
   EXPECT_NE(observe().lifecycle, core::ComponentLifecycle::kOffline);
   *exited = "the launch exited";
+  // S4 (C19): the exit's pid, core dump and digests are the fault's typed details.
+  const auto exited_observation = handle->ReadObservation(clock->now());
+  ASSERT_TRUE(exited_observation.process_fault.has_value());
+  EXPECT_EQ(exited_observation.process_fault->process_exit, std::optional(exit));
   const auto faulted = observe();
   EXPECT_EQ(faulted.lifecycle, core::ComponentLifecycle::kFault);
-  // The exited launch's last output lines are the fault's detail.
-  EXPECT_EQ(faulted.fault->details.at("output_tail"), "driver: connection refused");
+  // The exited launch's last output lines are the fault's outside text.
+  ASSERT_TRUE(faulted.fault->external_text.has_value());
+  EXPECT_EQ(faulted.fault->external_text->text, "driver: connection refused");
 }
 
 TEST(RetainedRos2ControlRuntimeHandle, MachineExecutorFaultNamesItsOwner) {
@@ -2240,7 +2259,6 @@ TEST(RetainedRos2ControlRuntimeHandle, MachineExecutorFaultNamesItsOwner) {
   auto resources = ros2_control_execution::Ros2TransportResources::create(
       "manyforge_fault_owner_" + fake::unique_suffix(), "/", 1U);
   auto *owner = resources.get();
-  const std::string owner_name = owner->node()->get_fully_qualified_name();
   owner->set_owner_notification([] { throw std::runtime_error("injected fault"); });
   auto handle = RetainedRos2ControlRuntimeHandle::Create();
   ASSERT_TRUE(handle->SetOwnerShutdownTimeout(1'000'000'000).ok());
@@ -2252,11 +2270,14 @@ TEST(RetainedRos2ControlRuntimeHandle, MachineExecutorFaultNamesItsOwner) {
   const auto observation = handle->ReadObservation(clock->now());
   ASSERT_TRUE(observation.transport_fault.has_value());
   EXPECT_FALSE(observation.process_fault.has_value());
-  EXPECT_NE(observation.transport_fault->find("injected fault"), std::string::npos);
-  EXPECT_NE(observation.transport_fault->find(owner_name), std::string::npos);
+  // The executor's exception text is the fault's outside text; the owner's
+  // name is on the executor fault line (stderr).
+  ASSERT_TRUE(observation.transport_fault->external_text.has_value());
+  EXPECT_NE(observation.transport_fault->external_text->text.find("injected fault"),
+            std::string::npos);
   const auto state = ros2_control_component_state(observation, clock->now());
   EXPECT_EQ(state.lifecycle, core::ComponentLifecycle::kFault);
-  ASSERT_TRUE(state.fault.has_value());
+  ASSERT_TRUE(state.fault != nullptr);
   EXPECT_EQ(state.fault->code, core::FaultCode::kRosTransportFailed);
 }
 
@@ -2310,7 +2331,7 @@ void exercise_fault_owner_rebuild(bool fail_epoch, bool use_epoch,
   RetainedRos2ControlRuntimeHandle::TransportOwners replacement;
   const auto recovered = world.handle->RecoverFaultedOwner(previous, {}, replacement);
   ASSERT_EQ(recovered.outcome, core::ActionOutcome::kSucceeded)
-      << (recovered.error ? recovered.error->message : "");
+      << (recovered.error ? recovered.error->code : "");
   ASSERT_TRUE(replacement.machine);
   ASSERT_TRUE(replacement.epoch);
   EXPECT_NE(replacement.machine, previous.machine);
@@ -2386,7 +2407,7 @@ TEST(RetainedRos2ControlRuntimeHandle, GripperOwnerFaultRebuildPreservesBackend)
   RetainedRos2ControlRuntimeHandle::TransportOwners replacement;
   const auto result = handle->RecoverFaultedOwner({owner, {}}, {}, replacement);
   ASSERT_EQ(result.outcome, core::ActionOutcome::kSucceeded)
-      << (result.error ? result.error->message : "");
+      << (result.error ? result.error->code : "");
   EXPECT_TRUE(owner->joined());
   EXPECT_NE(replacement.machine, owner);
   EXPECT_EQ(RetainedRos2ControlRuntimeHandleTestAccess::GripperBackend(*handle), original_backend);
@@ -2487,7 +2508,7 @@ private:
   value.resources.front().compiled_resource_name = pair + "_joint";
   value.control_path->control_binding_id = core::ControlBindingId("binding." + pair);
   auto sealed = core::verify_runtime_participant_binding(std::move(value));
-  if (!sealed.ok()) throw std::logic_error(sealed.error().message);
+  if (!sealed.ok()) throw core::TypedError(sealed.error());
   return std::move(sealed.value());
 }
 
@@ -2540,7 +2561,7 @@ struct JawPairBridgeTool final {
     // No controller manager: the tool's lifecycle is its action bridge's.
     const auto bound = handle->BindGripperOnly(std::move(resources), *clock, std::move(backend),
                                                std::move(bindings), {}, clock);
-    if (!bound.ok()) throw std::logic_error(bound.error().message);
+    if (!bound.ok()) throw core::TypedError(bound.error());
     handle->StartBackend();
     excluded = {no_server, unconfigured};
   }
@@ -2759,7 +2780,7 @@ TEST(RetainedRos2ControlRuntimeHandle, ToolPrepareOrEnableChangesEveryTarget) {
       SCOPED_TRACE(Name(request));
       const auto before = Admissions(tool);
       const auto result = RequestToolLifecycle(tool, request);
-      ASSERT_EQ(result.outcome, Outcome::kSucceeded) << (result.error ? result.error->message : "");
+      ASSERT_EQ(result.outcome, Outcome::kSucceeded) << (result.error ? core::ErrorJson(*result.error) : "");
       const auto after = Admissions(tool);
       for (std::size_t index = 0; index < pairs.size(); ++index) {
         SCOPED_TRACE(pairs[index]);
@@ -2825,7 +2846,7 @@ TEST(RetainedRos2ControlRuntimeHandle, ToolDisableAfterARefusedPrepareFencesEver
   });
   ASSERT_TRUE(tool.actions.finish_cancelled(tool.prefix + "/middle/gripper_cmd"));
   const auto disabled = disable.get();
-  EXPECT_EQ(disabled.outcome, Outcome::kSucceeded) << (disabled.error ? disabled.error->message : "");
+  EXPECT_EQ(disabled.outcome, Outcome::kSucceeded) << (disabled.error ? core::ErrorJson(*disabled.error) : "");
   for (const auto &admission : Admissions(tool)) {
     EXPECT_TRUE(admission.closed);
   }
@@ -2855,7 +2876,7 @@ TEST(RetainedRos2ControlRuntimeHandle, ToolDisableFencesAndCancelsEveryTargetBef
   ASSERT_TRUE(tool.actions.finish_cancelled(outer));
   const auto disabled = disable.get();
   EXPECT_EQ(disabled.outcome, Outcome::kSucceeded)
-      << (disabled.error ? disabled.error->message : "");
+      << (disabled.error ? core::ErrorJson(*disabled.error) : "");
 }
 
 // With the tool's admission closed, a command naming no target of the tool
@@ -2864,7 +2885,7 @@ TEST(RetainedRos2ControlRuntimeHandle, ToolCommandForAnUnknownTargetIsNotConfigu
   JawPairBridgeTool tool;
   ASSERT_TRUE(tool.Ready());
   const auto prepared = tool.handle->PrepareGripperController({}, Soon());
-  ASSERT_EQ(prepared.outcome, Outcome::kSucceeded) << (prepared.error ? prepared.error->message : "");
+  ASSERT_EQ(prepared.outcome, Outcome::kSucceeded) << (prepared.error ? core::ErrorJson(*prepared.error) : "");
   ASSERT_TRUE(tool.gripper->get_gripper_status("outer").admission_closed);
   core::GripperCommandRequestDTO request;
   request.gripper_id = "middle";
@@ -2932,7 +2953,7 @@ TEST(RetainedRos2ControlRuntimeHandle, ToolDisableCancelsWithoutWaitingForAnothe
   ASSERT_TRUE(tool.outer_held->finish_cancelled(outer));
   const auto disabled = disable.get();
   EXPECT_EQ(disabled.outcome, Outcome::kSucceeded)
-      << (disabled.error ? disabled.error->message : "");
+      << (disabled.error ? core::ErrorJson(*disabled.error) : "");
 }
 
 TEST(RetainedRos2ControlRuntimeHandle, InactiveJointStateSamplesAreMeasuredAndReadsNeverRefresh) {
@@ -2943,7 +2964,7 @@ TEST(RetainedRos2ControlRuntimeHandle, InactiveJointStateSamplesAreMeasuredAndRe
   const auto &query = descriptor.publication.query_context;
   const auto configured = world.handle->StageMeasuredStateSources(
       {descriptor}, clock, world.binding, std::nullopt);
-  ASSERT_TRUE(configured.ok()) << configured.error().message;
+  ASSERT_TRUE(configured.ok()) << core::ErrorJson(configured.error());
   ASSERT_EQ(configured.value()->readers().size(), 1U);
   const auto reader = configured.value()->readers().front();
   EXPECT_FALSE(configured.value()->OwnerRebuildNextSequence(0).has_value());
@@ -3039,7 +3060,7 @@ TEST(RetainedRos2ControlRuntimeHandle, MeasuredRenderWakeAdvancesOnlyForVisibleC
   const auto wake = std::make_shared<RetainedObservationWake>();
   const auto configured = world.handle->StageMeasuredStateSources(
       {descriptor}, clock, world.binding, std::nullopt, wake);
-  ASSERT_TRUE(configured.ok()) << configured.error().message;
+  ASSERT_TRUE(configured.ok()) << core::ErrorJson(configured.error());
   const auto reader = configured.value()->readers().front();
   configured.value()->EnablePublication();
   auto publisher = world.handle->node()->create_publisher<sensor_msgs::msg::JointState>(
@@ -3447,7 +3468,7 @@ TEST(RetainedRos2ControlRuntimeHandle,
     auto value = world.binding.value();
     foreign_owners[index](value);
     auto candidate = core::verify_runtime_participant_binding(std::move(value));
-    ASSERT_TRUE(candidate.ok()) << candidate.error().message;
+    ASSERT_TRUE(candidate.ok()) << core::ErrorJson(candidate.error());
     // Last case is physically valid but the predecessor descriptor is not
     // the complete candidate query. All other cases also provide a matching
     // descriptor so physical validation itself must reject them.
@@ -3522,7 +3543,7 @@ TEST(RetainedRos2ControlRuntimeHandleTest, DirectTcpEffectsRespectTransportClaim
                                  TcpAssociations(TcpRows({"tcp", "tool"})), true);
   world.handle->InstallTransportEffectClaim([] {
     return core::Result<std::shared_ptr<void>>::Err(
-        core::ErrorDTO{"component_busy", "transport is busy", {}});
+        core::MakeError("component_busy"));
   });
   const auto before = world.handle->ReadActiveTcp();
   const auto set = world.handle->SetActiveTcp(TcpEntry("tool"),
@@ -3579,7 +3600,7 @@ TEST(RetainedRos2ControlRuntimeHandleTest,
   const auto unknown =
       world.handle->SetActiveTcp(TcpEntry("other"), core::ActiveTcpChangeSource::kProgram);
   ASSERT_FALSE(unknown.ok());
-  EXPECT_EQ(unknown.error().details.at("reason"), "active_tcp_unknown");
+  EXPECT_TRUE(core::HasReason(unknown.error(), core::ErrorReason::active_tcp_unknown));
   EXPECT_EQ(events.size(), 1U);
   // A reset: the End-effector TCP, once.
   ASSERT_TRUE(world.handle->ResetActiveTcp().ok());
@@ -3831,9 +3852,11 @@ TEST(RetainedRos2ControlRuntimeHandleTest, AToolContextCallThatMayStillActFaults
   ToolContextHook hook{[](const std::optional<core::Pose3DTO> &,
                           const std::optional<core::ToolContextPointMassDTO> &, bool,
                           const auto &, const std::stop_token &) {
-                         return core::Result<bool>::Err(core::ErrorDTO{
-                             "robot_controller_unresponsive", "no answer",
-                             {{"reason", "tool_context_not_applied"}, {"effect", "possible"}}});
+                         link::ErrorDetailsControllerCallT call;
+                         call.effect = link::ErrorDetailsControllerCallEffect::possible;
+                         auto error = core::MakeError("robot_controller_unresponsive", std::move(call));
+                         core::SetExternalText(error, "no answer", link::kControllerTextBytes);
+                         return core::Result<bool>::Err(std::move(error));
                        },
                        std::chrono::seconds(1)};
   const auto source = [](const std::optional<std::string> &) {
@@ -3848,7 +3871,11 @@ TEST(RetainedRos2ControlRuntimeHandleTest, AToolContextCallThatMayStillActFaults
   ASSERT_FALSE(refused.ok());
   EXPECT_EQ(refused.error().code, "robot_controller_unresponsive");
   EXPECT_EQ(world.handle->ReadActiveTcp().value->entry, TcpEntry("tcp"));
-  EXPECT_EQ(world.handle->ReadObservation(0).tool_context_fault, std::optional<std::string>("no answer"));
+  const auto fault = world.handle->ReadObservation(0).tool_context_fault;
+  ASSERT_TRUE(fault.has_value());
+  EXPECT_EQ(fault->reason, core::ErrorReason::tool_context_unconfirmed);
+  ASSERT_TRUE(fault->external_text.has_value());
+  EXPECT_EQ(fault->external_text->text, "no answer");
 }
 
 // A vendor driver may reactivate the trajectory controller itself after the
@@ -3969,11 +3996,12 @@ TEST(RetainedRos2ControlRuntimeHandleTest,
   const auto refused_tcp = tcp_step.get();
   ASSERT_FALSE(refused_tcp.ok());
   EXPECT_EQ(refused_tcp.error().code, "execution_rejected");
-  EXPECT_EQ(refused_tcp.error().details.at("reason"), "component_lifecycle_step_in_flight");
+  EXPECT_TRUE(core::HasReason(refused_tcp.error(),
+                              core::ErrorReason::component_lifecycle_step_in_flight));
   EXPECT_EQ(world.handle->ReadActiveTcp().reference, std::optional(TcpEntry("tcp")));
   EXPECT_TRUE(unchanged.ok());
   const auto applied = payload.get();
-  ASSERT_TRUE(applied.ok()) << applied.error().message;
+  ASSERT_TRUE(applied.ok()) << core::ErrorJson(applied.error());
   {
     std::lock_guard lock(loads_mutex);
     ASSERT_EQ(loads.size(), sent_before + 1U);
@@ -4114,7 +4142,8 @@ TEST(RetainedRos2ControlRuntimeHandleTest, AMotionStartMeetingAnArmLifecycleStep
   for (const auto *refused : {&payload, &tcp}) {
     ASSERT_FALSE(refused->ok());
     EXPECT_EQ(refused->error().code, "execution_rejected");
-    EXPECT_EQ(refused->error().details.at("reason"), "component_lifecycle_step_in_flight");
+    EXPECT_TRUE(core::HasReason(refused->error(),
+                                core::ErrorReason::component_lifecycle_step_in_flight));
   }
   EXPECT_EQ(sends.load(), sent_before);
   EXPECT_EQ(disable.get().outcome, Outcome::kSucceeded);
@@ -4130,7 +4159,7 @@ TEST(RetainedRos2ControlRuntimeHandleTest, MockMotionCheckWaitsForCommittedScene
   world.handle->StartBackend();
   const auto unavailable = world.handle->ApplyLatestCommittedToolPayload();
   ASSERT_FALSE(unavailable.ok());
-  EXPECT_EQ(unavailable.error().details.at("reason"), "execution_port_not_ready");
+  EXPECT_TRUE(core::HasReason(unavailable.error(), core::ErrorReason::execution_port_not_ready));
   committed = std::make_shared<const core::LogicalSceneSnapshotDTO>(
       core::LogicalSceneSnapshotDTO{
           {core::SceneId("sha256:" + std::string(64, 'a')), 1U,
@@ -4540,7 +4569,7 @@ TEST(Ros2ControlComponentAdapterTest, ArmHardwareSwitchEndsAtTheStepDeadlineWith
   EXPECT_LT(elapsed, 8s);
   EXPECT_EQ(result.outcome, RetainedRos2ControlSwitchOutcome::kUncertain);
   ASSERT_TRUE(result.error.has_value());
-  EXPECT_EQ(result.error->details.at("reason"), "ros2_control_switch_timeout");
+  EXPECT_TRUE(core::HasReason(*result.error, core::ErrorReason::ros2_control_switch_timeout));
   // The hardware request answered; one broadcaster request, never resent.
   EXPECT_EQ(world.manager.hardware_history(), std::vector<bool>{true});
   EXPECT_EQ(world.manager.switch_requests(), 1U);
@@ -4570,7 +4599,7 @@ TEST(RetainedRos2ControlRuntimeHandleTest, AControllerManagerLostWhileASwitchWai
   EXPECT_LT(elapsed, 5s);
   EXPECT_EQ(outcome.outcome, Outcome::kUncertain);
   ASSERT_TRUE(outcome.error.has_value());
-  EXPECT_EQ(outcome.error->details.at("reason"), "controller_manager_unresponsive");
+  EXPECT_TRUE(core::HasReason(*outcome.error, core::ErrorReason::controller_manager_unresponsive));
   EXPECT_EQ(unanswered.world.manager.switch_requests(), 1U);
 }
 
@@ -4626,7 +4655,7 @@ TEST(RetainedRos2ControlRuntimeHandleTest, AGripperOnlyControllerManagerLostEnds
   EXPECT_LT(elapsed, 5s);
   EXPECT_EQ(outcome.outcome, Outcome::kUncertain);
   ASSERT_TRUE(outcome.error.has_value());
-  EXPECT_EQ(outcome.error->details.at("reason"), "controller_manager_unresponsive");
+  EXPECT_TRUE(core::HasReason(*outcome.error, core::ErrorReason::controller_manager_unresponsive));
 }
 
 // OD-524 (3): the controller manager lost while a hardware transition waits
@@ -4683,7 +4712,7 @@ TEST(Ros2ControlComponentAdapterTest, AControllerManagerLostWhileAHardwareCallWa
   EXPECT_LT(elapsed, 5s);
   EXPECT_EQ(result.outcome, RetainedRos2ControlSwitchOutcome::kUncertain);
   ASSERT_TRUE(result.error.has_value());
-  EXPECT_EQ(result.error->details.at("reason"), "controller_manager_unresponsive");
+  EXPECT_TRUE(core::HasReason(*result.error, core::ErrorReason::controller_manager_unresponsive));
 }
 
 // OD-524 (3): a switch without a step deadline (here the broadcaster's after
@@ -4724,7 +4753,7 @@ TEST(Ros2ControlComponentAdapterTest, AnUnansweredSwitchEndsAtTheComponentCallCa
   EXPECT_GE(elapsed, cap - 100ms);
   EXPECT_EQ(result.outcome, RetainedRos2ControlSwitchOutcome::kUncertain);
   ASSERT_TRUE(result.error.has_value());
-  EXPECT_EQ(result.error->details.at("reason"), "ros2_control_switch_timeout");
+  EXPECT_TRUE(core::HasReason(*result.error, core::ErrorReason::ros2_control_switch_timeout));
   EXPECT_EQ(world.manager.switch_requests(), 1U);
 }
 
@@ -4741,7 +4770,9 @@ TEST(Ros2ControlComponentAdapterTest, MockResetPositionIsDeclaredWithTheHostPhas
 
 TEST(Ros2ControlComponentAdapterTest, PrimitiveOutcomesMapToActionResults) {
   using Outcome = RetainedRos2ControlSwitchOutcome;
-  const core::ErrorDTO error{"execution_rejected", "refused", {}};
+  const auto error = core::MakeError(core::ErrorCode::kExecutionRejected,
+                                     core::ErrorReason::ros2_control_switch_timeout,
+                                     link::ErrorDetailsKernelRefusalT{});
   EXPECT_EQ(ros2_control_action_result(core::ComponentAction::kEnable,
                                        {Outcome::kSucceeded, std::nullopt})
                 .outcome,
@@ -4754,11 +4785,12 @@ TEST(Ros2ControlComponentAdapterTest, PrimitiveOutcomesMapToActionResults) {
     ASSERT_TRUE(result.error.has_value());
     // Not the motion text "Motion refused" (live 2026-11-01).
     EXPECT_EQ(result.error->code, "component_action_refused");
-    EXPECT_EQ(result.error->message, "refused");
+    // The handle's reason stays the action's reason.
+    EXPECT_EQ(result.error->reason, core::ErrorReason::ros2_control_switch_timeout);
   }
   const auto bridge = ros2_control_action_result(
       core::ComponentAction::kPrepare,
-      {Outcome::kNotSent, core::ErrorDTO{"ros2_control_gripper_bridge_not_ready", "not ready", {}}});
+      {Outcome::kNotSent, core::MakeError("ros2_control_gripper_bridge_not_ready")});
   ASSERT_TRUE(bridge.error.has_value());
   EXPECT_EQ(bridge.error->code, "ros2_control_gripper_bridge_not_ready");
   // Never resent: an unknown effect stays unknown.

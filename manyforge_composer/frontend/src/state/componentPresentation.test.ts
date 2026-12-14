@@ -28,14 +28,16 @@ import {
   COMPONENT_STATES_UNAVAILABLE,
   missingComponentStateText,
   streamLabel,
+  stopText,
 } from './componentPresentation';
+import { errorCatalogRow } from './commandRefusal';
 
 const robot = {
   component_id: 'lite6_robot',
   lifecycle: 'fault',
   fault: {
-    code: 'fault_protective_stop', message: 'C31', clearable: true, operator_action: 'enable',
-    vendor_code: 'C31', vendor_text: 'Abnormal current', since_ns: 5,
+    code: 'fault_protective_stop', clearable: true, operator_action: 'enable',
+    vendor_code: 'C31', external_text: { text: 'Abnormal current', cut: false }, since_ns: 5,
   },
   activity: 'idle',
   streams: [{ stream_id: 'joints', freshness: 'fresh', age_ns: 1000 }],
@@ -53,33 +55,35 @@ describe('component model v2 wire parsing', () => {
     expect(() => parseComponentState({ ...robot, lifecycle: 'active' }, 'state')).toThrow();
   });
 
-  it('parses a fault\'s UTC start and a launch fault\'s output tail, both optional', () => {
-    const plain = parseComponentState(robot, 'state').fault!;
+  it('parses a fault\'s UTC start and a launch fault\'s output tail (its external text), both optional', () => {
+    const plain = parseComponentState({ ...robot, fault: { ...robot.fault, external_text: undefined } }, 'state').fault!;
     expect(plain).not.toHaveProperty('since_utc_ns');
-    expect(plain).not.toHaveProperty('output_tail');
-    expect(faultPresentation(plain)).toMatchObject({ since: null, sinceUtc: null, outputTail: null });
+    expect(plain).not.toHaveProperty('external_text');
+    expect(faultPresentation(plain)).toMatchObject({ since: null, sinceUtc: null, outputTail: null, externalText: null });
+    const tail = { text: 'Traceback\nValueError: bad config', cut: true, history_event_id: 7 };
     const launched = parseComponentState({ ...robot, fault: {
-      ...robot.fault, since_utc_ns: '1795514400123000000',
-      details: { output_tail: 'Traceback\nValueError: bad config' },
-    }, stop: { code: 'estop', message: 'E-stop', since_ns: 5, since_utc_ns: 1_795_514_400_000_000_000 } }, 'state');
-    expect(launched.fault).toMatchObject({ since_utc_ns: '1795514400123000000', output_tail: 'Traceback\nValueError: bad config' });
+      code: 'fault_process_exited', clearable: true, operator_action: 'recover', since_ns: 5,
+      since_utc_ns: '1795514400123000000', external_text: tail, details: { exit_status: 1, pid: 42 },
+    }, stop: { code: 'estop', since_ns: 5, since_utc_ns: 1_795_514_400_000_000_000 } }, 'state');
+    expect(launched.fault).toMatchObject({ since_utc_ns: '1795514400123000000', external_text: tail,
+      details: { exit_status: 1, pid: 42 } });
     expect(launched.stop?.since_utc_ns).toBe('1795514400000000000');
     // Shown in the browser's local time (UTC+05:30 here), UTC for the tooltip.
     vi.stubEnv('TZ', 'Asia/Kolkata');
     expect(faultPresentation(launched.fault!, 1_795_514_400_123 + 125_000)).toMatchObject({
       since: 'since 2026-11-24 15:30:00.123 (2 min ago)',
       sinceUtc: '2026-11-24 10:00:00.123 UTC',
-      outputTail: 'Traceback\nValueError: bad config',
+      outputTail: 'Traceback\nValueError: bad config\n(cut, History event 7)',
+      externalText: null,
     });
-    // An empty tail is no tail.
-    expect(parseComponentState({ ...robot, fault: { ...robot.fault, details: { output_tail: '' } } }, 'state').fault)
-      .not.toHaveProperty('output_tail');
     expect(() => parseComponentState({ ...robot, fault: { ...robot.fault, since_utc_ns: -1 } }, 'state')).toThrow();
+    expect(() => parseComponentState({ ...robot, fault: { ...robot.fault, external_text: { text: 'x' } } }, 'state'))
+      .toThrow();
   });
 
   it('accepts a steady-clock since_ns above 2^53 as decimal text', () => {
     const late = parseComponentState({ ...robot, fault: { ...robot.fault, since_ns: '9007199254740993' },
-      stop: { code: 'estop', message: 'E-stop', since_ns: '9007199254740993' } }, 'state');
+      stop: { code: 'estop', since_ns: '9007199254740993' } }, 'state');
     expect(late.fault?.since_ns).toBe(Number('9007199254740993'));
     expect(late.stop?.since_ns).toBe(Number('9007199254740993'));
     expect(() => parseComponentState({ ...robot, fault: { ...robot.fault, since_ns: '01' } }, 'state')).toThrow();
@@ -103,9 +107,20 @@ describe('component model v2 wire parsing', () => {
   it('parses latch, readiness, samples and Apply results', () => {
     expect(parseCellLatch({ latched: true, causes: [{ component_id: 'a', kind: 'offline' }] }).causes[0])
       .toEqual({ component_id: 'a', kind: 'offline' });
+    // The REST rendering's `message` is dropped; a cause is kept typed.
+    const cause = { code: 'component_fault', reason: null, producer: 'execution_host' };
     expect(parseRunReadiness({ can_execute: false, can_resume: false, motion_clear: false, blocked_reasons: [
       { code: 'rule_holds', message: 'held', rule_id: 'door' },
-    ] }).blocked_reasons[0]).toEqual({ code: 'rule_holds', message: 'held', rule_id: 'door' });
+      { code: 'component_unhealthy', message: 'x', component_id: 'arm', cause },
+    ] }).blocked_reasons).toEqual([{ code: 'rule_holds', rule_id: 'door' },
+      { code: 'component_unhealthy', component_id: 'arm', cause }]);
+    expect(() => parseRunReadiness({ can_execute: false, can_resume: false, motion_clear: false, blocked_reasons: [
+      { code: 'component_unhealthy', cause: { code: 'component_fault' } },
+    ] })).toThrow();
+    // An ErrorCause has no details.
+    expect(() => parseRunReadiness({ can_execute: false, can_resume: false, motion_clear: false, blocked_reasons: [
+      { code: 'component_unhealthy', component_id: 'arm', cause: { ...cause, details: {} } },
+    ] })).toThrow();
     expect(parseSignalSample({ signal_id: 'plc/DO1', value: true, source: 'outside', age_ns: 2, fresh: true,
       controller_owned: false }, 's').source).toBe('outside');
     expect(() => parseSignalSample({ signal_id: 'x', value: 'on', source: 'device', age_ns: 0, fresh: true }, 's'))
@@ -120,6 +135,9 @@ describe('component model v2 wire parsing', () => {
   });
 });
 
+/** The catalogue's compact text of a code; the code itself without a row. */
+const compact = (code: string) => errorCatalogRow(code)?.[0] ?? code;
+
 describe('component model v2 presentation', () => {
   it('offers the lifecycle actions plus declared action capabilities only', () => {
     expect(offeredActions(parseComponentState(robot, 'state')))
@@ -132,7 +150,8 @@ describe('component model v2 presentation', () => {
     const fault = faultPresentation(state.fault!);
     expect(fault.title).toBe('Robot stopped itself');
     expect(fault.operatorAction).toBe('Enable');
-    expect(fault.vendor).toBe('Vendor: C31 · Abnormal current');
+    expect(fault.vendor).toBe('Vendor: C31');
+    expect(fault.externalText).toBe('"Abnormal current"');
     expect(componentSummary(state)).toBe('Fault · Robot stopped itself');
   });
 
@@ -149,20 +168,20 @@ describe('component model v2 presentation', () => {
     const fault = parseComponentState({
       component_id: 'isaac_sim', lifecycle: 'fault', activity: 'idle',
       fault: {
-        code: 'fault_process_exited', message: 'The simulator process exited.',
+        code: 'fault_process_exited',
         clearable: true, operator_action: 'recover', since_ns: 5,
       },
       streams: [], capabilities: ['sim_reset'], observed_at_ns: 10,
     }, 'simulator');
     expect(componentTone(fault)).toBe('warning');
     expect(fault.lifecycle).toBe('fault');
-    expect(fault.fault?.message).toBe('The simulator process exited.');
+    expect(fault.fault?.code).toBe('fault_process_exited');
   });
 
   it('keeps an unreachable simulator offline and presents it as a warning', () => {
     const simulator = parseComponentState({
       component_id: 'isaac_sim', lifecycle: 'offline', activity: 'idle',
-      reason: { code: 'simulator_unreachable', message: "The simulator doesn't answer." },
+      reason: { code: 'simulator_unreachable' },
       streams: [], capabilities: ['sim_reset'], observed_at_ns: 10,
     }, 'simulator');
     expect(componentTone(simulator)).toBe('warning');
@@ -185,7 +204,7 @@ describe('component model v2 presentation', () => {
   it('shows a simulated component that stays enabled while the simulation is not playing (SIM-1)', () => {
     const state = parseComponentState({
       component_id: 'isaac_ur10e_light_robot', lifecycle: 'enabled', activity: 'idle',
-      reason: { code: 'simulation_not_playing', message: 'The simulation is not playing' },
+      reason: { code: 'simulation_not_playing' },
       streams: [{ stream_id: 'measured_joints', freshness: 'stale', age_ns: 2_000_000_000 }],
       capabilities: [], observed_at_ns: 1,
     }, 'state');
@@ -194,7 +213,7 @@ describe('component model v2 presentation', () => {
   });
 
   it('shows a component whose last Stop ended uncontained as stop unconfirmed, activity unknown (F2)', () => {
-    const reason = { code: 'stop_unconfirmed', message: 'Its last Stop ended uncontained.' };
+    const reason = { code: 'stop_unconfirmed' };
     const state = parseComponentState({
       component_id: 'lite6_robot', lifecycle: 'enabled', activity: 'unknown', reason,
       streams: [], capabilities: [], observed_at_ns: 1,
@@ -235,7 +254,7 @@ describe('component model v2 presentation', () => {
   });
 
   it('names blocked reasons with their ids and run ends with their cause', () => {
-    expect(blockedReasonText({ code: 'component_not_enabled', message: 'x', component_id: 'lite6_robot' }))
+    expect(blockedReasonText({ code: 'component_not_enabled', component_id: 'lite6_robot' }))
       .toBe('lite6_robot: Component not enabled');
     expect(runEndPresentation({ end_reason: 'completed', details: {} }).tone).toBe('neutral');
     expect(runEndPresentation({ end_reason: 'stopped', details: { stopped_by: 'rule', rule_id: 'door' } }).text)
@@ -243,6 +262,29 @@ describe('component model v2 presentation', () => {
     expect(runEndPresentation({ end_reason: 'cell_fault', details: { component_id: 'lite6_robot' } }))
       .toMatchObject({ label: 'Ended by a cell fault', tone: 'error' });
     expect(ageText(2_500_000)).toBe('3 ms');
+  });
+
+  it('renders a stop, a typed cause and an error reason from the catalogue plus the marked external text', () => {
+    expect(stopText({ code: 'estop', since_ns: 1 })).toBe(compact('estop'));
+    expect(stopText({ code: 'estop', since_ns: 1, vendor_code: 'C2' })).toBe(`${compact('estop')} (C2)`);
+    expect(stopText({ code: 'estop', since_ns: 1, vendor_code: 'C2',
+      external_text: { text: 'Emergency input', cut: true } }))
+      .toBe(`${compact('estop')} (C2) · "Emergency input" (cut)`);
+    expect(stopText({ code: 'estop', since_ns: 1, external_text: { text: 'x', cut: true, history_event_id: 9 } }))
+      .toBe(`${compact('estop')} · "x" (cut, History event 9)`);
+    const cause = { code: 'component_fault', reason: 'fault_protective_stop', producer: 'execution_host',
+      details: { component_id: 'arm' }, external_text: { text: 'Abnormal current', cut: false } };
+    expect(blockedReasonText({ code: 'component_unhealthy', component_id: 'arm', cause })).toBe(
+      `arm: ${compact('component_unhealthy')} — cause: ${compact('component_fault')}: ${compact('fault_protective_stop')}`
+      + ' · "Abnormal current"');
+    expect(blockedReasonText({ code: 'cell_latched', cause: { ...cause, reason: null } }))
+      .toBe(`${compact('cell_latched')} — cause: ${compact('component_fault')} · "Abnormal current"`);
+    expect(codedErrorText({ code: 'a_code_without_a_row' })).toBe('a_code_without_a_row');
+    expect(codedErrorText({ code: 'component_action_outcome_unknown', reason: 'owner_unavailable' }))
+      .toBe(`${compact('component_action_outcome_unknown')}: ${compact('owner_unavailable')}`);
+    expect(actionResultText({ action: 'enable', outcome: 'failed', started_at_ns: 1, finished_at_ns: 2,
+      error: { code: 'owner_not_prepared', cause } }))
+      .toBe(`Enable failed: ${compact('owner_not_prepared')}`);
   });
 
   it('states the Preview impact and the Apply result', () => {
@@ -294,13 +336,13 @@ describe('component model v2 presentation', () => {
 describe('robot controllers: owners and members', () => {
   const owner = parseComponentState({
     component_id: 'lite6', lifecycle: 'fault',
-    fault: { code: 'fault_protective_stop', message: 'C31', clearable: true, operator_action: 'recover',
+    fault: { code: 'fault_protective_stop', clearable: true, operator_action: 'recover',
       concerns: ['lite6_robot', 'lite6_robot_controller_io'], since_ns: 5 },
     activity: 'idle', streams: [], capabilities: ['power_off', 'reboot'], observed_at_ns: 10,
   }, 'owner');
   const arm = parseComponentState({
     component_id: 'lite6_robot', owner_id: 'lite6', role: 'arm', lifecycle: 'offline',
-    reason: { code: 'owner_unavailable', message: 'through lite6: C2' },
+    reason: { code: 'owner_unavailable' },
     activity: 'idle', streams: [], capabilities: [], observed_at_ns: 10,
   }, 'arm');
   const io = parseComponentState({
@@ -335,8 +377,8 @@ describe('robot controllers: owners and members', () => {
   it('shows a member offline through its owner with the owner\'s own fault', () => {
     expect(reasonText(arm, [owner, arm])).toBe('through lite6: Robot stopped itself');
     expect(componentSummary(arm, [owner, arm])).toBe('Offline · through lite6: Robot stopped itself');
-    // Without the owner's state: the producer's text.
-    expect(reasonText(arm)).toBe('through lite6: C2');
+    // Without the owner's state: the catalogue's text of the code.
+    expect(reasonText(arm)).toBe(compact('owner_unavailable'));
     expect(reasonText(plc)).toBeNull();
   });
 
@@ -393,7 +435,7 @@ describe('stream labels and unavailable states', () => {
 
 describe('ruleHoldMeeting (as the backend rule_hold_meets_program)', () => {
   const hold = (scope: string, component_ids?: string[]) => ({
-    code: 'rule_holds', message: 'held', rule_id: 'door', scope,
+    code: 'rule_holds', rule_id: 'door', scope,
     ...(component_ids === undefined ? {} : { component_ids }),
   });
   it('meets by scope', () => {
@@ -402,7 +444,7 @@ describe('ruleHoldMeeting (as the backend rule_hold_meets_program)', () => {
     expect(ruleHoldMeeting([hold('all_motion')], [])).toBeNull();
     expect(ruleHoldMeeting([hold('execution_groups', ['other', 'robot'])], ['robot'])).not.toBeNull();
     expect(ruleHoldMeeting([hold('execution_groups', ['other'])], ['robot'])).toBeNull();
-    expect(ruleHoldMeeting([{ code: 'cell_latched', message: 'x' }], ['robot'])).toBeNull();
+    expect(ruleHoldMeeting([{ code: 'cell_latched' }], ['robot'])).toBeNull();
   });
   it('parses the scope fields of a rule_holds reason', () => {
     const parsed = parseRunReadiness({ can_execute: false, can_resume: false, motion_clear: true,

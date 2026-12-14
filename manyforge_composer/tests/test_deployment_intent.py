@@ -1345,6 +1345,41 @@ def test_an_io_member_keeps_its_mock_inputs_from_geometry() -> None:
             _validate_io_member({**row, **change}, "components[3]")
 
 
+def test_io_device_settings_are_kept_on_member_and_owner_rows() -> None:
+    # OD-494 (9): `send_period_factor` (1-10) and `anomaly_reactions` sit on an
+    # I/O member row or an owner-less device's `configuration`.
+    from manyforge_composer.backend.deployment_intent import (
+        _validate_io_member, _validate_robot_controller_owner)
+
+    settings = {"send_period_factor": 2,
+                "anomaly_reactions": {"output_overwritten": "fail_node",
+                                      "wrong_io_seq_number": "alarm"}}
+    member = {"component_id": "lite6_robot_tool_io",
+              "component_profile_id": "ufactory.lite6_tool_io",
+              "owner": "lite6", "role": "tool_io", **settings}
+    kept = _validate_io_member(member, "components[2]")
+    assert {key: kept[key] for key in settings} == settings
+    owner = {"component_id": "plc_io", "component_profile_id": "manyforge.io_bank_64x64",
+             "lane": "real", "configuration": dict(settings)}
+    kept = _validate_robot_controller_owner(owner, "components[0]")
+    assert {key: kept["configuration"][key] for key in settings} == settings
+    for change, message in (
+        ({"send_period_factor": 0}, "send_period_factor"),
+        ({"send_period_factor": 11}, "send_period_factor"),
+        ({"send_period_factor": 2.0}, "send_period_factor"),
+        ({"send_period_factor": True}, "send_period_factor"),
+        ({"anomaly_reactions": {"unknown": "alarm"}}, "unknown anomaly"),
+        ({"anomaly_reactions": {"wrong_io_seq_number": "fail_node"}}, "wrong_io_seq_number"),
+        ({"anomaly_reactions": []}, "anomaly_reactions"),
+        ({"send_period": 2}, "send_period"),
+    ):
+        with pytest.raises(DeploymentIntentError, match=message):
+            _validate_io_member({**member, **change}, "components[2]")
+        with pytest.raises(DeploymentIntentError, match=message):
+            _validate_robot_controller_owner(
+                {**owner, "configuration": {**settings, **change}}, "components[0]")
+
+
 def test_a_mock_input_follows_a_spring_slider() -> None:
     # OD-371: TI0 follows the tube holder's slider pressed into the endplate.
     from manyforge_composer.backend.deployment_intent import _validate_io_member

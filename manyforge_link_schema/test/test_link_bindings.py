@@ -162,7 +162,7 @@ def test_p1_real_producer_requests_round_trip(row):
 
 COMMAND = MODULES["execution_command"]
 REPLY = MODULES["execution_reply"]
-ERROR = {"code": "c", "details": {"k": "v"}, "message": "m"}
+ERROR = {"code": "c", "details": {}, "producer": "kernel"}
 MESSAGES = [
     (COMMAND, "ExecutionCommand", {"api_version": "manyforge.execution_command.v5",
                                    "command": "cell_admission_get"}),

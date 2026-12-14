@@ -25,7 +25,6 @@
 #include <manyforge_private_stream/engine_link.hpp>
 
 #include <functional>
-#include <map>
 #include <optional>
 #include <string>
 
@@ -165,16 +164,12 @@ TEST(IoWatchTransportReference, HostErrorEnvelopesKeepTheirCodeAndReason) {
   Fbb b;
   b.Finish(typed_values::WriteLinkError(
       b,
-      core::ErrorDTO{"stale_generation", "I/O signal identity is no longer current",
-                     {{"reason", "io_watch_generation_stale"}}},
+      core::MakeError("stale_generation", core::ErrorReason::io_watch_generation_stale),
       engine_link::kExecutionHostReceiver.producer));
   const auto *error = flatbuffers::GetRoot<link::LinkError>(b.GetBufferPointer());
   EXPECT_EQ(error->code()->str(), "stale_generation");
-  EXPECT_EQ(error->message()->str(), "I/O signal identity is no longer current");
-  std::map<std::string, std::string> details;
-  if (const auto *fallback = error->details_as_fallback(); fallback != nullptr && fallback->rest_members() != nullptr)
-    for (const auto *entry : *fallback->rest_members()) details[entry->key()->str()] = entry->value()->str();
-  EXPECT_EQ(details, (std::map<std::string, std::string>{{"reason", "io_watch_generation_stale"}}));
+  ASSERT_TRUE(error->reason().has_value());
+  EXPECT_EQ(link::EnumNameErrorReason(*error->reason()), "io_watch_generation_stale");
   EXPECT_EQ(error->producer()->str(), "kernel");
 }
 

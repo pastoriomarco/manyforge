@@ -11,18 +11,18 @@
   "vectors": [
     {
       "file": "manyforge_composer/frontend/src/testFixtures/backendSnapshots/history-event.program-node-counts.json",
-      "sha256": "sha256:ee7199e2a3cafcdcfea7094e7a327174af6bd1f6e3d19340d29bb8587329392c",
+      "sha256": "sha256:69f48d5c7916a3366095c53a7044255e9cd61369d2f64425fb1b4e1ca761673d",
       "producer": "manyforge_headless/src/history_records.cpp ProgramNodeCountsEvent (via generate_program_history_fixtures)",
       "manifest": "manyforge_composer/tests/fixtures/program_history_producer_manifest.json",
-      "arm": "node_counts",
+      "arm": "node_counts_v5",
       "checks": ["R1", "R2", "R3"]
     },
     {
       "file": "manyforge_composer/frontend/src/testFixtures/backendSnapshots/history-event.program-flight-recorder.json",
-      "sha256": "sha256:882f18c7d51f56d655a872b787488c857fa09d83a60ca5f23ed1115ac57f08f0",
+      "sha256": "sha256:1398a80fdc10f0a70f0bcc1a5c81c8be64f13f8a883f0e81704aa82b896041a5",
       "producer": "manyforge_headless/src/history_records.cpp ProgramFlightRecorderEvent (via generate_program_history_fixtures)",
       "manifest": "manyforge_composer/tests/fixtures/program_history_producer_manifest.json",
-      "arm": "flight_recorder",
+      "arm": "flight_recorder_v5",
       "checks": ["R1", "R2", "R3"]
     }
   ],

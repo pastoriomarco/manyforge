@@ -283,8 +283,7 @@ struct PreviewWorld {
   const LeafStep entered = action->Enter(context);
   if (!entered.running()) {
     ADD_FAILURE() << "the node did not start: "
-                  << (entered.failure().has_value() ? std::string(entered.failure()->code()) + " " + std::string(entered.failure()->message())
-                                                   : std::string("no failure"));
+                  << (entered.failure().has_value() ? ErrorJson(*entered.failure()) : std::string("no failure"));
     return std::nullopt;
   }
   if (context.sent.empty() || context.Last().command != "submit") {
@@ -343,7 +342,7 @@ TEST(NodePreview, PreviewRefusesNonMotionNodesAndUnboundFrames) {
     ASSERT_TRUE(std::holds_alternative<NodePreviewOutcome>(previewed));
     const NodePreviewOutcome &outcome = std::get<NodePreviewOutcome>(previewed);
     ASSERT_TRUE(outcome.unavailable.has_value());
-    EXPECT_EQ(outcome.unavailable->first, codes::kNodeMotionPreviewUnsupported);
+    EXPECT_EQ(outcome.unavailable->code(), codes::kNodeMotionPreviewUnsupported);
   }
   {
     Object parameters = PoseMove();
@@ -355,7 +354,16 @@ TEST(NodePreview, PreviewRefusesNonMotionNodesAndUnboundFrames) {
     PreviewWorld world("motion.move_to_pose", parameters);
     const auto previewed = world.Preview(world.Request());
     ASSERT_TRUE(std::holds_alternative<TypedError>(previewed));
-    EXPECT_NE(std::get<TypedError>(previewed).message().find("absent from the Program Binding"), std::string::npos);
+    const TypedError &refused = std::get<TypedError>(previewed);
+    EXPECT_EQ(refused.code(), "program_node_preview_input_invalid");
+    EXPECT_EQ(refused.reason(), std::optional<ErrorReason>(ErrorReason::execution_would_refuse));
+    // The cause is the motion's own refusal: the goal frame is not one the
+    // captured Program Binding carries (run_starter.cpp: the binding's
+    // `owner_request_failed`, reason `binding_invalid`; a cause carries no
+    // details, OD-547 (3)).
+    ASSERT_NE(refused.cause(), nullptr);
+    EXPECT_EQ(refused.cause()->code()->string_view(), "owner_request_failed");
+    EXPECT_EQ(refused.cause()->reason(), std::optional<ErrorReason>(ErrorReason::binding_invalid));
   }
 }
 

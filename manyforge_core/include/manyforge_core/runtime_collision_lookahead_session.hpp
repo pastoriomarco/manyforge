@@ -7,6 +7,7 @@
 #include <functional>
 #include <manyforge_core/collision/i_collision_world_snapshot_publisher.hpp>
 #include <manyforge_core/collision/parallel_collision_validation_worker_pool.hpp>
+#include <manyforge_core/execution_collision_support.hpp>
 #include <manyforge_core/execution_progress_publication.hpp>
 #include <manyforge_core/runtime_collision_query_session.hpp>
 #include <manyforge_core/trajectory/trajectory_sampler.hpp>
@@ -31,8 +32,6 @@ enum class RuntimeCollisionLookaheadTermination {
 const char* runtime_collision_lookahead_termination_name(
     RuntimeCollisionLookaheadTermination termination) noexcept;
 
-const char* runtime_collision_lookahead_error_message(std::string_view reason) noexcept;
-
 struct RuntimeCollisionLookaheadSelection {
   TrajectoryDTO trajectory;
   /// Original waypoint index, or -1 for an interpolated time boundary.
@@ -54,7 +53,8 @@ struct RuntimeCollisionLookaheadSelection {
   bool reaches_trajectory_end = false;
   std::int64_t cursor_time_ns = 0;
   std::int64_t covered_until_time_ns = 0;
-  std::string error_reason;
+  /// Why the selection is invalid (termination kInvalidInput).
+  std::optional<ErrorReason> error_reason;
 };
 
 RuntimeCollisionLookaheadSelection select_runtime_collision_lookahead_samples(
@@ -81,7 +81,9 @@ enum class RuntimeCollisionLookaheadAuthorityDisposition {
 struct RuntimeCollisionLookaheadResult {
   RuntimeCollisionLookaheadResultStatus status =
       RuntimeCollisionLookaheadResultStatus::kInconclusive;
-  std::string reason;
+  /// The result's reason (`runtime_lookahead_*`, the selection's or a
+  /// stream condition); set on every path of a completed job.
+  std::optional<ErrorReason> reason;
   std::uint64_t execution_id = 0;
   std::uint64_t execution_generation = 0;
   std::uint64_t arm_generation = 0;
@@ -105,7 +107,7 @@ struct RuntimeCollisionLookaheadResult {
   bool cycle_deadline_exceeded = false;
   bool stop_authority_signalled = false;
   bool authority_rejected = false;
-  std::string authority_rejection_reason;
+  std::optional<ErrorReason> authority_rejection_reason;
   std::optional<std::int64_t> first_failing_waypoint;
   std::optional<std::int64_t> first_failing_time_ns;
   std::optional<CollisionPairId> first_failing_pair;
@@ -113,13 +115,16 @@ struct RuntimeCollisionLookaheadResult {
   bool job_context_observed = false;
   bool selection_computed = false;
   bool validation_completed = false;
-  /// Fixed-key input diagnostics populated only at the check that reads them.
-  /// Separate from potentially large engine evidence at the Stop handoff.
-  std::map<std::string, std::string> checked_input_details;
-  /// Bounded diagnostics from the first failing collision-engine record.
-  /// Populated only for a collision or inconclusive result, off the immediate
-  /// runtime-monitor path.
-  std::map<std::string, std::string> failure_details;
+  /// The typed facts of the result for its `execution_aborted` error:
+  /// `lookahead` holds the inputs read up to the check that ended the job;
+  /// `collision_result` and `contact_rule` hold the first failing
+  /// collision-engine record (a collision or inconclusive result only, off the
+  /// immediate runtime-monitor path); `peer_component_id` names a stale or
+  /// absent other component.
+  ExecutionAbortedDetails details;
+  /// The validation pass's typed cause (a worker exception or an invalid
+  /// ordered-contact summary), C18.
+  std::optional<ErrorDTO> cause;
 };
 
 struct RuntimeCollisionLookaheadStatus {

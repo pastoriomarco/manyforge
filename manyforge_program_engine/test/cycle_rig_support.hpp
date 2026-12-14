@@ -70,6 +70,17 @@ using Object = CanonicalValue::Object;
   return missing;
 }
 
+/// A command row end's refusal member (P2CommandEnd.error: the typed error
+/// whole, null when the command succeeded); null when absent.
+[[nodiscard, maybe_unused]] const CanonicalValue &EndMember(const Object &end, const std::string &name) {
+  const CanonicalValue &error = Member(end, "error");
+  if (!error.is_object()) {
+    static const CanonicalValue missing;
+    return missing;
+  }
+  return Member(error.as_object(), name);
+}
+
 // --- Schema completion (the strict JSON view needs every required member;
 // the same rule as owner_rig_support.hpp CompleteTable, kept here under its
 // own names so a test may include both rigs). ---
@@ -162,7 +173,7 @@ class Replies final : public CommandReplies {
   /// OD-467: called as each accepted reply is sent (what was published then).
   std::function<void(std::uint64_t, const Object &)> on_accepted;
   std::vector<std::pair<std::uint64_t, Object>> accepted;
-  /// Typed (read `code()`, `message()`, `error()`).
+  /// Typed (read `code()`, `reason()`, `error()`).
   std::vector<std::pair<std::uint64_t, TypedError>> refused;
   std::vector<std::pair<std::uint64_t, CanonicalValue>> answered;
 };
@@ -173,7 +184,7 @@ class Replies final : public CommandReplies {
 class Frames final : public StatusPublisher {
  public:
   void Attach(const CycleOwner &owner) noexcept { owner_ = &owner; }
-  std::optional<link::P2EventClass> Prepare() override {
+  std::optional<StatusChange> Prepare() override {
     read = std::make_shared<const CycleFrame>(owner_->Frame());
     return stream.Prepare(*owner_);
   }
@@ -213,7 +224,7 @@ class FrameAudit final : public LoopClient {
     Owner().OnUnroutedRunFact(run, fact);
   }
   void OnGlobalFact(const LinkFrame &fact) override { Owner().OnGlobalFact(fact); }
-  void OnLinkClosed(const LinkId link) override { Owner().OnLinkClosed(link); }
+  void OnLinkClosed(const LinkLost &lost) override { Owner().OnLinkClosed(lost); }
   void OnTurnEnd() override {
     Owner().OnTurnEnd();
     if (loop_.RunReady())
@@ -305,6 +316,7 @@ class Starter final : public RunStarter {
       described.owner.target_bindings = binding_->as<link::ProgramBindingDocument>()->target_bindings();
     }
     described.owner.mock_lane = mock_lane;
+    described.owner.store = store;
     // The run's capture (`manyforge.program_run_capture.v3`, complete as
     // run_starter.cpp builds it: P2's run status encodes every member), the
     // test's `capture` members over the rig's identities.
@@ -372,7 +384,7 @@ class Starter final : public RunStarter {
                                                                    const NodePreviewRequest &request) override {
     preview_calls.push_back(PreviewCall{run, run_revision, held, request});
     if (!held)
-      return TypedError::Plain("program_node_preview_attempt_stale", "no exact held attempt");
+      return TypedError::Make("program_node_preview_attempt_stale");
     return NodePreviewReply{Object{{"schema_version", Text("manyforge.program_node_correction_preview_intent.v3")},
                                    {"program_run_id", IntegerValue(static_cast<std::int64_t>(run))},
                                    {"retained_bundle_id", Text("bundle")},
@@ -416,6 +428,8 @@ class Starter final : public RunStarter {
   /// S2.8: `a` and `b` under a Parallel `all`: both can fail at the same
   /// time (two holds at once, CycleRig::FailOperations).
   bool parallel_leaves{false};
+  /// The run's store (none: the run has no Program values).
+  ValueStore *store{nullptr};
   /// With `parallel_leaves`: `a` under a Fallback whose next leaf `c`
   /// succeeds at once, so Continue of `a` leaves the sibling `b` held.
   bool absorb_a{false};
@@ -726,14 +740,16 @@ struct CycleRig {
                                      cycle_rig::CompletedResult(LinkId::kManager, sent.arm, std::move(value))));
     engine.Settle();
   }
-  /// The Manager's refusal of its last request (`code`, `details`).
-  void RefuseManager(std::string code, Object details = {}, std::string message = "refused") {
+  /// The Manager's refusal of its last request (`code`, `details`, the peer's
+  /// `external_text`, its typed `reason`).
+  void RefuseManager(std::string code, Object details = {}, const std::string_view external_text = {},
+                     const std::optional<link::ErrorReason> reason = std::nullopt) {
     if (manager.sent.empty()) {
       ADD_FAILURE() << "no Manager request to refuse";
       return;
     }
     Deliver(engine.loop, RefusalFrame(LinkId::kManager, manager.sent.back().request_id, std::move(code),
-                                      std::move(details), std::move(message), "manager"));
+                                      std::move(details), reason, "manager", external_text));
     engine.Settle();
   }
   /// The result of the last host request `command`, `value` completed to its
@@ -751,7 +767,8 @@ struct CycleRig {
   }
   /// The host's refusal of its last request `command` (producer `kernel`).
   void RefuseHost(const std::string &command, std::string code, Object details = {},
-                  std::string message = "refused") {
+                  const std::string_view external_text = {},
+                  const std::optional<link::ErrorReason> reason = std::nullopt) {
     const auto *sent = Last(command);
     if (sent == nullptr) {
       ADD_FAILURE() << "no host request `" << command << "` to refuse";
@@ -759,8 +776,17 @@ struct CycleRig {
     }
     released_answers.insert(sent->request_id);
     Deliver(engine.loop, RefusalFrame(LinkId::kExecutionHost, sent->request_id, std::move(code), std::move(details),
-                                      std::move(message)));
+                                      reason, "kernel", external_text));
     engine.Settle();
+  }
+  /// The host's refusal of its last `reset_robot_position` as the real host
+  /// refuses it (ros_managed_runtime_host.cpp ResetPositionError): code
+  /// `program_reset_position_unavailable`, reason
+  /// `reset_position_switch_failed`, its effect known to be none or unknown.
+  void RefuseResetPosition(const bool known_no_effect, const std::string_view external_text = {}) {
+    RefuseHost("reset_robot_position", "program_reset_position_unavailable",
+               {{"effect_disposition", Text(known_no_effect ? "known_no_effect" : "unknown")}}, external_text,
+               link::ErrorReason::reset_position_switch_failed);
   }
   /// The last `cell_admission_release` answered as the real host answers it
   /// (C13, OD-470 (bd)): a settlement without a sha256 `evidence_digest` is
@@ -788,11 +814,9 @@ struct CycleRig {
     if (settlement != nullptr && settlement->is_object())
       digest = settlement->find_object_member("evidence_digest");
     if (digest == nullptr || !digest->is_string()) {
-      Deliver(engine.loop, RefusalFrame(LinkId::kExecutionHost, sent.request_id, "execution_command_invalid", {},
-                                        "cell-admission text field has the wrong type"));
+      Deliver(engine.loop, RefusalFrame(LinkId::kExecutionHost, sent.request_id, "execution_command_invalid"));
     } else if (!content_identity::is_sha256_digest(digest->as_string())) {
-      Deliver(engine.loop, RefusalFrame(LinkId::kExecutionHost, sent.request_id, "execution_command_invalid", {},
-                                        "cell-admission claim release is invalid"));
+      Deliver(engine.loop, RefusalFrame(LinkId::kExecutionHost, sent.request_id, "execution_command_invalid"));
     } else {
       if (held_claims != 0U)
         --held_claims;  // a test that granted claims counts them (H04)
@@ -887,7 +911,7 @@ struct CycleRig {
   void FailOperations(const std::vector<std::uint64_t> &requests_to_fail, const std::string &code = "planning_failed",
                       const bool resident = false, const CanonicalValue::Object &details = {}) {
     for (const std::uint64_t request : requests_to_fail)
-      Deliver(engine.loop, RefusalFrame(LinkId::kExecutionHost, request, code, details, "original failure"));
+      Deliver(engine.loop, RefusalFrame(LinkId::kExecutionHost, request, code, details));
     for (const std::uint64_t request : requests_to_fail) {
       Object participant{{"state", Text("failed")},
                          {"resources", CanonicalValue(CanonicalValue::Array{Text("robot.arm")})},

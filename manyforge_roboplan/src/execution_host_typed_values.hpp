@@ -47,20 +47,13 @@
 
 namespace manyforge::roboplan_backend::host_detail::typed_values {
 
-/// `ExecutionError` (shared.fbs): the details typed by the code's own shape,
-/// else the `fallback` arm with every member as text (cold path: the
-/// generated reader over the error's canonical form). `producer` empty: no
-/// producer member (ErrorValue(error)). A text or an entry count over its
-/// schema capacity is cut and the error marked `truncated` (OD-491 (157)).
-[[nodiscard]] flatbuffers::Offset<link::ExecutionError>
-WriteExecutionError(flatbuffers::FlatBufferBuilder &fbb, const core::ErrorDTO &error,
-                    std::string_view producer = {});
-
-/// `LinkError` (error_details.fbs): as WriteExecutionError, `producer`
-/// required (its `HistErrorDetails` arm by code, else `fallback`).
+/// `LinkError` (error_details.fbs): the in-memory error (core::ErrorDTO,
+/// the generated LinkErrorT) written as it is. `producer` names the error
+/// when its own `producer` is empty; both empty: "kernel" (the host's
+/// producer on its links, engine_link kExecutionHostReceiver.producer).
 [[nodiscard]] flatbuffers::Offset<link::LinkError>
 WriteLinkError(flatbuffers::FlatBufferBuilder &fbb, const core::ErrorDTO &error,
-               std::string_view producer);
+               std::string_view producer = "kernel");
 
 /// `OperationState` (shared.fbs), the full form: the participants'
 /// `progress` and the operation's `updated_at_ns` present.
@@ -97,7 +90,7 @@ WriteStopStatus(flatbuffers::FlatBufferBuilder &fbb, const core::StopEventStatus
 /// The execution command sockets' one reply (OD-470 (b), (ax)): `outcome`
 /// finished as an `ExecutionReply` (MFXR) in `fbb`, the builder the handler
 /// wrote its value into; a refusal as `ExecutionRefusal` with its error typed
-/// (WriteExecutionError). `api_version` v5 for the cell-admission replies,
+/// (WriteLinkError). `api_version` v5 for the cell-admission replies,
 /// else v7 (execution_reply.fbs ResponseApiVersion). The bytes stay valid
 /// until `fbb` is cleared.
 [[nodiscard]] std::span<const std::uint8_t> FinishExecutionReply(flatbuffers::FlatBufferBuilder &fbb,
@@ -255,7 +248,7 @@ WriteIoWatchResult(flatbuffers::FlatBufferBuilder &fbb, const core::IoWatchResul
 /// `IoOutputWriteResult` (shared.fbs; IoOutputWriteResponseValue's `result`).
 [[nodiscard]] flatbuffers::Offset<link::IoOutputWriteResult>
 WriteIoOutputWriteResult(flatbuffers::FlatBufferBuilder &fbb, core::ActionOutcome outcome,
-                         const std::optional<core::ActionError> &error);
+                         const std::optional<core::ErrorDTO> &error);
 
 /// `ComponentStop` (shared.fbs; ComponentStopValue).
 [[nodiscard]] flatbuffers::Offset<link::ComponentStop>
@@ -328,8 +321,8 @@ struct ComponentModelFacts {
 struct ComponentModelOffsets {
   flatbuffers::Offset<link::CellLatch> cell_latch;
   flatbuffers::Offset<flatbuffers::Vector<flatbuffers::Offset<link::ComponentState>>> component_states;
-  flatbuffers::Offset<flatbuffers::Vector<flatbuffers::Offset<link::ExecutionError>>> rule_holds;
-  flatbuffers::Offset<flatbuffers::Vector<flatbuffers::Offset<link::ExecutionError>>> execution_blocks;
+  flatbuffers::Offset<flatbuffers::Vector<flatbuffers::Offset<link::LinkError>>> rule_holds;
+  flatbuffers::Offset<flatbuffers::Vector<flatbuffers::Offset<link::LinkError>>> execution_blocks;
   flatbuffers::Offset<flatbuffers::Vector<flatbuffers::Offset<link::SignalSample>>> signal_samples;
   /// Control read only (else null).
   flatbuffers::Offset<flatbuffers::Vector<flatbuffers::Offset<flatbuffers::String>>> required_signal_ids;

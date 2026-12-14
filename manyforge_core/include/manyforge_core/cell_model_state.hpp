@@ -99,13 +99,24 @@ struct PeerStateUnavailable final {
   explicit operator bool() const noexcept { return source != nullptr; }
 };
 
+/// The reason of a refusal for `unavailable`: its component's stream
+/// condition (`component_stream_stale` or `component_stream_absent`).
+[[nodiscard]] ErrorReason peer_state_unavailable_reason(
+    const PeerStateUnavailable& unavailable) noexcept;
+
 /// The refusal of a move that needs the state of `unavailable`'s component.
-/// `code` is the refusing path's own code (planning, IK, validation); the
-/// details carry `reason` = that component's stream condition
-/// (`component_stream_stale` or `component_stream_absent`) and
-/// `peer_component_id`.
+/// `code` is the refusing path's own code (planning, IK, validation) and `Arm`
+/// its arm, which has the member `peer_component_id`; the reason is
+/// `peer_state_unavailable_reason`.
+template <typename Arm>
 [[nodiscard]] ErrorDTO peer_state_unavailable_error(const PeerStateUnavailable& unavailable,
-                                                    std::string_view code);
+                                                    const std::string_view code) {
+  Arm details;
+  if (unavailable.source != nullptr) {
+    details.peer_component_id = unavailable.source->component_id.value();
+  }
+  return MakeError(code, peer_state_unavailable_reason(unavailable), std::move(details));
+}
 
 /// Writes every bound source's latest observed positions into `coordinates`
 /// and stops at the first source that is stale or absent. Wait-free and

@@ -584,7 +584,7 @@ describe('Deployment Apply through the server', () => {
     apiMock.cellApply.preview.mockResolvedValue(preview);
     const row: ApplyCommandRow = {
       kind: 'deployment_apply', requestKey: 'f'.repeat(32), step: 'resetting_cycle',
-      stepSource: null, acceptedAtNs: 1, end: null,
+      stepSource: null, components: null, acceptedAtNs: 1, end: null,
     };
     apiMock.cellApply.apply.mockResolvedValueOnce(row);
     await act(async () => { await hooks!.deployment.applyDraft(); });
@@ -597,8 +597,8 @@ describe('Deployment Apply through the server', () => {
     expect(hooks!.deployment.applying).toBe(true);
     expect(settled).toBe(false);
     await render({ ...edited, applyCommands: { inProgress: null, ended: [{
-      ...row, step: 'preparing_components', end: { outcome: 'succeeded', code: null, finishedAtNs: 2,
-        details: { components: [{ component_id: 'arm', disposition: 'replace', lifecycle_after: 'prepared' }] } },
+      ...row, step: 'preparing_components', end: { outcome: 'succeeded', error: null, finishedAtNs: 2 },
+      components: [{ component_id: 'arm', disposition: 'replace', lifecycle_after: 'prepared' }],
     }] } });
     await flush();
     expect(settled).toBe(true);
@@ -611,8 +611,9 @@ describe('Deployment Apply through the server', () => {
     apiMock.cellApply.preview.mockResolvedValue(preview);
     apiMock.cellApply.apply.mockResolvedValueOnce({
       kind: 'deployment_apply', requestKey: 'e'.repeat(32), step: 'preparing_components',
-      stepSource: null, acceptedAtNs: 1,
-      end: { outcome: 'interrupted', code: 'component_action_interrupted_by_stop', details: null, finishedAtNs: 2 },
+      stepSource: null, components: null, acceptedAtNs: 1,
+      end: { outcome: 'interrupted', finishedAtNs: 2,
+        error: { code: 'component_action_interrupted_by_stop', details: {}, producer: 'composer' } },
     } satisfies ApplyCommandRow);
     await act(async () => { await hooks!.deployment.applyDraft(); });
     await act(async () => { await hooks!.deployment.confirmApply(); });
@@ -626,9 +627,10 @@ describe('Deployment Apply through the server', () => {
     apiMock.cellApply.preview.mockResolvedValue(preview);
     apiMock.cellApply.apply.mockResolvedValueOnce({
       kind: 'deployment_apply', requestKey: 'c'.repeat(32), step: 'previewing',
-      stepSource: null, acceptedAtNs: '1',
-      end: { outcome: 'refused', code: 'activation_preparation_failed',
-        details: { cause_code: 'program_binding_unresolved' }, finishedAtNs: '2' },
+      stepSource: null, components: null, acceptedAtNs: '1',
+      end: { outcome: 'refused', finishedAtNs: '2', error: {
+        code: 'activation_preparation_failed', details: {}, producer: 'headless_api',
+        cause: { code: 'program_binding_unresolved', producer: 'deployment' } } },
     } satisfies ApplyCommandRow);
     await act(async () => { await hooks!.deployment.applyDraft(); });
     await act(async () => { await hooks!.deployment.confirmApply(); });

@@ -2,15 +2,65 @@
 #include <chrono>
 #include <manyforge_core/component_coordinator.hpp>
 #include <pthread.h>
+#include <type_traits>
 
 namespace manyforge::core {
 namespace {
 
-ErrorDTO action_error(std::string code, std::string message, const std::string& component_id,
-                      const ComponentAction action) {
-  return ErrorDTO{std::move(code),
-                  std::move(message),
-                  {{"component_id", component_id}, {"action", std::string(to_string(action))}}};
+/// `action` as the member enum of an error arm (every arm names the same values).
+template <typename Member>
+Member action_member(const ComponentAction action) noexcept {
+  switch (action) {
+    case ComponentAction::kPrepare: return Member::prepare;
+    case ComponentAction::kEnable: return Member::enable;
+    case ComponentAction::kDisable: return Member::disable;
+    case ComponentAction::kRecover: return Member::recover;
+    case ComponentAction::kResetPosition: return Member::reset_position;
+    case ComponentAction::kPowerOff: return Member::power_off;
+    case ComponentAction::kReboot: return Member::reboot;
+    case ComponentAction::kSimReset: return Member::sim_reset;
+  }
+  return Member::prepare;
+}
+
+/// A refused component action: `code` with the component and the action in
+/// `Arm` (the code's arm), plus any members already set in `details`.
+template <typename Arm>
+ErrorDTO action_error(const std::string_view code, const std::string& component_id,
+                      const ComponentAction action, Arm details = {}) {
+  details.component_id = component_id;
+  details.action = action_member<std::remove_cvref_t<decltype(details.action.value())>>(action);
+  return MakeError(code, std::move(details));
+}
+
+/// A refusal whose arm carries only the component.
+ErrorDTO component_error(const std::string_view code, const std::string& component_id) {
+  link::ErrorDetailsComponentReferenceT details;
+  details.component_id = component_id;
+  return MakeError(code, std::move(details));
+}
+
+/// The same with a reason.
+template <typename Arm>
+ErrorDTO action_error(const std::string_view code, const ErrorReason reason,
+                      const std::string& component_id, const ComponentAction action) {
+  auto error = action_error<Arm>(code, component_id, action);
+  error.reason = reason;
+  return error;
+}
+
+// The arms of the codes refused here (error_details.yaml).
+using NotReadyArm = link::ErrorDetailsComponentActionT;  // component_not_ready, component_action_in_progress
+// component_action_refused, component_recovery_confirmation_changed
+using RefusedArm = link::ErrorDetailsComponentActionT;
+using UnsupportedArm = link::ErrorDetailsComponentActionT;
+using OwnerNotPreparedArm = link::ErrorDetailsOwnerStateT;
+using OwnerEstopArm = link::ErrorDetailsOwnerStateT;
+using StaleArm = link::ErrorDetailsStateMismatchT;
+
+/// A failed action's error: its code only.
+ActionError action_failure(std::string code) {
+  return ActionError{std::move(code), std::nullopt, std::nullopt, std::nullopt, std::nullopt};
 }
 
 /// The four lifecycle actions are always offered; the others only when the
@@ -85,11 +135,16 @@ void stamp_since_utc(ComponentState& state, const ComponentState* previous, cons
     return std::max<std::int64_t>(utc_now - (now - since_ns), 0);
   };
   if (state.fault) {
-    const Fault* before = previous && previous->fault ? &*previous->fault : nullptr;
-    state.fault->since_utc_ns =
+    const Fault* before = previous && previous->fault ? previous->fault.get() : nullptr;
+    const auto stamped_utc =
         before && before->code == state.fault->code && before->since_ns == state.fault->since_ns
             ? before->since_utc_ns
             : utc_of(state.fault->since_ns);
+    if (state.fault->since_utc_ns != stamped_utc) {
+      auto updated = *state.fault;
+      updated.since_utc_ns = stamped_utc;
+      state.fault = std::make_shared<const Fault>(std::move(updated));
+    }
   }
   if (state.stop) {
     const ComponentStop* before = previous && previous->stop ? &*previous->stop : nullptr;
@@ -252,16 +307,14 @@ Result<ComponentRecoveryPreflight> ComponentCoordinator::RecoveryPreflight(
       return row.component_id == component_id;
     });
     if (entry == entries_.end() || closing_)
-      return Reply::Err(action_error("component_not_found", "The component is not in the cell",
-                                     component_id, ComponentAction::kEnable));
+      return Reply::Err(component_error("component_not_found", component_id));
     member = copy(*entry);
     if (entry->owner_id) {
       const auto found = std::find_if(entries_.begin(), entries_.end(), [&](const Entry& row) {
         return row.component_id == *entry->owner_id;
       });
       if (found == entries_.end())
-        return Reply::Err(action_error("owner_not_prepared", "The component's robot controller is not in the cell",
-                                       component_id, ComponentAction::kEnable));
+        return Reply::Err(action_error<OwnerNotPreparedArm>("owner_not_prepared", component_id, ComponentAction::kEnable));
       owner = copy(*found);
     }
   }
@@ -295,40 +348,32 @@ Result<ComponentActionInProgress> ComponentCoordinator::SubmitRecoveryEnable(
   // the rows. The caller holds `mutex_`.
   const auto state_refusal = [&](Row& entry, Row& owner) -> std::optional<ErrorDTO> {
     if (action_admission_closed_ || closing_) {
-      auto refused = action_error("component_not_ready", "Component actions are closing",
-                                  component_id, ComponentAction::kEnable);
-      refused.details.emplace("reason", "coordinator_closing");
-      return refused;
+      return action_error<NotReadyArm>("component_not_ready", ErrorReason::coordinator_closing,
+                                       component_id, ComponentAction::kEnable);
     }
     entry = std::find_if(entries_.begin(), entries_.end(), [&](const Entry& row) {
       return row.component_id == component_id;
     });
     if (entry == entries_.end() || closing_)
-      return action_error("component_not_found", "The component is not in the cell",
-                          component_id, ComponentAction::kEnable);
+      return component_error("component_not_found", component_id);
     if (entry->owner)
-      return action_error("component_action_unsupported", "A robot controller has no Enable action",
-                          component_id, ComponentAction::kEnable);
+      return action_error<UnsupportedArm>("component_action_unsupported", component_id, ComponentAction::kEnable);
     if (entry->action || entry->composite_reserved)
-      return action_error("component_action_in_progress", "Another component action is running",
-                          component_id, ComponentAction::kEnable);
+      return action_error<NotReadyArm>("component_action_in_progress", component_id, ComponentAction::kEnable);
     owner = entries_.end();
     if (entry->owner_id) {
       owner = std::find_if(entries_.begin(), entries_.end(), [&](const Entry& row) {
         return row.component_id == *entry->owner_id;
       });
       if (owner == entries_.end())
-        return action_error("owner_not_prepared", "The robot controller is not in the cell",
-                            component_id, ComponentAction::kEnable);
+        return action_error<OwnerNotPreparedArm>("owner_not_prepared", component_id, ComponentAction::kEnable);
       if (owner->action || owner->composite_reserved)
-        return action_error("component_action_in_progress", "Another robot controller action is running",
-                            component_id, ComponentAction::kEnable);
+        return action_error<NotReadyArm>("component_action_in_progress", component_id, ComponentAction::kEnable);
       const auto busy_member = std::find_if(entries_.begin(), entries_.end(), [&](const Entry& row) {
         return row.owner_id == entry->owner_id && (row.action || row.composite_reserved);
       });
       if (busy_member != entries_.end())
-        return action_error("component_action_in_progress", "Another robot controller member action is running",
-                            component_id, ComponentAction::kEnable);
+        return action_error<NotReadyArm>("component_action_in_progress", component_id, ComponentAction::kEnable);
     }
     return std::nullopt;
   };
@@ -360,22 +405,17 @@ Result<ComponentActionInProgress> ComponentCoordinator::SubmitRecoveryEnable(
     actual.push_back(read_fact(component_id, adapter));
     std::optional<ErrorDTO> refused_by_facts;
     if (!current || !current()) {
-      refused_by_facts = action_error("stale_generation", "Configuration changed; confirm again",
-                                      component_id, ComponentAction::kEnable);
+      refused_by_facts = action_error<StaleArm>("stale_generation", component_id, ComponentAction::kEnable);
     } else if (actual != confirmed) {
       // OD-312: the causes changed, not the configuration: the GUI re-reads them.
-      refused_by_facts = action_error("component_recovery_confirmation_changed",
-                                      "Recovery causes changed; confirm again",
-                                      component_id, ComponentAction::kEnable);
+      refused_by_facts = action_error<RefusedArm>("component_recovery_confirmation_changed", component_id, ComponentAction::kEnable);
     } else {
       const auto& member_fact = actual.back();
       const bool owner_recover = owner_adapter && actual.front().eligibility == "recover";
       if ((owner_adapter && actual.front().eligibility != "ready" && !owner_recover) ||
           member_fact.eligibility == "blocked" || member_fact.eligibility == "excluded" ||
           (member_fact.eligibility == "unknown" && !owner_recover))
-        refused_by_facts = action_error("component_action_refused",
-                                        "The component cannot be recovered and enabled",
-                                        component_id, ComponentAction::kEnable);
+        refused_by_facts = action_error<RefusedArm>("component_action_refused", component_id, ComponentAction::kEnable);
     }
     {
       std::lock_guard lock(mutex_);
@@ -428,8 +468,7 @@ Result<ComponentActionInProgress> ComponentCoordinator::SubmitRecoveryEnable(
         --actions_in_flight_;
         actions_drained_.notify_all();
       }
-      return Reply::Err(action_error("component_action_refused", "The component action could not start",
-                                     component_id, ComponentAction::kEnable));
+      return Reply::Err(action_error<RefusedArm>("component_action_refused", component_id, ComponentAction::kEnable));
     }
     // Joined without the lock.
     auto finished = StoreWorker(component_id, adapter, accepted, std::move(worker));
@@ -476,20 +515,16 @@ Result<ComponentActionInProgress> ComponentCoordinator::Submit(const std::string
   // `entry` is the component's row. The caller holds `mutex_`.
   const auto state_refusal = [&](Row& entry) -> std::optional<ErrorDTO> {
     if (action_admission_closed_ || closing_) {
-      auto refused = action_error("component_not_ready", "Component actions are closing",
-                                  component_id, action);
-      refused.details.emplace("reason", "coordinator_closing");
-      return refused;
+      return action_error<NotReadyArm>("component_not_ready", ErrorReason::coordinator_closing,
+                                       component_id, action);
     }
     entry = std::find_if(entries_.begin(), entries_.end(), [&](const Entry& row) {
       return row.component_id == component_id;
     });
     if (entry == entries_.end())
-      return action_error("component_not_found", "The component is not in the cell", component_id,
-                          action);
+      return component_error("component_not_found", component_id);
     if (entry->action || entry->composite_reserved)
-      return action_error("component_action_in_progress",
-                          "Another action of this component is still running", component_id,
+      return action_error<NotReadyArm>("component_action_in_progress", component_id,
                           action);
     return std::nullopt;
   };
@@ -528,23 +563,19 @@ Result<ComponentActionInProgress> ComponentCoordinator::Submit(const std::string
     // An owner offers no enable/disable.
     if (!action_supported(action, adapter->capabilities()) ||
         (owner && (action == ComponentAction::kEnable || action == ComponentAction::kDisable)))
-      refused_by_facts = action_error("component_action_unsupported",
-                                      "The component doesn't offer this action", component_id, action);
+      refused_by_facts = action_error<UnsupportedArm>("component_action_unsupported", component_id, action);
     if (!refused_by_facts && action == ComponentAction::kEnable) {
       auto state = adapter->State(clock_.now());
       state.capabilities = adapter->capabilities();
       if (RecoveryFact(state).eligibility != "excluded" && (state.fault || state.stop))
-        refused_by_facts = action_error("component_action_refused",
-                                        "Recovery confirmation is required before Enable",
-                                        component_id, action);
+        refused_by_facts = action_error<RefusedArm>("component_action_refused", component_id, action);
     }
     // A position reset can't take effect while
     // the component's simulation isn't playing; refused at once, never waited.
     if (!refused_by_facts && action == ComponentAction::kResetPosition) {
       const auto reason = adapter->State(clock_.now()).reason;
       if (reason && reason->code == "simulation_not_playing")
-        refused_by_facts = action_error("simulation_not_playing", "The simulation is not playing",
-                                        component_id, action);
+        refused_by_facts = component_error("simulation_not_playing", component_id);
     }
     auto prepared_recovery = !refused_by_facts && action == ComponentAction::kRecover
                                  ? adapter->PrepareSharedOwnerRecovery()
@@ -567,31 +598,24 @@ Result<ComponentActionInProgress> ComponentCoordinator::Submit(const std::string
       if (refused_by_facts) return Reply::Err(std::move(*refused_by_facts));
       if (owner_id) {
         if (owner_entry != entries_.end() && owner_entry->composite_reserved)
-          return Reply::Err(action_error("component_action_in_progress",
-                                         "The robot controller has a recovery action in progress",
-                                         component_id, action));
+          return Reply::Err(action_error<NotReadyArm>("component_action_in_progress", component_id, action));
         // An owner's stop (an e-stop and its latched error) is normal: it gates
         // motion (Enable, Reset position), never its members' Prepare, Disable
         // or Recover. Its explicit clear is the robot controller's Recover (Recover and
         // enable, or Enable all).
         if (owner_state && owner_state->lifecycle == ComponentLifecycle::kPrepared &&
             !owner_state->fault && owner_state->stop && motion_action && !prepared_recovery) {
-          auto refused = action_error("owner_estop_active",
-                                      "The robot controller " + *owner_id +
-                                          " reports an e-stop; Recover it once the e-stop is released",
-                                      component_id, action);
-          refused.details.emplace("owner_id", *owner_id);
-          return Reply::Err(std::move(refused));
+          OwnerEstopArm details;
+          details.owner_id = *owner_id;
+          return Reply::Err(action_error("owner_estop_active", component_id, action, std::move(details)));
         }
         const bool owner_ready = owner_state &&
                                  owner_state->lifecycle == ComponentLifecycle::kPrepared &&
                                  !owner_state->fault;
         if (owner_entry == entries_.end() || (!owner_ready && !prepared_recovery)) {
-          auto refused = action_error("owner_not_prepared",
-                                      "The robot controller " + *owner_id + " isn't prepared",
-                                      component_id, action);
-          refused.details.emplace("owner_id", *owner_id);
-          return Reply::Err(std::move(refused));
+          OwnerNotPreparedArm details;
+          details.owner_id = *owner_id;
+          return Reply::Err(action_error("owner_not_prepared", component_id, action, std::move(details)));
         }
       }
       const bool group = owner && power_action;
@@ -600,11 +624,10 @@ Result<ComponentActionInProgress> ComponentCoordinator::Submit(const std::string
           return row.owner_id == component_id && row.composite_reserved;
         });
         if (busy != entries_.end()) {
-          auto refused = action_error("component_action_in_progress",
-                                      "An action of the member " + busy->component_id +
-                                          " is still running", component_id, action);
-          refused.details.emplace("member_id", busy->component_id);
-          return Reply::Err(std::move(refused));
+          NotReadyArm details;
+          details.member_id = busy->component_id;
+          return Reply::Err(
+              action_error("component_action_in_progress", component_id, action, std::move(details)));
         }
       }
       if (group) {
@@ -612,12 +635,10 @@ Result<ComponentActionInProgress> ComponentCoordinator::Submit(const std::string
           return row.owner_id == component_id && (row.action || row.composite_reserved);
         });
         if (busy != entries_.end()) {
-          auto refused = action_error("component_action_in_progress",
-                                      "An action of the member " + busy->component_id +
-                                          " is still running",
-                                      component_id, action);
-          refused.details.emplace("member_id", busy->component_id);
-          return Reply::Err(std::move(refused));
+          NotReadyArm details;
+          details.member_id = busy->component_id;
+          return Reply::Err(
+              action_error("component_action_in_progress", component_id, action, std::move(details)));
         }
       }
       accepted = ComponentActionInProgress{action, clock_.now()};
@@ -680,9 +701,7 @@ void ComponentCoordinator::RunRecoveryEnable(
   result.action = ComponentAction::kEnable;
   result.started_at_ns = started_at_ns;
   result.outcome = ActionOutcome::kFailed;
-  const auto refused = [&](std::string code, std::string message) {
-    result.error = ActionError{std::move(code), std::move(message), std::nullopt, std::nullopt};
-  };
+  const auto refused = [&](std::string code) { result.error = action_failure(std::move(code)); };
   auto member_fact = confirmed.back();
   std::optional<ComponentRecoveryFact> owner_fact;
   if (owner) owner_fact = confirmed.front();
@@ -718,24 +737,20 @@ void ComponentCoordinator::RunRecoveryEnable(
       auto prepared = !stop.stop_requested() && action == ComponentAction::kRecover
                           ? target->PrepareSharedOwnerRecovery() : IComponentAdapter::PreparedRecovery{};
       if (stop.stop_requested()) {
-        step.error = ActionError{"component_action_interrupted_by_stop", "The component action was interrupted",
-                                 std::nullopt, std::nullopt};
+        step.error = action_failure("component_action_interrupted_by_stop");
       } else if (prepared && !revalidate()) {
-        step.error = ActionError{"stale_generation", "Configuration changed; confirm again", std::nullopt, std::nullopt};
+        step.error = action_failure("stale_generation");
       } else {
         step = prepared ? prepared(stop) : target->RunConfirmed(action, stop, revalidate);
         if (step.outcome == ActionOutcome::kSucceeded &&
             !result_observed(action, target->State(clock_.now()))) {
           step.outcome = ActionOutcome::kFailed;
-          step.error = ActionError{"component_action_result_not_observed",
-                                   "The component's state doesn't show the action's result",
-                                   std::nullopt, std::nullopt};
+          step.error = action_failure("component_action_result_not_observed");
         }
       }
     } catch (...) {
       step.outcome = ActionOutcome::kUnknown;
-      step.error = ActionError{"component_action_outcome_unknown", "The component action outcome is unknown",
-                               std::nullopt, std::nullopt};
+      step.error = action_failure("component_action_outcome_unknown");
     }
     result.phases.push_back({id, action, step.outcome, step.error});
     if (step.outcome != ActionOutcome::kSucceeded) {
@@ -750,7 +765,7 @@ void ComponentCoordinator::RunRecoveryEnable(
     if (owner && owner_fact->eligibility == "recover") {
       proceed = phase(*owner_id, owner, ComponentAction::kRecover);
       if (proceed && owner_recovered && !owner_recovered()) {
-        refused("stale_generation", "The applied configuration changed; confirm again");
+        refused("stale_generation");
         proceed = false;
       }
       if (proceed) {
@@ -759,8 +774,7 @@ void ComponentCoordinator::RunRecoveryEnable(
         if (observed.eligibility == "ready" && !observed.cause_code && !observed.stop_code) {
           member_fact = observed;
         } else if (observed != member_fact || member_fact.eligibility == "unknown") {
-          refused("component_recovery_confirmation_changed",
-                  "The member has an undisclosed cause; confirm again");
+          refused("component_recovery_confirmation_changed");
           proceed = false;
         }
       }
@@ -775,7 +789,7 @@ void ComponentCoordinator::RunRecoveryEnable(
     }
   } catch (...) {
     result.outcome = ActionOutcome::kUnknown;
-    refused("component_action_outcome_unknown", "The component action outcome is unknown");
+    refused("component_action_outcome_unknown");
   }
   {
     std::lock_guard lock(mutex_);
@@ -803,9 +817,7 @@ void ComponentCoordinator::RunAction(const std::string& component_id,
     if (result.outcome == ActionOutcome::kSucceeded &&
         !result_observed(run, runner->State(clock_.now()))) {
       result.outcome = ActionOutcome::kFailed;
-      result.error = ActionError{"component_action_result_not_observed",
-                                 "The component's state doesn't show the action's result",
-                                 std::nullopt, std::nullopt};
+      result.error = action_failure("component_action_result_not_observed");
     }
     result.action = run;
     result.started_at_ns = started_at_ns;
@@ -840,9 +852,9 @@ void ComponentCoordinator::Finish(const std::string& component_id,
     if (entry == entries_.end() || closing_) return;  // removed from the cell
     if (result && entry->interrupted && result->outcome == ActionOutcome::kFailed) {
       auto vendor = result->error.value_or(ActionError{});
-      result->error = ActionError{"component_action_interrupted_by_stop",
-                                  "A Stop interrupted the action", std::move(vendor.vendor_code),
-                                  std::move(vendor.vendor_text)};
+      result->error = ActionError{"component_action_interrupted_by_stop", std::nullopt,
+                                  std::move(vendor.vendor_code), std::move(vendor.external_text),
+                                  std::move(vendor.cause)};
     }
     entry->action.reset();
     entry->interrupted = false;

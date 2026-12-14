@@ -8,6 +8,7 @@
 #include <utility>
 #include <variant>
 
+#include <manyforge_core/types/typed_error.hpp>
 #include <manyforge_deployment/model_source.hpp>
 
 namespace manyforge::deployment::detail {
@@ -20,21 +21,21 @@ constexpr std::string_view kSchema =
     "manyforge.activation_prepared_model_closure.v1";
 constexpr std::size_t kMaximumComponents = 128U;
 
-[[noreturn]] void fail(std::string message) {
-  throw std::invalid_argument("prepared_model_closure " + std::move(message));
+[[noreturn]] void fail(std::string path, const core::ProblemKind kind) {
+  throw core::ProblemError(std::move(path), kind);
 }
 
 [[nodiscard]] const Object &object(const CanonicalValue &value,
                                    std::string_view label) {
   const auto *result = std::get_if<Object>(&value.storage());
-  if (result == nullptr) fail(std::string(label) + " must be an object");
+  if (result == nullptr) fail(std::string(label), core::ProblemKind::wrong_type);
   return *result;
 }
 
 [[nodiscard]] const Array &array(const CanonicalValue &value,
                                  std::string_view label) {
   const auto *result = std::get_if<Array>(&value.storage());
-  if (result == nullptr) fail(std::string(label) + " must be an array");
+  if (result == nullptr) fail(std::string(label), core::ProblemKind::wrong_type);
   return *result;
 }
 
@@ -42,18 +43,18 @@ constexpr std::size_t kMaximumComponents = 128U;
                                            std::string_view name,
                                            std::string_view label) {
   const auto *result = value.find_object_member(name);
-  if (result == nullptr) {
-    fail(std::string(label) + " is missing " + std::string(name));
-  }
+  if (result == nullptr)
+    fail(std::string(label) + "." + std::string(name), core::ProblemKind::missing);
   return *result;
 }
 
 [[nodiscard]] const std::string &text(const CanonicalValue &value,
                                       std::string_view label) {
   const auto *result = std::get_if<std::string>(&value.storage());
-  if (result == nullptr || result->empty()) {
-    fail(std::string(label) + " must be non-empty text");
-  }
+  if (result == nullptr)
+    fail(std::string(label), core::ProblemKind::wrong_type);
+  if (result->empty())
+    fail(std::string(label), core::ProblemKind::empty);
   return *result;
 }
 
@@ -70,12 +71,12 @@ void require_fields(const CanonicalValue &value,
   if (actual != wanted) {
     for (const auto &name : wanted) {
       if (!actual.contains(name)) {
-        fail(std::string(label) + " is missing " + name);
+        fail(std::string(label) + "." + name, core::ProblemKind::missing);
       }
     }
     for (const auto &name : actual) {
       if (!wanted.contains(name)) {
-        fail(std::string(label) + " has unexpected field " + name);
+        fail(std::string(label) + "." + name, core::ProblemKind::unknown_member);
       }
     }
   }
@@ -99,7 +100,7 @@ void require_fields(const CanonicalValue &value,
   auto result = parse_activation_model_source_transfer_artifact(
       value, std::move(logical_uri), kMaxModelSourceXmlEntrypointBytes, label);
   if (result.media_type != "application/xml") {
-    fail(std::string(label) + " must use application/xml");
+    fail(std::string(label) + ".media_type", core::ProblemKind::unsupported);
   }
   return result;
 }
@@ -111,12 +112,12 @@ parse_activation_prepared_model_closure(const CanonicalValue &value) {
   require_fields(value, {"components", "schema_version"}, "root");
   if (text(member(value, "schema_version", "root"), "schema_version") !=
       kSchema) {
-    fail("has an unsupported schema version");
+    fail("root.schema_version", core::ProblemKind::version_unsupported);
   }
   const auto &components = array(member(value, "components", "root"),
                                  "components");
   if (components.size() > kMaximumComponents) {
-    fail("has an invalid component count");
+    fail("root.components", core::ProblemKind::too_large);
   }
   std::vector<PreparedComponentModelSource> result;
   result.reserve(components.size());
@@ -137,15 +138,21 @@ parse_activation_prepared_model_closure(const CanonicalValue &value) {
     const auto &package_prefix =
         text(member(component, "accepted_package_uri_prefix", "component"),
              "component.accepted_package_uri_prefix");
-    if (!portable_id(component_id) || !portable_id(model_asset_id) ||
-        !component_ids.insert(component_id).second ||
-        (!previous_component.empty() && component_id < previous_component)) {
-      fail("components are not uniquely canonical-sorted portable identifiers");
-    }
+    if (!portable_id(component_id))
+      fail("components[" + component_id + "].component_id",
+           core::ProblemKind::invalid_identifier);
+    if (!portable_id(model_asset_id))
+      fail("components[" + component_id + "].model_asset_id",
+           core::ProblemKind::invalid_identifier);
+    if (!component_ids.insert(component_id).second)
+      fail("components[" + component_id + "]", core::ProblemKind::duplicate);
+    if (!previous_component.empty() && component_id < previous_component)
+      fail("components[" + component_id + "]", core::ProblemKind::not_canonical);
     previous_component = component_id;
     if (!package_prefix.starts_with("package://") ||
         !package_prefix.ends_with('/')) {
-      fail(component_id + " has an invalid accepted package URI prefix");
+      fail(component_id + ".accepted_package_uri_prefix",
+           core::ProblemKind::invalid_identifier);
     }
     const auto &receipt = member(component, "preparation_receipt", "component");
     static_cast<void>(object(receipt, "component.preparation_receipt"));
@@ -156,7 +163,7 @@ parse_activation_prepared_model_closure(const CanonicalValue &value) {
         entrypoints.find_object_member("urdf") == nullptr ||
         (entrypoint_members.size() == 2U &&
          entrypoints.find_object_member("srdf") == nullptr)) {
-      fail(component_id + ".prepared_entrypoints has an invalid shape");
+      fail(component_id + ".prepared_entrypoints", core::ProblemKind::cardinality);
     }
     auto urdf = parse_entrypoint(
         member(entrypoints, "urdf", "prepared_entrypoints"),

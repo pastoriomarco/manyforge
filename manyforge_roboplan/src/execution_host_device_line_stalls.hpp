@@ -37,9 +37,7 @@ class DeviceLineStalls final {
     if (!stalled || !stalled->contains(component_id)) return std::nullopt;
     core::Fault fault;
     fault.code = core::FaultCode::kOwnerStalled;
-    fault.message = "I/O device " + component_id +
-                    " has more output writes waiting than its Program allows";
-    fault.details = {{"task", "engine_link_output_writes"}};
+    fault.reason = core::ErrorReason::engine_link_output_writes;
     return fault;
   }
 

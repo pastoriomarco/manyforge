@@ -503,7 +503,7 @@ TEST(ExecutionEvents, ResumesStrictlyAfterTheLastDeliveredCursor) {
   const auto lost = subscription->Next(kLong);
   EXPECT_EQ(Type(lost), "disconnected");
   EXPECT_EQ(Code(lost), "execution_owner_unavailable");
-  EXPECT_EQ(lost->find_object_member("message")->as_string(), "event stream closed");
+  EXPECT_EQ(lost->find_object_member("reason")->as_string(), "closed_by_peer");
   // Unavailable, never stale, until the next snapshot.
   ExpectCode([&] { static_cast<void>(events->OperationEnvelope(4, 0)); },
              kEventMirrorUnavailable);
@@ -548,9 +548,11 @@ TEST(ExecutionEvents, AnErrorFrameEndsTheLinkWithItsTypedError) {
   EXPECT_EQ(Type(subscription->Next(kLong)), "snapshot");
   const auto lost = subscription->Next(kLong);
   EXPECT_EQ(Code(lost), "execution_event_stream_failed");
-  EXPECT_EQ(lost->find_object_member("message")->as_string(), "journal read failed");
-  EXPECT_TRUE(lost->find_object_member("truncated")->as_bool());
-  EXPECT_EQ(lost->find_object_member("history_event_id")->as_string(),
+  const auto *text = lost->find_object_member("external_text");
+  ASSERT_NE(text, nullptr);
+  EXPECT_EQ(text->find_object_member("text")->as_string(), "journal read failed");
+  EXPECT_TRUE(text->find_object_member("cut")->as_bool());
+  EXPECT_EQ(text->find_object_member("history_event_id")->as_string(),
             "0000000000000007-000001");
   EXPECT_FALSE(events->Connected());
   auto second = host.Accept();
@@ -570,9 +572,11 @@ TEST(ExecutionEvents, TheFullRefusalEndsTheLinkAndItReconnects) {
   refused->SendBytes(tf::ErrorFrame("execution_event_subscribers_full", "full"));
   const auto lost = subscription->Next(kLong);
   EXPECT_EQ(Code(lost), "execution_event_subscribers_full");
-  EXPECT_EQ(lost->find_object_member("message")->as_string(), "full");
-  EXPECT_EQ(lost->find_object_member("truncated"), nullptr);
-  EXPECT_EQ(lost->find_object_member("history_event_id"), nullptr);
+  const auto *text = lost->find_object_member("external_text");
+  ASSERT_NE(text, nullptr);
+  EXPECT_EQ(text->find_object_member("text")->as_string(), "full");
+  EXPECT_FALSE(text->find_object_member("cut")->as_bool());
+  EXPECT_EQ(text->find_object_member("history_event_id"), nullptr);
   auto second = host.Accept();
   EXPECT_EQ(second->ReadSubscribe(), 0U);
   second->SendBytes(tf::SnapshotFrame(0));

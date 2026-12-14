@@ -19,7 +19,7 @@
 #include "manager_status_stream.hpp"
 #include "program_runner_publisher_fault_internal.hpp"
 #include "scene_admission_reconciliation_internal.hpp"
-#include "scene_change_ring_internal.hpp"
+#include "scene_change_record_internal.hpp"
 #include "scene_revision_fact_internal.hpp"
 #include "scene_transaction_link_decode.hpp"
 #include "manager_link_refusal_internal.hpp"
@@ -28,6 +28,7 @@
 #include <manyforge_deployment/execution_runtime_contract.hpp>
 
 #include <manyforge_component_manager/canonical_empty_bootstrap_coordinator.hpp>
+#include <manyforge_component_manager/manager_problem.hpp>
 #include <manyforge_component_manager/durable_store_set.hpp>
 #include <manyforge_component_manager/manager_active_runtime_coordinator.hpp>
 #include <manyforge_component_manager/manager_liveness_transport.hpp>
@@ -135,25 +136,100 @@ using content_identity::CanonicalValue;
 constexpr std::string_view kManagerCommandApiVersion =
     "manyforge.manager_command.v5";
 
-// Preserve the scene-runtime operation's existing refusal code while keeping
-// a typed lower-level cause and its producer for diagnosis.
-core::ErrorDTO SceneRuntimeFailureFromException(
-    std::string code, const std::exception &error,
-    std::map<std::string, std::string> details = {}) {
-  if (const auto *typed = dynamic_cast<const core::TypedError *>(&error)) {
-    details.emplace("cause_code", typed->code());
-    details.emplace("cause_producer", typed->producer().empty()
-        ? "component_manager" : typed->producer());
-    for (const auto &[key, value] : typed->details())
-      details.emplace("cause." + key, value);
-  }
-  return {std::move(code), error.what(), std::move(details)};
-}
 constexpr std::string_view kManagerCommandResponseApiVersion =
     "manyforge.manager_command_response.v3";
 // The owner named by a Manager response error unless a typed cause names
 // another producer (for example a forwarded Kernel refusal).
 constexpr std::string_view kManagerProducer = "component_manager";
+
+/// The scene-runtime operation's refusal (its code and arm, built by the
+/// caller) with the caught lower-level failure as its typed cause (C18). A
+/// scene-owner refusal carries its typed problem, which the Manager's command
+/// boundary names `manager_command_rejected`; a typed inner error crosses
+/// whole, as itself.
+core::ErrorDTO SceneRuntimeFailureFromException(core::ErrorDTO error,
+                                                const std::exception &caught) {
+  if (const auto *scene = dynamic_cast<const SceneRuntimeStateError *>(&caught)) {
+    core::SetCause(error,
+                   core::ProblemError(scene->problem())
+                       .AsError<link::ErrorDetailsComponentActionT>(
+                           "manager_command_rejected", std::nullopt,
+                           kManagerProducer));
+    return error;
+  }
+  core::SetCause(
+      error, component_manager::ManagerCauseOf<link::ErrorDetailsComponentActionT>(
+                 caught, "manager_command_rejected", kManagerProducer));
+  return error;
+}
+/// A deployment verification read under a Manager boundary's own code: a
+/// typed deployment refusal becomes `code` with it as cause (C18), as the
+/// boundary re-coded the former text refusals. Other failures pass as they are.
+template <class Read>
+decltype(auto) UnderBoundaryCode(const std::string_view code, Read &&read) {
+  try {
+    return std::forward<Read>(read)();
+  } catch (const core::TypedError &inner) {
+    auto outer = core::MakeError(code);
+    outer.producer = std::string(kManagerProducer);
+    core::SetCause(outer, inner.error());
+    throw core::TypedError(std::move(outer));
+  }
+}
+
+/// The typed error of one caught failure at a Manager boundary: a deployment
+/// contract refusal keeps its own code and typed members; a scene-owner
+/// refusal carries its typed problem; everything else is `ManagerCauseOf` (a
+/// typed error whole, a problem as `fallback_code`'s `problem` member, any
+/// other exception's text as marked external text).
+template <class Arm = link::ErrorDetailsValidationProblemT>
+[[nodiscard]] core::ErrorDTO BoundaryErrorOf(
+    const std::exception &error, const std::string_view fallback_code,
+    const std::string_view producer = kManagerProducer) {
+  if (dynamic_cast<const deployment::ProgramReferenceValidationRefusal *>(
+          &error) != nullptr) {
+    auto out = core::MakeError("program_reference_validation_failed");
+    out.producer = std::string(producer);
+    return out;
+  }
+  if (const auto *program =
+          dynamic_cast<const deployment::ProgramContractError *>(&error);
+      program != nullptr && !program->code().empty()) {
+    if (const auto &format = program->unsupported_format();
+        format.has_value()) {
+      link::ErrorDetailsLinkVersionT details;
+      details.actual_api_version = format->actual_api_version;
+      details.supported_api_version = format->supported_api_version;
+      auto out = core::MakeError(program->code(), std::move(details));
+      out.producer = std::string(producer);
+      return out;
+    }
+    if (const auto &timing = program->node_timing_unsupported();
+        timing.has_value()) {
+      link::ErrorDetailsProgramNodeT details;
+      details.node_id = timing->node_id;
+      details.instance_id = timing->instance_id;
+      details.timing = timing->timing;
+      details.accepted = timing->accepted;
+      auto out = core::MakeError(program->code(), std::move(details));
+      out.producer = std::string(producer);
+      return out;
+    }
+    auto out = core::MakeError(program->code());
+    out.producer = std::string(producer);
+    return out;
+  }
+  if (const auto *gateway_error =
+          dynamic_cast<const gateway::GatewayError *>(&error))
+    return gateway_error->error();
+  if (const auto *scene = dynamic_cast<const SceneRuntimeStateError *>(&error)) {
+    return core::ProblemError(scene->problem())
+        .AsError<Arm>(fallback_code, std::nullopt, producer);
+  }
+  return component_manager::ManagerCauseOf<Arm>(error, fallback_code,
+                                                producer);
+}
+
 constexpr std::string_view kManagerSocketFileName = "manager-command.sock";
 constexpr std::string_view kManagerDaemonLockFileName = ".manager-daemon.lock";
 // The P3 policy's identity (p3.fbs P3PolicyId / P3PolicyRevision, their JSON
@@ -322,20 +398,38 @@ private:
   detail::CommandClientSlots::Slot slot_;
 };
 
-[[noreturn]] void FailErrno(const std::string_view context) {
-  throw std::runtime_error(
-      std::string(context) + ": " +
-      std::system_error(errno, std::generic_category()).what());
+/// One Manager-daemon check or runtime condition (OD-516 (3.1)): its typed
+/// problem, with no code. The boundary that catches it names the code it has
+/// always reported (`ManagerCauseOf`); `reason` names a runtime condition and
+/// `external_text` is text from outside ManyForge (the operating system),
+/// kept whole here and cut once at that boundary.
+class ManagerDaemonError final : public component_manager::ManagerProblemError {
+public:
+  using ManagerProblemError::ManagerProblemError;
+};
+
+[[noreturn]] void Fail(const std::string_view path, const core::ProblemKind kind,
+                       const std::optional<core::ErrorReason> reason = std::nullopt,
+                       std::string external_text = {}) {
+  throw ManagerDaemonError(std::string(path), kind, reason,
+                           std::move(external_text));
 }
 
-[[noreturn]] void Fail(const std::string &detail) {
-  throw std::runtime_error("Manager daemon: " + detail);
-}
-
-void Require(const bool condition, const std::string &detail) {
+void Require(const bool condition, const std::string_view path,
+             const core::ProblemKind kind,
+             const std::optional<core::ErrorReason> reason = std::nullopt) {
   if (!condition) {
-    Fail(detail);
+    Fail(path, kind, reason);
   }
+}
+
+/// An operating-system call `path` names failed: its `errno` text is outside
+/// text.
+[[noreturn]] void FailErrno(const std::string_view path) {
+  const int saved_errno = errno;
+  throw ManagerDaemonError(
+      std::string(path), core::ProblemKind::invalid_value, std::nullopt,
+      std::system_error(saved_errno, std::generic_category()).what());
 }
 
 /// Scene observation freshness crosses the Manager/native process boundary
@@ -346,34 +440,36 @@ std::int64_t HostMonotonicNs() {
   const auto now = std::chrono::duration_cast<std::chrono::nanoseconds>(
                        std::chrono::steady_clock::now().time_since_epoch())
                        .count();
-  Require(now >= 0, "host monotonic clock returned a negative timestamp");
+  Require(now >= 0,
+          "clock.monotonic", core::ProblemKind::invalid_value);
   return now;
 }
 
 std::filesystem::path ExistingDirectory(std::filesystem::path path,
                                         const std::string_view label) {
-  Require(!path.empty(), std::string(label) + " cannot be empty");
+  Require(!path.empty(),
+          std::string(label), core::ProblemKind::empty);
   std::error_code error;
   const auto status = std::filesystem::symlink_status(path, error);
   Require(!error && !std::filesystem::is_symlink(status) &&
               std::filesystem::is_directory(status),
-          std::string(label) + " must be an existing non-symlink directory");
+          std::string(label), core::ProblemKind::not_allowed);
   return path;
 }
 
 std::filesystem::path ExistingPrivateDirectory(std::filesystem::path path,
                                                const std::string_view label) {
   Require(path.is_absolute(),
-          std::string(label) + " must be an absolute directory capability");
+          std::string(label), core::ProblemKind::not_allowed);
   Require(path.lexically_normal() == path,
-          std::string(label) + " must use its canonical lexical spelling");
+          std::string(label), core::ProblemKind::not_canonical);
   std::error_code error;
   Require(std::filesystem::canonical(path, error) == path && !error,
-          std::string(label) + " must be one canonical directory capability");
+          std::string(label), core::ProblemKind::not_canonical);
   struct stat before {};
   Require(::lstat(path.c_str(), &before) == 0 && S_ISDIR(before.st_mode) &&
               !S_ISLNK(before.st_mode),
-          std::string(label) + " must be one plain directory");
+          std::string(label), core::ProblemKind::not_allowed);
   const int descriptor =
       ::open(path.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
   struct stat opened {};
@@ -394,7 +490,8 @@ std::filesystem::path ExistingPrivateDirectory(std::filesystem::path path,
   if (descriptor >= 0) {
     static_cast<void>(::close(descriptor));
   }
-  Require(valid, std::string(label) + " identity, owner, or mode is unsafe");
+  Require(valid,
+          std::string(label), core::ProblemKind::not_allowed);
   return path;
 }
 
@@ -403,22 +500,24 @@ void RequireDisjointDirectories(const std::filesystem::path &left,
                                 const std::string_view labels) {
   std::error_code error;
   const auto canonical_left = std::filesystem::canonical(left, error);
-  Require(!error, std::string(labels) + " left directory is unavailable");
+  Require(!error,
+          std::string(labels) + ".left", core::ProblemKind::missing);
   const auto canonical_right = std::filesystem::canonical(right, error);
-  Require(!error, std::string(labels) + " right directory is unavailable");
+  Require(!error,
+          std::string(labels) + ".right", core::ProblemKind::missing);
   const auto mismatch =
       std::mismatch(canonical_left.begin(), canonical_left.end(),
                     canonical_right.begin(), canonical_right.end());
   Require(mismatch.first != canonical_left.end() &&
               mismatch.second != canonical_right.end(),
-          std::string(labels) + " must be disjoint directory trees");
+          std::string(labels), core::ProblemKind::invalid_value);
 }
 
 std::filesystem::path InstalledTargetRoot() {
   std::error_code error;
   const auto executable = std::filesystem::canonical("/proc/self/exe", error);
   Require(!error && executable.is_absolute() && executable.has_parent_path(),
-          "Manager executable installed-target root is unavailable");
+          "config.installed_target_root", core::ProblemKind::invalid_value);
   return ExistingDirectory(executable.parent_path(),
                            "Manager installed-target root");
 }
@@ -433,7 +532,7 @@ std::string RandomToken(const std::string_view prefix) {
       continue;
     }
     if (count <= 0) {
-      FailErrno("mint owner token");
+      FailErrno("manager.owner_token");
     }
     offset += static_cast<std::size_t>(count);
   }
@@ -459,7 +558,7 @@ core::ApplicationStartId MintApplicationStartId() {
       const auto count =
           ::getrandom(bytes + offset, sizeof(value) - offset, 0);
       if (count < 0 && errno == EINTR) continue;
-      if (count <= 0) FailErrno("mint application-start identity");
+      if (count <= 0) FailErrno("manager.application_start_id");
       offset += static_cast<std::size_t>(count);
     }
     if (value != 0U) return core::ApplicationStartId{value};
@@ -476,7 +575,7 @@ std::string ApplicationStartText(const core::ApplicationStartId id) {
 class ManagerPreviousRunError final : public std::runtime_error {
 public:
   explicit ManagerPreviousRunError(core::ErrorDTO error)
-      : std::runtime_error(error.message), error_(std::move(error)) {}
+      : std::runtime_error(core::ErrorJson(error)), error_(std::move(error)) {}
 
   [[nodiscard]] const core::ErrorDTO &error() const noexcept { return error_; }
 
@@ -492,19 +591,19 @@ public:
         ::open(path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW,
                S_IRUSR | S_IWUSR));
     if (!descriptor_) {
-      FailErrno("open Manager daemon lock");
+      FailErrno("manager.daemon_lock.open");
     }
     struct stat status {};
     if (::fstat(descriptor_.get(), &status) != 0) {
-      FailErrno("inspect Manager daemon lock");
+      FailErrno("manager.daemon_lock.fstat");
     }
     Require(S_ISREG(status.st_mode),
-            "Manager daemon lock is not a regular file");
+          "manager.daemon_lock", core::ProblemKind::not_allowed);
     if (::flock(descriptor_.get(), LOCK_EX | LOCK_NB) != 0) {
       if (errno == EWOULDBLOCK || errno == EAGAIN) {
-        Fail("another Manager daemon already owns this state root");
+        Fail("manager.daemon_lock", core::ProblemKind::not_allowed);
       }
-      FailErrno("acquire Manager daemon lock");
+      FailErrno("manager.daemon_lock.acquire");
     }
   }
 
@@ -522,46 +621,46 @@ public:
       : path_(state_root / std::string(file_name)) {
     const auto spelling = path_.string();
     Require(spelling.size() < sizeof(sockaddr_un::sun_path),
-            "Manager command socket path is too long");
+          "manager.command_socket.path", core::ProblemKind::too_large);
 
     struct stat existing {};
     if (::lstat(path_.c_str(), &existing) == 0) {
       Require(S_ISSOCK(existing.st_mode),
-              "Manager command path exists and is not a socket");
+          "manager.command_socket", core::ProblemKind::not_allowed);
       if (::unlink(path_.c_str()) != 0) {
-        FailErrno("remove stale Manager command socket");
+        FailErrno("manager.command_socket.unlink");
       }
     } else if (errno != ENOENT) {
-      FailErrno("inspect Manager command socket path");
+      FailErrno("manager.command_socket.lstat");
     }
 
     descriptor_ = FileDescriptor(
         ::socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC | SOCK_NONBLOCK, 0));
     if (!descriptor_) {
-      FailErrno("create Manager command socket");
+      FailErrno("manager.command_socket.socket");
     }
     const int receive_buffer_bytes = static_cast<int>(kMaximumCommandBytes);
     if (::setsockopt(descriptor_.get(), SOL_SOCKET, SO_RCVBUF,
                      &receive_buffer_bytes,
                      sizeof(receive_buffer_bytes)) != 0) {
-      FailErrno("configure Manager command socket buffers");
+      FailErrno("manager.command_socket.setsockopt");
     }
     sockaddr_un address{};
     address.sun_family = AF_UNIX;
     std::memcpy(address.sun_path, spelling.c_str(), spelling.size() + 1U);
     if (::bind(descriptor_.get(), reinterpret_cast<sockaddr *>(&address),
                sizeof(address)) != 0) {
-      FailErrno("bind Manager command socket");
+      FailErrno("manager.command_socket.bind");
     }
     if (::chmod(path_.c_str(), S_IRUSR | S_IWUSR) != 0) {
-      FailErrno("restrict Manager command socket permissions");
+      FailErrno("manager.command_socket.chmod");
     }
     if (::lstat(path_.c_str(), &bound_status_) != 0 ||
         !S_ISSOCK(bound_status_.st_mode)) {
-      Fail("bound Manager command path is not a socket");
+      Fail("manager.command_socket", core::ProblemKind::not_allowed);
     }
     if (::listen(descriptor_.get(), static_cast<int>(kSocketBacklog)) != 0) {
-      FailErrno("listen on Manager command socket");
+      FailErrno("manager.command_socket.listen");
     }
   }
 
@@ -617,17 +716,18 @@ struct DaemonConfig final {
 [[nodiscard]] std::string ReadStartupDocument(const std::filesystem::path &path,
                                               const std::string &label) {
   FileDescriptor file(::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK));
-  if (file.get() < 0) FailErrno("open " + label + " " + path.string());
+  if (file.get() < 0) FailErrno(std::string(label) + ".open");
   struct stat status {};
   if (::fstat(file.get(), &status) != 0)
-    FailErrno("inspect " + label + " " + path.string());
-  Require(S_ISREG(status.st_mode), label + " must be a regular file: " + path.string());
+    FailErrno(std::string(label) + ".fstat");
+  Require(S_ISREG(status.st_mode),
+          std::string(label), core::ProblemKind::not_allowed);
   std::string document;
   std::array<char, 4096U> buffer{};
   while (true) {
     const auto count = ::read(file.get(), buffer.data(), buffer.size());
     if (count < 0 && errno == EINTR) continue;
-    if (count < 0) FailErrno("read " + label + " " + path.string());
+    if (count < 0) FailErrno(std::string(label) + ".read");
     if (count == 0) break;
     document.append(buffer.data(), static_cast<std::size_t>(count));
   }
@@ -751,7 +851,8 @@ struct ManagerCommand final {
 const CanonicalValue &RequiredMember(const CanonicalValue &root,
                                      const std::string_view name) {
   const auto *member = root.find_object_member(name);
-  Require(member != nullptr, "command is missing field " + std::string(name));
+  Require(member != nullptr,
+          std::string(name), core::ProblemKind::missing);
   return *member;
 }
 
@@ -762,15 +863,14 @@ std::string RequiredString(const CanonicalValue &root,
       std::get_if<std::string>(&RequiredMember(root, name).storage());
   Require(value != nullptr && !value->empty() &&
               value->size() <= maximum_bytes,
-          "command field " + std::string(name) +
-              " must be one bounded non-empty string");
+          std::string(name), core::ProblemKind::invalid_value);
   return *value;
 }
 
 bool RequiredBool(const CanonicalValue &root, const std::string_view name) {
   const auto *value = std::get_if<bool>(&RequiredMember(root, name).storage());
   Require(value != nullptr,
-          "command field " + std::string(name) + " must be boolean");
+          std::string(name), core::ProblemKind::wrong_type);
   return *value;
 }
 
@@ -829,7 +929,7 @@ RequiredDeploymentCandidateReceipt(const CanonicalValue &value) {
   RequireExactObjectSize(value, 10U, "deployment candidate receipt");
   Require(RequiredString(value, "schema_version") ==
               "manyforge.manager_deployment_candidate_receipt.v3",
-          "deployment candidate receipt schema is unsupported");
+          "deployment_candidate_receipt.schema_version", core::ProblemKind::version_unsupported);
   const auto &expected = RequiredMember(value, "expected_current");
   RequireExactObjectSize(expected, 2U, "deployment candidate expected current");
   DeploymentCandidateReceipt receipt{
@@ -847,8 +947,7 @@ RequiredDeploymentCandidateReceipt(const CanonicalValue &value) {
       RequiredBool(value, "destructive_impact"),
       core::ContentDigest(RequiredString(value, "receipt_digest")),
   };
-  Require(
-      core::IsExactLowercaseSha256Digest(receipt.impact_digest.value()) &&
+  Require(core::IsExactLowercaseSha256Digest(receipt.impact_digest.value()) &&
       core::IsExactLowercaseSha256Digest(receipt.deployment_revision.value()) &&
           core::IsExactLowercaseSha256Digest(
               receipt.prepared_activation_id.value()) &&
@@ -856,7 +955,7 @@ RequiredDeploymentCandidateReceipt(const CanonicalValue &value) {
           content_identity::digest_equal(
               receipt.receipt_digest.value(),
               DeploymentCandidateReceiptDigest(receipt).value()),
-      "deployment candidate receipt identity is invalid");
+          "deployment_candidate_receipt", core::ProblemKind::mismatch);
   return receipt;
 }
 
@@ -871,9 +970,7 @@ component_manager::ManagerApplyPreparedActivationDTO RequiredPreparedActivation(
   // accepted; v3/v4 carried the removed launch-time parameter overrides.
   const auto schema = RequiredString(value, "schema_version");
   Require(schema == deployment::kPreparedActivationInputSchemaVersion,
-          "Apply prepared activation schema is unsupported (only " +
-              std::string(deployment::kPreparedActivationInputSchemaVersion) +
-              "; launch-time Program parameter overrides were removed)");
+          "prepared_activation.schema_version", core::ProblemKind::version_unsupported);
   RequireExactObjectSize(value, 12U, "Apply prepared activation");
   const auto captured_input_digest =
       RequiredString(value, "captured_input_digest");
@@ -881,12 +978,11 @@ component_manager::ManagerApplyPreparedActivationDTO RequiredPreparedActivation(
   const auto prepared_activation_id =
       RequiredString(value, "prepared_activation_id");
   Require(core::IsExactLowercaseSha256Digest(captured_input_digest),
-          "Apply captured_input_digest must be canonical SHA-256");
+          "prepared_activation.captured_input_digest", core::ProblemKind::not_canonical);
   Require(core::IsExactLowercaseSha256Digest(deployment_revision),
-          "Apply prepared activation deployment_revision must be canonical "
-          "SHA-256");
+          "prepared_activation.deployment_revision", core::ProblemKind::not_canonical);
   Require(core::IsExactLowercaseSha256Digest(prepared_activation_id),
-          "Apply prepared_activation_id must be canonical SHA-256");
+          "prepared_activation.prepared_activation_id", core::ProblemKind::not_canonical);
   // Exactly one typed Program outcome: the candidate binding, or the
   // named non-executable result for the preserved authored Program.
   const auto &program_outcome = RequiredMember(value, "program_outcome");
@@ -897,25 +993,24 @@ component_manager::ManagerApplyPreparedActivationDTO RequiredPreparedActivation(
     RequireExactObjectSize(program_outcome, 1U, "Apply Program outcome");
     Require(RequiredMember(value, "program_revision").is_null() &&
                 RequiredString(value, "assistant_mode") == "optional",
-            "no_program must have no Program identity");
+          "prepared_activation.program_outcome", core::ProblemKind::invalid_value);
   } else if (outcome_kind == "bound") {
     RequireExactObjectSize(program_outcome, 2U, "Apply Program outcome");
     const auto binding_id = RequiredString(program_outcome, "program_binding_id");
     Require(core::IsExactLowercaseSha256Digest(binding_id),
-            "Apply program_binding_id must be canonical SHA-256");
+          "prepared_activation.program_binding_id", core::ProblemKind::not_canonical);
     program_binding_id = core::ProgramBindingId(binding_id);
   } else {
     Require(outcome_kind == "non_executable",
-            "Apply Program outcome kind is unsupported");
+          "prepared_activation.program_outcome.kind", core::ProblemKind::unsupported);
     RequireExactObjectSize(program_outcome, 2U, "Apply Program outcome");
     const auto outcome = [&]() {
       try {
         return deployment::DecodeProgramNonExecutableOutcome(
             content_identity::canonical_json(
                 RequiredMember(program_outcome, "outcome")));
-      } catch (const deployment::ProgramBindingOutcomeError &error) {
-        Fail(std::string("Apply Program outcome is invalid: ") +
-             error.what());
+      } catch (const core::ProblemError &) {
+        Fail("prepared_activation.program_outcome", core::ProblemKind::invalid_value);
       }
     }();
     Require(outcome.program_revision.value() ==
@@ -924,23 +1019,23 @@ component_manager::ManagerApplyPreparedActivationDTO RequiredPreparedActivation(
                     RequiredString(value, "retained_bundle_id") &&
                 outcome.graph_revision.value() ==
                     RequiredString(value, "graph_revision"),
-            "Apply Program outcome differs from its prepared activation");
+          "prepared_activation.program_outcome", core::ProblemKind::mismatch);
   }
   for (const auto field : {"retained_bundle_id",
                            "graph_revision",
                            "node_environment_digest"}) {
     Require(core::IsExactLowercaseSha256Digest(RequiredString(value, field)),
-            "Apply prepared activation digest is not canonical");
+          std::string(field), core::ProblemKind::not_canonical);
   }
   const auto assistant_mode = RequiredString(value, "assistant_mode");
   Require(assistant_mode == "required" || assistant_mode == "optional" ||
               assistant_mode == "forbidden",
-          "Apply prepared activation assistant_mode is unsupported");
+          "prepared_activation.assistant_mode", core::ProblemKind::unsupported);
   static_cast<void>(deployment::parse_prepared_activation_origin(
       RequiredMember(value, "origin")));
   if (!no_program) {
     Require(core::IsExactLowercaseSha256Digest(RequiredString(value, "program_revision")),
-            "Apply Program revision is not canonical");
+          "prepared_activation.program_revision", core::ProblemKind::not_canonical);
   }
   return {
       core::ContentDigest(captured_input_digest),
@@ -962,9 +1057,10 @@ bool PreparedActivationIsStoredExactly(
   if (activation_root.empty()) {
     return false;
   }
-  const auto stored =
-      deployment::FilesystemPreparedActivationRepository(activation_root)
-          .get_verified(activation.prepared_activation_id);
+  const auto stored = UnderBoundaryCode("apply_rejected", [&] {
+    return deployment::FilesystemPreparedActivationRepository(activation_root)
+        .get_verified(activation.prepared_activation_id);
+  });
   if (stored == nullptr) {
     return false;
   }
@@ -994,7 +1090,8 @@ using SceneMeshTable = std::map<std::string, std::string, std::less<>>;
 
 SceneMeshTable ReceiptSceneMeshes(const CanonicalValue &receipt) {
   const auto &rows = RequiredMember(receipt, "scene_meshes");
-  Require(rows.is_array(), "prepared receipt scene_meshes must be an array");
+  Require(rows.is_array(),
+          "prepared_activation.receipt.scene_meshes", core::ProblemKind::wrong_type);
   SceneMeshTable table;
   for (const auto &row : rows.as_array()) {
     table.emplace(RequiredString(row, "resource_uri", 4096U),
@@ -1009,11 +1106,10 @@ const std::string &CapturedSceneMeshDigest(const SceneMeshTable &table,
                                            const std::string &resource_uri) {
   const auto found = table.find(resource_uri);
   if (found == table.end()) {
+    link::ErrorDetailsSceneMeshT details;
+    details.resource_uri = resource_uri;
     throw core::TypedError(
-        "scene_mesh_unavailable",
-        "scene mesh " + resource_uri +
-            " was not captured: the active Apply holds no content for it",
-        {{"resource_uri", resource_uri}});
+        core::MakeError("scene_mesh_unavailable", std::move(details)));
   }
   return found->second;
 }
@@ -1027,15 +1123,14 @@ std::optional<std::string> OptionalString(const CanonicalValue &root,
   const auto *value = std::get_if<std::string>(&member.storage());
   Require(value != nullptr && !value->empty() &&
               value->size() <= kMaximumCommandIdentityBytes,
-          "command field " + std::string(name) +
-              " must be null or one bounded non-empty string");
+          std::string(name), core::ProblemKind::invalid_value);
   return *value;
 }
 
 void RequireExactObjectSize(const CanonicalValue &value, const std::size_t size,
                             const std::string_view label) {
   Require(value.is_object() && value.as_object().size() == size,
-          std::string(label) + " has an unknown or missing field");
+          std::string(label), core::ProblemKind::unknown_member);
 }
 
 /// A request key (contract 1.4): exactly 32 hex characters.
@@ -1043,7 +1138,8 @@ core::RequestKey RequiredRequestKey(const CanonicalValue &root,
                                     const std::string_view name) {
   const auto *text = std::get_if<std::string>(&RequiredMember(root, name).storage());
   const auto key = text != nullptr ? core::ParseRequestKey(*text) : std::nullopt;
-  Require(key.has_value(), "command field " + std::string(name) + " must be a request key");
+  Require(key.has_value(),
+          std::string(name), core::ProblemKind::invalid_identifier);
   return *key;
 }
 
@@ -1165,18 +1261,18 @@ struct LocalExchangeEnd final {
 FileDescriptor ConnectLocalPeer(const std::filesystem::path &path, const std::string &label) {
   const auto spelling = path.string();
   Require(!spelling.empty() && spelling.size() < sizeof(sockaddr_un::sun_path),
-          label + " socket path is invalid");
+          std::string(label) + ".socket", core::ProblemKind::invalid_value);
   struct stat path_status {};
   const bool present = ::lstat(path.c_str(), &path_status) == 0;
   Require(present || errno != ENOENT,
-          label + " socket does not exist yet (the process has not started or is not ready)");
+          std::string(label) + ".socket", core::ProblemKind::missing);
   Require(present && S_ISSOCK(path_status.st_mode) &&
               path_status.st_uid == ::geteuid(),
-          label + " socket is not a socket owned by this user");
+          std::string(label) + ".socket", core::ProblemKind::unavailable);
   FileDescriptor connection(
       ::socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC | SOCK_NONBLOCK, 0));
   if (!connection) {
-    FailErrno("create " + label + " connection");
+    FailErrno(std::string(label) + ".connect.socket");
   }
   sockaddr_un address{};
   address.sun_family = AF_UNIX;
@@ -1184,7 +1280,7 @@ FileDescriptor ConnectLocalPeer(const std::filesystem::path &path, const std::st
   if (::connect(connection.get(), reinterpret_cast<sockaddr *>(&address),
                 sizeof(address)) != 0 &&
       errno != EINPROGRESS) {
-    FailErrno("connect " + label + " socket");
+    FailErrno(std::string(label) + ".connect");
   }
   return connection;
 }
@@ -1195,7 +1291,7 @@ void RequireSameUserPeer(const int connection, const std::string &label) {
   socklen_t peer_size = sizeof(peer);
   Require(::getsockopt(connection, SOL_SOCKET, SO_PEERCRED, &peer, &peer_size) == 0 &&
               peer_size == sizeof(peer) && peer.uid == ::geteuid(),
-          label + " peer uid is foreign");
+          std::string(label) + ".peer", core::ProblemKind::unavailable);
 }
 
 // One request over an exact same-user SEQPACKET socket sent without any wait
@@ -1208,7 +1304,7 @@ FileDescriptor SendLocalPacketWithoutWaiting(const std::filesystem::path &path,
                                              const std::size_t maximum_bytes) {
   const std::string label(peer_name);
   Require(!request.empty() && request.size() <= maximum_bytes,
-          label + " request exceeds its byte bound");
+          std::string(label) + ".request", core::ProblemKind::too_large);
   FileDescriptor connection = ConnectLocalPeer(path, label);
   pollfd ready{connection.get(), POLLOUT, 0};
   int polled = -1;
@@ -1218,17 +1314,17 @@ FileDescriptor SendLocalPacketWithoutWaiting(const std::filesystem::path &path,
   // Closed at once (the host's busy answer, OD-470 (bf) 110): read as a reply.
   if ((ready.revents & POLLHUP) != 0) return connection;
   Require(polled == 1 && (ready.revents & POLLOUT) != 0,
-          label + " connection is not ready");
+          std::string(label) + ".connection", core::ProblemKind::invalid_value);
   int socket_error = 0;
   socklen_t socket_error_size = sizeof(socket_error);
   Require(::getsockopt(connection.get(), SOL_SOCKET, SO_ERROR, &socket_error,
                        &socket_error_size) == 0 &&
               socket_error == 0,
-          label + " connection was rejected");
+          std::string(label) + ".connection", core::ProblemKind::unavailable);
   RequireSameUserPeer(connection.get(), label);
   static_cast<void>(detail::SendLocalRequest(connection.get(), request, label, maximum_bytes,
                                      [&]() -> bool {
-                                       Fail(label + " connection is full");
+                                       Fail(std::string(label) + ".connection", core::ProblemKind::too_large);
                                        return false;
                                      }));
   return connection;
@@ -1293,13 +1389,13 @@ std::string ExchangeLocalPacket(const std::filesystem::path &path,
       Require(::getsockopt(fresh.get(), SOL_SOCKET, SO_ERROR, &socket_error,
                            &socket_error_size) == 0 &&
                   socket_error == 0,
-              label + " connection was rejected");
+              std::string(label) + ".connection", core::ProblemKind::unavailable);
     }
     RequireSameUserPeer(fresh.get(), label);
   }
   const FileDescriptor &connection = reused ? *held : fresh;
   Require(!request.empty() && request.size() <= maximum_bytes,
-          label + " request exceeds its byte bound");
+          std::string(label) + ".request", core::ProblemKind::too_large);
   const bool sent_whole =
       writable && detail::SendLocalRequest(connection.get(), request, label, maximum_bytes,
                                    [&] { return wait(connection.get(), POLLOUT); });
@@ -1308,14 +1404,15 @@ std::string ExchangeLocalPacket(const std::filesystem::path &path,
   for (bool started = false;; started = true) {
     if (sent_whole || started)
       Require(wait(connection.get(), POLLIN),
-              label + " connection was closed before the acknowledgement");
+          std::string(label) + ".acknowledgement", core::ProblemKind::missing);
     const auto read = detail::ReadLocalReply(connection.get(), maximum_bytes, response);
     if (read == detail::LocalReplyRead::kReply) break;
     if (read == detail::LocalReplyRead::kNotYet) continue;
     if (!sent_whole && !started)
-      Require(false, label + (writable ? " request was not sent exactly"
-                                       : " connection was closed"));
-    Require(false, label + " acknowledgement is empty or oversized");
+      Require(false,
+          std::string(label) + ".request", core::ProblemKind::invalid_value);
+    Require(false,
+          std::string(label) + ".acknowledgement", core::ProblemKind::invalid_value);
   }
   if (held != nullptr && !reused) *held = std::move(fresh);
   drop.done = true;
@@ -1335,7 +1432,8 @@ const Root &VerifiedReply(const std::string &bytes, const std::string_view label
   options.max_tables = max_tables;
   flatbuffers::Verifier verifier(reinterpret_cast<const std::uint8_t *>(bytes.data()),
                                  bytes.size(), options);
-  Require(verify(verifier), std::string(label) + " acknowledgement is invalid");
+  Require(verify(verifier),
+          std::string(label) + ".acknowledgement", core::ProblemKind::integrity_failed);
   return *root(bytes.data());
 }
 
@@ -1348,7 +1446,8 @@ std::string EncodeColdMessage(const std::size_t maximum_bytes, const std::size_t
   link::Encoder encoder(maximum_bytes, offsets, false);
   encoder.Begin();
   const auto bytes = encoder.Finish(encode(encoder), identifier);
-  Require(!encoder.failed() && !bytes.empty(), "a request exceeds its schema bound");
+  Require(!encoder.failed() && !bytes.empty(),
+          "link.request", core::ProblemKind::too_large);
   return std::string(reinterpret_cast<const char *>(bytes.data()), bytes.size());
 }
 
@@ -1375,14 +1474,14 @@ ExchangeProgramRunnerLivenessPacket(const std::filesystem::path &path,
       cat::kP3FrameVerifierMaxTables, &link::VerifyP3FrameBuffer, &link::GetP3Frame);
   if (frame.message_type() == link::P3Message::error) {
     const auto *error = frame.message_as_error()->error();
-    throw core::TypedError(error->code()->str(), error->message()->str(), {},
-                           error->producer()->str());
+    throw core::TypedError(detail::Unpacked(*error));
   }
   if (frame.schema_version() != cat::kP3FrameSchemaVersion)
-    throw core::TypedError(std::string(engine_link::kSchemaVersionMismatchCode),
-                           "Program Runner liveness answered another schema version");
+    throw core::TypedError(detail::ErrorOf(
+        engine_link::kSchemaVersionMismatchCode, std::nullopt,
+        "component_manager"));
   Require(frame.message_type() == expected,
-          "Program Runner liveness returned a foreign acknowledgement");
+          "program_runner.liveness.acknowledgement", core::ProblemKind::mismatch);
   return frame;
 }
 
@@ -1402,7 +1501,7 @@ std::string EncodeP3(const link::P3Message type, const In &message) {
 ProgramEngineProgress EngineProgressOf(const link::P3EngineProgress &progress) {
   constexpr std::uint64_t kMaximumSafeInteger = 9007199254740991ULL;
   Require(progress.counter() <= kMaximumSafeInteger,
-          "Program engine progress counter must be one nonnegative safe integer");
+          "program_engine.progress.counter", core::ProblemKind::out_of_range);
   return {progress.counter(), progress.work_pending()};
 }
 
@@ -1452,23 +1551,23 @@ ProgramRunnerLivenessRenewal RenewProgramRunnerLiveness(
   constexpr std::uint64_t kMaximumSafeInteger = 9007199254740991ULL;
   const auto receiver_status_sequence = ack.receiver_status_sequence();
   Require(receiver_status_sequence >= 1U && receiver_status_sequence <= kMaximumSafeInteger,
-          "Program Runner receiver status sequence must be one positive safe integer");
+          "program_runner.liveness.receiver_status_sequence", core::ProblemKind::out_of_range);
   const auto fault_reference =
       ack.fault_reference() != nullptr
           ? std::optional<std::string>(ack.fault_reference()->str())
           : std::nullopt;
   const auto fenced = ack.command_fenced();
   // The closed sets (the verifier does not check enum ranges).
-  Require(ack.schema_version() == link::P3StatusSchema::v3,
-          "Program Runner liveness acknowledgement is not exact");
+  Require(ack.schema_version() == link::P3StatusSchema::v4,
+          "program_runner.liveness.acknowledgement.schema_version", core::ProblemKind::version_unsupported);
   Require(ack.state() == link::P3PresenceState::current ||
               ack.state() == link::P3PresenceState::unreconciled,
-          "Program Runner liveness state is invalid");
+          "program_runner.liveness.state", core::ProblemKind::unsupported);
   const bool unreconciled = ack.state() == link::P3PresenceState::unreconciled;
   const auto current = !unreconciled && !fenced;
   Require(!fault_reference.has_value() ||
               (fault_reference->starts_with("sha256:") && fault_reference->size() == 71U),
-          "Program Runner liveness acknowledgement is not exact");
+          "program_runner.liveness.fault_reference", core::ProblemKind::invalid_value);
   const auto parsed_state = unreconciled ? core::ManagerLivenessStateDTO::kUnreconciled
                                          : core::ManagerLivenessStateDTO::kCurrent;
   core::ManagerLivenessObservationDTO observation{
@@ -1485,10 +1584,10 @@ ProgramRunnerLivenessRenewal RenewProgramRunnerLiveness(
       required_set.active_bundle_id,
       required_set.required_runtime_set_digest};
   Require(core::ValidateManagerLivenessObservation(observation).ok(),
-          "Program Runner liveness observation is malformed");
+          "program_runner.liveness.observation", core::ProblemKind::invalid_value);
   detail::CheckProgramRunnerHealth(ack.runner_fault(), cycle, fenced);
   Require(current || (!reconciliation_digest.has_value() && unreconciled && fenced),
-          "Program Runner liveness acknowledgement is not exact");
+          "program_runner.liveness.acknowledgement", core::ProblemKind::mismatch);
   return {std::move(observation), EngineProgressOf(*ack.engine_progress())};
 }
 
@@ -1498,10 +1597,10 @@ std::uint64_t RequiredUnsigned(const CanonicalValue &value,
   const auto *number = std::get_if<double>(&value.storage());
   Require(number != nullptr && *number >= 1.0 &&
               *number <= static_cast<double>(kMaximumSafeInteger),
-          std::string(label) + " must be one positive safe integer");
+          std::string(label), core::ProblemKind::out_of_range);
   const auto result = static_cast<std::uint64_t>(*number);
   Require(static_cast<double>(result) == *number,
-          std::string(label) + " must be integral");
+          std::string(label), core::ProblemKind::invalid_value);
   return result;
 }
 
@@ -1511,10 +1610,10 @@ std::uint64_t RequiredNonnegativeUnsigned(const CanonicalValue &value,
   const auto *number = std::get_if<double>(&value.storage());
   Require(number != nullptr && *number >= 0.0 &&
               *number <= static_cast<double>(kMaximumSafeInteger),
-          std::string(label) + " must be one nonnegative safe integer");
+          std::string(label), core::ProblemKind::out_of_range);
   const auto result = static_cast<std::uint64_t>(*number);
   Require(static_cast<double>(result) == *number,
-          std::string(label) + " must be integral");
+          std::string(label), core::ProblemKind::invalid_value);
   return result;
 }
 
@@ -1525,13 +1624,13 @@ RequiredParentAuthoringClaim(const CanonicalValue &value) {
   RequireExactObjectSize(intent_value, 8U, "parent authoring claim intent");
   Require(RequiredString(intent_value, "claim_kind") == "authoring_mutation" &&
               RequiredString(intent_value, "owner_role") == "authoring_owner",
-          "parent claim is not an authoring-owner mutation claim");
+          "admission_context.parent_authoring_claim.intent", core::ProblemKind::mismatch);
   const auto &program_cycle =
       RequiredMember(intent_value, "program_cycle_evidence");
   const auto &intervention =
       RequiredMember(intent_value, "intervention_evidence");
   Require(program_cycle.is_null() && intervention.is_null(),
-          "parent authoring claim carries unsupported nested evidence");
+          "admission_context.parent_authoring_claim.intent", core::ProblemKind::unsupported);
   const auto &scope = RequiredMember(intent_value, "scope");
   RequireExactObjectSize(scope, 2U, "parent authoring claim scope");
   const auto *resources = std::get_if<CanonicalValue::Array>(
@@ -1540,10 +1639,10 @@ RequiredParentAuthoringClaim(const CanonicalValue &value) {
       &RequiredMember(scope, "configurations").storage());
   Require(resources != nullptr && resources->empty() &&
               configurations != nullptr && configurations->empty(),
-          "parent authoring claim must have the cell-global empty scope");
+          "admission_context.parent_authoring_claim.intent.scope", core::ProblemKind::invalid_value);
   // An authoring claim carries no owner transaction number.
   Require(RequiredMember(intent_value, "owner_transaction_id").is_null(),
-          "parent authoring claim carries an owner transaction id");
+          "admission_context.parent_authoring_claim.intent.owner_transaction_id", core::ProblemKind::not_allowed);
   const auto request = RequiredRequestKey(intent_value, "request_key");
   const auto expected_generation = core::AdmissionGeneration(RequiredUnsigned(
       RequiredMember(intent_value, "expected_admission_generation"),
@@ -1572,7 +1671,7 @@ RequiredParentAuthoringClaim(const CanonicalValue &value) {
       accepted_at,
   };
   Require(core::ValidateCellAdmissionClaimIntent(claim.intent).ok(),
-          "parent authoring claim is invalid");
+          "admission_context.parent_authoring_claim.intent", core::ProblemKind::invalid_value);
   return claim;
 }
 
@@ -1589,7 +1688,8 @@ SceneRuntimeIdentity RequiredSceneRuntimeIdentity(const CanonicalValue &value) {
       RequiredUnsigned(RequiredMember(value, "runtime_generation"),
                        "runtime_generation"),
   };
-  Require(result.valid(), "scene-runtime identity is invalid");
+  Require(result.valid(),
+          "scene_runtime.identity", core::ProblemKind::invalid_value);
   return result;
 }
 
@@ -1601,10 +1701,10 @@ core::ProjectionRevisionDTO CheckedProjectionRevision(
     const std::string &content_hash) {
   Require(core::IsExactLowercaseSha256Digest(retained_bundle_id) &&
               core::IsExactLowercaseSha256Digest(graph_revision),
-          "projection structural identities must be canonical SHA-256");
+          "projection", core::ProblemKind::not_canonical);
   Require(core::IsExactLowercaseSha256Digest(scene_id) &&
               core::IsExactLowercaseSha256Digest(content_hash),
-          "scene identities must be canonical SHA-256");
+          "projection", core::ProblemKind::not_canonical);
   core::ProjectionRevisionDTO result{
       core::RetainedBundleId(retained_bundle_id),
       core::GraphRevision(graph_revision),
@@ -1614,7 +1714,8 @@ core::ProjectionRevisionDTO CheckedProjectionRevision(
           core::ContentDigest(content_hash),
       },
   };
-  Require(result.valid(), "projection revision is invalid");
+  Require(result.valid(),
+          "projection", core::ProblemKind::invalid_value);
   return result;
 }
 
@@ -1640,7 +1741,7 @@ template <class Row>
 std::vector<core::SceneResourceId>
 CheckedSceneResourceIds(const std::size_t count, Row &&row) {
   Require(count != 0U && count <= kMaximumScenePoseQueryResources,
-          "scene_resource_ids must be one bounded non-empty array");
+          "command.scene_resource_ids", core::ProblemKind::cardinality);
   std::vector<core::SceneResourceId> result;
   result.reserve(count);
   std::string_view previous;
@@ -1655,7 +1756,7 @@ CheckedSceneResourceIds(const std::size_t count, Row &&row) {
                               return byte >= 0x21U && byte <= 0x7EU;
                             }) &&
                 (previous.empty() || previous < *identity),
-            "scene_resource_ids must be canonical bounded identities");
+          "command.scene_resource_ids", core::ProblemKind::not_canonical);
     previous = *identity;
     result.emplace_back(std::string(*identity));
   }
@@ -1665,7 +1766,8 @@ CheckedSceneResourceIds(const std::size_t count, Row &&row) {
 std::vector<core::SceneResourceId>
 RequiredSceneResourceIds(const CanonicalValue &value) {
   const auto *rows = std::get_if<CanonicalValue::Array>(&value.storage());
-  Require(rows != nullptr, "scene_resource_ids must be one bounded non-empty array");
+  Require(rows != nullptr,
+          "command.scene_resource_ids", core::ProblemKind::wrong_type);
   return CheckedSceneResourceIds(
       rows->size(), [&](const std::size_t index) -> std::optional<std::string_view> {
         const auto *identity = std::get_if<std::string>(&(*rows)[index].storage());
@@ -1679,7 +1781,7 @@ RequiredPoseObserverBindings(const CanonicalValue &value) {
   const auto *rows = std::get_if<CanonicalValue::Array>(&value.storage());
   Require(rows != nullptr && !rows->empty() &&
               rows->size() <= kMaximumPoseObserverSessions,
-          "pose observer bindings must be one bounded non-empty array");
+          "command.pose_observer_bindings", core::ProblemKind::cardinality);
   std::vector<PoseObserverBinding> result;
   result.reserve(rows->size());
   std::optional<std::string> writable_object_id;
@@ -1692,15 +1794,14 @@ RequiredPoseObserverBindings(const CanonicalValue &value) {
       // Object links observe as "scene"; the application policy is the
       // Deployment link row (EffectivePosePolicy).
       Require(binding.policy_id == "scene",
-              "eligible pose observer binding uses an unsupported policy");
+          "command.pose_observer_bindings.policy_id", core::ProblemKind::unsupported);
       Require(!writable_object_id.has_value() ||
                   *writable_object_id != binding.object_id,
-              "pose observer bindings declare more than one writable policy "
-              "for one object");
+          "command.pose_observer_bindings", core::ProblemKind::duplicate);
       writable_object_id = binding.object_id;
     }
     Require(result.empty() || result.back() < binding,
-            "pose observer bindings must be unique and canonically ordered");
+          "command.pose_observer_bindings", core::ProblemKind::not_canonical);
     result.push_back(std::move(binding));
   }
   return result;
@@ -1708,26 +1809,26 @@ RequiredPoseObserverBindings(const CanonicalValue &value) {
 
 ManagerCommand DecodeCommand(const std::string_view bytes) {
   Require(!bytes.empty() && bytes.size() <= kMaximumCommandBytes,
-          "command packet is empty or exceeds its byte bound");
+          "command", core::ProblemKind::too_large);
   CanonicalValue root;
   try {
     root = deployment::parse_strict_json_model_yaml(bytes).root();
   } catch (const std::exception &error) {
-    Fail("command is not a strict bounded JSON value: " +
-         std::string(error.what()));
+    Fail("command", core::ProblemKind::syntax);
   }
   Require(content_identity::canonical_json(root) == bytes,
-          "command must use exact canonical JSON encoding");
-  Require(root.is_object(), "command root must be an object");
+          "command", core::ProblemKind::not_canonical);
+  Require(root.is_object(),
+          "command", core::ProblemKind::wrong_type);
   Require(RequiredString(root, "api_version") == kManagerCommandApiVersion,
-          "command api_version is unsupported");
+          "command.api_version", core::ProblemKind::version_unsupported);
   const auto command = RequiredString(root, "command");
   if (command == "deployment_candidate_preview") {
     RequireExactObjectSize(root, 8U, "deployment candidate preview command");
     const auto deployment_revision =
         RequiredString(root, "deployment_revision");
     Require(core::IsExactLowercaseSha256Digest(deployment_revision),
-            "candidate deployment_revision must be canonical SHA-256");
+          "command.deployment_revision", core::ProblemKind::not_canonical);
     const auto &expected = RequiredMember(root, "expected_current");
     RequireExactObjectSize(expected, 2U, "candidate preview expected_current");
     ManagerCommand result{
@@ -1752,7 +1853,7 @@ ManagerCommand DecodeCommand(const std::string_view bytes) {
                 !result.candidate_graph_revision->empty() &&
                 core::IsExactLowercaseSha256Digest(
                     result.prepared_activation_id->value()),
-            "candidate preview prepared activation identity is invalid");
+          "command.prepared_activation", core::ProblemKind::invalid_value);
     return result;
   }
   if (command == "shutdown_runtime") {
@@ -1827,15 +1928,16 @@ ManagerCommand DecodeCommand(const std::string_view bytes) {
     result.pose_lifetime_ns =
         RequiredUnsigned(RequiredMember(root, "lifetime_ns"), "lifetime_ns");
     Require(*result.pose_lifetime_ns <= kMaximumPoseObservationLifetimeNs,
-            "lifetime_ns exceeds the scene-runtime observation bound");
+          "command.lifetime_ns", core::ProblemKind::out_of_range);
     const auto quality = RequiredString(root, "payload_quality");
     Require(quality == "good" || quality == "unknown",
-            "payload_quality must be good or unknown");
+          "command.payload_quality", core::ProblemKind::unsupported);
     result.pose_payload_quality = quality == "good" ? PoseSourceQuality::kGood
                                             : PoseSourceQuality::kUnknown;
     result.pose_eligible = RequiredBool(root, "eligible");
     const auto &payload = RequiredMember(root, "payload");
-    Require(payload.is_object(), "pose observation payload must be an object");
+    Require(payload.is_object(),
+          "command.payload", core::ProblemKind::wrong_type);
     result.pose_payload = payload;
     return result;
   }
@@ -1880,12 +1982,15 @@ ManagerCommand DecodeCommand(const std::string_view bytes) {
       return result;
     } catch (const std::exception &error) {
       if (!acknowledging) throw;
-      auto cause = core::CauseOf(error, "invalid_request", kManagerProducer);
-      if (dynamic_cast<const core::TypedError *>(&error) == nullptr) {
-        cause.error.details["command"] = "invalid";
+      auto cause = BoundaryErrorOf<link::ErrorDetailsInvalidRequestT>(
+          error, "invalid_request");
+      if (auto *details =
+              core::DetailsOf<link::ErrorDetailsInvalidRequestT>(cause)) {
+        if (dynamic_cast<const core::TypedError *>(&error) == nullptr)
+          details->command = "invalid";
+        details->effect = link::ErrorDetailsControllerCallEffect::none;
       }
-      cause.error.details["effect"] = "none";
-      throw core::TypedError(cause.error, std::move(cause.producer));
+      throw core::TypedError(std::move(cause));
     }
   }
   if (std::find(kRunStartReads.begin(), kRunStartReads.end(), command) !=
@@ -1923,7 +2028,8 @@ ManagerCommand DecodeCommand(const std::string_view bytes) {
       const std::string_view member =
           command == "applied_program" ? "program_revision" : "program_binding_id";
       const auto identity = RequiredString(root, member);
-      Require(!identity.empty(), "run-start artifact read names no identity");
+      Require(!identity.empty(),
+          "command.run_start_read", core::ProblemKind::missing);
       result.run_start_members = CanonicalValue(CanonicalValue::Object{
           {std::string(member), CanonicalValue(std::string(identity))}});
     } else {
@@ -1931,13 +2037,14 @@ ManagerCommand DecodeCommand(const std::string_view bytes) {
     }
     return result;
   }
-  Require(command == "apply", "command kind is unsupported");
+  Require(command == "apply",
+          "command.command", core::ProblemKind::unsupported);
   RequireExactObjectSize(root, 12U, "Apply command");
   const auto request_key = RequiredRequestKey(root, "request_key");
   auto source_label = RequiredString(root, "source_label");
   const auto deployment_revision = RequiredString(root, "deployment_revision");
   Require(core::IsExactLowercaseSha256Digest(deployment_revision),
-          "Apply deployment_revision must be canonical SHA-256");
+          "command.deployment_revision", core::ProblemKind::not_canonical);
   const auto &expected = RequiredMember(root, "expected_current");
   RequireExactObjectSize(expected, 2U, "Apply expected_current");
   const auto expected_graph_revision =
@@ -1945,7 +2052,7 @@ ManagerCommand DecodeCommand(const std::string_view bytes) {
   const auto expected_retained_bundle_id =
       RequiredString(expected, "retained_bundle_id");
   Require(RequiredBool(root, "reject_if_affected_busy"),
-          "Apply busy disposition must be reject_if_affected_busy");
+          "command.reject_if_affected_busy", core::ProblemKind::invalid_value);
   const auto &admission_context = RequiredMember(root, "admission_context");
   const auto admission_kind = RequiredString(admission_context, "kind");
   ManagerCommand result{.kind = CommandKind::kApply,
@@ -1956,7 +2063,7 @@ ManagerCommand DecodeCommand(const std::string_view bytes) {
   // the caller accepts none.
   if (const auto accepted = OptionalString(root, "accepted_impact_digest")) {
     Require(core::IsExactLowercaseSha256Digest(*accepted),
-            "Apply accepted_impact_digest must be canonical SHA-256");
+          "command.accepted_impact_digest", core::ProblemKind::not_canonical);
     result.accepted_impact_digest = core::ContentDigest(*accepted);
   }
   result.deployment_candidate_receipt = RequiredDeploymentCandidateReceipt(
@@ -1965,7 +2072,7 @@ ManagerCommand DecodeCommand(const std::string_view bytes) {
       RequiredPreparedActivation(RequiredMember(root, "prepared_activation"));
   const auto initialization = RequiredString(root, "scene_initialization");
   Require(initialization == "preserve" || initialization == "initialize",
-          "Apply Scene initialization purpose is unsupported");
+          "command.scene_initialization", core::ProblemKind::unsupported);
   result.scene_initialization =
       initialization == "initialize"
           ? component_manager::ManagerSceneInitialization::kInitialize
@@ -1982,7 +2089,7 @@ ManagerCommand DecodeCommand(const std::string_view bytes) {
             "expected_admission_generation"));
   } else {
     Require(admission_kind == "parent_authoring_claim",
-            "Apply admission context kind is unsupported");
+          "command.admission_context.kind", core::ProblemKind::unsupported);
     RequireExactObjectSize(admission_context, 2U, "parent admission context");
     result.parent_authoring_claim = RequiredParentAuthoringClaim(
         RequiredMember(admission_context, "claim"));
@@ -1996,20 +2103,20 @@ ManagerCommand DecodeCommand(const std::string_view bytes) {
 std::string L2Text(const flatbuffers::String *value, const std::string_view name) {
   Require(value != nullptr && value->size() != 0U &&
               value->size() <= kMaximumCommandIdentityBytes,
-          "command field " + std::string(name) + " must be one bounded non-empty string");
+          std::string(name), core::ProblemKind::invalid_value);
   return value->str();
 }
 std::uint64_t L2Counter(const std::uint64_t value, const std::string_view label,
                         const std::uint64_t minimum = 1U) {
   constexpr auto kMaximumSafeInteger = 9007199254740991ULL;
   Require(value >= minimum && value <= kMaximumSafeInteger,
-          std::string(label) + (minimum == 0U ? " must be one nonnegative safe integer"
-                                              : " must be one positive safe integer"));
+          std::string(label), core::ProblemKind::out_of_range);
   return value;
 }
 
 SceneRuntimeIdentity L2SceneRuntimeIdentity(const link::SceneRuntimeIdentity *value) {
-  Require(value != nullptr, "command is missing field expected_runtime_identity");
+  Require(value != nullptr,
+          "command.expected_runtime_identity", core::ProblemKind::missing);
   SceneRuntimeIdentity result{
       L2Text(value->retained_bundle_id(), "retained_bundle_id"),
       L2Text(value->graph_revision(), "graph_revision"),
@@ -2017,7 +2124,8 @@ SceneRuntimeIdentity L2SceneRuntimeIdentity(const link::SceneRuntimeIdentity *va
       L2Counter(value->program_generation(), "program_generation", 0U),
       L2Counter(value->runtime_generation(), "runtime_generation"),
   };
-  Require(result.valid(), "scene-runtime identity is invalid");
+  Require(result.valid(),
+          "command.expected_runtime_identity", core::ProblemKind::invalid_value);
   return result;
 }
 
@@ -2090,7 +2198,8 @@ ManagerCommand DecodeL2Command(const link::L2RequestFrame &frame,
   default:
     break;
   }
-  Require(row.run_start_read, "command kind is unsupported");
+  Require(row.run_start_read,
+          "command.command", core::ProblemKind::unsupported);
   ManagerCommand result{.kind = CommandKind::kRunStartRead};
   result.run_start_read = std::string(row.command);
   switch (frame.body_type()) {
@@ -2098,7 +2207,7 @@ ManagerCommand DecodeL2Command(const link::L2RequestFrame &frame,
     // The reader's own cycle facts: {state, resume_halt_allowed}.
     if (const auto *cycle = frame.body_as_manager_run_readiness()->program_cycle()) {
       Require(!std::string_view(link::EnumNameProgramCycleState(cycle->state())).empty(),
-              "command field state must be one bounded non-empty string");
+          "command.state", core::ProblemKind::invalid_value);
       result.run_start_members = CanonicalValue(CanonicalValue::Object{
           {"resume_halt_allowed", CanonicalValue(cycle->resume_halt_allowed())},
           {"state", CanonicalValue(std::string(link::EnumNameProgramCycleState(cycle->state())))},
@@ -2157,12 +2266,13 @@ CanonicalValue Unsigned(const std::uint64_t value,
                         const std::string_view label) {
   constexpr std::uint64_t kMaximumSafeInteger = 9007199254740991ULL;
   Require(value <= kMaximumSafeInteger,
-          std::string(label) + " exceeds the I-JSON safe-integral range");
+          std::string(label), core::ProblemKind::out_of_range);
   return CanonicalValue(static_cast<double>(value));
 }
 
 CanonicalValue ProjectionRevision(const core::ProjectionRevisionDTO &value) {
-  Require(value.valid(), "scene response projection revision is invalid");
+  Require(value.valid(),
+          "scene.projection_revision", core::ProblemKind::invalid_value);
   return CanonicalValue(CanonicalValue::Object{
       {"graph_revision", CanonicalValue(value.graph_revision.value())},
       {"retained_bundle_id", CanonicalValue(value.retained_bundle_id.value())},
@@ -2277,7 +2387,8 @@ CanonicalValue ScenePoseResponse(
 
 CanonicalValue
 SceneRuntimeIdentityResponseValue(const SceneRuntimeIdentity &identity) {
-  Require(identity.valid(), "scene-runtime response identity is invalid");
+  Require(identity.valid(),
+          "scene_runtime.identity", core::ProblemKind::invalid_value);
   return CanonicalValue(CanonicalValue::Object{
       {"deployment_generation",
        Unsigned(identity.deployment_generation, "deployment generation")},
@@ -2294,7 +2405,7 @@ CanonicalValue
 SceneRuntimeOwnerReadResponse(const std::string_view cell_id,
                               const SceneRuntimeStateSnapshot &snapshot) {
   Require(!cell_id.empty() && snapshot.runtime_identity.has_value(),
-          "scene-runtime owner read is internally incomplete");
+          "scene_runtime.owner_read", core::ProblemKind::incomplete);
   return CanonicalValue(CanonicalValue::Object{
       {"api_version",
        CanonicalValue(std::string(kManagerCommandResponseApiVersion))},
@@ -2383,7 +2494,7 @@ CanonicalValue SceneRuntimeObserveResponse(
     const SceneRuntimePoseApplicationResult &application,
     const std::uint64_t scene_runtime_source_generation) {
   Require(application.valid(),
-          "scene-runtime observation application result is invalid");
+          "scene_runtime.observation", core::ProblemKind::invalid_value);
   return CanonicalValue(CanonicalValue::Object{
       {"api_version",
        CanonicalValue(std::string(kManagerCommandResponseApiVersion))},
@@ -2446,7 +2557,7 @@ CanonicalValue SceneRuntimeBeforePlanningLatchResponse(
                       result.already_applied_observation_count +
                       result.skipped_attached_observation_count &&
               result.scene_runtime_source_generation != 0U,
-          "scene-runtime before-planning latch result is invalid");
+          "scene_runtime.latch", core::ProblemKind::invalid_value);
   return CanonicalValue(CanonicalValue::Object{
       {"already_applied_observation_count",
        Unsigned(result.already_applied_observation_count,
@@ -2476,7 +2587,7 @@ CanonicalValue CanonicalCodecValue(const std::string_view bytes,
                                    const std::string_view label) {
   const auto parsed = deployment::parse_strict_json_model_yaml(bytes);
   Require(content_identity::canonical_json(parsed.root()) == bytes,
-          std::string(label) + " codec did not return canonical JSON");
+          std::string(label), core::ProblemKind::not_canonical);
   return parsed.root();
 }
 
@@ -2486,7 +2597,7 @@ SceneOwnerReadResponse(const core::ProjectionRevisionDTO &projection_revision,
   Require(projection_revision.valid() &&
               snapshot.locally_valid() &&
               snapshot.revision == projection_revision.scene_revision,
-          "logical-scene owner read is internally inconsistent");
+          "logical_scene.owner_read", core::ProblemKind::mismatch);
   return CanonicalValue(CanonicalValue::Object{
       {"api_version",
        CanonicalValue(std::string(kManagerCommandResponseApiVersion))},
@@ -2498,21 +2609,15 @@ SceneOwnerReadResponse(const core::ProjectionRevisionDTO &projection_revision,
   });
 }
 
-/// The error of a refused Manager response: the ErrorDTO plus its producer.
+/// The error of a refused Manager response: its one canonical form (the
+/// reply's `ManagerCommandError.error`).
 CanonicalValue ResponseErrorValue(const core::ErrorDTO &error,
                                   const std::string_view producer = kManagerProducer) {
-  Require(!error.code.empty(), "Manager response error has no code");
-  CanonicalValue::Object details;
-  details.reserve(error.details.size());
-  for (const auto &[key, value] : error.details) {
-    details.emplace_back(key, CanonicalValue(value));
-  }
-  return CanonicalValue(CanonicalValue::Object{
-      {"code", CanonicalValue(error.code)},
-      {"details", CanonicalValue(std::move(details))},
-      {"message", CanonicalValue(error.message)},
-      {"producer", CanonicalValue(std::string(producer))},
-  });
+  Require(!error.code.empty(),
+          "response.error.code", core::ProblemKind::empty);
+  auto named = error;
+  if (named.producer.empty()) named.producer = std::string(producer);
+  return core::ErrorCanonicalValue(named);
 }
 
 CanonicalValue SceneCandidatePreviewResponse(
@@ -2531,10 +2636,7 @@ CanonicalValue SceneCandidatePreviewResponse(
         {"api_version",
          CanonicalValue(std::string(kManagerCommandResponseApiVersion))},
         {"error",
-         ResponseErrorValue(core::ErrorDTO{
-             "scene_candidate_preview_oversized",
-             "scene candidate preview exceeds the bounded Manager transport",
-             {}})},
+         ResponseErrorValue(core::MakeError("scene_candidate_preview_oversized"))},
         {"ok", CanonicalValue(false)},
     });
   }
@@ -2551,10 +2653,10 @@ CanonicalValue SceneCommitResponse(const ManagerCommand &command,
                                    const core::SceneCommitResultDTO &result) {
   Require(command.scene_transaction.has_value() &&
               command.request_key.has_value(),
-          "decoded scene command lacks request identity");
+          "command.scene_transaction", core::ProblemKind::missing);
   Require(result.presence_valid() &&
               result.request_key == *command.request_key,
-          "scene owner returned an invalid or mismatched result");
+          "scene.commit_result", core::ProblemKind::mismatch);
   return CanonicalValue(CanonicalValue::Object{
       {"api_version",
        CanonicalValue(std::string(kManagerCommandResponseApiVersion))},
@@ -2581,55 +2683,19 @@ CanonicalValue SceneCommitResponse(const ManagerCommand &command,
   });
 }
 
-CanonicalValue
-DetailedErrorResponse(const std::string_view code,
-                      const std::string_view message,
-                      const std::map<std::string, std::string> &details,
-                      const std::string_view producer = kManagerProducer) {
+CanonicalValue DetailedErrorResponse(
+    const core::ErrorDTO &error,
+    const std::string_view producer = kManagerProducer) {
   return CanonicalValue(CanonicalValue::Object{
       {"api_version",
        CanonicalValue(std::string(kManagerCommandResponseApiVersion))},
-      {"error", ResponseErrorValue(core::ErrorDTO{std::string(code),
-                                                  std::string(message), details},
-                                   producer)},
+      {"error", ResponseErrorValue(error, producer)},
       {"ok", CanonicalValue(false)},
   });
 }
 
-CanonicalValue ErrorResponse(const std::string_view code,
-                             const std::string_view message) {
-  return DetailedErrorResponse(code, message, {});
-}
-
-/// The refusal for one caught failure: a typed cause keeps its code, details
-/// and producer; any other exception is `fallback_code` with its text.
-core::TypedCause ManagerCauseOf(const std::exception &error,
-                                const std::string_view fallback_code) {
-  if (dynamic_cast<const deployment::ProgramReferenceValidationRefusal *>(&error)) {
-    const core::TypedError typed("program_reference_validation_failed", error.what());
-    return core::CauseOf(typed, fallback_code, kManagerProducer);
-  }
-  if (const auto *program =
-          dynamic_cast<const deployment::ProgramContractError *>(&error);
-      program != nullptr && !program->code().empty()) {
-    // The contract's typed details travel with the code (string-valued, as
-    // every ErrorDTO detail; `accepted` as its canonical JSON list).
-    std::map<std::string, std::string> details;
-    if (const auto &format = program->unsupported_format()) {
-      details = {{"actual_api_version", format->actual_api_version},
-                 {"supported_api_version", format->supported_api_version}};
-    } else if (const auto &timing = program->node_timing_unsupported()) {
-      CanonicalValue::Array accepted;
-      for (const auto &value : timing->accepted) accepted.emplace_back(value);
-      details = {{"node_id", timing->node_id},
-                 {"instance_id", timing->instance_id},
-                 {"timing", timing->timing},
-                 {"accepted", content_identity::canonical_json(CanonicalValue(std::move(accepted)))}};
-    }
-    const core::TypedError typed(program->code(), program->what(), std::move(details));
-    return core::CauseOf(typed, fallback_code, kManagerProducer);
-  }
-  return core::CauseOf(error, fallback_code, kManagerProducer);
+CanonicalValue ErrorResponse(const core::ErrorDTO &error) {
+  return DetailedErrorResponse(error);
 }
 
 CanonicalValue WithReferenceDiagnostics(CanonicalValue response,
@@ -2641,17 +2707,17 @@ CanonicalValue WithReferenceDiagnostics(CanonicalValue response,
 
 CanonicalValue CaughtErrorResponse(const std::exception &error,
                                    const std::string_view fallback_code) {
-  const auto cause = ManagerCauseOf(error, fallback_code);
   return WithReferenceDiagnostics(
-      DetailedErrorResponse(cause.error.code, cause.error.message,
-                            cause.error.details, cause.producer), error);
+      ErrorResponse(BoundaryErrorOf<link::ErrorDetailsComponentActionT>(
+          error, fallback_code)),
+      error);
 }
 
 CanonicalValue ApplyDetailedErrorResponse(
     const ManagerCommand &command, const core::ErrorDTO &error,
     const std::string_view producer = kManagerProducer) {
   Require(command.request_key.has_value(),
-          "decoded Apply command lacks request identity");
+          "command.request_key", core::ProblemKind::missing);
   return CanonicalValue(CanonicalValue::Object{
       {"api_version",
        CanonicalValue(std::string(kManagerCommandResponseApiVersion))},
@@ -2665,22 +2731,19 @@ CanonicalValue ApplyKnownNoEffectDetailedErrorResponse(
     const ManagerCommand &command, const core::ErrorDTO &error,
     const std::string_view producer = kManagerProducer) {
   auto marked = error;
-  marked.details["effect"] = "none";
+  core::SetEffectNone(marked);
   return ApplyDetailedErrorResponse(command, marked, producer);
 }
 
 CanonicalValue ApplyKnownNoEffectErrorResponse(
-    const ManagerCommand &command, const std::string_view code,
-    const std::string_view message) {
+    const ManagerCommand &command, const std::string_view code) {
   return ApplyKnownNoEffectDetailedErrorResponse(
-      command, core::ErrorDTO{std::string(code), std::string(message), {}});
+      command, core::MakeError(code));
 }
 
 CanonicalValue ApplyUnavailableResponse(const ManagerCommand &command) {
   return ApplyKnownNoEffectErrorResponse(
-      command, kKernelOwnerUnavailableReasonCode,
-      "operational Apply requires one converged managed Kernel execution "
-      "host");
+      command, kKernelOwnerUnavailableReasonCode);
 }
 
 template <typename Record, typename Identity>
@@ -2773,14 +2836,14 @@ CanonicalValue DeploymentApplyImpact(
   const auto delta =
       deployment::derive_apply_component_delta(current, candidate, site_facts);
   Require(!activation_root.empty(),
-          "Deployment impact requires the trusted activation store");
-  const auto prepared =
-      deployment::FilesystemPreparedActivationRepository(activation_root)
-          .get_verified(prepared_activation_id);
+          "deployment_impact.activation_root", core::ProblemKind::missing);
+  const auto prepared = UnderBoundaryCode("deployment_candidate_rejected", [&] {
+    return deployment::FilesystemPreparedActivationRepository(activation_root)
+        .get_verified(prepared_activation_id);
+  });
   Require(prepared != nullptr &&
               prepared->retained_bundle_id() == candidate.retained_bundle_id(),
-          "Deployment impact names no stored prepared activation for the "
-          "candidate");
+          "deployment_impact.prepared_activation", core::ProblemKind::unknown_reference);
   CanonicalValue::Array components;
   bool destructive = false;
   for (const auto &change : delta.components) {
@@ -2865,14 +2928,14 @@ CanonicalValue
 ApplyResponse(const ManagerCommand &command,
               const component_manager::ManagerNamedApplyResult &result) {
   Require(command.request_key.has_value(),
-          "decoded Apply command lacks request identity");
+          "command.request_key", core::ProblemKind::missing);
   const auto succeeded =
       result.state ==
       component_manager::ManagerNamedApplyResultState::kSucceeded;
   Require(succeeded ==
               (result.terminal_outcome.has_value() &&
                result.terminal_outcome->succeeded()),
-          "Manager Apply result has inconsistent terminal evidence");
+          "manager.apply_result", core::ProblemKind::mismatch);
   return CanonicalValue(CanonicalValue::Object{
       {"api_version",
        CanonicalValue(std::string(kManagerCommandResponseApiVersion))},
@@ -2962,24 +3025,16 @@ CanonicalValue ApplyStatusResponse(
   auto failure = CanonicalValue(nullptr);
   if (terminal != nullptr && terminal->failure.has_value()) {
     const auto &retained = *terminal->failure;
-    CanonicalValue::Object cause_details;
-    for (const auto &[key, value] : retained.cause_details) {
-      cause_details.emplace_back(key, CanonicalValue(value));
-    }
     failure = CanonicalValue(CanonicalValue::Object{
-        {"cause_code", CanonicalValue(retained.cause_code)},
-        {"cause_details", CanonicalValue(std::move(cause_details))},
-        {"code", CanonicalValue(retained.failure_code)},
         {"effect_boundary",
          CanonicalValue(std::string(
              component_manager::ToString(retained.effect_boundary)))},
         {"effect_disposition",
          CanonicalValue(std::string(
              component_manager::ToString(retained.effect_disposition)))},
-        {"message", CanonicalValue(retained.failure_message)},
+        {"error", core::ErrorCanonicalValue(retained.error)},
         {"phase", CanonicalValue(
                       std::string(component_manager::ToString(retained.phase)))},
-        {"producer", CanonicalValue(retained.producer)},
     });
   }
   return CanonicalValue(CanonicalValue::Object{
@@ -3078,9 +3133,9 @@ void TrySendEncodedResponse(const int client, std::string bytes) noexcept {
     // One packet: the marker byte (packet_framing.hpp) and the reply.
     if (bytes.size() + 1U >
         private_stream::AtomicResponseCapacity(client, kMaximumResponseBytes)) {
-      bytes = content_identity::canonical_json(ErrorResponse(
+      bytes = content_identity::canonical_json(ErrorResponse(core::MakeError(
           "manager_command_response_oversized",
-          "Manager response exceeds the bounded private transport"));
+          link::ErrorReason::member_over_capacity)));
     }
     // Never waits (S1.8, F2): one reply to a client that sent one request
     // fits its socket by AtomicResponseCapacity, so a full socket is a client
@@ -3148,9 +3203,9 @@ void SendOneShotResponse(FileDescriptor client, const CanonicalValue &response,
   try {
     auto bytes = content_identity::canonical_json(response);
     if (bytes.size() > gateway::kMaximumManagerMessageBytes)
-      bytes = content_identity::canonical_json(ErrorResponse(
+      bytes = content_identity::canonical_json(ErrorResponse(core::MakeError(
           "manager_command_response_oversized",
-          "Manager response exceeds the bounded private transport"));
+          link::ErrorReason::member_over_capacity)));
     const auto capacity =
         private_stream::AtomicResponseCapacity(client.get(), kMaximumResponseBytes);
     if (capacity == 0U) return;
@@ -3232,44 +3287,28 @@ public:
       // its bound (SendOneShotResponse); a shape the schema does not have (a
       // defect between the Manager's producer and the schema) the Manager's
       // generic refusal. The converter's account (`where`) is the message.
+      // OD-547 phase 2: record converter where
       const bool bound = frame.refusal.error != link::document::DocumentError::kShape;
-      SendRefusal(bound ? "manager_command_response_oversized" : "manager_command_rejected",
-                  frame.refusal.where, {}, kManagerProducer);
+      auto refusal = bound ? core::MakeError("manager_command_response_oversized",
+                                             link::ErrorReason::member_over_capacity)
+                           : core::MakeError("manager_command_rejected");
+      refusal.producer = std::string(kManagerProducer);
+      SendRefusal(refusal);
     } catch (...) {
       // Allocation only: the engine records the request as unanswered when
       // the link closes; nothing else can be reported on it.
     }
   }
 
-  /// A refusal: one typed error and its producer (the one-shot reply's
-  /// `error` member; the link's typed LinkError).
-  void Refuse(const std::string_view code, const std::string_view message,
-              const std::map<std::string, std::string> &details = {},
-              const std::string_view producer = kManagerProducer) noexcept {
+  /// A refusal: one typed error (the one-shot reply's `error` member; the
+  /// link's typed LinkError).
+  void Refuse(const core::ErrorDTO &error) noexcept {
     try {
       if (link_ == nullptr) {
-        SendOneShotResponse(std::move(client_),
-                            DetailedErrorResponse(code, message, details, producer), *pending_);
+        SendOneShotResponse(std::move(client_), ErrorResponse(error), *pending_);
         return;
       }
-      SendRefusal(code, message, details, producer);
-    } catch (...) {
-      // Allocation only, as Send.
-    }
-  }
-
-  /// The refusal for one caught failure (CaughtErrorResponse): a typed
-  /// cause keeps its code, details and producer; any other exception is
-  /// `fallback_code` with its text.
-  void Refuse(const std::exception &error, const std::string_view fallback_code) noexcept {
-    try {
-      if (link_ == nullptr) {
-        SendOneShotResponse(std::move(client_), CaughtErrorResponse(error, fallback_code),
-                            *pending_);
-        return;
-      }
-      const auto cause = ManagerCauseOf(error, fallback_code);
-      SendRefusal(cause.error.code, cause.error.message, cause.error.details, cause.producer);
+      SendRefusal(error);
     } catch (...) {
       // Allocation only, as Send.
     }
@@ -3287,13 +3326,16 @@ public:
     }
     try {
       const auto request_key = core::RequestKeyText(result.request_key);
-      std::optional<detail::LinkRefusal> error;
-      if (result.error.has_value()) {
-        error.emplace(result.error->code, result.error->message, result.error->details,
-                      kManagerProducer);
-        KeepWhole(*error, result.error->code, result.error->message, result.error->details,
-                  kManagerProducer);
-      }
+      std::optional<core::ErrorDTO> error;
+      if (result.error.has_value())
+        error = KeepWholeText(*result.error);
+      link::Encoder encoder(link::catalog::kL2FrameAnswerBytes,
+                            link::catalog::kL2FrameAnswerOffsets, false);
+      encoder.Begin();
+      link::LinkErrorIn error_in;
+      if (error.has_value())
+        error_in.built = encoder.Adopt(
+            link::LinkError::Pack(encoder.builder(), &*error));
       link::SceneRevisionIn scene;
       link::ProjectionRevisionIn projection;
       link::SceneSceneCommitResultIn value;
@@ -3307,7 +3349,7 @@ public:
         projection.scene_revision = &scene;
         value.committed_projection_revision = &projection;
       }
-      if (error.has_value()) value.error = &error->in;
+      if (error.has_value()) value.error = &error_in;
       value.projection_status = LinkProjectionStatus(result.projection_status);
       value.replay_status = LinkReplayStatus(result.replay_status);
       value.request_key = request_key;
@@ -3319,9 +3361,8 @@ public:
       frame.value = {link::L2Result::scene_scene_commit, &value};
       link::L2FrameIn root;
       root.message = {link::L2Message::result, &frame};
-      link::Encoder encoder(link::catalog::kL2FrameAnswerBytes,
-                            link::catalog::kL2FrameAnswerOffsets, false);
-      const auto bytes = encoder.Finish(link::Encode(encoder, root), link::L2FrameIdentifier());
+      const auto bytes =
+          encoder.Finish(link::Encode(encoder, root), link::L2FrameIdentifier());
       if (!encoder.failed() && !bytes.empty()) {
         static_cast<void>(link_->Send(
             std::string(reinterpret_cast<const char *>(bytes.data()), bytes.size())));
@@ -3330,8 +3371,9 @@ public:
       // Every member is bounded by its schema capacity (identities, the
       // scene owner's error cut at its entry), so this is a defect between
       // the Manager and the schema: the Manager's generic refusal.
-      SendRefusal("manager_command_rejected", "the scene commit result exceeds its schema", {},
-                  kManagerProducer);
+      auto refusal = core::MakeError("manager_command_rejected");
+      refusal.producer = std::string(kManagerProducer);
+      SendRefusal(refusal);
     } catch (...) {
       // Allocation only, as Send.
     }
@@ -3380,34 +3422,34 @@ private:
     return link::SceneUpdateStatus::no_op;
   }
 
-  /// One typed error as the link's typed refusal (detail::LinkRefusal).
-  void SendRefusal(const std::string_view code, const std::string_view message,
-                   const std::map<std::string, std::string> &details,
-                   const std::string_view producer) {
-    detail::LinkRefusal refusal(code, message, details, producer);
-    KeepWhole(refusal, code, message, details, producer);
-    static_cast<void>(link_->SendRefusal(request_id_, refusal.in));
-  }
-
-  /// OD-501 (3), OD-491: an error whose text the wire copy cuts keeps its
-  /// whole text in the Manager's one History record of it, written behind
-  /// (the id is minted before the write); the wire copy carries that id.
-  /// Without History (no --historian-directory) or when History does not
-  /// take the record (its queue full: a counted loss) the copy carries none.
-  void KeepWhole(detail::LinkRefusal &refusal, const std::string_view code,
-                 const std::string_view message,
-                 const std::map<std::string, std::string> &details,
-                 const std::string_view producer) noexcept {
-    if (!refusal.cut_ || historian_ == nullptr) return;
+  /// The error's cut outside text into the Manager's one History record of
+  /// it; the wire copy names the record's id (OD-501 (3), OD-491).
+  [[nodiscard]] core::ErrorDTO KeepWholeText(const core::ErrorDTO &error) noexcept {
+    if (error.external_text == nullptr || !error.external_text->cut ||
+        historian_ == nullptr)
+      return error;
+    auto recorded = error;
     try {
-      auto record = detail::LinkRefusalRecord("manyforge.manager", code, message, details, producer,
-                                              {request_id_, element_, command_}, HostMonotonicNs(),
-                                              UtcWallText(std::chrono::system_clock::now()));
-      auto event_id = record.event_id;
-      if (historian_->TryEnqueue(std::move(record))) refusal.KeptIn(std::move(event_id));
+      auto record = detail::LinkRefusalRecord(
+          "manyforge.manager", error, error.external_text->text,
+          {request_id_, element_, command_}, HostMonotonicNs(),
+          UtcWallText(std::chrono::system_clock::now()));
+      const auto event_id = record.event_id;
+      if (historian_->TryEnqueue(std::move(record)))
+        recorded.external_text->history_event_id = event_id;
     } catch (...) {
       // Allocation or a closed History: the cut copy still answers.
     }
+    return recorded;
+  }
+
+  /// One typed error as the link's typed refusal (detail::EncodeL2Refusal).
+  void SendRefusal(const core::ErrorDTO &error) {
+    const auto wire = KeepWholeText(error);
+    link::Encoder encoder(link::catalog::kL2FrameAnswerBytes,
+                          link::catalog::kL2FrameAnswerOffsets, false);
+    static_cast<void>(
+        link_->Send(detail::EncodeL2Refusal(encoder, request_id_, wire)));
   }
 
   FileDescriptor client_;
@@ -3507,12 +3549,19 @@ public:
                          const core::ComponentSceneFrameRefDTO &carrier,
                          const std::string &reference_link) const {
     using Reply = core::Result<SceneRuntimeReferenceLinkResolution>;
-    const auto refused = [&](std::string code, std::string message) {
-      return Reply::Err(core::ErrorDTO{
-          std::move(code), std::move(message),
-          {{"reference_link", reference_link},
-           {"frame_role_id", carrier.frame_role_id.value()},
-           {"model_instance_id", carrier.model_instance_id.value()}}});
+    const auto unresolved = [&] {
+      link::ErrorDetailsScenePoseT details;
+      details.reference_link = reference_link;
+      details.frame_role_id = carrier.frame_role_id.value();
+      details.model_instance_id = carrier.model_instance_id.value();
+      return core::MakeError("scene_runtime_pose_reference_unresolved",
+                             std::move(details));
+    };
+    const auto link_unknown = [&] {
+      link::ErrorDetailsScenePoseT details;
+      details.reference_link = reference_link;
+      return core::MakeError("scene_runtime_pose_reference_link_unknown",
+                             std::move(details));
     };
     const auto key = std::make_tuple(
         retained_bundle_id.value(), carrier.controllable_component_id.value(),
@@ -3526,20 +3575,14 @@ public:
     }
     try {
       const auto bundle = get_verified(retained_bundle_id);
-      if (bundle == nullptr)
-        return refused("scene_runtime_pose_reference_unresolved",
-                       "retained bundle is unavailable");
+      if (bundle == nullptr) return Reply::Err(unresolved());
       const auto &maps = bundle->value().compiled_products.symbol_role_maps;
-      if (maps.size() != 1U)
-        return refused("scene_runtime_pose_reference_unresolved",
-                       "retained bundle has no exact model map");
+      if (maps.size() != 1U) return Reply::Err(unresolved());
       const auto model_map =
           deployment::FilesystemVerifiedRetainedModelMapSource(package_root_,
                                                                activation_root_)
               .get_verified({retained_bundle_id, maps.front().product_id});
-      if (!model_map.has_value())
-        return refused("scene_runtime_pose_reference_unresolved",
-                       "retained model map is unavailable");
+      if (!model_map.has_value()) return Reply::Err(unresolved());
       std::vector<const std::string *> carrier_links;
       for (const auto &path : model_map->frame_paths())
         if (const auto *frame =
@@ -3565,16 +3608,12 @@ public:
         }
       if (carrier_links.size() != 1U || reference_links.size() != 1U ||
           carrier_source_links.size() != 1U)
-        return refused("scene_runtime_pose_reference_link_unknown",
-                       "reference link or carrier frame is not one retained "
-                       "model link");
+        return Reply::Err(link_unknown());
       const auto &planning = bundle->value().compiled_products.planning_collision_model;
       const auto urdf = get_verified(deployment::RetainedProductArtifactQuery{
           retained_bundle_id, planning.product_id, planning.product_kind,
           core::ArtifactRoleId("urdf")});
-      if (!urdf.has_value())
-        return refused("scene_runtime_pose_reference_unresolved",
-                       "retained planning URDF is unavailable");
+      if (!urdf.has_value()) return Reply::Err(unresolved());
       auto transform = SceneRuntimeFixedLinkTransform(
           deployment::parse_model_documents_for_projection(urdf->bytes(),
                                                            std::nullopt)
@@ -3590,11 +3629,7 @@ public:
       carrier_reference_poses_.emplace(key, result);
       return Reply::Ok(std::move(result));
     } catch (const std::exception &error) {
-      return Reply::Err(SceneRuntimeFailureFromException(
-          "scene_runtime_pose_reference_unresolved", error,
-          {{"reference_link", reference_link},
-           {"frame_role_id", carrier.frame_role_id.value()},
-           {"model_instance_id", carrier.model_instance_id.value()}}));
+      return Reply::Err(SceneRuntimeFailureFromException(unresolved(), error));
     }
   }
 
@@ -3613,7 +3648,7 @@ public:
           deployment::FilesystemVerifiedRetainedModelMapSource(package_root_, activation_root_)
               .get_verified({bundle.retained_bundle_id(), maps.front().product_id});
       Require(model_map.has_value(),
-              "Deployment impact retained model map is unavailable");
+          "deployment_impact.model_map", core::ProblemKind::unknown_reference);
       return deployment::cell_collision_facts(*model_map);
     };
     const auto candidate_rules = deployment::bundle_cell_collision_rules(candidate);
@@ -3636,7 +3671,8 @@ public:
     const auto rules = deployment::bundle_cell_collision_rules(candidate);
     const auto io_signals =
         deployment::ResolveRetainedIoSignalCatalog(candidate.value().cell_graph);
-    Require(io_signals.ok(), "Deployment impact I/O signals are unresolved");
+    Require(io_signals.ok(),
+          "deployment_impact.io_signals", core::ProblemKind::unknown_reference);
     deployment::CellCollisionFacts facts;
     std::optional<deployment::VerifiedRetainedPlanningModel> model;
     const auto &products = candidate.value().compiled_products;
@@ -3645,7 +3681,8 @@ public:
           deployment::FilesystemVerifiedRetainedModelMapSource(package_root_, activation_root_)
               .get_verified({candidate.retained_bundle_id(),
                              products.symbol_role_maps.front().product_id});
-      Require(model_map.has_value(), "Deployment impact retained model map is unavailable");
+      Require(model_map.has_value(),
+          "deployment_impact.model_map", core::ProblemKind::unknown_reference);
       facts = deployment::cell_collision_facts(*model_map);
       // The installed package wins; a previewed candidate is read from the
       // activation store (as for the model map).
@@ -3654,7 +3691,8 @@ public:
                   .get_verified(deployment::RetainedPlanningModelQuery{
                       candidate.retained_bundle_id(),
                       products.planning_collision_model.product_id});
-      Require(model.has_value(), "Deployment impact retained planning model is unavailable");
+      Require(model.has_value(),
+          "deployment_impact.planning_model", core::ProblemKind::unknown_reference);
     }
 
     // Every mesh of the candidate, by link and by Scene object.
@@ -3926,8 +3964,11 @@ public:
               const auto &store = stores_.active_bundle_publication_store();
               auto head = store.ReadActiveBundlePublication(
                   store.VerifyIntegrity().current_generation);
-              if (!head.ok())
-                throw core::TypedError(head.error(), "component_manager");
+              if (!head.ok()) {
+                auto err = head.error();
+                if (err.producer.empty()) err.producer = "component_manager";
+                throw core::TypedError(std::move(err));
+              }
               return std::move(head.value());
             }),
         stores_(config_.manager_state_root, admission_, &record_writer_),
@@ -4002,7 +4043,7 @@ public:
     execution_host_adapter_.SetShutdownForce(&StopForceRequested);
     g_abandon_signal_fd.store(execution_host_adapter_.AbandonSignalFd(),
                               std::memory_order_release);
-    if (!stop_forced_fd_) FailErrno("create the Manager forced-stop signal");
+    if (!stop_forced_fd_) FailErrno("manager.stop_forced_signal");
     g_stop_forced_fd.store(stop_forced_fd_.get());
     // A stop signal that came before the fd was published.
     if (g_stop_requested != 0) execution_host_adapter_.AbandonExchanges();
@@ -4093,20 +4134,20 @@ public:
           status_stream_.Run(socket, stop);
         });
     main_wake_fd_ = FileDescriptor(::eventfd(0U, EFD_CLOEXEC | EFD_NONBLOCK));
-    if (!main_wake_fd_) FailErrno("create the Manager main-thread wake");
+    if (!main_wake_fd_) FailErrno("manager.main_wake");
     scene_lane_wake_fd_ =
         FileDescriptor(::eventfd(0U, EFD_CLOEXEC | EFD_NONBLOCK));
-    if (!scene_lane_wake_fd_) FailErrno("create the Manager scene-lane wake");
+    if (!scene_lane_wake_fd_) FailErrno("manager.scene_lane_wake");
     command_lane_wake_fd_ =
         FileDescriptor(::eventfd(0U, EFD_CLOEXEC | EFD_NONBLOCK));
-    if (!command_lane_wake_fd_) FailErrno("create the Manager command-lane wake");
+    if (!command_lane_wake_fd_) FailErrno("manager.command_lane_wake");
     // SX-3021, OD-529 (C16): the one-shot client capacity from the Manager's
     // descriptor ceiling, its standing descriptors and the declared bounds
     // of every descriptor user opened after this point; none left refuses
     // the start.
     rlimit descriptor_limit{};
     if (::getrlimit(RLIMIT_NOFILE, &descriptor_limit) != 0)
-      FailErrno("read the Manager's descriptor ceiling");
+      FailErrno("manager.descriptor_limit");
     command_clients_.emplace(detail::CommandClientCapacity(
         descriptor_limit.rlim_cur, detail::OpenDescriptorCount(),
         DeclaredDescriptorBound()));
@@ -4144,7 +4185,7 @@ public:
             // A lane's internal error (the command lane, the engine link
             // thread or the Apply progress lane, OD-470 (bk) 133): the
             // manager-failure end below (the catch).
-            Fail("Manager lane failed: " + *command_lane_failure_);
+            Fail("manager.command_lane", core::ProblemKind::invalid_value);
           if (shutdown_client_.has_value()) {
             // shutdown_runtime (the first stop request): the stop sequence
             // runs here; its client is answered once it ended.
@@ -4162,7 +4203,7 @@ public:
           if (!SuperviseApplication()) {
             core::LogLine(core::LogSeverity::kError,
                           core::LogText("execution_host event stream lost: ",
-                                        host_event_stream_lost->message),
+                                        core::ErrorJson(*host_event_stream_lost)),
                           host_event_stream_lost->code);
             RecordApplicationEnd("execution_host_stream_lost", std::nullopt);
           }
@@ -4179,7 +4220,7 @@ public:
         const int ready = ::poll(
             descriptors.data(), descriptors.size(),
             static_cast<int>(std::max<std::int64_t>(1, remaining.count())));
-        if (ready < 0 && errno != EINTR) FailErrno("wait on the Manager main thread");
+        if (ready < 0 && errno != EINTR) FailErrno("manager.main_thread.poll");
         if (ready > 0 && (descriptors[0].revents & POLLIN) != 0) {
           std::uint64_t count = 0U;
           [[maybe_unused]] const auto io_result = ::read(main_wake_fd_.get(), &count, sizeof(count));
@@ -4226,7 +4267,8 @@ public:
   /// signal) or after handing a shutdown_runtime request to the main thread.
   /// A failure is handed to the main thread, which ends the application.
   void StartCommandLane() {
-    Require(!command_lane_.joinable(), "Manager command lane is already running");
+    Require(!command_lane_.joinable(),
+          "manager.command_lane", core::ProblemKind::duplicate);
     command_lane_ = std::thread([this] { RunCommandLane(); });
   }
 
@@ -4249,7 +4291,8 @@ public:
   /// signal); a failure is handed to the main thread, which ends the
   /// application.
   void StartSceneLane(const CommandSocket &socket) {
-    Require(!scene_lane_.joinable(), "Manager scene lane is already running");
+    Require(!scene_lane_.joinable(),
+          "manager.scene_lane", core::ProblemKind::duplicate);
     scene_lane_ = std::thread([this, &socket] { RunSceneLane(socket); });
   }
 
@@ -4261,7 +4304,8 @@ public:
   /// failure ends the loop: handed to the main thread, which ends the
   /// application (as the lane did).
   void StartEngineLinkThread(const CommandSocket &engine_socket) {
-    Require(!engine_link_thread_.joinable(), "Manager engine link thread is already running");
+    Require(!engine_link_thread_.joinable(),
+          "manager.engine_link_thread", core::ProblemKind::duplicate);
     engine_link_thread_ = std::jthread(
         [this, listening = engine_socket.get()](const std::stop_token stop) {
           engine_link_.Run(listening, stop);
@@ -4284,9 +4328,10 @@ public:
   /// then no loss).
   void StartHostEventStream() {
     if (!execution_host_adapter_.HasHostChild()) return;
-    Require(!host_event_stream_.joinable(), "Manager host event stream is already running");
+    Require(!host_event_stream_.joinable(),
+          "manager.host_event_stream", core::ProblemKind::duplicate);
     host_event_stream_end_fd_ = FileDescriptor(::eventfd(0U, EFD_CLOEXEC | EFD_NONBLOCK));
-    if (!host_event_stream_end_fd_) FailErrno("create the Manager host event stream signal");
+    if (!host_event_stream_end_fd_) FailErrno("manager.host_event_stream_wake");
     host_event_stream_ = std::jthread([this] { RunHostEventStream(); });
   }
 
@@ -4296,13 +4341,13 @@ public:
     namespace codes = core::error_codes;
     // The link lost (OD-499 (48)): one typed error (the stream's catalog
     // code, or the host's own error frame), handed to the main thread.
-    const auto lost = [&](const std::string_view code, std::string reason) noexcept {
+    const auto lost = [&](const core::ErrorDTO &error) noexcept {
       pollfd stopping{stop_fd, POLLIN, 0};
       if (::poll(&stopping, 1, 0) == 1) return;  // The application stops.
       try {
         const std::lock_guard lock(command_lane_mutex_);
         if (!host_event_stream_lost_.has_value())
-          host_event_stream_lost_ = core::ErrorDTO{std::string(code), std::move(reason), {}};
+          host_event_stream_lost_ = error;
       } catch (...) {
         // Allocation only.
       }
@@ -4326,7 +4371,9 @@ public:
                                                       std::nullopt);
         if (sent == private_stream::MessageSent::kStopped) return;  // The stream ends.
         if (sent != private_stream::MessageSent::kSent)
-          return lost(codes::kExecutionEventStreamFailed, "the subscribe request was not sent");
+          return lost(core::MakeError(
+              codes::kExecutionEventStreamFailed,
+              link::ErrorReason::subscribe_request_not_sent));
       }
       std::string buffer;
       buffer.reserve(cat::kExecutionEventFrameAnswerBytes);
@@ -4340,29 +4387,44 @@ public:
                                                       std::nullopt);
         if (read == private_stream::PacketRead::kStopped) return;  // The stream ends.
         if (read == private_stream::PacketRead::kEnd)
-          return lost(codes::kExecutionEventStreamFailed, "the host closed the stream");
+          return lost(core::MakeError(
+              codes::kExecutionEventStreamFailed,
+              link::ErrorReason::host_closed_stream));
         if (read != private_stream::PacketRead::kLast)
-          return lost(codes::kExecutionEventStreamFailed, "the stream read failed");
-        if (over) return lost(codes::kExecutionEventStreamInvalid, "a stream message is oversized");
+          return lost(core::MakeError(
+              codes::kExecutionEventStreamFailed,
+              link::ErrorReason::read_failed));
+        if (over)
+          return lost(core::MakeError(
+              codes::kExecutionEventStreamInvalid,
+              link::ErrorReason::oversized));
         // Verified, then read zero-copy in the buffer (no JSON walk).
         const auto *verified = gateway::VerifiedEventFrame(buffer);
         if (verified == nullptr)
-          return lost(codes::kExecutionEventStreamInvalid, "a stream message is invalid");
+          return lost(core::MakeError(
+              codes::kExecutionEventStreamInvalid,
+              link::ErrorReason::stream_message_invalid));
         const auto &message = *verified;
         const auto type = message.message_type();
         if (type == link::ExecutionEventMessage::error) {
           // The host's own typed error (C18).
-          const auto &error = *message.message_as_error()->error();
-          return lost(error.code()->string_view(), error.message()->str());
+          return lost(detail::Unpacked(*message.message_as_error()->error()));
         }
         if (!held) {
           // The host's Hello first, of this schema version (OD-470 (j), (v)).
           const auto *host = message.message_as_hello();
           if (host == nullptr)
-            return lost(codes::kExecutionEventStreamInvalid, "the stream did not start with a hello");
-          if (host->schema_version() != cat::kExecutionEventFrameSchemaVersion)
-            return lost(codes::kLinkSchemaVersionMismatch,
-                        "the host's event stream schema version is not the Manager's");
+            return lost(core::MakeError(
+                codes::kExecutionEventStreamInvalid,
+                link::ErrorReason::no_hello));
+          if (host->schema_version() != cat::kExecutionEventFrameSchemaVersion) {
+            link::ErrorDetailsLinkVersionT details;
+            details.link = "execution_events";
+            details.expected_version = cat::kExecutionEventFrameSchemaVersion;
+            details.received_version = host->schema_version();
+            return lost(core::MakeError(codes::kLinkSchemaVersionMismatch,
+                                        std::move(details)));
+          }
           held = true;
           continue;
         }
@@ -4378,9 +4440,10 @@ public:
         revision = health;
       }
     } catch (const std::exception &error) {
-      lost(codes::kExecutionEventStreamFailed, error.what());
+      lost(BoundaryErrorOf<link::ErrorDetailsValidationProblemT>(
+          error, codes::kExecutionEventStreamFailed));
     } catch (...) {
-      lost(codes::kExecutionEventStreamFailed, "unknown error");
+      lost(core::MakeError(codes::kExecutionEventStreamFailed));
     }
   }
 
@@ -4410,11 +4473,11 @@ public:
       const std::lock_guard lock(scene_requests_mutex_);
       unserved.swap(scene_requests_);
     }
-    const engine_link::PlainError stopping(component_manager::kApplicationStoppingCode,
-                                           "ManyForge is stopping; the scene request was not served",
-                                           engine_link::kManagerReceiver.producer);
+    const auto stopping = engine_link::CodeError(
+        component_manager::kApplicationStoppingCode, std::nullopt,
+        engine_link::kManagerReceiver.producer);
     for (const auto &request : unserved)
-      static_cast<void>(engine_link_.SendRefusal(request.request_id(), stopping.in()));
+      static_cast<void>(engine_link_.SendRefusal(request.request_id(), stopping));
     // C11: so are the one-shot requests the scene lane handed the command
     // lane and it did not run.
     std::deque<OneShotRequest> unrun;
@@ -4424,8 +4487,7 @@ public:
     }
     for (auto &request : unrun) {
       CommandReply reply(std::move(request.client), pending_replies_);
-      reply.Refuse(component_manager::kApplicationStoppingCode,
-                   "ManyForge is stopping; the command was not run");
+      reply.Refuse(core::MakeError(component_manager::kApplicationStoppingCode));
     }
     // The carried-object-lost Stops are in the Kernel's record; their and
     // the gripper signals' outstanding replies are not followed further.
@@ -4528,7 +4590,7 @@ public:
             handed ? 0 : static_cast<int>(std::max<std::int64_t>(1, remaining.count())));
         if (ready < 0) {
           if (errno == EINTR) continue;
-          FailErrno("poll Manager command lane");
+          FailErrno("manager.command_lane.poll");
         }
         // Stopping: StopCommandLane answers the handed requests.
         if ((descriptors[kStop].revents & POLLIN) != 0) return;
@@ -4600,11 +4662,11 @@ public:
             descriptors.data(), static_cast<nfds_t>(descriptors.size()), -1);
         if (ready < 0) {
           if (errno == EINTR) continue;
-          FailErrno("poll Manager command socket");
+          FailErrno("manager.command_socket.poll");
         }
         if ((descriptors[kStop].revents & POLLIN) != 0) return;  // Stopping.
         if ((descriptors[kListening].revents & (POLLERR | POLLHUP | POLLNVAL)) != 0)
-          Fail("Manager command socket became unavailable");
+          Fail("manager.command_socket", core::ProblemKind::missing);
         if ((descriptors[kWake].revents & POLLIN) != 0) {
           std::uint64_t count = 0U;
           [[maybe_unused]] const auto io_result =
@@ -4703,9 +4765,8 @@ public:
   bool AcceptCommandClient(const CommandSocket &socket, std::vector<FileDescriptor> &waiting) {
     auto accepted = detail::AcceptCommandClient(socket.get(), *command_clients_, [](const int client) {
       TrySendEncodedResponse(
-          client, content_identity::canonical_json(ErrorResponse(
-                      "manager_command_lane_busy",
-                      "the Manager holds its bounded number of command clients")));
+          client, content_identity::canonical_json(ErrorResponse(core::MakeError(
+                      "manager_command_lane_busy", core::ErrorReason::client_lane_full))));
     });
     if (accepted.end == detail::CommandAcceptEnd::kOutOfDescriptors) {
       RaiseDescriptorsExhausted(accepted.error);
@@ -5011,18 +5072,18 @@ public:
         const FileDescriptor file(
             ::open(temporary.c_str(),
                    O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW, 0600));
-        if (!file) FailErrno("create " + temporary.string());
+        if (!file) FailErrno("manager.application_end.create");
         std::size_t offset = 0U;
         while (offset < text.size()) {
           const auto count =
               ::write(file.get(), text.data() + offset, text.size() - offset);
           if (count < 0 && errno == EINTR) continue;
-          if (count <= 0) FailErrno("write " + temporary.string());
+          if (count <= 0) FailErrno("manager.application_end.write");
           offset += static_cast<std::size_t>(count);
         }
       }
       if (::rename(temporary.c_str(), path.c_str()) != 0)
-        FailErrno("rename " + temporary.string());
+        FailErrno("manager.application_end.rename");
     } catch (const std::exception &error) {
       core::LogLine(core::LogSeverity::kError,
                     core::LogText("application end record not written: ",
@@ -5162,7 +5223,7 @@ private:
     config.install_root =
         std::filesystem::canonical(config.install_root, install_root_error);
     Require(!install_root_error && config.install_root.is_absolute(),
-            "install root could not be canonicalized");
+          "config.install_root", core::ProblemKind::not_canonical);
     if (!config.activation_root.empty()) {
       config.activation_root = ExistingDirectory(
           std::move(config.activation_root),
@@ -5172,7 +5233,7 @@ private:
           config.activation_root, activation_root_error);
       Require(!activation_root_error &&
                   config.activation_root.is_absolute(),
-              "activation root could not be canonicalized");
+          "config.activation_root", core::ProblemKind::not_canonical);
       RequireDisjointDirectories(config.install_root,
                                  config.activation_root,
                                  "installed/activation capabilities");
@@ -5205,7 +5266,7 @@ private:
     if (!config.program_runner_liveness_socket.empty()) {
       Require(config.program_runner_liveness_socket.is_absolute() &&
                   config.program_runner_liveness_socket.has_filename(),
-              "Program Runner liveness socket path must be absolute");
+          "config.program_runner_liveness_socket", core::ProblemKind::invalid_value);
       static_cast<void>(
           ExistingDirectory(config.program_runner_liveness_socket.parent_path(),
                             "Program Runner liveness socket parent"));
@@ -5214,14 +5275,12 @@ private:
                   config.program_runner_liveness_socket.parent_path(),
                   config.manager_run_root, error) &&
                   !error,
-              "Program Runner liveness socket must belong to the Manager run "
-              "capability");
+          "config.program_runner_liveness_socket", core::ProblemKind::invalid_value);
     }
     const bool projection = !config.artifact_root.empty();
     Require(projection == !config.node_catalog_path.empty() &&
                 projection == !config.node_environment_manifest_path.empty(),
-            "--artifact-root, --node-catalog-path and "
-            "--node-environment-manifest-path are given together");
+          "config.projection", core::ProblemKind::incomplete);
     if (!config.historian_directory.empty())
       config.historian_directory = ExistingDirectory(
           std::move(config.historian_directory), "History directory");
@@ -5230,12 +5289,11 @@ private:
                                                "run-start artifact root");
       Require(config.node_catalog_path.is_absolute() &&
                   config.node_environment_manifest_path.is_absolute(),
-              "the node catalog and node-environment manifest paths must be "
-              "absolute");
+          "config.node_catalog_path", core::ProblemKind::invalid_value);
     }
     Require(config.reconciliation_period >= std::chrono::milliseconds(10) &&
                 config.reconciliation_period <= std::chrono::seconds(60),
-            "reconciliation period must be between 10 ms and 60 s");
+          "config.reconciliation_period", core::ProblemKind::out_of_range);
     return config;
   }
 
@@ -5243,7 +5301,8 @@ private:
     const auto elapsed = std::chrono::duration_cast<std::chrono::nanoseconds>(
                              std::chrono::steady_clock::now() - started_at_)
                              .count();
-    Require(elapsed >= 0, "monotonic clock moved backwards");
+    Require(elapsed >= 0,
+          "clock.monotonic", core::ProblemKind::invalid_value);
     return static_cast<std::uint64_t>(elapsed);
   }
 
@@ -5261,12 +5320,8 @@ private:
         stores_.apply_journal().ReadStatusInventory().empty()) {
       return;
     }
-    throw ManagerPreviousRunError(core::ErrorDTO{
-        "manager_run_folder_holds_previous_run",
-        "The Manager was started on a run folder that already holds a run. "
-        "Every application start begins from an empty run folder. Start "
-        "ManyForge with its launcher, which prepares one.",
-        {{"retryable", "false"}}});
+    throw ManagerPreviousRunError(
+        core::MakeError("manager_run_folder_holds_previous_run"));
   }
 
   // Bootstraps the canonical-empty cell into the fresh stores
@@ -5281,7 +5336,7 @@ private:
         return;
       }
     }
-    Fail("canonical-empty bootstrap did not finalize within its bounded steps");
+    Fail("manager.bootstrap", core::ProblemKind::incomplete);
   }
 
   struct FinalizedSceneRuntimeSelection final {
@@ -5292,21 +5347,20 @@ private:
   [[nodiscard]] FinalizedSceneRuntimeSelection SelectFinalizedSceneRuntime(
       const core::ActiveBundlePublicationReceiptDTO &active_publication) {
     Require(active_publication.valid(),
-            "scene-runtime selection received an invalid active pointer");
+          "scene_runtime.publication", core::ProblemKind::invalid_value);
     const auto *named = std::get_if<core::NamedApplyPublicationTransactionDTO>(
         &active_publication.request.transaction_ref);
     if (named == nullptr) {
       Require(std::holds_alternative<core::BootstrapPublicationTransactionDTO>(
                   active_publication.request.transaction_ref),
-              "scene-runtime active pointer has an unknown transaction");
+          "scene_runtime.publication.transaction", core::ProblemKind::unsupported);
       return {active_publication.request.candidate_projection_revision,
               active_publication.publication_generation};
     }
 
     const auto maintenance = scene_owner_.ReadMaintenanceInitialization(
         {named->apply_id, named->apply_generation});
-    Require(
-        maintenance.has_value() && maintenance->valid() &&
+    Require(maintenance.has_value() && maintenance->valid() &&
             core::SameProjectionIdentity(
                 maintenance->target_projection_revision,
                 active_publication.request.candidate_projection_revision) &&
@@ -5316,23 +5370,20 @@ private:
                 active_publication.request.candidate_graph_revision &&
             active_publication.request.expected_previous_publication_generation
                 .has_value(),
-        "scene-runtime publication lacks its exact Scene-owned operation");
+          "scene_runtime.publication", core::ProblemKind::mismatch);
 
     if (maintenance->state ==
         core::ProjectionMaintenanceInitializationState::kCompleted) {
-      Require(
-          core::SamePublicationIdentity(maintenance->publication_receipt,
+      Require(core::SamePublicationIdentity(maintenance->publication_receipt,
                                         active_publication),
-          "Scene completion differs from the active publication");
+          "scene_runtime.publication.scene_completion", core::ProblemKind::mismatch);
       return {maintenance->target_projection_revision,
               active_publication.publication_generation};
     }
 
-    Require(
-        maintenance->state ==
+    Require(maintenance->state ==
             core::ProjectionMaintenanceInitializationState::kInitialized,
-        "scene-runtime publication belongs to a failed or interrupted "
-        "initialization");
+          "scene_runtime.publication", core::ProblemKind::stale);
     return {
         maintenance->predecessor_projection_revision,
         *active_publication.request.expected_previous_publication_generation};
@@ -5370,22 +5421,25 @@ private:
   }
 
   [[nodiscard]] CanonicalValue ApplyErrorResponseFromJournalEvidence(
-      const ManagerCommand &command, const std::exception &error,
-      const std::string_view fallback_code) {
-    const auto cause = ManagerCauseOf(error, fallback_code);
+      const ManagerCommand &command, const core::ErrorDTO &cause,
+      const std::exception *const caught = nullptr) {
     try {
       const auto accepted =
           stores_.apply_journal().ReadRequest(*command.request_key);
       if (!accepted.has_value()) {
-        return WithReferenceDiagnostics(
-            ApplyKnownNoEffectDetailedErrorResponse(command, cause.error,
-                                                    cause.producer), error);
+        auto response =
+            ApplyKnownNoEffectDetailedErrorResponse(command, cause);
+        return caught != nullptr
+                   ? WithReferenceDiagnostics(std::move(response), *caught)
+                   : response;
       }
     } catch (...) {
       // A failed journal observation cannot prove whether acceptance happened.
     }
-    return WithReferenceDiagnostics(
-        ApplyDetailedErrorResponse(command, cause.error, cause.producer), error);
+    auto response = ApplyDetailedErrorResponse(command, cause);
+    return caught != nullptr
+               ? WithReferenceDiagnostics(std::move(response), *caught)
+               : response;
   }
 
   // Only the active bundle's configured bindings, updated after actual pose
@@ -5430,8 +5484,10 @@ private:
           scene_owner_.ReconcileAuthoredSceneAdmissionClaims();
       if (!reconciled.ok()) {
         scene_admission_reconciled_.store(false, std::memory_order_release);
-        const auto warning = reconciled.error().code + ": " +
-                             reconciled.error().message.substr(0U, 1024U);
+        const auto error_json = core::ErrorJson(reconciled.error());
+        const auto warning =
+            std::string(reconciled.error().code) + ": " +
+            std::string(link::CutToCeiling(error_json, 1024U).text);
         if (scene_admission_last_warning_ != warning) {
           core::LogLine(core::LogSeverity::kWarning,
                         "Scene admission reconciliation remains closed: " +
@@ -5447,7 +5503,7 @@ private:
         runtime.plan.active_publication.request.candidate_retained_bundle_id;
     const auto active_bundle = verified_package_.get_verified(bundle_id);
     Require(active_bundle != nullptr,
-            "active publication has no independently verified retained bundle");
+          "scene_runtime.active_bundle", core::ProblemKind::missing);
     std::optional<std::uint64_t> configured_order;
     {
       std::lock_guard source_lock(manager_source_mutex_);
@@ -5486,7 +5542,7 @@ private:
     Require(finalized_bundle != nullptr &&
                 finalized_bundle->value().cell_graph.graph_revision ==
                     finalized_scene_runtime.projection_revision.graph_revision,
-            "finalized scene-runtime identity has no exact verified bundle");
+          "scene_runtime.finalized_identity", core::ProblemKind::mismatch);
     const auto publication_generation =
         finalized_scene_runtime.publication_generation.value();
     const SceneRuntimeIdentity desired_scene_runtime{
@@ -5540,7 +5596,7 @@ private:
           return !status.terminal_outcome.has_value();
         }));
     Require(unsettled <= std::numeric_limits<std::uint32_t>::max(),
-            "unsettled Manager effect count exceeds readiness capacity");
+          "readiness.unsettled_effect_count", core::ProblemKind::out_of_range);
     PublishNativeManagerLivenessSnapshot(
         {runtime, active_bundle, static_cast<std::uint32_t>(unsettled)});
     return {manager_generation, scene_generation, scene_runtime_generation};
@@ -5554,14 +5610,14 @@ private:
     // activation or provider command readiness. Keep the public DTO unchanged.
     const auto runtime_unit_total = runtime.plan.runtime_units.size();
     Require(runtime_unit_total <= std::numeric_limits<std::uint32_t>::max(),
-            "required runtime-unit count exceeds readiness capacity");
+          "readiness.runtime_unit_count", core::ProblemKind::out_of_range);
     std::uint32_t converged_runtime_units = 0U;
     std::uint32_t faulted_runtime_units = 0U;
     for (const auto &row : runtime.plan.runtime_units) {
       const auto *observation =
           runtime.observations.observation(row.runtime_unit_id.value());
       Require(observation != nullptr,
-              "required runtime-unit observation is absent");
+          "readiness.runtime_units", core::ProblemKind::missing);
       if (observation->converged()) {
         ++converged_runtime_units;
       }
@@ -5671,9 +5727,9 @@ private:
     const auto updated =
         execution_host_adapter_.UpdateCellAdmissionReadiness(snapshot);
     if (!updated.ok()) {
-      throw std::runtime_error(
-          "Kernel rejected Manager-owned cell-admission readiness: " +
-          updated.error().message);
+      throw ManagerDaemonError("readiness.kernel_admission",
+                               core::ProblemKind::invalid_value, std::nullopt, {},
+                               updated.error());
     }
     last_submitted_readiness_ = snapshot;
     if (snapshot.program_cycle_status_current && snapshot.program_cycle_status)
@@ -5682,13 +5738,13 @@ private:
   }
 
   void RetainRunnerContactFailure(
-      const std::string_view predicate, const std::string_view message,
-      const std::optional<std::string_view> fault_code = std::nullopt) noexcept {
+      const std::string_view predicate,
+      std::optional<core::ErrorDTO> fault = std::nullopt) noexcept {
     try {
       if (program_runner_contact_loss_ || !established_program_cycle_status_)
         return;
       program_runner_contact_loss_ = MakeProgramRunnerContactLoss(
-          established_program_cycle_status_, predicate, message, fault_code);
+          established_program_cycle_status_, predicate, std::move(fault));
     } catch (...) {
       // Failure reporting cannot terminate the host-liveness lane.
     }
@@ -5821,7 +5877,8 @@ private:
     auto status = program_state_ != nullptr ? program_state_->KernelCycleStatus()
                                             : std::nullopt;
     if (!status.has_value() && program_link_ != nullptr) program_link_->RequestOpen();
-    Require(status.has_value(), "the Program cycle status is not known yet (no P2 state)");
+    Require(status.has_value(),
+          "program_cycle.status", core::ProblemKind::missing);
     return std::move(*status);
   }
 
@@ -5917,8 +5974,7 @@ private:
       const auto &required_set = built.required_set;
       track("required_runtime_set_valid", "cell");
       if (manager_heartbeat_sequence_ >= core::kMaximumManagerLivenessCounter) {
-        throw std::runtime_error(
-            "Manager cannot mint the exact native liveness required set");
+        Fail("manager.liveness.required_set", core::ProblemKind::out_of_range);
       }
       const auto heartbeat_sequence = ++manager_heartbeat_sequence_;
       // Renew the independent Runner before any native or readiness work.
@@ -5941,7 +5997,7 @@ private:
               "cell-role:program_runner", runner.runtime_unit_id.value());
         Require(manager_heartbeat_sequence_ <
                     core::kMaximumManagerLivenessCounter,
-                "Manager heartbeat sequence is exhausted");
+          "manager.heartbeat_sequence", core::ProblemKind::out_of_range);
         track("program_runner_reconciliation_renewal",
               "cell-role:program_runner", runner.runtime_unit_id.value());
         renewal = RenewProgramRunnerLiveness(
@@ -5997,8 +6053,7 @@ private:
       const auto *observation =
           runtime.observations.observation(row.runtime_unit_id.value());
       if (observation == nullptr || observation->runtime_epoch().empty()) {
-        throw std::runtime_error(
-            "required native liveness receiver is not observable");
+        Fail("manager.liveness.native_receiver", core::ProblemKind::missing);
       }
       native_receivers.push_back(core::RequiredManagerLivenessReceiverDTO{
           row.runtime_unit_id,
@@ -6031,8 +6086,7 @@ private:
             core::ApplicationRoleText(core::ApplicationRole::kManager))),
         receivers};
     if (!core::ValidateManagerLivenessRequiredSet(required_set).ok()) {
-      throw std::runtime_error(
-          "Manager cannot mint the exact native liveness required set");
+        Fail("manager.liveness.required_set", core::ProblemKind::invalid_value);
     }
     std::optional<core::ContentDigest> reconciliation;
     if (runtime.state ==
@@ -6161,8 +6215,7 @@ private:
                 established_program_cycle_status_->program_run_id &&
             cycle.cycle_claim_generation ==
                 established_program_cycle_status_->cycle_claim_generation) {
-          RetainRunnerContactFailure(failure_predicate, failure.fault->message,
-                                     failure.fault->code);
+          RetainRunnerContactFailure(failure_predicate, *failure.fault);
         }
         SubmitFailClosedReadiness(probed_cycle_status);
         warn_failure(failure.cause);
@@ -6171,10 +6224,7 @@ private:
       if (failure_predicate == "program_runner_liveness_probe" ||
           failure_predicate == "program_runner_liveness_renewal" ||
           failure_predicate == "program_runner_reconciliation_renewal")
-        RetainRunnerContactFailure(failure_predicate,
-                                   failure.unknown
-                                       ? "Program Runner contact failed"
-                                       : std::string_view(failure.cause));
+        RetainRunnerContactFailure(failure_predicate);
       SubmitFailClosedReadiness(probed_cycle_status);
       if (!snapshot_replaced()) warn_failure(failure.cause);
       return outcome;
@@ -6200,7 +6250,7 @@ private:
           SubmitFailClosedReadiness(probed_cycle_status);
           Require(last_submitted_readiness_.has_value() &&
                       !last_submitted_readiness_->program_cycle_status_current,
-                  "Kernel could not be closed before a readiness transition");
+          "readiness.kernel_closed", core::ProblemKind::stale);
         }
       }
       const core::ManagerHeartbeatDTO heartbeat{
@@ -6233,8 +6283,8 @@ private:
               ? std::vector<core::ManagerLivenessObservationDTO>{}
               : execution_host_adapter_.RenewManagerLivenessBatch(requests);
       if (responses.size() != attempt.native_receivers.size()) {
-        throw std::runtime_error(
-            "native liveness batch returned the wrong receiver count");
+        Fail("manager.liveness.native_receiver_batch",
+             core::ProblemKind::cardinality);
       }
       for (std::size_t index = 0U; index < attempt.native_receivers.size();
            ++index) {
@@ -6247,15 +6297,13 @@ private:
             (response.status.state !=
                  core::ManagerLivenessStateDTO::kCurrent ||
              response.status.command_fenced)) {
-          throw std::runtime_error(
-              "native liveness receiver returned foreign reconciliation "
-              "evidence");
+        Fail("manager.liveness.native_receiver_batch",
+             core::ProblemKind::mismatch);
         }
       }
       track_failure("runtime_reconciliation_converged", "cell");
       if (!reconciliation.has_value()) {
-        throw std::runtime_error(
-            "Execution readiness requires converged reconciliation");
+        Fail("manager.liveness.reconciliation", core::ProblemKind::missing);
       }
       if (runner_observation.status.state !=
           core::ManagerLivenessStateDTO::kCurrent) {
@@ -6283,9 +6331,9 @@ private:
       const auto published_runner =
           execution_host_adapter_.Publish(runner_observation);
       if (!published_runner.ok()) {
-        throw std::runtime_error(
-            "Kernel rejected Program Runner liveness observation: " +
-            published_runner.error().message);
+        throw ManagerDaemonError("program_runner.liveness_publication",
+                                 core::ProblemKind::invalid_value, std::nullopt,
+                                 {}, published_runner.error());
       }
       // The native rows and this actual Runner row now make the exact
       // successor renewal available to the existing Kernel owner guard.
@@ -6307,7 +6355,7 @@ private:
                       (attempt.readiness_barrier ==
                            manager_liveness_readiness_barrier_ &&
                        !manager_liveness_force_closed_),
-                  "Manager liveness snapshot changed during renewal");
+          "manager.liveness_snapshot", core::ProblemKind::stale);
         }
         track_failure("kernel_cell_readiness_publication", "cell");
         SubmitCellAdmissionReadiness(readiness);
@@ -6406,14 +6454,14 @@ private:
     }
     Require(!manager_liveness_lane_.joinable() &&
                 !manager_host_liveness_lane_.joinable(),
-            "Manager liveness renewal lane is already running");
+          "manager.liveness_lane", core::ProblemKind::duplicate);
     {
       std::lock_guard lock(manager_liveness_lane_mutex_);
       manager_liveness_lane_stop_ = false;
     }
     runner_lane_stop_fd_ =
         FileDescriptor(::eventfd(0U, EFD_CLOEXEC | EFD_NONBLOCK));
-    if (!runner_lane_stop_fd_) FailErrno("create the Runner lane stop signal");
+    if (!runner_lane_stop_fd_) FailErrno("manager.runner_lane_stop");
     manager_host_liveness_lane_ =
         std::thread([this] { RunHostLivenessLane(); });
     manager_liveness_lane_ =
@@ -6675,7 +6723,7 @@ private:
   std::uint64_t PublishLogicalScene(const std::int64_t observed_at) {
     const auto read = scene_owner_.ReadPublication();
     Require(read.snapshot.has_value(),
-            "Manager daemon cannot publish an absent post-bootstrap scene");
+          "scene.publication", core::ProblemKind::missing);
     const auto generation = status_board_.PublishOrdered(
         ManagerStatusSection::kLogicalScene, read.read_sequence, observed_at,
         BuildLogicalSceneSourcePayload(read.access, read.snapshot));
@@ -6688,10 +6736,11 @@ private:
 
   /// The command and scene lanes, with no other lock held (OD-400): one
   /// scene commit outcome outside a Program node attempt (a node's change is
-  /// in its node attempt event) into the `scene_changes` section, which
-  /// History records. Memory only under scene_changes_mutex_: the record,
-  /// the section payload and the board's lock-free swap, so the section
-  /// keeps the ring's order.
+  /// in its node attempt event) as one `scene_change` event of the status
+  /// stream, which History records. Memory only under scene_changes_mutex_:
+  /// the next sequence, the record and the board's lock-free swap, so the
+  /// board holds the records in sequence order; the writers are woken after
+  /// the lock is released (NotifyIfChanged takes the change signal's lock).
   void PublishSceneChange(const core::SceneTransactionRequestDTO &transaction,
                           const double duration_ms,
                           const std::string_view outcome,
@@ -6700,13 +6749,15 @@ private:
     if (transaction.program_node_evidence.has_value())
       return;
     try {
-      const std::lock_guard lock(scene_changes_mutex_);
-      static_cast<void>(status_board_.PublishEncoded(
-          ManagerStatusSection::kSceneChanges,
-          static_cast<std::int64_t>(ElapsedNs()),
-          scene_changes_.Add(detail::SceneChangeRecord(
-              scene_changes_.next_sequence(), transaction, outcome, error,
-              scene_revision_id, duration_ms))));
+      {
+        const std::lock_guard lock(scene_changes_mutex_);
+        const auto sequence = scene_change_sequence_ + 1U;
+        status_board_.PublishSceneChange(
+            static_cast<std::int64_t>(ElapsedNs()), sequence,
+            detail::SceneChangeRecord(sequence, transaction, outcome, error,
+                                      scene_revision_id, duration_ms));
+        scene_change_sequence_ = sequence;
+      }
       status_board_.NotifyIfChanged();
     } catch (const std::exception &failure) {
       core::LogLine(core::LogSeverity::kError,
@@ -7003,7 +7054,7 @@ private:
 
   void StartApplyProgressLane() {
     Require(!apply_progress_lane_.joinable(),
-            "Manager Apply progression lane is already running");
+          "manager.apply_progress_lane", core::ProblemKind::duplicate);
     {
       std::lock_guard lock(apply_progress_lane_mutex_);
       apply_progress_lane_stop_ = false;
@@ -7099,10 +7150,11 @@ private:
         // (OD-470 (bk) 133). It goes to the main thread, which ends the
         // application with the manager-failure end record; no retry.
         try {
-          const auto cause = ManagerCauseOf(error, "internal_error");
+          const auto cause =
+              BoundaryErrorOf<link::ErrorDetailsExecutionTimingT>(
+                  error, "internal_error");
           HandOverCommandLaneFailure(
-              ("Apply progression pass failed: " + cause.error.code + ": " +
-               cause.error.message)
+              ("Apply progression pass failed: " + core::ErrorJson(cause))
                   .c_str());
         } catch (...) {
           HandOverCommandLaneFailure("Apply progression pass failed");
@@ -7127,7 +7179,8 @@ private:
       return std::nullopt;
     auto intent = stores_.apply_journal().ReadIntent(named->apply_id,
                                                      named->apply_generation);
-    Require(intent.has_value(), "active publication has no durable Apply intent");
+    Require(intent.has_value(),
+          "apply.intent", core::ProblemKind::missing);
     return intent;
   }
 
@@ -7182,12 +7235,11 @@ private:
                 (mesh->content_digest.substr(7U) + ".blob"),
             error)
                 .type() != std::filesystem::file_type::regular) {
+      link::ErrorDetailsSceneMeshT details;
+      details.content_digest = mesh->content_digest;
+      details.resource_uri = mesh->resource_uri;
       throw core::TypedError(
-          "scene_mesh_unavailable",
-          "scene mesh " + mesh->resource_uri + " content " +
-              mesh->content_digest + " is not stored in the activation",
-          {{"content_digest", mesh->content_digest},
-           {"resource_uri", mesh->resource_uri}});
+          core::MakeError("scene_mesh_unavailable", std::move(details)));
     }
   }
 
@@ -7407,13 +7459,6 @@ private:
         &link::GetExecutionReply);
   }
 
-  /// A refused reply's code, else `fallback` (a refusal without one).
-  [[nodiscard]] static std::string RefusalCode(const link::ExecutionReply &reply,
-                                               const std::string_view fallback) {
-    const auto *refusal = reply.refusal();
-    return refusal != nullptr ? refusal->error()->code()->str() : std::string(fallback);
-  }
-
   /// A carried-object-lost Stop or gripper signal sent, its reply
   /// outstanding (scene lane), with the loss it answers.
   struct CarrierStopReply final {
@@ -7448,7 +7493,7 @@ private:
         bundle = last_active_bundle_;
       }
       Require(bundle != nullptr,
-              "carried-object-lost Stop has no active bundle");
+          "carried_object_lost.active_bundle", core::ProblemKind::missing);
       const auto stopped = SceneRuntimeCarrierStopComponents(
           bundle->value().cell_graph, loss.controllable_component_id);
       std::vector<link::StopComponentTargetIn> components(stopped.size());
@@ -7477,11 +7522,12 @@ private:
       SentCarrierExchange(CarrierStopReply::Kind::kStop, loss, std::move(connection));
       return std::nullopt;
     } catch (const std::exception &error) {
-      return CarrierStopNotAccepted(loss, core::error_codes::kCarrierStopUnavailable,
-                                    error.what());
+      return CarrierStopNotAccepted(
+          loss, BoundaryErrorOf<link::ErrorDetailsValidationProblemT>(
+                    error, core::error_codes::kCarrierStopUnavailable));
     } catch (...) {
-      return CarrierStopNotAccepted(loss, core::error_codes::kCarrierStopUnavailable,
-                                    "unknown error");
+      return CarrierStopNotAccepted(
+          loss, core::MakeError(core::error_codes::kCarrierStopUnavailable));
     }
   }
 
@@ -7511,11 +7557,11 @@ private:
       SentCarrierExchange(CarrierStopReply::Kind::kSignal, loss, std::move(connection));
       return std::nullopt;
     } catch (const std::exception &error) {
-      return core::ErrorDTO{
-          std::string(core::error_codes::kCarriedObjectLostSignalUnavailable), error.what(), {}};
+      return BoundaryErrorOf<link::ErrorDetailsValidationProblemT>(
+          error, core::error_codes::kCarriedObjectLostSignalUnavailable);
     } catch (...) {
-      return core::ErrorDTO{
-          std::string(core::error_codes::kCarriedObjectLostSignalUnavailable), "unknown error", {}};
+      return core::MakeError(
+          core::error_codes::kCarriedObjectLostSignalUnavailable);
     }
   }
 
@@ -7534,24 +7580,26 @@ private:
   /// typed log line and one History record for the operator; its typed
   /// error, the loss's fact. Any lane; memory only, no lock held.
   core::ErrorDTO CarrierStopNotAccepted(const SceneRuntimeCarriedObjectLoss &loss,
-                                        const std::string_view code,
-                                        const std::string_view reason) noexcept {
-    core::ErrorDTO error{std::string(code), {}, {}};
+                                        const core::ErrorDTO &failure) noexcept {
+    auto error = failure;
     try {
-      error.message = core::LogText("carried-object-lost Stop did not reach the Kernel: ", reason);
-      core::LogLine(core::LogSeverity::kError, error.message, code);
+      core::LogLine(core::LogSeverity::kError,
+                    core::LogText("carried-object-lost Stop did not reach the "
+                                  "Kernel: ",
+                                  error.code),
+                    error.code);
       if (historian_ != nullptr) {
         const auto now = std::chrono::system_clock::now();
         static_cast<void>(historian_->TryEnqueue(MakeHistorianEvent(
             "manyforge.manager", "carrier_stop_not_accepted", "ERROR", HostMonotonicNs(),
             UtcWallText(now),
             CanonicalValue(CanonicalValue::Object{
-                {"code", CanonicalValue(std::string(code))},
+                {"code", CanonicalValue(std::string(error.code))},
                 {"command_target_id", CanonicalValue(loss.command_target_id.value())},
                 {"controllable_component_id",
                  CanonicalValue(loss.controllable_component_id.value())},
+                {"error", core::ErrorCanonicalValue(error)},
                 {"loss_event_id", CanonicalValue(loss.loss_event_id)},
-                {"message", CanonicalValue(error.message)},
                 {"scene_resource_id", CanonicalValue(loss.scene_resource_id.value())},
             }))));
       }
@@ -7581,7 +7629,7 @@ private:
       if (exchange.kind == CarrierStopReply::Kind::kStop) {
         if (!failure.has_value()) return;
         settlement.stop_error =
-            CarrierStopNotAccepted(exchange.loss, failure->code, failure->message).code;
+            CarrierStopNotAccepted(exchange.loss, *failure).code;
       } else if (!failure.has_value()) {
         settlement.signal = CarriedObjectLossSignal::kPublished;
       } else if (failure->code == kCarriedObjectLostSignalNotApplicable) {
@@ -7611,19 +7659,22 @@ private:
         exchange.response, exchange.kind == CarrierStopReply::Kind::kStop
                                ? "Kernel Stop control"
                                : "Kernel carried-object-lost signal");
-    if (!reply.ok())
-      return core::ErrorDTO{RefusalCode(reply, exchange.kind == CarrierStopReply::Kind::kStop
-                                                   ? "carrier_stop_refused"
-                                                   : "carried_object_lost_signal_refused"),
-                            "the execution host refused it", {}};
+    if (!reply.ok()) {
+      const auto *refusal = reply.refusal();
+      if (refusal != nullptr && refusal->error() != nullptr)
+        return detail::Unpacked(*refusal->error());
+      return core::MakeError(
+          exchange.kind == CarrierStopReply::Kind::kStop
+              ? core::error_codes::kCarrierStopUnavailable
+              : core::error_codes::kCarriedObjectLostSignalUnavailable);
+    }
     if (exchange.kind == CarrierStopReply::Kind::kSignal) {
       // Recorded; a composition that does not hold the signal yet reports it.
       const auto *value = reply.reply_type() == link::Reply::set_carried_object_lost
                               ? reply.reply_as_set_carried_object_lost()
                               : nullptr;
       if (value != nullptr && value->publication_error() != nullptr)
-        return core::ErrorDTO{value->publication_error()->code()->str(),
-                              "signal level recorded but not yet delivered", {}};
+        return detail::Unpacked(*value->publication_error());
     }
     return std::nullopt;
   }
@@ -7647,13 +7698,15 @@ private:
           if (read != detail::LocalReplyRead::kNotYet) {
             ended = true;
             Require(read != detail::LocalReplyRead::kClosed,
-                    "the connection was closed before the reply");
-            Require(read == detail::LocalReplyRead::kReply, "the reply is oversized");
+          "carrier_stop.reply", core::ProblemKind::missing);
+            Require(read == detail::LocalReplyRead::kReply,
+          "carrier_stop.reply", core::ProblemKind::too_large);
             failure = CarrierExchangeFailure(exchange);
           }
         } catch (const std::exception &error) {
           ended = true;
-          failure = core::ErrorDTO{std::string(unavailable), error.what(), {}};
+          failure = BoundaryErrorOf<link::ErrorDetailsValidationProblemT>(
+              error, unavailable);
         }
       }
       if (ended) {
@@ -7763,7 +7816,8 @@ private:
       // The host cannot be reached or closed the connection: typed cause.
       outcome = "unavailable";
       try {
-        cause = ManagerCauseOf(error, core::error_codes::kManagerPlannedStopOverrun).error;
+        cause = BoundaryErrorOf<link::ErrorDetailsValidationProblemT>(
+            error, core::error_codes::kManagerPlannedStopOverrun);
       } catch (...) {
         // Allocation only: the line below still names the outcome.
       }
@@ -7775,7 +7829,8 @@ private:
                                     cause.has_value() ? " cause=" : "",
                                     cause.has_value() ? cause->code : std::string(),
                                     cause.has_value() ? ": " : "",
-                                    cause.has_value() ? cause->message : std::string()),
+                                    cause.has_value() ? core::ErrorJson(*cause)
+                                                      : std::string()),
                       core::error_codes::kManagerPlannedStopOverrun);
       } catch (...) {
         core::LogLine(core::LogSeverity::kError, "application stop: halt not confirmed",
@@ -7793,9 +7848,8 @@ private:
                                                          const std::string_view fallback) {
     const auto *refusal = reply.refusal();
     if (refusal == nullptr || refusal->error() == nullptr)
-      return core::ErrorDTO{std::string(fallback), "the host's reply is not the command's", {}};
-    const auto &error = *refusal->error();
-    return core::ErrorDTO{error.code()->str(), error.message()->str(), {}};
+      return core::MakeError(fallback);
+    return detail::Unpacked(*refusal->error());
   }
 
   // Publishes the level `false` of one gripper's `carried_object_lost.<target>`
@@ -7821,26 +7875,25 @@ private:
       const auto &response = ExchangeExecutionCommand(
           "Kernel carried-object-lost signal", link::Command::set_carried_object_lost,
           &command, reply, {execution_host_adapter_.AbandonSignalFd()});
-      if (!response.ok())
-        return core::ErrorDTO{RefusalCode(response, "carried_object_lost_signal_refused"),
-                              "execution host refused the signal level",
-                              {}};
+      if (!response.ok()) {
+        const auto *refusal = response.refusal();
+        if (refusal != nullptr && refusal->error() != nullptr)
+          return detail::Unpacked(*refusal->error());
+        return core::MakeError(
+            core::error_codes::kCarriedObjectLostSignalUnavailable);
+      }
       // Recorded; a composition that does not hold the signal yet reports it.
       const auto *value = response.reply_type() == link::Reply::set_carried_object_lost
                               ? response.reply_as_set_carried_object_lost()
                               : nullptr;
       if (value != nullptr && value->publication_error() != nullptr)
-        return core::ErrorDTO{value->publication_error()->code()->str(),
-                              "signal level recorded but not yet delivered",
-                              {}};
+        return detail::Unpacked(*value->publication_error());
       return std::nullopt;
-    } catch (const LocalExchangeStopped &error) {
-      return core::ErrorDTO{
-          std::string(component_manager::kApplicationStoppingCode),
-          error.what(), {}};
+    } catch (const LocalExchangeStopped &) {
+      return core::MakeError(component_manager::kApplicationStoppingCode);
     } catch (const std::exception &error) {
-      return core::ErrorDTO{"carried_object_lost_signal_unavailable",
-                            error.what(), {}};
+      return BoundaryErrorOf<link::ErrorDetailsValidationProblemT>(
+          error, core::error_codes::kCarriedObjectLostSignalUnavailable);
     }
   }
 
@@ -7948,7 +8001,8 @@ private:
           core::RetainedBundleId(runtime_identity.retained_bundle_id));
     } catch (const std::exception &error) {
       return core::Result<SceneRuntimePoseApplicationResult>::Err(
-          SceneRuntimeFailureFromException("scene_runtime_pose_bundle_unavailable", error));
+          SceneRuntimeFailureFromException(
+              core::MakeError("scene_runtime_pose_bundle_unavailable"), error));
     }
     if (bundle == nullptr ||
         bundle->retained_bundle_id().value() !=
@@ -7957,10 +8011,7 @@ private:
             runtime_identity.graph_revision ||
         bundle->value().cell_graph.cell_id != admission_.cell_id()) {
       return core::Result<SceneRuntimePoseApplicationResult>::Err(
-          core::ErrorDTO{
-              "scene_runtime_pose_bundle_unavailable",
-              "scene-runtime identity has no exact verified active bundle",
-              {}});
+          core::MakeError("scene_runtime_pose_bundle_unavailable"));
     }
     const auto policy = EffectivePosePolicy(*bundle, observation.key);
     if (policy == "observe_only")
@@ -7978,11 +8029,11 @@ private:
     }
     if (policy != "continuous_unattached" && policy != "continuous" &&
         policy != "continuous_relative_to_attached") {
+      link::ErrorDetailsScenePoseT details;
+      details.policy_id = std::string(policy);
       return core::Result<SceneRuntimePoseApplicationResult>::Err(
-          core::ErrorDTO{"scene_runtime_pose_policy_unsupported",
-                         "eligible pose observation uses an unsupported "
-                         "application policy",
-                         {{"policy_id", std::string(policy)}}});
+          core::MakeError("scene_runtime_pose_policy_unsupported",
+                          std::move(details)));
     }
     // A link to an object the Program does not declare (orphan) is ignored.
     if (!scene_owner_
@@ -7993,12 +8044,11 @@ private:
     if (owner.state != SceneInitializationState::kOpen ||
         (acceptance.disposition != PoseObservationDisposition::kApplyNow &&
          acceptance.disposition != PoseObservationDisposition::kDuplicate)) {
+      link::ErrorDetailsScenePoseT details;
+      details.initialization_state = std::string(ToString(owner.state));
       return core::Result<SceneRuntimePoseApplicationResult>::Err(
-          core::ErrorDTO{
-              "scene_runtime_pose_owner_not_open",
-              "scene-runtime owner is not open for continuous pose "
-              "application",
-              {{"initialization_state", std::string(ToString(owner.state))}}});
+          core::MakeError("scene_runtime_pose_owner_not_open",
+                          std::move(details)));
     }
 
     auto application = scene_runtime_pose_projector_.Apply(
@@ -8013,35 +8063,26 @@ private:
   void RecordCarriedObjectLoss(
       const core::Result<SceneRuntimePoseApplicationResult> &application,
       const std::string &object_id) {
+    const auto loss = scene_runtime_pose_projector_.TakeLastCarriedObjectLoss();
     if (application.ok() ||
-        application.error().code != core::kCarriedObjectLostReason)
+        application.error().code != core::kCarriedObjectLostReason ||
+        !loss.has_value())
       return;
-    // Handled by the projector per `on_grasp_lost`; publish the scene and the
-    // event for the operator alarm (`raise_alarm`).
-    const auto &details = application.error().details;
-    const auto set_key = details.find("set_key");
-    const auto signal_error = details.find("signal_error");
-    const auto signal = details.find("signal");
-    const auto stop_error = details.find("stop_error");
-    CarriedObjectLossEvent event
-        {details.at("event_id"), object_id, application.error().message,
-         details.at("carried_object_attachment_id"),
-         details.at("controllable_component_id"),
-         details.at("command_target_id"),
-         core::GraspLostResponseDTO{
-             details.at("raise_alarm") == "true",
-             details.at("stop_motion") == "true",
-             set_key == details.end() ? std::nullopt
-                                      : std::optional(set_key->second),
-             details.at("detach") == "true"},
-         signal_error == details.end() ? std::nullopt
-                                       : std::optional(signal_error->second)};
-    // The signal sent (its answer settles it later) or failed at once, and a
-    // carrier Stop that could not be sent (OD-499 (53) W2-1, W2-2).
-    if (signal != details.end())
-      event.signal = signal_error != details.end() ? CarriedObjectLossSignal::kFailed
-                                                   : CarriedObjectLossSignal::kSent;
-    if (stop_error != details.end()) event.stop_error = stop_error->second;
+    // OD-525 (1): event-only facts come from SceneRuntimeCarriedObjectLoss;
+    // CarriedObjectLossEvent carries the typed ErrorDTO whole.
+    CarriedObjectLossEvent event{
+        loss->loss_event_id, object_id, application.error(),
+        loss->carried_object_attachment_id.value(),
+        loss->controllable_component_id.value(),
+        loss->command_target_id.value(),
+        core::GraspLostResponseDTO{loss->raise_alarm, loss->stop_requested,
+                                   loss->set_key, loss->detach},
+        loss->signal_error};
+    if (loss->signal_attempted)
+      event.signal = loss->signal_error.has_value()
+                         ? CarriedObjectLossSignal::kFailed
+                         : CarriedObjectLossSignal::kSent;
+    if (loss->stop_error.has_value()) event.stop_error = loss->stop_error;
     scene_runtime_owner_.RecordCarriedObjectLoss(std::move(event));
     TryPublishLogicalScene();
   }
@@ -8056,19 +8097,17 @@ private:
              std::binary_search(resources.begin(), resources.end(),
                                 core::SceneResourceId(id));
     };
-    const auto failure = [](std::string code, std::string message,
-                            std::map<std::string, std::string> details = {}) {
-      return core::Result<BeforePlanningLatchResult>::Err(core::ErrorDTO{
-          std::move(code), std::move(message), std::move(details)});
+    const auto failure = [](core::ErrorDTO error) {
+      return core::Result<BeforePlanningLatchResult>::Err(std::move(error));
     };
     auto owner = scene_runtime_owner_.Snapshot();
     if (owner.state != SceneInitializationState::kOpen ||
         !owner.runtime_identity.has_value() ||
         *owner.runtime_identity != runtime_identity) {
-      return failure(
-          "scene_runtime_pose_owner_not_open",
-          "scene-runtime owner is not open for before-planning pose latching",
-          {{"initialization_state", std::string(ToString(owner.state))}});
+      link::ErrorDetailsScenePoseT details;
+      details.initialization_state = std::string(ToString(owner.state));
+      return failure(core::MakeError("scene_runtime_pose_owner_not_open",
+                                     std::move(details)));
     }
     const auto initial_projection = scene_owner_.CurrentProjectionRevision();
     if (initial_projection != expected_projection ||
@@ -8076,8 +8115,8 @@ private:
             runtime_identity.retained_bundle_id ||
         initial_projection.graph_revision.value() !=
             runtime_identity.graph_revision) {
-      return failure("scene_runtime_pose_projection_changed",
-                     "logical-scene projection changed before pose latching");
+      return failure(
+          core::MakeError("scene_runtime_pose_projection_changed"));
     }
 
     std::shared_ptr<const deployment::RetainedBundle> bundle;
@@ -8086,7 +8125,8 @@ private:
           core::RetainedBundleId(runtime_identity.retained_bundle_id));
     } catch (const std::exception &error) {
       return core::Result<BeforePlanningLatchResult>::Err(
-          SceneRuntimeFailureFromException("scene_runtime_pose_bundle_unavailable", error));
+          SceneRuntimeFailureFromException(
+              core::MakeError("scene_runtime_pose_bundle_unavailable"), error));
     }
     if (bundle == nullptr ||
         bundle->retained_bundle_id().value() !=
@@ -8095,8 +8135,7 @@ private:
             runtime_identity.graph_revision ||
         bundle->value().cell_graph.cell_id != admission_.cell_id()) {
       return failure(
-          "scene_runtime_pose_bundle_unavailable",
-          "scene-runtime identity has no exact verified active bundle");
+          core::MakeError("scene_runtime_pose_bundle_unavailable"));
     }
 
     std::vector<ConfiguredPoseSource> configured_sources;
@@ -8104,7 +8143,8 @@ private:
       configured_sources = ConfiguredPoseSources(*bundle);
     } catch (const std::exception &error) {
       return core::Result<BeforePlanningLatchResult>::Err(
-          SceneRuntimeFailureFromException("scene_runtime_pose_bundle_unavailable", error));
+          SceneRuntimeFailureFromException(
+              core::MakeError("scene_runtime_pose_bundle_unavailable"), error));
     }
     struct LatchCandidate final {
       PoseObservationReplay *replay{};
@@ -8128,7 +8168,9 @@ private:
               core::SceneResourceId(binding.object_id));
         } catch (const std::exception &error) {
           return core::Result<BeforePlanningLatchResult>::Err(
-              SceneRuntimeFailureFromException("scene_runtime_pose_scene_unavailable", error));
+              SceneRuntimeFailureFromException(
+                  core::MakeError("scene_runtime_pose_scene_unavailable"),
+                  error));
         }
         if (!object.exists ||
             (object.attached && latch_policy == "before_planning"))
@@ -8156,11 +8198,13 @@ private:
           continue;
         const auto session = sessions.find(key.source_id);
         if (session == sessions.end() ||
-            session->second.runtime_identity != runtime_identity)
-          return failure(
-              "scene_runtime_pose_observation_missing",
-              "required configured binding has no current observer session",
-              {{"source_id", key.source_id}, {"object_id", key.object_id}});
+            session->second.runtime_identity != runtime_identity) {
+          link::ErrorDetailsScenePoseT details;
+          details.source_id = key.source_id;
+          details.object_id = key.object_id;
+          return failure(core::MakeError(
+              "scene_runtime_pose_observation_missing", std::move(details)));
+        }
         const auto observation =
             std::find_if(owner.pose_sources.begin(), owner.pose_sources.end(),
                          [&](const PoseSourceLifetimeSnapshot &pose) {
@@ -8172,12 +8216,13 @@ private:
             observation->observation.source_epoch !=
                 session->second.source_epoch ||
             observation->observation.source_epoch_order !=
-                session->second.source_epoch_order)
-          return failure(
-              "scene_runtime_pose_observation_stale",
-              "source-dependent planning requires a fresh current-runtime "
-              "observation",
-              {{"source_id", key.source_id}, {"object_id", key.object_id}});
+                session->second.source_epoch_order) {
+          link::ErrorDetailsScenePoseT details;
+          details.source_id = key.source_id;
+          details.object_id = key.object_id;
+          return failure(core::MakeError(
+              "scene_runtime_pose_observation_stale", std::move(details)));
+        }
         if (policy == "continuous_unattached" || policy == "continuous" ||
             policy == "continuous_relative_to_attached") {
           const auto replay = replays.find(key);
@@ -8198,12 +8243,14 @@ private:
               !replay->second.application ||
               !object.provider_evidence ||
               !SceneRuntimePoseApplicationRetainsPlanningEvidence(
-                  replay->second.application->status))
-            return failure(
+                  replay->second.application->status)) {
+            link::ErrorDetailsScenePoseT details;
+            details.source_id = key.source_id;
+            details.object_id = key.object_id;
+            return failure(core::MakeError(
                 "scene_runtime_pose_observation_unretained",
-                "continuous planning evidence has no successful exact pose "
-                "application",
-                {{"source_id", key.source_id}, {"object_id", key.object_id}});
+                std::move(details)));
+          }
         }
       }
     }
@@ -8240,28 +8287,31 @@ private:
             observed->observation.source_epoch != session.source_epoch ||
             observed->observation.source_epoch_order !=
                 session.source_epoch_order) {
-          return failure(
-              "scene_runtime_pose_observation_missing",
-              "before-planning pose source has no observation for its active "
-              "epoch",
-              {{"object_id", binding.object_id}, {"source_id", source_id}});
+          link::ErrorDetailsScenePoseT details;
+          details.object_id = binding.object_id;
+          details.source_id = source_id;
+          return failure(core::MakeError(
+              "scene_runtime_pose_observation_missing", std::move(details)));
         }
         if (!observed->fresh || observed->buffered ||
             !observed->observation.eligible ||
             observed->observation.payload_quality != PoseSourceQuality::kGood) {
-          return failure(
-              "scene_runtime_pose_observation_stale",
-              "before-planning pose source has no fresh eligible observation",
-              {{"object_id", binding.object_id}, {"source_id", source_id}});
+          link::ErrorDetailsScenePoseT details;
+          details.object_id = binding.object_id;
+          details.source_id = source_id;
+          return failure(core::MakeError(
+              "scene_runtime_pose_observation_stale", std::move(details)));
         }
         const auto replay = replays.find(key);
         if (replay == replays.end() ||
             replay->second.runtime_identity != runtime_identity ||
             replay->second.observation != observed->observation) {
-          return failure(
+          link::ErrorDetailsScenePoseT details;
+          details.object_id = binding.object_id;
+          details.source_id = source_id;
+          return failure(core::MakeError(
               "scene_runtime_pose_observation_unretained",
-              "before-planning pose observation has no exact replay record",
-              {{"object_id", binding.object_id}, {"source_id", source_id}});
+              std::move(details)));
         }
         candidates.push_back(LatchCandidate{
             &replay->second, observed->observation, std::string(latch_policy)});
@@ -8285,8 +8335,8 @@ private:
     };
     for (auto &candidate : candidates) {
       if (!scene_runtime_owner_.PoseReplayIsCurrent(*candidate.replay))
-        return failure("scene_runtime_observer_session_stale",
-                       "observer session changed before pose latching");
+        return failure(
+            core::MakeError("scene_runtime_observer_session_stale"));
       // The retained application lets an already confirmed exact
       // observation be reported again without a second confirmation.
       auto application = scene_runtime_pose_projector_.Apply(
@@ -8303,8 +8353,7 @@ private:
           // The durable logical-scene result remains authoritative. Periodic
           // publication recovery is independent of the latch rejection.
         }
-        return failure(application.error().code, application.error().message,
-                       application.error().details);
+        return failure(application.error());
       }
       switch (application.value().status) {
       case SceneRuntimePoseApplicationStatus::kCommitted:
@@ -8327,17 +8376,19 @@ private:
           publish_results();
         } catch (...) {
         }
-        return failure(
-            "scene_runtime_pose_latch_result_invalid",
-            "before-planning pose projector returned a non-latched status");
+        link::ErrorDetailsScenePoseT details;
+        details.status =
+            std::string(ToString(application.value().status));
+        return failure(core::MakeError("scene_runtime_pose_latch_result_invalid",
+                                       std::move(details)));
       }
       {
         auto updated = *candidate.replay;
         updated.application = application.value();
         updated.publication_generation.reset();
         if (!scene_runtime_owner_.StorePoseReplayIfCurrent(updated))
-          return failure("scene_runtime_observer_session_stale",
-                         "observer session changed during pose latching");
+          return failure(
+              core::MakeError("scene_runtime_observer_session_stale"));
         *candidate.replay = std::move(updated);
       }
       if (application.value().status !=
@@ -8352,15 +8403,14 @@ private:
     const auto final_projection = scene_owner_.CurrentProjectionRevision();
     if (final_projection != result.projection_revision) {
       return failure(
-          "scene_runtime_pose_projection_changed",
-          "logical-scene projection changed while pose latching completed");
+          core::MakeError("scene_runtime_pose_projection_changed"));
     }
     {
       const auto current = scene_runtime_owner_.Snapshot();
       if (!current.runtime_identity ||
           *current.runtime_identity != runtime_identity)
-        return failure("scene_runtime_observer_session_stale",
-                       "runtime changed during pose latching");
+        return failure(
+            core::MakeError("scene_runtime_observer_session_stale"));
     }
     return core::Result<BeforePlanningLatchResult>::Ok(std::move(result));
   }
@@ -8377,7 +8427,9 @@ private:
         } catch (const core::TypedError &) {
           throw;
         } catch (const std::exception &error) {
-          throw core::RequestInvalid("command", "invalid", error.what());
+          throw core::TypedError(
+              BoundaryErrorOf<link::ErrorDetailsInvalidRequestT>(
+                  error, core::kErrorRequestInvalidCode));
         }
       }();
       if (RequiresCurrentPackageGeneration(command.kind)) {
@@ -8393,9 +8445,7 @@ private:
               command.request_key.has_value()) {
             reply.Send(ApplyDetailedErrorResponse(command, error.error()));
           } else {
-            reply.Refuse(error.error().code,
-                                                  error.error().message,
-                                                  error.error().details);
+            reply.Refuse(error.error());
           }
           return false;
         }
@@ -8409,7 +8459,7 @@ private:
                     command.expected_current_retained_bundle_id.has_value() &&
                     command.expected_current_graph_revision.has_value() &&
                     command.expected_admission_generation.has_value(),
-                "decoded candidate preview lacks its exact selection");
+          "command.candidate_preview", core::ProblemKind::incomplete);
         try {
           const auto active = plan_source_.ReadCurrentPlan();
           const auto &current_pointer = active.active_publication.request;
@@ -8418,17 +8468,20 @@ private:
               current_pointer.candidate_graph_revision !=
                   *command.expected_current_graph_revision) {
             reply.Refuse(
-                    "deployment_candidate_current_changed",
-                    "Manager current Deployment changed before preview");
+                core::MakeError("deployment_candidate_current_changed"));
             return false;
           }
-          const auto current_bundle = verified_package_.get_verified(
-              current_pointer.candidate_retained_bundle_id);
+          const auto current_bundle =
+              UnderBoundaryCode("deployment_candidate_rejected", [&] {
+                return verified_package_.get_verified(
+                    current_pointer.candidate_retained_bundle_id);
+              });
           const auto candidate_bundle =
-              verified_package_.get_verified(
-                  *command.candidate_retained_bundle_id);
-          Require(
-              current_bundle != nullptr && candidate_bundle != nullptr &&
+              UnderBoundaryCode("deployment_candidate_rejected", [&] {
+                return verified_package_.get_verified(
+                    *command.candidate_retained_bundle_id);
+              });
+          Require(current_bundle != nullptr && candidate_bundle != nullptr &&
                   current_bundle->retained_bundle_id() ==
                       current_pointer.candidate_retained_bundle_id &&
                   current_bundle->value().cell_graph.graph_revision ==
@@ -8437,17 +8490,11 @@ private:
                       *command.candidate_retained_bundle_id &&
                   candidate_bundle->value().cell_graph.graph_revision ==
                       *command.candidate_graph_revision,
-              "candidate preview could not resolve exact compatible graphs");
+          "command.candidate_preview", core::ProblemKind::mismatch);
           if (candidate_bundle->value().cell_graph.cell_id !=
               current_bundle->value().cell_graph.cell_id) {
             reply.Refuse(
-                    "deployment_candidate_cell_mismatch",
-                    "The compiled Deployment targets runtime '" +
-                        candidate_bundle->value().cell_graph.cell_id.value() +
-                        "', but this runtime owns cell '" +
-                        current_bundle->value().cell_graph.cell_id.value() +
-                        "'. Prepare the portable Scenario for this runtime; "
-                        "foreign-runtime compiled artifacts cannot be installed.");
+                core::MakeError("deployment_candidate_cell_mismatch"));
             return false;
           }
           const auto host_continuity =
@@ -8455,18 +8502,14 @@ private:
                   *current_bundle, *candidate_bundle, verified_package_);
           if (!host_continuity.ok()) {
             const auto &error = host_continuity.error();
-            reply.Refuse(
-                                               error.code, error.message,
-                                               error.details);
+            reply.Refuse(error);
             return false;
           }
           auto collision_rules = verified_package_.CellCollisionRuleChanges(
               *current_bundle, *candidate_bundle);
           if (!collision_rules.ok()) {
             const auto &error = collision_rules.error();
-            reply.Refuse(
-                                               error.code, error.message,
-                                               error.details);
+            reply.Refuse(error);
             return false;
           }
           auto impact = DeploymentApplyImpact(
@@ -8498,7 +8541,8 @@ private:
                   candidate_bundle->value().cell_graph, std::move(impact)));
           TrimPreparedActivations();
         } catch (const std::exception &error) {
-          reply.Refuse(error, "deployment_candidate_rejected");
+          reply.Refuse(BoundaryErrorOf<link::ErrorDetailsValidationProblemT>(
+              error, "deployment_candidate_rejected"));
         }
         return false;
       }
@@ -8510,7 +8554,7 @@ private:
                     command.source_label.has_value() &&
                     command.deployment_candidate_receipt.has_value() &&
                     command.prepared_activation.has_value(),
-                "decoded Apply command lacks its exact selection");
+          "command.apply", core::ProblemKind::incomplete);
         try {
           // Exact replay by request key (contract 1.4) reaches the journal
           // first; the start identity is checked at Headless only (1.6).
@@ -8537,8 +8581,7 @@ private:
                command.prepared_activation->deployment_revision !=
                    *command.deployment_revision)) {
             reply.Send(ApplyKnownNoEffectErrorResponse(
-                    command, "deployment_candidate_receipt_mismatch",
-                    "Apply does not match its exact candidate preview"));
+                command, "deployment_candidate_receipt_mismatch"));
             return false;
           }
           if (!existing.has_value()) {
@@ -8552,16 +8595,13 @@ private:
               !PreparedActivationIsStoredExactly(config_.activation_root,
                                                  *command.prepared_activation)) {
             reply.Send(ApplyKnownNoEffectErrorResponse(
-                    command, "prepared_activation_unverified",
-                    "Apply names no stored, reverified prepared activation "
-                    "equal to its summary"));
+                command, "prepared_activation_unverified"));
             return false;
           }
           if (!existing.has_value()) {
             if (!deployment_candidate_receipts_.Contains(candidate_receipt)) {
               reply.Send(ApplyKnownNoEffectErrorResponse(
-                      command, "deployment_candidate_receipt_unknown",
-                      "Apply receipt was not issued by this Manager owner"));
+                  command, "deployment_candidate_receipt_unknown"));
               return false;
             }
             const auto active = plan_source_.ReadCurrentPlan();
@@ -8575,9 +8615,7 @@ private:
                 current_pointer.candidate_graph_revision !=
                     candidate_receipt.expected_current_graph_revision) {
               reply.Send(ApplyKnownNoEffectErrorResponse(
-                                  command, "deployment_candidate_receipt_stale",
-                                  "Deployment candidate or current graph "
-                                  "changed after preview"));
+                  command, "deployment_candidate_receipt_stale"));
               return false;
             }
             // OD-497 (21) M7: the previewed impact stands. The receipt is
@@ -8591,9 +8629,7 @@ private:
             if (candidate_receipt.destructive_impact &&
                 command.accepted_impact_digest != candidate_receipt.impact_digest) {
               reply.Send(ApplyKnownNoEffectErrorResponse(
-                      command, "confirmation_required",
-                      "Deployment Apply impact requires acknowledgment of its "
-                      "exact preview digest"));
+                  command, "confirmation_required"));
               return false;
             }
           }
@@ -8636,23 +8672,27 @@ private:
           // A terminal replay is a read. Ordinary periodic reconciliation
           // publishes current runtime/source state without extending this
           // command or repeating an Apply effect.
-        } catch (const component_manager::ManagerNamedApplyBusyError &error) {
-          reply.Send(ApplyErrorResponseFromJournalEvidence(command, error, "apply_busy"));
+        } catch (const component_manager::ManagerNamedApplyBusyError &) {
+          reply.Send(ApplyErrorResponseFromJournalEvidence(
+              command, core::MakeError("apply_busy")));
         } catch (const ManagerPackageGenerationRestartRequired &error) {
           PublishPackageRestartRequired();
           // Publishing the package-generation fault is itself externally
           // visible, even when this Apply was never accepted into its journal.
           reply.Send(ApplyDetailedErrorResponse(command, error.error()));
         } catch (const std::exception &error) {
-          reply.Send(ApplyErrorResponseFromJournalEvidence(command, error,
-                                                    "apply_rejected"));
+          reply.Send(ApplyErrorResponseFromJournalEvidence(
+              command,
+              BoundaryErrorOf<link::ErrorDetailsValidationProblemT>(
+                  error, "apply_rejected"),
+              &error));
         }
         return false;
       }
       case CommandKind::kApplyReleaseForNew: {
         // New: release whatever failed Apply still holds the cell.
         Require(command.request_key.has_value() && command.source_label.has_value(),
-                "decoded Apply release for New lacks its request context");
+          "command.apply_release", core::ProblemKind::missing);
         const auto released = named_apply_.ReleaseFailedApplyForNew(
             *command.request_key, *command.source_label);
         reply.Send(CanonicalValue(CanonicalValue::Object{
@@ -8673,29 +8713,30 @@ private:
       case CommandKind::kApplyAcknowledge: {
         Require(command.apply_id.has_value() &&
                     command.apply_generation.has_value(),
-                "decoded Apply status command lacks its durable identity");
+          "command.apply_status", core::ProblemKind::missing);
         const auto status = [&] {
           try {
             return stores_.apply_journal().ReadStatus(
                 *command.apply_id, *command.apply_generation);
           } catch (const std::exception &error) {
             if (command.kind != CommandKind::kApplyAcknowledge) throw;
-            auto cause = core::CauseOf(error, "manager_command_rejected", kManagerProducer);
-            cause.error.details["effect"] = "none";
-            throw core::TypedError(cause.error, std::move(cause.producer));
+            auto cause =
+                BoundaryErrorOf<link::ErrorDetailsComponentActionT>(
+                    error, "manager_command_rejected");
+            core::SetEffectNone(cause);
+            throw core::TypedError(std::move(cause));
           }
         }();
         if (!status.has_value()) {
-          reply.Refuse(
-                              "apply_status_not_found", "Manager Apply identity is unknown",
-                              command.kind == CommandKind::kApplyAcknowledge
-                                  ? std::map<std::string, std::string>{{"effect", "none"}}
-                                  : std::map<std::string, std::string>{});
+          auto error = core::MakeError("apply_status_not_found");
+          if (command.kind == CommandKind::kApplyAcknowledge)
+            core::SetEffectNone(error);
+          reply.Refuse(error);
           return false;
         }
         if (command.kind == CommandKind::kApplyAcknowledge) {
           Require(command.request_key.has_value() && command.source_label.has_value(),
-                  "decoded Apply acknowledgement lacks its request context");
+          "command.apply_acknowledgement", core::ProblemKind::missing);
           named_apply_.AcknowledgeFailedApply(*command.apply_id,
                                               *command.apply_generation,
                                               *command.request_key,
@@ -8710,7 +8751,7 @@ private:
       }
       case CommandKind::kSceneCommit: {
         Require(command.scene_transaction.has_value(),
-                "decoded scene command lacks its transaction");
+          "command.scene_transaction", core::ProblemKind::missing);
         auto transaction = *command.scene_transaction;
         // The Manager's commit time (mesh resolution and the owner commit).
         const auto started = std::chrono::steady_clock::now();
@@ -8730,9 +8771,11 @@ private:
           duration_ms = elapsed_ms();
         } catch (const std::exception &error) {
           // The refusal its reply carries (this command's catch below).
-          const auto cause = ManagerCauseOf(error, "manager_command_rejected");
+          auto cause =
+              BoundaryErrorOf<link::ErrorDetailsComponentActionT>(
+                  error, "manager_command_rejected");
           PublishSceneChange(transaction, elapsed_ms(), "refused",
-                             &cause.error, std::nullopt);
+                             &cause, std::nullopt);
           throw;
         }
         const auto &result = *committed;
@@ -8776,7 +8819,7 @@ private:
             detail::ReadSceneOwnerView(scene_owner_);
         Require(snapshot != nullptr &&
                     snapshot->revision == projection.scene_revision,
-                "logical-scene read crossed a projection revision");
+          "scene.read", core::ProblemKind::stale);
         reply.Send(command.scene_resource_ids.empty()
                 ? SceneOwnerReadResponse(projection, *snapshot)
                 : SceneOwnerReadResponse(
@@ -8786,7 +8829,7 @@ private:
       }
       case CommandKind::kSceneCandidatePreview: {
         Require(command.scene_candidate_preview.has_value(),
-                "decoded scene candidate command lacks its request");
+          "command.scene_candidate_preview", core::ProblemKind::missing);
         reply.Send(SceneCandidatePreviewResponse(
                             scene_owner_.PreviewResolvedSceneCandidate(
                                 *command.scene_candidate_preview)));
@@ -8795,15 +8838,13 @@ private:
       case CommandKind::kScenePoseQuery: {
         Require(command.expected_scene_projection.has_value() &&
                     !command.scene_resource_ids.empty(),
-                "decoded scene pose query lacks its exact selection");
+          "command.scene_pose_query", core::ProblemKind::incomplete);
         // Resolve against the current projection. A newer revision of the
         // same Scene is the latest truth; only a lineage change refuses.
         const auto current = scene_owner_.CurrentProjectionRevision();
         if (!core::ProjectionIsSameOrForwardInLineage(
                 current, *command.expected_scene_projection)) {
-          reply.Refuse(
-                  "scene_projection_changed",
-                  "logical-scene projection changed before pose resolution");
+          reply.Refuse(core::MakeError("scene_projection_changed"));
           return false;
         }
         std::vector<std::pair<core::SceneResourceId, core::Pose3DTO>> poses;
@@ -8812,12 +8853,10 @@ private:
           const auto pose = scene_owner_.GetObjectPose(scene_resource_id);
           if (!pose.ok()) {
             const auto &error = pose.error();
-            reply.Refuse(
-                    error.code.empty() ? "scene_pose_unavailable" : error.code,
-                    error.message.empty()
-                        ? "logical-scene object pose is unavailable"
-                        : error.message,
-                    error.details);
+            if (error.code.empty())
+              reply.Refuse(core::MakeError("scene_pose_unavailable"));
+            else
+              reply.Refuse(error);
             return false;
           }
           poses.emplace_back(scene_resource_id, pose.value());
@@ -8828,8 +8867,7 @@ private:
       case CommandKind::kSceneRuntimeOwnerRead: {
         const auto snapshot = scene_runtime_owner_.Snapshot();
         if (!snapshot.runtime_identity.has_value()) {
-          reply.Refuse("scene_runtime_owner_unavailable",
-                            "scene-runtime owner has no active identity");
+          reply.Refuse(core::MakeError("scene_runtime_owner_unavailable"));
           return false;
         }
         reply.Send(SceneRuntimeOwnerReadResponse(
@@ -8841,36 +8879,30 @@ private:
                     command.pose_source_id.has_value() &&
                     command.pose_source_epoch.has_value() &&
                     !command.pose_observer_bindings.empty(),
-                "decoded scene-runtime observer open lacks identity");
+          "command.scene_runtime_observer_open", core::ProblemKind::incomplete);
         const auto opened = scene_runtime_owner_.OpenPoseObserver(
             {*command.expected_scene_runtime_identity, *command.pose_source_id,
              *command.pose_source_epoch, command.pose_observer_bindings});
         if (opened.refusal.has_value()) {
           switch (*opened.refusal) {
           case PoseObserverOpenRefusal::kIdentityChanged:
-            reply.Refuse(
-                "scene_runtime_identity_changed",
-                "scene-runtime observer targets an inactive runtime");
+            reply.Refuse(core::MakeError("scene_runtime_identity_changed"));
             break;
           case PoseObserverOpenRefusal::kCapacityExhausted:
-            reply.Refuse("scene_runtime_observer_capacity_exhausted",
-                                     "pose observer session capacity is exhausted");
+            reply.Refuse(
+                core::MakeError("scene_runtime_observer_capacity_exhausted"));
             break;
           case PoseObserverOpenRefusal::kRequestConflict:
             reply.Refuse(
-                "scene_runtime_observer_request_conflict",
-                "observer epoch identity was reused with changed "
-                "bindings");
+                core::MakeError("scene_runtime_observer_request_conflict"));
             break;
           case PoseObserverOpenRefusal::kEpochExhausted:
-            reply.Refuse("scene_runtime_observer_epoch_exhausted",
-                                     "pose observer epoch order is exhausted");
+            reply.Refuse(
+                core::MakeError("scene_runtime_observer_epoch_exhausted"));
             break;
           case PoseObserverOpenRefusal::kWriterConflict:
             reply.Refuse(
-                "scene_runtime_pose_writer_conflict",
-                "another observer session already declares the object "
-                "as collision-scene writable");
+                core::MakeError("scene_runtime_pose_writer_conflict"));
             break;
           }
           return false;
@@ -8895,7 +8927,7 @@ private:
                     command.pose_payload_quality.has_value() &&
                     command.pose_eligible.has_value() &&
                     command.pose_payload.has_value(),
-                "decoded scene-runtime observation is incomplete");
+          "command.scene_runtime_observation", core::ProblemKind::incomplete);
         const PoseObservationKey observation_key{*command.pose_source_id,
                                                  *command.pose_object_id,
                                                  *command.pose_policy_id};
@@ -8919,37 +8951,31 @@ private:
         if (admitted.refusal.has_value()) {
           switch (*admitted.refusal) {
           case PoseSessionObservationRefusal::kIdentityChanged:
-            reply.Refuse(
-                "scene_runtime_identity_changed",
-                "pose observation targets an inactive scene runtime");
+            reply.Refuse(core::MakeError("scene_runtime_identity_changed"));
             return false;
           case PoseSessionObservationRefusal::kSessionStale:
-            reply.Refuse("scene_runtime_observer_session_stale",
-                                     "pose observation does not match the "
-                                     "active observer session");
+            reply.Refuse(
+                core::MakeError("scene_runtime_observer_session_stale"));
             return false;
           case PoseSessionObservationRefusal::kNotDeclared:
             reply.Refuse(
-                "scene_runtime_observation_not_declared",
-                "pose observation does not match its registered binding");
+                core::MakeError("scene_runtime_observation_not_declared"));
             return false;
           case PoseSessionObservationRefusal::kRequestConflict:
-            reply.Refuse("scene_runtime_observation_request_conflict",
-                                     "pose observation identity was reused with "
-                                     "changed intent");
+            reply.Refuse(
+                core::MakeError("scene_runtime_observation_request_conflict"));
             return false;
           case PoseSessionObservationRefusal::kExpiryInvalid:
             reply.Refuse(
-                "scene_runtime_observation_expiry_invalid",
-                "pose observation expiry exceeds the int64 clock range");
+                core::MakeError("scene_runtime_observation_expiry_invalid"));
             return false;
           case PoseSessionObservationRefusal::kPolicyBundleMismatch:
             Require(false,
-                    "pose observation has no exact current policy bundle");
+          "scene_runtime.observation.policy_bundle", core::ProblemKind::missing);
           }
         }
         Require(admitted.replay.has_value(),
-                "pose observation replay record was not retained");
+          "scene_runtime.observation.replay", core::ProblemKind::missing);
         auto record = *admitted.replay;
         const bool applied_now = !record.application;
         if (!record.application) {
@@ -8964,14 +8990,13 @@ private:
                   static_cast<std::int64_t>(ElapsedNs()));
             static_cast<void>(
                 scene_runtime_owner_.StorePoseReplayIfCurrent(record));
-            reply.Refuse(application.error().code,
-                                          application.error().message);
+            reply.Refuse(application.error());
             return false;
           }
         }
         if (!scene_runtime_owner_.PoseReplayIsCurrent(record)) {
-          reply.Refuse("scene_runtime_observer_session_stale",
-                                        "observer session changed during pose application");
+          reply.Refuse(
+              core::MakeError("scene_runtime_observer_session_stale"));
           return false;
         }
         if (applied_now && (record.application->status ==
@@ -8988,8 +9013,8 @@ private:
           record.publication_generation =
               PublishSceneRuntime(static_cast<std::int64_t>(ElapsedNs()));
         if (!scene_runtime_owner_.StorePoseReplayIfCurrent(record)) {
-          reply.Refuse("scene_runtime_observer_session_stale",
-                                        "observer session changed during pose publication");
+          reply.Refuse(
+              core::MakeError("scene_runtime_observer_session_stale"));
           return false;
         }
         reply.Send(SceneRuntimeObserveResponse(record.observation, record.acceptance,
@@ -9002,14 +9027,12 @@ private:
         const bool between_nodes =
             command.kind == CommandKind::kSceneRuntimeLatchBetweenNodes;
         Require(command.expected_scene_runtime_identity.has_value(),
-                "decoded scene-runtime latch is incomplete");
+          "command.scene_runtime_latch", core::ProblemKind::incomplete);
         const auto owner = scene_runtime_owner_.Snapshot();
         if (!owner.runtime_identity.has_value() ||
             *owner.runtime_identity !=
                 *command.expected_scene_runtime_identity) {
-          reply.Refuse(
-                  "scene_runtime_identity_changed",
-                  "before-planning pose latch targets an inactive runtime");
+          reply.Refuse(core::MakeError("scene_runtime_identity_changed"));
           return false;
         }
         const auto result = LatchBeforePlanningObservations(
@@ -9018,8 +9041,7 @@ private:
             between_nodes ? "between_nodes" : "before_planning",
             command.scene_resource_ids);
         if (!result.ok()) {
-          reply.Refuse(result.error().code,
-                                                      result.error().message);
+          reply.Refuse(result.error());
           return false;
         }
         reply.Send(SceneRuntimeBeforePlanningLatchResponse(
@@ -9044,14 +9066,14 @@ private:
       }
     } catch (const ManagerPackageGenerationRestartRequired &error) {
       PublishPackageRestartRequired();
-      reply.Refuse(error.error().code,
-                                            error.error().message,
-                                            error.error().details);
+      reply.Refuse(error.error());
     } catch (const std::exception &error) {
-      reply.Refuse(error, "manager_command_rejected");
+      reply.Refuse(BoundaryErrorOf<link::ErrorDetailsComponentActionT>(
+          error, "manager_command_rejected"));
     } catch (...) {
-      reply.Refuse("manager_command_rejected",
-                                    "unknown Manager command failure");
+      auto refusal = core::MakeError("manager_command_rejected");
+      refusal.producer = std::string(kManagerProducer);
+      reply.Refuse(refusal);
     }
     return false;
   }
@@ -9238,8 +9260,8 @@ private:
 
   [[noreturn]] static void RunStartProjectionUnavailable() {
     throw OperatorAlarmError(
-        "node_environment_projection_unavailable",
-        "the Manager was started without the node environment");
+        core::ProblemError("node_environment", core::ProblemKind::missing)
+            .AsError("node_environment_projection_unavailable"));
   }
 
   /// The runtime root of the Manager's own sections, as Headless's mirror
@@ -9276,7 +9298,7 @@ private:
     try {
       return host_reads_.Host(command, {});
     } catch (const gateway::GatewayError &error) {
-      throw core::TypedError(error.code(), error.what(), {}, error.producer());
+      throw core::TypedError(error.error());
     }
   }
 
@@ -9286,18 +9308,10 @@ private:
     auto reply = HostRead("read_component_model");
     const auto *ok = reply.find_object_member("ok");
     if (ok != nullptr && ok->is_bool() && ok->as_bool()) return reply;
-    std::string code = "execution_command_response_invalid";
-    std::string message = "component model is unavailable";
     if (const auto *error = reply.find_object_member("error");
-        error != nullptr && error->is_object()) {
-      if (const auto *value = error->find_object_member("code");
-          value != nullptr && value->is_string() && !value->as_string().empty())
-        code = value->as_string();
-      if (const auto *value = error->find_object_member("message");
-          value != nullptr && value->is_string() && !value->as_string().empty())
-        message = value->as_string();
-    }
-    throw OperatorAlarmError(code, message);
+        error != nullptr && error->is_object())
+      throw OperatorAlarmError(core::ErrorFromCanonicalValue(*error));
+    throw OperatorAlarmError(core::MakeError("execution_command_response_invalid"));
   }
 
   /// RunReadiness (D3) from the host's component model and control state,
@@ -9343,9 +9357,12 @@ private:
       const auto *latch = model.find_object_member("cell_latch");
       const auto *latched = latch != nullptr ? latch->find_object_member("latched")
                                              : nullptr;
-      if (latched == nullptr || !latched->is_bool())
-        throw OperatorAlarmError("execution_command_response_invalid",
-                                 "component model cell_latch is invalid");
+      if (latched == nullptr || !latched->is_bool()) {
+        throw OperatorAlarmError(
+            core::ProblemError("component_model.cell_latch",
+                               core::ProblemKind::invalid_value)
+                .AsError("execution_command_response_invalid"));
+      }
       return *latch;
     }
     if (kind == "run_readiness") return RunReadinessRead(members, projection);
@@ -9431,11 +9448,10 @@ private:
     const auto *frame = request.l2();
     const auto *row = frame != nullptr ? L2RowOf(frame->body_type()) : nullptr;
     if (row == nullptr) {
-      const link::ExecutionErrorDetailEntryIn invalid{"element", "invalid"};
-      const engine_link::PlainError error(
-          core::kErrorRequestInvalidCode, "the Manager serves only the scene and manager elements",
-          engine_link::kManagerReceiver.producer, {&invalid, 1U});
-      static_cast<void>(engine_link_.SendRefusal(request.request_id(), error.in()));
+      const auto error = engine_link::CodeError(
+          core::kErrorRequestInvalidCode, std::nullopt,
+          engine_link::kManagerReceiver.producer);
+      static_cast<void>(engine_link_.SendRefusal(request.request_id(), error));
       return;
     }
     const bool manager = row->element == "manager";
@@ -9455,7 +9471,9 @@ private:
       } catch (const core::TypedError &) {
         throw;
       } catch (const std::exception &error) {
-        throw core::RequestInvalid("command", "invalid", error.what());
+        throw core::TypedError(
+            BoundaryErrorOf<link::ErrorDetailsInvalidRequestT>(
+                error, core::kErrorRequestInvalidCode));
       }
       auto value = RunStartRead(command.run_start_read, command.run_start_members,
                                 link_projection_.get());
@@ -9468,21 +9486,28 @@ private:
                               ? std::string_view(link_projection_->InstalledEnvironmentDigest())
                               : std::string_view()));
     } catch (const std::exception &error) {
-      reply.Refuse(error, "manager_command_rejected");
+      reply.Refuse(BoundaryErrorOf<link::ErrorDetailsComponentActionT>(
+          error, "manager_command_rejected"));
       return;
     } catch (...) {
-      reply.Refuse("manager_command_rejected", "unknown Manager command failure");
+      auto refusal = core::MakeError("manager_command_rejected");
+      refusal.producer = std::string(kManagerProducer);
+      reply.Refuse(refusal);
       return;
     }
     reply.Send(response);
   }
-  // OD-400: the `scene_changes` section's records, under
-  // scene_changes_mutex_ (a leaf lock, PublishSceneChange). The whole
-  // section always fits one status frame (1 KiB for its envelope).
-  static_assert(detail::kSceneChangesPayloadMaximumBytes + 1024U <=
+  // OD-400 amendment: the sequence of the last scene change record added to
+  // the status board, under scene_changes_mutex_ (a leaf lock, memory only,
+  // PublishSceneChange). One record with its frame envelope always fits one
+  // status frame (C16: the record's bound is derived from the LinkError's
+  // canonical JSON bound).
+  static_assert(SceneChangeFrameMaximumBytes(
+                    detail::kSceneChangeRecordMaximumBytes,
+                    std::tuple_size_v<decltype(core::FormatApplicationStartId({}))>) <=
                 ManagerStatusStream::kMaximumFrameBytes);
   std::mutex scene_changes_mutex_;
-  detail::SceneChangeRing scene_changes_;
+  std::uint64_t scene_change_sequence_{};
   // OD-497 (20) M5: the change mark of the newest scene-runtime read
   // published (PublishSceneRuntime, any producer), read by the reconcile
   // pass (PublishSceneRuntimeIfChanged). A leaf lock, memory only.
@@ -9699,7 +9724,7 @@ private:
       } catch (const std::exception &error) {
         response = CaughtErrorResponse(error, "manager_command_rejected");
       } catch (...) {
-        response = ErrorResponse("manager_command_rejected", "unknown Manager command failure");
+        response = ErrorResponse(core::MakeError("manager_command_rejected"));
       }
       {
         const std::lock_guard lock(run_start_reads_mutex_);
@@ -9755,14 +9780,15 @@ private:
 };
 
 std::uint64_t ParsePeriod(const std::string_view value) {
-  Require(!value.empty(), "reconciliation period cannot be empty");
+  Require(!value.empty(),
+          "config.reconciliation_period", core::ProblemKind::empty);
   std::uint64_t result = 0U;
   for (const char digit : value) {
     Require(digit >= '0' && digit <= '9',
-            "reconciliation period must be decimal");
+          "config.reconciliation_period", core::ProblemKind::invalid_value);
     const auto next = static_cast<std::uint64_t>(digit - '0');
     Require(result <= (std::numeric_limits<std::uint64_t>::max() - next) / 10U,
-            "reconciliation period overflows");
+          "config.reconciliation_period", core::ProblemKind::out_of_range);
     result = result * 10U + next;
   }
   return result;
@@ -9786,7 +9812,8 @@ DaemonConfig ParseArguments(const int argc, char **argv) {
   bool manifest = false;
   bool historian = false;
   for (int index = 1; index < argc; index += 2) {
-    Require(index + 1 < argc, "every option requires one value");
+    Require(index + 1 < argc,
+          "arguments", core::ProblemKind::missing);
     const std::string_view option(argv[index]);
     const std::string value(argv[index + 1]);
     if (option == "--install-root" && !install) {
@@ -9815,7 +9842,8 @@ DaemonConfig ParseArguments(const int argc, char **argv) {
       config.program_runner_liveness_socket = value;
       program_runner_liveness = true;
     } else if (option == "--site-settings" && !site_settings) {
-      Require(!value.empty(), "--site-settings requires one explicit path");
+      Require(!value.empty(),
+          "arguments.site_settings", core::ProblemKind::missing);
       config.site_settings_path = value;
       site_settings = true;
     } else if (option == "--historian-directory" && !historian) {
@@ -9838,15 +9866,13 @@ DaemonConfig ParseArguments(const int argc, char **argv) {
           std::chrono::milliseconds(ParsePeriod(value));
       period = true;
     } else {
-      Fail("unknown or duplicate option " + std::string(option));
+      // The option is named in the path, as its message named it.
+      Fail("arguments." + std::string(option), core::ProblemKind::unknown_member);
     }
   }
-  Require(
-      install && manager && manager_run && execution_state && execution_run &&
+  Require(install && manager && manager_run && execution_state && execution_run &&
           processes,
-      "--install-root, --manager-state-root, --manager-run-root, "
-      "--execution-state-root, --execution-run-root and "
-      "--application-processes are required");
+          "arguments", core::ProblemKind::missing);
   return config;
 }
 
@@ -9857,34 +9883,25 @@ void InstallSignalHandlers() {
   action.sa_flags = 0;
   if (::sigaction(SIGINT, &action, nullptr) != 0 ||
       ::sigaction(SIGTERM, &action, nullptr) != 0) {
-    FailErrno("install Manager daemon stop signal handlers");
+    FailErrno("manager.signal_handlers");
   }
   struct sigaction ignore {};
   ignore.sa_handler = SIG_IGN;
   sigemptyset(&ignore.sa_mask);
   if (::sigaction(SIGPIPE, &ignore, nullptr) != 0) {
-    FailErrno("ignore SIGPIPE in Manager daemon");
+    FailErrno("manager.sigpipe");
   }
 }
 
 } // namespace
 
+/// The one typed startup error as its canonical form: code, reason, details,
+/// producer and outside text. A bootstrap failure has no boundary code (it
+/// escapes to `main`, which logs it and exits 70); the caught failure is
+/// reported as it is.
 std::string EncodeManagerStartupError(const manyforge::core::ErrorDTO &error) {
-  manyforge::content_identity::CanonicalValue::Object details;
-  details.reserve(error.details.size());
-  for (const auto &[key, value] : error.details) {
-    details.emplace_back(key,
-                         manyforge::content_identity::CanonicalValue(value));
-  }
   return manyforge::content_identity::canonical_json(
-      manyforge::content_identity::CanonicalValue(
-          manyforge::content_identity::CanonicalValue::Object{
-              {"code", manyforge::content_identity::CanonicalValue(error.code)},
-              {"details",
-               manyforge::content_identity::CanonicalValue(std::move(details))},
-              {"message",
-               manyforge::content_identity::CanonicalValue(error.message)},
-          }));
+      manyforge::core::ErrorCanonicalValue(error));
 }
 
 } // namespace manyforge::headless
@@ -9903,6 +9920,11 @@ int main(int argc, char **argv) {
     return 70;
   } catch (const manyforge::headless::ManagerPreviousRunError &error) {
     std::cerr << manyforge::headless::EncodeManagerStartupError(error.error())
+              << '\n';
+    return 70;
+  } catch (const manyforge::component_manager::SiteRosDiscoverySettingsError &error) {
+    std::cerr << manyforge::headless::EncodeManagerStartupError(
+        error.AsError("site_settings_ros_discovery_invalid"))
               << '\n';
     return 70;
   } catch (const std::exception &error) {

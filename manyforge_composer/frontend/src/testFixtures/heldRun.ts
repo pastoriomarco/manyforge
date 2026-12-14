@@ -77,7 +77,7 @@ export const heldCatalog: CatalogEntry[] = [{
 
 export function heldOffer(patch: Partial<CycleRecoveryOffer> = {}): CycleRecoveryOffer {
   return {
-    schemaVersion: 'manyforge.cycle_recovery_offer.v6',
+    schemaVersion: 'manyforge.cycle_recovery_offer.v7',
     offerId: digest('e'),
     offerRevision: 1,
     programRunId: 1,
@@ -88,8 +88,8 @@ export function heldOffer(patch: Partial<CycleRecoveryOffer> = {}): CycleRecover
     actions: [],
     reason: {
       code: 'ik_failed',
-      message: 'No IK solution for goal',
-      details: { reason: 'native_ik_no_solution', path: 'goal.position_m[2]' },
+      reason: 'native_ik_no_solution',
+      details: { path: 'goal.position_m[2]' },
       origin: null,
     },
     policy: { allowIntervention: true, maxRetries: 0 },
@@ -107,6 +107,9 @@ export function heldRun(): ProgramRunStatus {
       programRevision: digest('a'),
       programBindingId: digest('c'),
     },
+    error: null,
+    reasonCode: null,
+    origin: null,
     lookAhead: [],
     motionMarks: {},
   } as unknown as ProgramRunStatus;

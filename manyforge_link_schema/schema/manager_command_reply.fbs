@@ -58,9 +58,6 @@ table ReferenceAmbiguityCandidate {
   reference:ReferenceCandidateReference (required);
 }
 
-/// `required_parameters`: always `{}` today (program_reference_validator.cpp:751).
-table ReferenceRequiredParameters {}
-
 /// A diagnostic's `payload`: the members each code writes
 /// (program_reference_validator.cpp emit sites 204, 229, 241, 248, 312, 353,
 /// 508, 558, 570, 584, 661, 764, 805, 826, 872, 899, 909, 977, 1107). The
@@ -80,13 +77,15 @@ table ReferenceDiagnosticPayload {
   expected_direction:IoSignalDirection = null (omittable);
   frame_id:string (omittable);
   identity:string (omittable);
-  message:string (omittable);
   missing_members:[string] (omittable);
   reference_kind:ReferenceKind = null (omittable);
-  required_parameters:ReferenceRequiredParameters (omittable);
   scene_resource_id:string (omittable);
   signal_name:string (omittable);
   target_component_id:string (omittable);
+  /// `signal_type_mismatch`: the signal check's error as a typed cause
+  /// {code, reason} (DEPLOY census F3; program_reference_validator.cpp:353-356),
+  /// replacing the copied `message` (OD-516 (3.2)).
+  cause:ErrorCodeReason (omittable);
 }
 
 /// One reference diagnostic (program_reference_diagnostics.hpp:14-31).
@@ -108,16 +107,13 @@ table ReferenceValidation {
   truncated:bool;
 }
 
-/// A Manager refusal's `error` (ResponseErrorValue MD:2252-2266): details are
-/// always strings (I-163); `reference_validation` only with
-/// `program_reference_validation_failed` (MD:2354-2398, I-164/I-165).
-/// Differs from LinkError (details are text) and ExecutionError (producer
-/// always written, reference_validation).
+/// A Manager refusal's `error` (ResponseErrorValue MD:2252-2266,
+/// manager_daemon.cpp:2498-2512, :9761-9775): the one typed error (OD-516
+/// (3.2): no `message`, no string details map), plus `reference_validation`
+/// only with `program_reference_validation_failed` (MD:2354-2398,
+/// I-164/I-165).
 table ManagerCommandError {
-  code:string (required);
-  details:[TextEntry] (required, json_map);
-  message:string (required);
-  producer:string (required);
+  error:LinkError (required, json_inline);
   reference_validation:ReferenceValidation (omittable);
 }
 
@@ -265,16 +261,17 @@ enum ApplyEffectDisposition : ubyte { known, unknown }
 enum FailedApplyAcknowledgement : ubyte { available, acknowledged, unavailable }
 
 /// The retained failure (MD:2715-2735; ManagerApplyFailureEvidenceDTO
-/// apply_completion.hpp:108-122 without intent_digest).
+/// apply_completion.hpp:108-122 without intent_digest): the failure's typed
+/// error with its typed cause (OD-516 (3.2), C18), replacing `message`,
+/// `cause_code` and the `cause_details` string map (manager_daemon.cpp:2965-2980;
+/// the Apply journal migrates once, OD-518 U). `error` is its own member
+/// (manager_daemon.cpp ApplyStatusResponse; the Composer and Headless read
+/// `failure.error`).
 table ApplyFailure {
-  cause_code:string (required);
-  cause_details:[TextEntry] (required, json_map);
-  code:string (required);
+  error:LinkError (required);
   effect_boundary:ApplyEffectBoundary;
   effect_disposition:ApplyEffectDisposition;
-  message:string (required);
   phase:ApplyProgressPhase;
-  producer:string (required);
 }
 /// `last_progress` (MD:2743-2747).
 table ApplyLastProgress {

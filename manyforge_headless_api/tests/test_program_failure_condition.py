@@ -35,7 +35,7 @@ def _failure_row(
             "operation_revision": 1,
         },
         "resource_ids": resources or ["robot.arm"],
-        "failure": {"code": "planning_failed", "message": "original failure"},
+        "failure": {"code": "planning_failed", "details": {}, "producer": "program_runner"},
         "recovery_class": recovery_class,
         "terminal_facts": (
             [{"kind": "local_failure", "effect": "no_effect"}]
@@ -124,9 +124,12 @@ def _cycle(
         "look_ahead": [],
         "motion_marks": {},
         "active_operation_count": 0,
-        "reason_code": "planning_failed" if failed else None,
-        "message": "original failure" if failed else "",
-        "details": None,
+        "reason_code": None,
+        "error": (
+            {"code": "planning_failed", "details": {}, "producer": "program_runner"}
+            if failed
+            else None
+        ),
         "origin": (
             {"kind": "program_node", "node_instance_id": "move", "owner_api": None}
             if failed
@@ -306,7 +309,7 @@ def test_held_operation_failure_is_active_once(source_and_observer) -> None:
                 "operation_revision": 1,
             },
             "resource_ids": ["robot.arm"],
-            "failure": {"code": "planning_failed", "message": "original failure"},
+            "failure": {"code": "planning_failed", "details": {}, "producer": "program_runner"},
             "resolved_by": None,
         }
     ]
