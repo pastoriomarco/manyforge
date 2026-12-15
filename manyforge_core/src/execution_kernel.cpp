@@ -7044,6 +7044,9 @@ ResetResultDTO ExecutionKernel::reset_after_certified_containment(
   if (!control_command_epoch_matches(expected_epoch)) {
     return ResetResultDTO{false, stale_control_command_error()};
   }
+  // Cleanup has joined the worker. Take its final execution facts while
+  // the prepared session still proves whether dispatch ever happened.
+  auto capture = capture_execution_authority_locked();
   auto retired = retire_prepared_motion_membership();
   if (!retired.ok() &&
       HasReason(retired.error(), ErrorReason::prepared_execution_not_quiescent)) {
@@ -7071,11 +7074,24 @@ ResetResultDTO ExecutionKernel::reset_after_certified_containment(
     if (!control_command_epoch_matches(expected_epoch)) {
       return ResetResultDTO{false, stale_control_command_error()};
     }
+    // The failed retirement retained the session across the unlocked drain.
+    capture = capture_execution_authority_locked();
     retired = retire_prepared_motion_membership();
   }
   if (!retired.ok()) {
     return ResetResultDTO{false, retired.error()};
   }
+  // The execution worker and its completion publication have finished.
+  // Take the final decision before Idle clears the execution and Stop
+  // evidence. Only the addressed owner receives it, with the Reset result.
+  // Lifecycle ordering excludes every writer of recovery_assessment_.
+  capture.captured_at_ns = clock_.now();
+  capture.observed_state = recovery_readiness_tracker_.last_sample();
+  capture.observed_state_qualified =
+      recovery_readiness_tracker_.evaluate(recovery_readiness_policy(), capture.captured_at_ns);
+  auto retirement_recovery = build_recovery_assessment(capture, recovery_assessment_.assessment_revision);
+  if (!recovery_assessment_semantically_differs(recovery_assessment_, retirement_recovery))
+    retirement_recovery.assessment_revision = recovery_assessment_.assessment_revision;
   sm_.retire();
   sm_.set_execution_id(0U);
   clear_active_request_correlation();
@@ -7106,7 +7122,9 @@ ResetResultDTO ExecutionKernel::reset_after_certified_containment(
   recovery_readiness_tracker_.reset();
   planning_reset_requested_.store(false, std::memory_order_release);
   (void)refresh_recovery_assessment_locked("certified_containment_reset_accepted");
-  return ResetResultDTO{true, std::nullopt};
+  return ResetResultDTO{
+      true, std::nullopt,
+      std::make_shared<const KernelRecoveryAssessmentDTO>(std::move(retirement_recovery))};
 }
 
 AcknowledgeCompletedResultDTO ExecutionKernel::acknowledge_completed(
@@ -7361,10 +7379,7 @@ RecoveryReadinessPolicy ExecutionKernel::recovery_readiness_policy() const {
   return policy;
 }
 
-RecoveryAuthorityCapture ExecutionKernel::capture_recovery_authority_locked() {
-  // Caller holds lifecycle_mutex_: every fact below is read once, in the
-  // documented lock order, and cannot be replaced by a concurrent lifecycle
-  // command while captured.
+RecoveryAuthorityCapture ExecutionKernel::capture_execution_authority_locked() {
   RecoveryAuthorityCapture capture;
   capture.control_command_epoch = control_command_epoch_.load(std::memory_order_acquire);
   const auto status = sm_.status();
@@ -7400,6 +7415,14 @@ RecoveryAuthorityCapture ExecutionKernel::capture_recovery_authority_locked() {
       }
     }
   }
+  return capture;
+}
+
+RecoveryAuthorityCapture ExecutionKernel::capture_recovery_authority_locked() {
+  // Caller holds lifecycle_mutex_: every fact below is read once, in the
+  // documented lock order, and cannot be replaced by a concurrent lifecycle
+  // command while captured.
+  auto capture = capture_execution_authority_locked();
   const auto observed_sample = capture_observed_state_evidence(
       execution_backend_.observed_robot_state_publication(), clock_.now(),
       config_.recovery_at_rest_velocity_threshold_rad_s);

@@ -187,6 +187,13 @@ def test_event_pump_ingests_rows_and_progress_from_the_subscription_only() -> No
         deadline = time.monotonic() + 3.0
         while (len(core.ingested) < 2 or not samples) and time.monotonic() < deadline:
             time.sleep(0.01)
+        subscription = execution.__dict__["_followed_subscriptions"][0]
+        assert subscription.committed == 0
+        # The writer catches up while the stream stays idle.
+        core.committed = 1
+        while subscription.committed != 1 and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert subscription.committed == 1
     finally:
         pump.shutdown()
     assert pump.last_error is None

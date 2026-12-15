@@ -124,19 +124,42 @@ def paged_subscription(fake: Any, after_cursor: int) -> Iterator[_PagedSubscript
 
 class _Subscription:
     def __init__(self) -> None:
+        self.committed = 0
         self._changed = Condition()
         self._queue: deque[dict[str, Any]] = deque()
         self._closed = False
+        self._history_room = False
+
+    def history_committed(self, cursor: int) -> None:
+        self.committed = max(self.committed, cursor)
 
     def push(self, message: dict[str, Any]) -> None:
         with self._changed:
-            self._queue.append(message)
+            if message["type"] == "history_room":
+                self._history_room = True
+            else:
+                self._queue.append(message)
             self._changed.notify_all()
 
     def next(self, timeout_s: float) -> dict[str, Any] | None:
         with self._changed:
-            self._changed.wait_for(lambda: self._queue or self._closed, timeout=timeout_s)
+            self._changed.wait_for(
+                lambda: self._history_room or self._queue or self._closed, timeout=timeout_s
+            )
+            if self._closed:
+                return None
+            if self._history_room:
+                self._history_room = False
+                return {"type": "history_room"}
             return self._queue.popleft() if self._queue else None
+
+    def wait_history_room(self, timeout_s: float) -> bool:
+        with self._changed:
+            self._changed.wait_for(lambda: self._history_room or self._closed, timeout=timeout_s)
+            if self._closed or not self._history_room:
+                return False
+            self._history_room = False
+            return True
 
     def close(self) -> None:
         with self._changed:

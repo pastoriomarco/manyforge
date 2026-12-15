@@ -6,6 +6,7 @@ import json
 import logging
 import threading
 from pathlib import Path
+from queue import Empty, Queue
 from typing import Any
 
 import pytest
@@ -15,6 +16,7 @@ from manyforge_headless_api.tests.paged_event_stream import FollowedEventSource
 from manyforge_headless_api.execution import (
     ExecutionCommandClient,
     ExecutionEventPump,
+    StreamedExecutionEvents,
 )
 from manyforge_headless_api.models import (
     FullStopIntentRequest,
@@ -811,6 +813,7 @@ def test_execution_client_verifies_capability_command_preview_receipt(
 
 class _RecordingCore:
     def __init__(self) -> None:
+        self.committed = 0
         self.ingested: list[dict[str, Any]] = []
         self.completed_calls: list[dict[str, Any]] = []
         self.runtime_fault_snapshots: list[dict[str, Any]] = []
@@ -826,6 +829,9 @@ class _RecordingCore:
         if self.alarm_refresh_failure is not None:
             raise self.alarm_refresh_failure
         return {"refreshed": True}
+
+    def committed_operation_sequence(self) -> int:
+        return self.committed
 
     def ingest_operation_event(self, **kwargs: Any) -> dict[str, Any]:
         self.ingested.append(kwargs)
@@ -936,6 +942,92 @@ class _StreamingExecution(_PagedExecution):
             "next_after_sequence": next_sequence,
             "schema_version": "manyforge.execution_event_page.v3",
         }
+
+
+@pytest.mark.parametrize("staged_capacity", [2, StreamedExecutionEvents.MAX_BUFFERED_EVENTS])
+def test_event_pump_resumes_an_ordered_backlog_only_on_history_room(
+    monkeypatch: pytest.MonkeyPatch, staged_capacity: int,
+) -> None:
+    monkeypatch.setattr(StreamedExecutionEvents, "MAX_BUFFERED_EVENTS", staged_capacity)
+
+    class HistoryCore(_RecordingCore):
+        def __init__(self) -> None:
+            super().__init__()
+            self.lock = threading.Lock()
+            self.pending: list[int] = []
+            self.receipts: list[int] = []
+            self.waiting: Queue[int] = Queue()
+            self.refreshed_while_waiting = threading.Event()
+            self.caught_up = threading.Event()
+            self.subscription: Any = None
+
+        def refresh_alarm_sources(self) -> dict[str, Any]:
+            if self.receipts and self.receipts[-1] == 3 and self.pending == [1, 2]:
+                self.refreshed_while_waiting.set()
+            return super().refresh_alarm_sources()
+
+        def ingest_operation_event(self, **row: Any) -> dict[str, Any]:
+            with self.lock:
+                sequence = row["source_sequence"]
+                self.receipts.append(sequence)
+                if len(self.pending) == 2:
+                    self.waiting.put(sequence)
+                    return {"status": "awaiting_room"}
+                self.pending.append(sequence)
+                return super().ingest_operation_event(**row)
+
+        def complete_operation_event_snapshot(self, **kwargs: Any) -> dict[str, Any]:
+            if kwargs["through_source_sequence"] == 9:
+                self.caught_up.set()
+            return super().complete_operation_event_snapshot(**kwargs)
+
+        def commit_pending(self) -> None:
+            with self.lock:
+                self.committed = self.pending[-1]
+                self.pending.clear()
+            self.subscription.push({"type": "history_room"})
+
+        def set_subscription(self, subscription: Any) -> None:
+            self.subscription = subscription
+
+    core = HistoryCore()
+    execution = _StreamingExecution()
+    sequences = [1, 2, 3, 5, 7, 9]
+    for sequence in sequences:
+        execution.append(_event(sequence))
+    pump = ExecutionEventPump(
+        core, execution, application_start_id=_APPLICATION_START_ID, poll_seconds=0.01,
+        set_history_room_subscription=core.set_subscription,
+    )  # type: ignore[arg-type]
+    pump.start()
+    try:
+        assert core.waiting.get(timeout=1.0) == 3
+        assert core.refreshed_while_waiting.wait(timeout=1.0)
+        # Neither the ordinary wake cadence nor incoming stream state/buffered
+        # rows can advance the delivery cursor without a History room signal.
+        with pytest.raises(Empty):
+            core.waiting.get(timeout=0.05)
+        assert all(call["through_source_sequence"] <= 2 for call in core.completed_calls)
+        assert [row["source_sequence"] for row in core.ingested] == [1, 2]
+
+        core.commit_pending()
+        assert core.waiting.get(timeout=1.0) == 7
+        core.commit_pending()
+        assert core.caught_up.wait(timeout=1.0)
+
+        # The final writer commit is reported even though no more rows arrive.
+        core.commit_pending()
+        for _ in range(100):
+            if core.subscription.committed == 9:
+                break
+            threading.Event().wait(0.01)
+        assert core.subscription.committed == 9
+        assert core.receipts == [1, 2, 3, 3, 5, 7, 7, 9]
+        assert [row["source_sequence"] for row in core.ingested] == sequences
+        assert not core.unknown.is_set()
+        assert pump.last_error is None
+    finally:
+        pump.shutdown()
 
 
 class _IdleExecution(FollowedEventSource):

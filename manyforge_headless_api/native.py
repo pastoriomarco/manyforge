@@ -76,7 +76,7 @@ class HeadlessApiConfig:
     # OD-216: the Manager is not answering when its status stream shows no new
     # tick of its main loop for this long (or the stream ended).
     freshness_milliseconds: int = 2_000
-    historian_queue_capacity: int = 1_024
+    historian_queue_capacity: int | None = None
     historian_record_retention: int = 100_000
     # Limits connecting to the Manager's command socket only; a connected
     # command waits for the Manager's answer, ended by the reply or the
@@ -299,6 +299,10 @@ class HeadlessCorePort(Protocol):
         self,
         record: Mapping[str, Any],
     ) -> dict[str, Any]: ...
+
+    def set_operation_room_subscription(self, subscription: Any | None) -> None: ...
+
+    def committed_operation_sequence(self) -> int: ...
 
     def ingest_operation_event(self, **kwargs: Any) -> dict[str, Any]: ...
 
@@ -979,6 +983,12 @@ class NativeHeadlessCore:
             ),
             method="commit_program_model_attempt",
         )
+
+    def set_operation_room_subscription(self, subscription: Any | None) -> None:
+        self._native.set_operation_room_subscription(subscription)
+
+    def committed_operation_sequence(self) -> int:
+        return int(self._native.committed_operation_sequence())
 
     def ingest_operation_event(self, **kwargs: Any) -> dict[str, Any]:
         return self._require_object(

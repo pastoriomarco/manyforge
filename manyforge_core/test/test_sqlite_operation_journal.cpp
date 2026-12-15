@@ -24,6 +24,7 @@
 #include <manyforge_core/types/operation_member_id_json.hpp>
 #include <manyforge_core/types/stop_evidence_policy.hpp>
 #include <manyforge_core/types/typed_error.hpp>
+#include <manyforge_link_schema/schema_json.hpp>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -270,6 +271,18 @@ JournalBatchResult Write(SqliteOperationJournal& journal,
   return journal.WriteBatch(records, records_dropped);
 }
 
+// A test consumer advances only through rows actually read. The next
+// transaction uses this cursor, just like the live journal writer.
+void DeliverHistory(SqliteOperationJournal& journal, std::uint64_t cursor = 0U) {
+  for (;;) {
+    const auto page = journal.ReadOperationalEvents(cursor);
+    ASSERT_TRUE(page.ok());
+    cursor = page.value().next_after_sequence;
+    if (!page.value().has_more) break;
+  }
+  journal.HistoryDeliveredThrough(cursor);
+}
+
 /// One record through the writer's batch path: Ok, or that record's error.
 Result<void> WriteOne(SqliteOperationJournal& journal, JournalRecordPayload payload) {
   const auto result = Write(journal, {std::move(payload)});
@@ -300,6 +313,38 @@ Result<void> Observe(SqliteOperationJournal& journal, const OperationStateDTO& s
                      const RuntimeScaleStatusDTO* scale, const char* reason,
                      std::vector<PreparedMotionDiagnosticsDTO> diagnostics = {}) {
   return WriteOne(journal, StateRecord(state, scale, reason, std::move(diagnostics)));
+}
+
+void ExpectHistoryTransitionPayload(const OperationJournalEventDTO& event,
+                                    const char* record_kind, const char* reason,
+                                    const bool scale_observation, const bool has_scale_status) {
+  SCOPED_TRACE(reason);
+  EXPECT_EQ(event.record_kind, record_kind);
+  namespace ci = manyforge::content_identity;
+  namespace schema = manyforge::link::schema_json;
+  // The host's OperationEvent payload union selects this same generated
+  // table. Read the actual committed payload using the production schema reader.
+  const auto json = ci::parse_canonical_json(event.payload_json);
+  const auto* intent = json.find_object_member("intent");
+  ASSERT_NE(intent, nullptr);
+  const auto* transition = intent->find_object_member("transition_reason");
+  ASSERT_NE(transition, nullptr);
+  EXPECT_EQ(transition->as_string(), reason);
+  const auto* marker = intent->find_object_member("runtime_scale_observation");
+  if (scale_observation) {
+    ASSERT_NE(marker, nullptr);
+    EXPECT_TRUE(marker->as_bool());
+  } else {
+    EXPECT_EQ(marker, nullptr);
+  }
+  const auto* scale = json.find_object_member("runtime_scale_status");
+  ASSERT_NE(scale, nullptr);
+  EXPECT_EQ(!scale->is_null(), has_scale_status);
+  const auto table = schema::TableIndex("HistOperationJournalRecordV11");
+  flatbuffers::FlatBufferBuilder builder;
+  ASSERT_NO_THROW(builder.Finish(schema::FromCanonicalValue(builder, table, json)));
+  const auto* parsed = flatbuffers::GetRoot<flatbuffers::Table>(builder.GetBufferPointer());
+  EXPECT_EQ(schema::CanonicalJson(parsed, table), event.payload_json);
 }
 
 JournalStopEventRow StopRow(const StopEventRecord& record, const bool completed) {
@@ -517,7 +562,7 @@ TEST(SqliteOperationJournalTest,
   ASSERT_FALSE(missing.ok());
   EXPECT_EQ(missing.error().code, "operation_journal_record_invalid");
 
-  const std::vector<PreparedMotionDiagnosticsDTO> diagnostics{PreparedMotionDiagnosticsDTO{
+  std::vector<PreparedMotionDiagnosticsDTO> diagnostics{PreparedMotionDiagnosticsDTO{
       state.participants.front().participant_id,
       Digest('1'),
       MoveId("move.pick"),
@@ -531,6 +576,8 @@ TEST(SqliteOperationJournalTest,
       0.25,
       0.15,
       0.15}};
+  diagnostics.front().trajectory_metrics.peak_tcp_linear_speed_frame = "active_tcp";
+  diagnostics.front().speed_check_frame_role_ids = {"tcp"};
   auto incorrect = diagnostics;
   incorrect.front().admitted_tcp_linear_speed_mps = 0.12;
   EXPECT_FALSE(Observe(journal, state, nullptr,
@@ -548,10 +595,26 @@ TEST(SqliteOperationJournalTest,
   ASSERT_TRUE(
       Observe(journal, observed, nullptr, "subordinate_state_observed").ok());
 
+  auto minimal = diagnostics;
+  minimal.front().requested_tcp_linear_speed_mps.reset();
+  minimal.front().speed_check_frame_role_ids.clear();
+  minimal.front().trajectory_metrics.peak_abs_joint_acceleration_rad_s2.clear();
+  minimal.front().trajectory_metrics.peak_tcp_linear_speed_mps.reset();
+  minimal.front().trajectory_metrics.peak_tcp_linear_speed_frame.reset();
+  minimal.front().trajectory_metrics.cartesian_fidelity_metrics.reset();
+  const auto other = PreparedMotionState(13U, 12);
+  minimal.front().participant_id = other.participants.front().participant_id;
+  ASSERT_TRUE(Observe(journal, other, nullptr, "subordinate_motion_prepared", minimal).ok());
+
   const auto page = journal.ReadOperationalEvents(0U, kMaximumOperationJournalEventPage);
   ASSERT_TRUE(page.ok()) << ErrorJson(page.error());
-  ASSERT_EQ(page.value().events.size(), 2U);
-  EXPECT_EQ(page.value().events.front().record_kind, "operation_prepared");
+  ASSERT_EQ(page.value().events.size(), 3U);
+  ExpectHistoryTransitionPayload(page.value().events[0], "operation_prepared",
+                                 "subordinate_motion_prepared", false, false);
+  ExpectHistoryTransitionPayload(page.value().events[1], "state_observed",
+                                 "subordinate_state_observed", false, false);
+  ExpectHistoryTransitionPayload(page.value().events[2], "operation_prepared",
+                                 "subordinate_motion_prepared", false, false);
   const auto& payload = page.value().events.front().payload_json;
   EXPECT_NE(payload.find("\"prepared_motion_diagnostics\":[{"), std::string::npos);
   EXPECT_NE(payload.find("\"move_id\":\"move.pick\""), std::string::npos);
@@ -573,10 +636,30 @@ TEST(SqliteOperationJournalTest,
     return recovered.ReadOperationalEvents(0U, kMaximumOperationJournalEventPage);
   }();
   ASSERT_TRUE(reopened.ok()) << ErrorJson(reopened.error());
-  ASSERT_EQ(reopened.value().events.size(), 2U);
+  ASSERT_EQ(reopened.value().events.size(), 3U);
   EXPECT_EQ(reopened.value().events.front().record_kind, "operation_prepared");
   EXPECT_NE(reopened.value().events.front().payload_json.find("\"prepared_motion_diagnostics\":[{"),
             std::string::npos);
+}
+
+TEST(SqliteOperationJournalTest, HistoryReadsTheFinalPneumaticFailureFlag) {
+  ScopedTemporaryDirectory temporary;
+  SqliteOperationJournal journal(temporary.path() / "pneumatic.sqlite3", CellId("cell.test"));
+  ASSERT_TRUE(journal.BeginStart(kJournalStartId, 1, 8U).ok());
+  auto state = OperationState(12U, OperationStateKind::kFailed, 10);
+  auto& participant = state.participants.front();
+  participant.terminal_error =
+      MakeError("execution_aborted", ErrorReason::pneumatic_delivery_not_confirmed);
+  participant.pneumatic_transaction_final = true;
+  ASSERT_TRUE(Observe(journal, state, nullptr, "subordinate_state_observed").ok());
+
+  const auto page = journal.ReadOperationalEvents(0U, 1U);
+  ASSERT_TRUE(page.ok()) << ErrorJson(page.error());
+  ASSERT_EQ(page.value().events.size(), 1U);
+  const auto& event = page.value().events.front();
+  EXPECT_NE(event.payload_json.find("\"pneumatic_transaction_final\":true"), std::string::npos);
+  ExpectHistoryTransitionPayload(event, "state_observed", "subordinate_state_observed",
+                                 false, false);
 }
 
 TEST(SqliteOperationJournalTest, AcceptedMotionRecordsAbsoluteGoalFrameAndRobotQualifier) {
@@ -742,6 +825,31 @@ TEST(SqliteOperationJournalTest, TypedControlScaleAndStopRecordsRoundTripAsTermi
                                                                state, scale_status})
                     .ok());
 
+    auto scaled = state;
+    scaled.updated_at_ns = 13;
+    ASSERT_TRUE(Observe(journal, scaled, &scale_status, "subordinate_state_observed").ok());
+    auto observation = StateRecord(scaled, &scale_status, "runtime_scale_status_observed");
+    observation.runtime_scale_observation = true;
+    ASSERT_TRUE(WriteOne(journal, std::move(observation)).ok());
+    auto failed_status = scale_status;
+    failed_status.state = RuntimeScaleApplicationState::kFailed;
+    failed_status.participants.front().state = RuntimeScaleApplicationState::kFailed;
+    failed_status.participants.front().error =
+        MakeError(ErrorCode::kInvariantViolation, ErrorReason::runtime_scale_status_identity_mismatch);
+    auto failed = StateRecord(scaled, &failed_status, "runtime_scale_status_identity_mismatch");
+    failed.runtime_scale_observation = true;
+    ASSERT_TRUE(WriteOne(journal, std::move(failed)).ok());
+
+    const auto transitions = journal.ReadOperationalEvents(0U, kMaximumOperationJournalEventPage);
+    ASSERT_TRUE(transitions.ok()) << ErrorJson(transitions.error());
+    ASSERT_EQ(transitions.value().events.size(), 6U);
+    ExpectHistoryTransitionPayload(transitions.value().events[3], "state_observed",
+                                   "subordinate_state_observed", false, true);
+    ExpectHistoryTransitionPayload(transitions.value().events[4], "state_observed",
+                                   "runtime_scale_status_observed", true, true);
+    ExpectHistoryTransitionPayload(transitions.value().events[5], "state_observed",
+                                   "runtime_scale_status_identity_mismatch", true, true);
+
     state.operation_revision = OperationRevision(3U);
     state.state = OperationStateKind::kStopping;
     state.participants.front().state = OperationStateKind::kStopping;
@@ -760,9 +868,7 @@ TEST(SqliteOperationJournalTest, TypedControlScaleAndStopRecordsRoundTripAsTermi
     journal.Close();
   }
 
-  // Read the stored rows back (no reopening adopts them): the acceptance, the
-  // Stop acceptance and the newest state remain; control and scale rows are
-  // coalesced into the newest state, which the snapshot names.
+  // Without a consumer every control and scale row remains alongside the snapshot.
   RawJournal raw(database);
   const auto kinds = raw.Rows("SELECT record_kind FROM journal_records ORDER BY sequence");
   ASSERT_GE(kinds.size(), 3U);
@@ -873,7 +979,7 @@ TEST(SqliteOperationJournalTest, CleanupFaultAndStopProjectionKeepCausalRevision
                         .ok());
         const auto events = journal.ReadOperationalEvents(0U, 32U);
         ASSERT_TRUE(events.ok());
-        EXPECT_LE(events.value().events.size(), 3U);
+        EXPECT_EQ(events.value().events.size(), 4U);
         journal.Close();
       }
       // The stored snapshot keeps the causally newer revision whichever
@@ -1127,6 +1233,7 @@ TEST(SqliteOperationJournalTest,
     SqliteOperationJournal journal(database, cell_id, 2U);
     ASSERT_TRUE(journal.BeginStart(kJournalStartId, 1, 2U).ok());
     for (std::uint64_t cycle = 1U; cycle <= 8U; ++cycle) {
+      DeliverHistory(journal);
       const std::uint64_t operation_id = 3000U + cycle;
       auto state = OperationState(operation_id, OperationStateKind::kExecuting,
                                   static_cast<std::int64_t>(cycle * 10U));
@@ -1525,6 +1632,7 @@ TEST(SqliteOperationJournalTest, InterruptRuleStateUsesBoundedHistory) {
                                  2U);
   ASSERT_TRUE(journal.BeginStart(kJournalStartId, 0, 2U).ok());
   for (std::uint64_t index = 0U; index < 5U; ++index) {
+    DeliverHistory(journal);
     ASSERT_TRUE(RuleChanged(journal, GlobalRuleChange(index % 2U ? IoGlobalRuleState::kClear
                                                                   : IoGlobalRuleState::kTripped,
                                                       static_cast<TimePoint>(index)))
@@ -1665,7 +1773,7 @@ TEST(SqliteOperationJournalTest, CommonCommandIdentityUsesOneNeutralStoredShape)
     EXPECT_EQ(participant.find_object_member("controller_goal_generation"), nullptr);
   }
 }
-TEST(SqliteOperationJournalTest, RuleEvidenceSurvivesRealJournalCoalescing) {
+TEST(SqliteOperationJournalTest, RuleEvidenceSurvivesDeliveredRowCompaction) {
   ScopedTemporaryDirectory temporary;
   const auto database = temporary.path() / "rule-evidence.sqlite3";
   auto state = OperationState(40U, OperationStateKind::kStopped, 10);
@@ -1678,14 +1786,17 @@ TEST(SqliteOperationJournalTest, RuleEvidenceSurvivesRealJournalCoalescing) {
     for (auto disposition : {IoRuleArbitrationDispositionDTO::kQueued, IoRuleArbitrationDispositionDTO::kSuperseded}) {
       state.participants.front().io_rule_outcomes.front().arbitration_disposition = disposition;
       state.updated_at_ns += 1;
+      DeliverHistory(journal);
       ASSERT_TRUE(Observe(journal, state, nullptr, "rule_evidence_observed").ok());
     }
     const auto events = journal.ReadOperationalEvents(0U, 8U);
     ASSERT_TRUE(events.ok()); ASSERT_EQ(events.value().events.size(), 2U);
+    ExpectHistoryTransitionPayload(events.value().events.back(), "state_observed",
+                                   "rule_evidence_observed", false, false);
     const auto payload = manyforge::content_identity::parse_canonical_json(events.value().events.back().payload_json);
     EXPECT_EQ(payload.find_object_member("api_version")->as_string(), "manyforge.operation_journal_record.v11");
   }
-  // After coalescing, the one stored current record still carries the newest
+  // After delivery, the one stored current record still carries the newest
   // rule evidence exactly; read back from the row, not through a reopen.
   RawJournal raw(database);
   const auto rows = raw.Rows(
@@ -1709,7 +1820,7 @@ TEST(SqliteOperationJournalTest, RuleEvidenceSurvivesRealJournalCoalescing) {
 }  // namespace
 
 namespace {
-TEST(SqliteOperationJournalTest, TakeoverDecisionSurvivesCoalescingWithExactCause) {
+TEST(SqliteOperationJournalTest, TakeoverDecisionSurvivesDeliveredRowCompactionWithExactCause) {
   for (const auto path :
        {MotionTakeoverPathDTO::kMovingReplacement, MotionTakeoverPathDTO::kSpringBackHold,
         MotionTakeoverPathDTO::kOrdinaryContainment}) {
@@ -1746,11 +1857,14 @@ TEST(SqliteOperationJournalTest, TakeoverDecisionSurvivesCoalescingWithExactCaus
           state.state = OperationStateKind::kCompleted;
           state.participants.front().state = OperationStateKind::kCompleted;
         }
+        DeliverHistory(journal);
         ASSERT_TRUE(Observe(journal, state, nullptr, "takeover_observed").ok());
       }
       const auto events = journal.ReadOperationalEvents(0U, 8U);
       ASSERT_TRUE(events.ok());
       ASSERT_EQ(events.value().events.size(), 2U);
+      ExpectHistoryTransitionPayload(events.value().events.back(), "state_observed",
+                                     "takeover_observed", false, false);
       const auto accepted = manyforge::content_identity::parse_canonical_json(
           events.value().events.front().payload_json);
       EXPECT_EQ(
@@ -1959,6 +2073,8 @@ TEST(SqliteOperationJournalTest, FinishedStopEventsKeepTheNewest64) {
           CompletedStopEvent(accepted, static_cast<std::int64_t>(event) * 10 + 5), true));
     }
     ASSERT_TRUE(Write(journal, std::move(rows)).failures.empty());
+    DeliverHistory(journal);
+    ASSERT_TRUE(RuleChanged(journal, GlobalRuleChange(IoGlobalRuleState::kClear, 2000)).ok());
   }
   RawJournal raw(database);
   EXPECT_EQ(raw.Rows("SELECT COUNT(*),COUNT(DISTINCT stop_event_id),MIN(stop_event_id),"
@@ -1980,6 +2096,7 @@ TEST(SqliteOperationJournalTest, AcceptanceWithoutCompletionIsDroppedOnceTheRing
     SqliteOperationJournal journal(database, CellId("cell.1"), 8U);
     ASSERT_TRUE(journal.BeginStart(kJournalStartId, 1, 8U).ok());
     for (std::uint64_t event = 1U; event <= 100U; ++event) {
+      DeliverHistory(journal);
       ASSERT_TRUE(
           StopAccepted(journal, AcceptedStopEvent(event, static_cast<std::int64_t>(event) * 10))
               .ok())
@@ -2099,12 +2216,8 @@ TEST(SqliteOperationJournalTest, StopStateRowsAreRecordedWithTheirReasons) {
       const auto page = journal.ReadOperationalEvents(0U);
       ASSERT_TRUE(page.ok()) << ErrorJson(page.error());
       const auto& row = page.value().events.back();
-      EXPECT_EQ(row.record_kind, "state_observed");
+      ExpectHistoryTransitionPayload(row, "state_observed", reason, false, false);
       const auto payload = manyforge::content_identity::parse_canonical_json(row.payload_json);
-      EXPECT_EQ(payload.find_object_member("intent")
-                    ->find_object_member("transition_reason")
-                    ->as_string(),
-                current);
       const auto* operation = payload.find_object_member("operation_state");
       EXPECT_EQ(operation->find_object_member("stop_event_id")->as_number(), 7.0);
       const auto* stop = operation->find_object_member("participants")
@@ -2225,6 +2338,43 @@ TEST(SqliteOperationJournalTest, EveryRowCarriesTheParticipantStopMember) {
   return raw.Rows(sql).front().front().value_or("");
 }
 
+TEST(SqliteOperationJournalTest, CompletionAndAcknowledgmentSurviveTogetherUntilDelivered) {
+  ScopedTemporaryDirectory directory;
+  SqliteOperationJournal journal(directory.path() / "completion.sqlite3", CellId("cell.test"));
+  ASSERT_TRUE(journal.BeginStart(kJournalStartId, 1, 8U).ok());
+  const auto accepted = AcceptedRecord(1U, 10);
+  const auto completed = CompletedState(accepted.state);
+  auto acknowledged = completed;
+  acknowledged.operation_revision = OperationRevision(2U);
+  ++acknowledged.updated_at_ns;
+  const OperationControlRequestDTO request{
+      PublicRequestContextDTO{TestRequestKey("request.completion.ack"), "operator.fixture"},
+      completed.operation_id, completed.operation_revision, std::nullopt};
+  const OperationControlAcceptedDTO ack{
+      request.request_context.request_key, RequestReplayStatusDTO::kAcceptedNew,
+      completed.operation_id, completed.operation_revision, OperationControlKind::kAcknowledgeCompleted,
+      acknowledged.operation_revision, acknowledged.updated_at_ns};
+  ASSERT_TRUE(Write(journal, {accepted, StateRecord(completed, nullptr, "subordinate_completed"),
+                              JournalControlAccepted{request, ack, acknowledged}}).failures.empty());
+  const auto page = journal.ReadOperationalEvents(0U);
+  ASSERT_TRUE(page.ok());
+  ASSERT_EQ(page.value().events.size(), 3U);
+  EXPECT_EQ(page.value().events[1].record_kind, "state_observed");
+  EXPECT_EQ(page.value().events[2].record_kind, "control_accepted");
+  journal.HistoryDeliveredThrough(page.value().events[0].sequence);
+  ASSERT_TRUE(Write(journal, {AcceptedRecord(2U, 20)}).failures.empty());
+  const auto waiting = journal.ReadOperationalEvents(1U);
+  ASSERT_TRUE(waiting.ok());
+  ASSERT_EQ(waiting.value().events.size(), 3U);
+  EXPECT_EQ(waiting.value().events.front().sequence, 2U);
+  journal.HistoryDeliveredThrough(page.value().next_after_sequence);
+  ASSERT_TRUE(Write(journal, {AcceptedRecord(3U, 30)}).failures.empty());
+  const auto retained = journal.ReadOperationalEvents(1U);
+  ASSERT_TRUE(retained.ok());
+  ASSERT_EQ(retained.value().events.size(), 3U);
+  EXPECT_EQ(retained.value().events.front().sequence, 3U);  // live snapshot
+}
+
 // The writer removes old finished operations from its own memory; an
 // operation whose written state is not terminal is never removed. Every
 // third operation never finishes; the others finish one batch later.
@@ -2238,6 +2388,7 @@ TEST(SqliteOperationJournalTest, CompactionNeverRemovesAnUnfinishedOperation) {
     SqliteOperationJournal journal(database, CellId("cell.1"));
     ASSERT_TRUE(journal.BeginStart(kJournalStartId, 1, kMaximumOperationJournalHistory).ok());
     std::vector<OperationStateDTO> finishing;
+    std::uint64_t cursor = 0U;
     for (std::uint64_t first = 0U; first < kOperations; first += kPerBatch) {
       std::vector<JournalRecordPayload> batch;
       for (std::uint64_t index = first; index < std::min(kOperations, first + kPerBatch);
@@ -2252,7 +2403,10 @@ TEST(SqliteOperationJournalTest, CompactionNeverRemovesAnUnfinishedOperation) {
           finishing.erase(finishing.begin());
         }
       }
+      const auto written = batch.size();
       ASSERT_TRUE(Write(journal, std::move(batch)).failures.empty());
+      DeliverHistory(journal, cursor);
+      cursor += written;
     }
     std::vector<JournalRecordPayload> rest;
     for (const auto& state : finishing)
@@ -2294,6 +2448,7 @@ TEST(SqliteOperationJournalTest, AfterALostRecordUnfinishedOperationsAreBoundedO
         RawJournal raw(database);
         EXPECT_EQ(Scalar(raw, "SELECT COUNT(*) FROM operation_snapshots"), "6");
       }
+      DeliverHistory(journal);
       if (!dropped) {
         auto invalid = OperationState(106U, OperationStateKind::kExecuting, 200);
         invalid.participants.clear();
@@ -2570,6 +2725,8 @@ TEST(SqliteOperationJournalTest, ReleasedClaimsKeepTheNewest64AndUnreleasedClaim
           CompletedStopEvent(accepted, static_cast<std::int64_t>(event) * 10 + 5), true));
     }
     ASSERT_TRUE(Write(journal, std::move(rows)).failures.empty());
+    DeliverHistory(journal);
+    ASSERT_TRUE(RuleChanged(journal, GlobalRuleChange(IoGlobalRuleState::kClear, 2000)).ok());
     RawJournal raw(database);
     // Claims 38..101 keep both rows; 2..37 are gone.
     EXPECT_EQ(raw.Rows(claim_rows), (std::vector<std::vector<std::optional<std::string>>>{

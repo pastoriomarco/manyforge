@@ -10,7 +10,7 @@ the target queries.
 from __future__ import annotations
 
 import copy
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 import hashlib
 import json
 import math
@@ -660,6 +660,93 @@ def test_internal_program_run_stop_uses_one_exact_priority_request(
         assert facts["ok"] is True and facts["program_run_hold"] is None, facts
         stack.wait_authoring_admission(expected_allowed=True)
         assert CellAdmissionClient(run_root).get()["authoring_allowed"] is True
+
+
+def test_committed_history_compacts_the_live_operation_journal(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    with (
+        _managed_cell(monkeypatch) as stack,
+        HeadlessHttpClient(stack.base_url) as headless,
+    ):
+        execution = HostProbe(stack.execution_run_root, timeout_seconds=3.0)
+        status = execution.diagnostics()["status"]
+
+        def submit_gripper(label: str, position: float) -> int:
+            request = _direct_control_gripper_operation(
+                status, label=label, position=position
+            )
+            reply = execution.submit(
+                OperationIntentRequest.model_validate(request),
+                trusted_principal_id="test",
+            )
+            assert reply["ok"] is True, reply
+            return reply["accepted"]["operation_id"]
+
+        operation_id = submit_gripper("history-compaction-first", 0.004)
+        terminal = _wait_terminal(headless, operation_id, stack.application_start_id)
+        assert terminal["operation"]["state"] == "completed", terminal
+        _wait_retired(execution, operation_id)
+
+        # A committed History event identifies the exact native row that
+        # must leave the journal after the pump returns the commit position.
+        deadline = time.monotonic() + 10.0
+        while True:
+            page = headless.history(params=(
+                ("application_start_id", stack.application_start_id),
+                ("operation_id", str(operation_id)),
+                ("event_types", "operation_executing"),
+            ))
+            if page["events"]:
+                summary = page["events"][0]
+                break
+            assert time.monotonic() < deadline, page
+            time.sleep(0.05)
+
+        detail = headless.history_detail(summary["sequence"])["event"]["payload"]
+        assert detail["record_kind"] == "state_observed", detail
+        assert detail["operation_id"] == operation_id, detail
+        sequence = detail["native_sequence"]
+
+        # Compaction runs on a journal write. Keep supplying batches until
+        # the writer has used the position returned by the live pump.
+        journal_path = stack.execution_state_root / "operation-journal.sqlite3"
+        deadline = time.monotonic() + 10.0
+        next_move = 0
+        movement: int | None = None
+        with closing(sqlite3.connect(f"{journal_path.as_uri()}?mode=ro", uri=True)) as journal:
+            while True:
+                remaining, anchors = journal.execute(
+                    """
+                    SELECT
+                        (SELECT COUNT(*) FROM journal_records WHERE sequence = ?),
+                        (SELECT COUNT(*) FROM operation_snapshots AS snapshot
+                         JOIN journal_records AS record ON record.sequence = snapshot.snapshot_sequence
+                         WHERE snapshot.operation_id = ? AND snapshot.state = 'completed')
+                    """,
+                    (sequence, operation_id),
+                ).fetchone()
+                if movement is not None:
+                    projection = execution.read(movement)
+                    if projection["resident"] is False:
+                        assert projection["operation"]["state"] == "completed", projection
+                        movement = None
+                compacted = remaining == 0 and anchors == 1
+                if movement is None and compacted:
+                    break
+                assert time.monotonic() < deadline, (
+                    sequence, operation_id, remaining, anchors, movement,
+                )
+                if movement is None:
+                    movement = submit_gripper(
+                        f"history-compaction-followup-{next_move}",
+                        0.002 if next_move % 2 == 0 else 0.004,
+                    )
+                    next_move += 1
+                time.sleep(0.05)
+
+        # The same row remains available from History after journal compaction.
+        assert headless.history_detail(summary["sequence"])["event"]["payload"] == detail
 
 
 def test_events_sample_live_progress_without_durable_progress_records(

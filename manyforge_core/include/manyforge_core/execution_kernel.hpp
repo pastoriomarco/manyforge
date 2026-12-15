@@ -758,6 +758,7 @@ class ExecutionKernel : public IResolvedParticipantExecutionEngine,
   void expire_planning_deadline();
 
   // Recovery authority internals.
+  RecoveryAuthorityCapture capture_execution_authority_locked();
   RecoveryAuthorityCapture capture_recovery_authority_locked();
   Result<void> apply_acknowledge_and_continue_locked(const std::string& principal_id,
                                                      const std::string& reason);

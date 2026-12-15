@@ -67,8 +67,8 @@ if(BUILD_TESTING)
   find_package(GTest QUIET)
   if(GTest_FOUND)
     include(GoogleTest)
-    # Each test process runs in its own ROS domain (Fast DDS #6599);
-    # same launcher as the planning backend's tests.
+    # Give each test process its own ROS domain so parallel tests and
+    # other local ROS processes cannot discover its nodes.
     find_program(MANYFORGE_RUN_RMW_ISOLATED run_rmw_isolated
       PATHS ENV AMENT_PREFIX_PATH
       PATH_SUFFIXES lib/rmw_test_fixture_implementation
@@ -127,6 +127,11 @@ if(BUILD_TESTING)
               $<TARGET_FILE:test_od55_motion_leaf_timing>
               --gtest_filter=Od55LeafTiming.CancelStampUsesClockAfterLeafSendReturns)
     set_tests_properties(od55_cancel_leaf_stamp PROPERTIES TIMEOUT 15)
+    add_test(NAME od582_terminal_before_cancel_admission
+      COMMAND ${CMAKE_CROSSCOMPILING_EMULATOR}
+              $<TARGET_FILE:test_od55_motion_leaf_timing>
+              --gtest_filter=Od55LeafTiming.ExactTerminalResultClosesCancelBeforeSdkSend)
+    set_tests_properties(od582_terminal_before_cancel_admission PROPERTIES TIMEOUT 15)
     add_test(NAME od55_goal_leaf_stop_deadline
       COMMAND ${CMAKE_CROSSCOMPILING_EMULATOR}
               $<TARGET_FILE:test_od55_motion_leaf_timing>

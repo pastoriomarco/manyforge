@@ -1075,8 +1075,8 @@ class StatusView {
         return lk::P2SelectionUnavailableReason::selected_motion_is_stopping;
       case Reason::kSelectionNotHeld:
         return lk::P2SelectionUnavailableReason::selection_not_held;
-      case Reason::kTerminalCleanupPending:
-        return lk::P2SelectionUnavailableReason::terminal_cleanup_pending;
+      case Reason::kAssessmentPending:
+        return lk::P2SelectionUnavailableReason::assessment_pending;
       case Reason::kProgramRunNotRunning:
         break;
     }

@@ -44,6 +44,7 @@ struct JournalOperationState final {
   std::optional<RuntimeScaleStatusDTO> scale_status;
   const char* transition_reason{};
   std::vector<PreparedMotionDiagnosticsDTO> prepared_motion_diagnostics;
+  bool runtime_scale_observation{};
 };
 
 /// `runtime_scale_accepted`.
@@ -93,8 +94,7 @@ struct JournalRecord final {
   /// Stop-lane record (Stop rows, Stop captures): a failure is logged with
   /// its row and does not set the journal write fault.
   bool stop_lane{};
-  /// Not written: a later state of the same operation superseded it in the
-  /// queue, or its Stop ring slot was overwritten before the copy.
+  /// The Stop ring slot was overwritten before the copy.
   bool skipped{};
 };
 

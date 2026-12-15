@@ -4083,8 +4083,17 @@ ExecutionCommandSurface::EngineFactOperations(const std::vector<std::uint64_t> &
       engine_fact_recovery_.erase(id);
       continue;  // Gone: no longer pushed.
     }
-    const bool resident = projection.value().resident;
     const auto &state = projection.value().operation;
+    if (!projection.value().resident) {
+      // The last F4 is the Kernel's retirement record. The host may have
+      // missed every publication between a waiting assessment and Reset.
+      engine_fact_recovery_.erase(id);
+      engine_facts::OperationRead row{id, state, false, std::nullopt};
+      if (const auto &recovery = projection.value().retirement_recovery)
+        row.recovery = *recovery;
+      rows.push_back(std::move(row));
+      continue;
+    }
     const std::optional<std::uint64_t> stop =
         state.stop_event_id ? std::optional<std::uint64_t>(state.stop_event_id->value())
                             : std::nullopt;
@@ -4104,7 +4113,7 @@ ExecutionCommandSurface::EngineFactOperations(const std::vector<std::uint64_t> &
                        cached->second.operation_revision != state.operation_revision.value() ||
                        cached->second.stop_event_id != stop || newer_assessment ||
                        std::find(owed.begin(), owed.end(), operation_id) != owed.end();
-    if (stale && resident) {
+    if (stale) {
       // The full assessment (D17), published by this read when it changed.
       // Refused while a Stop's effect is in flight: read again at a later
       // cut (the Stop's end raises the change signal).
@@ -4119,11 +4128,9 @@ ExecutionCommandSurface::EngineFactOperations(const std::vector<std::uint64_t> &
         cached = engine_fact_recovery_.end();
       }
     }
-    engine_facts::OperationRead row{id, state, resident, std::nullopt};
+    engine_facts::OperationRead row{id, state, true, std::nullopt};
     if (cached != engine_fact_recovery_.end()) row.recovery = cached->second.recovery;
     rows.push_back(std::move(row));
-    if (!resident)
-      engine_fact_recovery_.erase(id);
   }
   return rows;
 }

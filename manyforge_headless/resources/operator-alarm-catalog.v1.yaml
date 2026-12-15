@@ -1,6 +1,6 @@
 schema_version: manyforge.operator_alarm_catalog.v1
 catalog_version: 2.13.0
-descriptor_digest: sha256:fff94bd6dc581af1d4289b7ac113addd23794463c20c8afa455c76a36bd54615
+descriptor_digest: sha256:894bbd6a60fd343b5971b2198150b9f35760d0fab459fbf9543346db15bfa241
 definitions:
   - definition_id: manyforge.motion.runtime_collision
     version: 2
@@ -320,22 +320,20 @@ definitions:
   - definition_id: manyforge.runtime.program_runner_loss
     version: 1
     title: Program Runner lost or failed during a run
-    message_template: "The Program Runner stopped answering or failed during a run, and the run was halted. The alarm clears when the Program Runner works again."
+    message_template: "The Program Runner stopped answering or failed during a run, and the run was halted. The alarm stays until ManyForge is started again."
     alarm_class: runtime_health
     priority: high
     priority_rationale: >-
       A running Program was halted because its Program Runner stopped
       answering or failed; the operator must act to continue.
     consequence: >-
-      The run was halted and stays halted until the operator continues or
-      resets it. While the Program Runner does not answer or has failed, the
-      Program cannot be continued. Acknowledgement never gates motion.
+      The run was halted. The loss of the engine link is a latched component
+      fault: it stays until the next application start, and the Program
+      cannot be continued or run meanwhile. Acknowledgement never gates
+      motion.
     operator_response: >-
-      Wait for the alarm to clear: it clears by itself when the Program Runner
-      answers again. Then press Execute to continue the halted Program, and
-      Resume or Run to restart its motion, or Reset the Program. If the alarm
-      stays, stop ManyForge and start it again. Acknowledge the alarm to move
-      it to History.
+      Acknowledge the alarm, then stop ManyForge and start it again; the alarm
+      stays until then. After the start, run the Program again.
     scope_fields: [subject_kind, subject_id, resource_ids]
     set_authority: manyforge.kernel.runtime_fault_condition
     clear_authority: manyforge.kernel.runtime_fault_condition

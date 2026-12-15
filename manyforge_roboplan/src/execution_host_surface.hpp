@@ -11,6 +11,7 @@
 #include "execution_host_typed_values.hpp"
 #include "ros_host_composition.hpp"
 #include "manager_liveness_rpc_internal.hpp"
+#include <manyforge_core/sqlite_operation_journal.hpp>
 #include <manyforge_roboplan/io_output_writer.hpp>
 #include <manyforge_private_stream/engine_link_connection.hpp>
 #include <poll.h>
@@ -734,7 +735,11 @@ private:
           [](flatbuffers::FlatBufferBuilder &fbb, const core::OperationJournalEventDTO &event) {
             return typed_values::WriteOperationEvent(fbb, event);
           },
-          [this](flatbuffers::FlatBufferBuilder &fbb) { return WriteEventStreamProgress(fbb); }},
+          [this](flatbuffers::FlatBufferBuilder &fbb) { return WriteEventStreamProgress(fbb); },
+          [this](const std::uint64_t cursor) {
+            if (auto *journal = composition_access_.operation_journal.load())
+              journal->HistoryDeliveredThrough(cursor);
+          }},
       start_id_text_, manager_run_root_};
 
   /// The engine's link L1 (contract §1): its own socket, served by its own

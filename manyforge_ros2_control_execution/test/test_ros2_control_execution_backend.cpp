@@ -67,6 +67,13 @@ public:
     Ros2ControlExecutionBackend::ReceiveCancelResponse(port.state_, key,
                                                        sequence, response);
   }
+  static void begin_close(Ros2ControlExecutionBackend &port,
+                          std::chrono::steady_clock::time_point deadline) {
+    port.close_admission_impl(true, deadline);
+  }
+  static bool shutdown_cancels_done(const Ros2ControlExecutionBackend &port) {
+    return port.wait_for_shutdown_cancels(std::chrono::steady_clock::now());
+  }
   static void terminal(
       Ros2ControlExecutionBackend &port, const core::ControllerGoalId &key,
       const rclcpp_action::ClientGoalHandle<
@@ -2533,6 +2540,88 @@ TEST(JtcExecutionPort, DeactivationErrorIsNotMisclassifiedAsPreemption) {
   EXPECT_EQ(rig.adapter->ReadGoal(key(1))->result,
             ExecutionGoalResult::kEndedUnknown);
   EXPECT_FALSE(rig.adapter->ReadGoal(key(1))->preempted_by);
+}
+
+TEST(JtcExecutionPort, ExactDeactivationResultSettlesCancelAndKeepsUnknownHandoff) {
+  Rig rig;
+  ASSERT_TRUE(wait_until([&] { return rig.adapter->ActionServerIsReady(); }));
+  constexpr std::uint64_t execution_id = 71U;
+  const auto token = std::make_shared<ExecutionDispatchToken>(execution_id);
+  ASSERT_EQ(rig.adapter->Submit(key(1), trajectory(), token).dispatch,
+            ExecutionPortDispatch::kDispatched);
+  ASSERT_TRUE(rig.accepted(key(1)));
+  auto result = std::make_shared<Action::Result>();
+  result->error_code = Action::Result::INVALID_GOAL;
+  result->error_string = "Current goal cancelled during deactivate transition.";
+  rig.handle()->abort(result);
+  ASSERT_TRUE(wait_until([&] {
+    return rig.adapter->ReadGoal(key(1))->terminal_local_receipt_stamp.has_value();
+  }));
+  EXPECT_EQ(rig.adapter->Cancel(key(1)).dispatch, ExecutionPortDispatch::kNotDispatched);
+  rig.adapter->ObserveReadiness({false, true, true, ExecutionBindingEpoch{1}});
+  rig.adapter->close_admission(std::chrono::steady_clock::now());
+  EXPECT_TRUE(rig.adapter->loss_cancel_shutdown_settled());
+  EXPECT_EQ(rig.cancel_count.load(), 0U);
+  EXPECT_EQ(rig.adapter->ReadGoal(key(1))->result, ExecutionGoalResult::kEndedUnknown);
+  const auto unresolved = rig.adapter->ReadUnresolvedLateCancels();
+  ASSERT_EQ(unresolved.size(), 1U);
+  EXPECT_EQ(unresolved.front().key, key(1));
+  EXPECT_EQ(unresolved.front().binding_epoch, ExecutionBindingEpoch{1});
+  EXPECT_EQ(unresolved.front().execution_id, execution_id);
+  EXPECT_EQ(unresolved.front().reason, Ros2ControlExecutionBackend::LateCancelUnresolvedReason::kUnknown);
+}
+
+TEST(JtcExecutionPort, ReadinessLossBeforeTerminalKeepsTheSentCancelObligation) {
+  Rig rig;
+  ASSERT_EQ(rig.submit(key(1)).dispatch, ExecutionPortDispatch::kDispatched);
+  ASSERT_TRUE(rig.accepted(key(1)));
+  rig.delay_next_cancel = true;
+  struct ReleaseOnExit { Rig &rig; ~ReleaseOnExit() { rig.release_response(); } } release{rig};
+  rig.adapter->ObserveReadiness({false, true, true, ExecutionBindingEpoch{1}});
+  ASSERT_TRUE(wait_until([&] { return rig.cancel_blocked.load(); }));
+
+  rclcpp_action::ClientGoalHandle<Action>::WrappedResult terminal;
+  terminal.goal_id = rig.handle()->get_goal_id();
+  terminal.code = rclcpp_action::ResultCode::ABORTED;
+  auto result = std::make_shared<Action::Result>();
+  result->error_code = Action::Result::INVALID_GOAL;
+  terminal.result = result;
+  JtcExecutionPortTestPeer::terminal(*rig.adapter, key(1), terminal);
+  JtcExecutionPortTestPeer::begin_close(*rig.adapter,
+                                       std::chrono::steady_clock::now() + MANYFORGE_FIXTURE_WAIT_LIMIT);
+  EXPECT_FALSE(rig.adapter->loss_cancel_shutdown_settled());
+  EXPECT_FALSE(rig.adapter->ReadGoal(key(1))->terminal_local_receipt_stamp);
+  rig.release_response();
+  ASSERT_TRUE(wait_until([&] { return rig.adapter->loss_cancel_shutdown_settled(); }));
+  EXPECT_EQ(rig.cancel_count.load(), 1U);
+  EXPECT_EQ(rig.adapter->ReadGoal(key(1))->result, ExecutionGoalResult::kEndedUnknown);
+}
+
+TEST(JtcExecutionPort, NegativeResponseBeforeCloseSettlesTheWaitAndKeepsFailure) {
+  Rig rig;
+  rig.reject_cancel = true;
+  ASSERT_EQ(rig.submit(key(1)).dispatch, ExecutionPortDispatch::kDispatched);
+  ASSERT_TRUE(rig.accepted(key(1)));
+  rig.delay_next_cancel = true;
+  struct ReleaseOnExit { Rig &rig; ~ReleaseOnExit() { rig.release_response(); } } release{rig};
+  ASSERT_EQ(rig.adapter->Cancel(key(1)).dispatch, ExecutionPortDispatch::kDispatched);
+  ASSERT_TRUE(wait_until([&] { return rig.cancel_blocked.load(); }));
+  auto response = std::make_shared<action_msgs::srv::CancelGoal::Response>();
+  response->return_code = action_msgs::srv::CancelGoal::Response::ERROR_REJECTED;
+  JtcExecutionPortTestPeer::cancel_response(*rig.adapter, key(1), 1U, response);
+
+  JtcExecutionPortTestPeer::begin_close(*rig.adapter, std::chrono::steady_clock::now());
+  EXPECT_TRUE(JtcExecutionPortTestPeer::shutdown_cancels_done(*rig.adapter));
+  EXPECT_FALSE(rig.adapter->loss_cancel_shutdown_settled());
+  const auto goal = rig.adapter->ReadGoal(key(1));
+  ASSERT_TRUE(goal);
+  EXPECT_FALSE(goal->cancel_ack_local_receipt_stamp);
+  EXPECT_EQ(goal->result, ExecutionGoalResult::kEndedUnknown);
+  const auto unresolved = rig.adapter->ReadUnresolvedLateCancels();
+  ASSERT_EQ(unresolved.size(), 1U);
+  EXPECT_EQ(unresolved.front().key, key(1));
+  EXPECT_EQ(unresolved.front().reason, Ros2ControlExecutionBackend::LateCancelUnresolvedReason::kUnknown);
+  EXPECT_EQ(rig.cancel_count.load(), 1U);
 }
 
 TEST(JtcExecutionPort, CloseDoesNotResendOrWaitForAlreadyAcknowledgedCancel) {

@@ -35,7 +35,7 @@ API, `http://127.0.0.1:9020`.
 | Simulator unavailable ("The simulator doesn't answer") and no Isaac joint-state feedback, although Isaac Sim is running | Isaac's ROS 2 bridge did not start (Isaac log: `ROS2 Bridge startup failed`), or Isaac uses a different middleware or domain than the workbench | Start Isaac Sim with the [ROS environment](STACK_SETUP.md#isaac-sim-ros-environment), including `LD_LIBRARY_PATH` |
 | Real robot controller won't prepare; members show offline with `owner_unavailable` | Robot unreachable, wrong address key, site file not set | See [§Real robot does not connect](#real-robot-does-not-connect) below |
 | Robot controller e-stop with C2, before or after release | Normal: the controller keeps the error until it is cleared; it gates motion only | See [§Error left after an e-stop](#error-left-after-an-e-stop) below |
-| A component process dies with SIGSEGV (exit code -11) or aborts (exit code -6) while it is being stopped | Known Fast DDS 3.6.2 / rclcpp 32.0.x shutdown bugs; harmless to motion | See [§Component process crashes on shutdown](#component-process-crashes-on-shutdown) below |
+| The controller process aborts with exit code -6 during shutdown | A race in rclcpp 32.0.x | See [Component process crashes on shutdown](#component-process-crashes-on-shutdown) |
 | Everything (components, Manager, Program state) goes stale for seconds at once on a Jetson | NVMe SSD lost an I/O completion (kernel waits 30 s) | See [§Everything goes stale for seconds at a time](#everything-goes-stale-for-seconds-at-a-time-jetson-nvme-stalls) below |
 | Load, Apply or Revert refused with **Manager data too large to send** (`manager_status_section_oversized`); the Manager tile is offline with the same reason | The active cell's Manager data (cell graph, runtime units, Apply records) is larger than the Manager's status frame of 409,600 bytes, the limit a default host's socket allows. Such a cell cannot be loaded; the example cells use less than a quarter of it | Save the logs and report it with the Scenario |
 | An I/O device faults with **Every sender of this I/O device's inputs has gone** (`io_device_senders_gone`) | The process publishing its inputs (PLC bridge, ROS I/O node) stopped or left the network | See [§I/O device senders gone](#io-device-senders-gone) below |
@@ -325,29 +325,12 @@ by Recover: power-cycle the robot.
 
 ### Component process crashes on shutdown
 
-**Symptom**: a component process (an execution host, driver or ROS node)
-dies with SIGSEGV, exit code -11, while it is being stopped, for example at
-Close or Load. The backtrace ends in `~TypeLookupManager` and
-`pthread_mutex_lock`.
-
-**Cause**: a known Fast DDS 3.6.2 bug
-([eProsima/Fast-DDS #6599](https://github.com/eProsima/Fast-DDS/issues/6599)).
-A participant being destroyed can crash when another process asks it for
-type information at that moment. It has not been seen on a live cell.
-
-**Effect**: harmless to motion: the process was already being stopped.
-
-**Steps**: none. The fix comes with an upstream Fast DDS release; ManyForge
-updates Fast DDS when it ships.
-
-A second, similar case: a controller process (`ros2_control_node`) aborts with
-exit code -6 and `ExecutorNotifyWaitable::is_ready: Internal error, got index
-out of range` right after "Shutting down the controller manager". This is a
-race in rclcpp 32.0.x shutdown, fixed upstream in rclcpp 33.1.0
-([ros2/rclcpp #3174](https://github.com/ros2/rclcpp/pull/3174)). It only
-happens while the process is being stopped (about 1 in 50 teardowns), and
-ManyForge records no fault for it. ManyForge takes the fix with the next rclcpp
-update.
+`ros2_control_node` can abort with exit code -6 immediately after
+"Shutting down the controller manager". The message
+`ExecutorNotifyWaitable::is_ready: Internal error, got index out of range`
+identifies a race in rclcpp 32.0.x during shutdown. ManyForge records no
+fault for this shutdown error. The upstream fix is in rclcpp 33.1.0
+([ros2/rclcpp #3174](https://github.com/ros2/rclcpp/pull/3174)).
 
 ### I/O device senders gone
 

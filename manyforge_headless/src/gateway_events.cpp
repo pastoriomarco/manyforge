@@ -16,6 +16,7 @@
 #include <poll.h>
 #include <pthread.h>
 #include <sys/eventfd.h>
+#include <sys/socket.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -131,7 +132,7 @@ int PollMilliseconds(Clock::duration remaining) {
 
 namespace {
 
-/// One client frame (`hello` or `subscribe`) with the schema's generated
+/// One client frame with the schema's generated
 /// codec, within the request bound.
 template <class In>
 std::string EncodeClientFrame(const link::ExecutionEventMessage type, const In &in) {
@@ -396,8 +397,17 @@ EventMessage EventSubscription::Next(std::chrono::nanoseconds timeout) {
   // Asking again: the last message taken was applied.
   applied_cursor_ = taken_cursor_;
   if (std::exchange(last_taken_applies_, false)) resyncs_ = 0;
-  changed_.wait_for(lock, timeout, [this] { return closed_.load() || !queue_.empty(); });
-  if (closed_.load() || queue_.empty()) return nullptr;
+  changed_.wait_for(lock, timeout, [this] {
+    return closed_.load() || history_room_ || !queue_.empty();
+  });
+  if (closed_.load()) return nullptr;
+  if (std::exchange(history_room_, false)) {
+    lock.unlock();
+    static const auto room = std::make_shared<const CanonicalValue>(
+        CanonicalValue::Object{{"type", CanonicalValue("history_room")}});
+    return room;
+  }
+  if (queue_.empty()) return nullptr;
   const bool was_full = queue_.size() >= capacity_;
   auto entry = std::move(queue_.front());
   queue_.pop_front();
@@ -408,6 +418,31 @@ EventMessage EventSubscription::Next(std::chrono::nanoseconds timeout) {
   // An own feed waits for this room.
   if (was_full) signal_->Raise();
   return std::move(entry.message);
+}
+
+void EventSubscription::HistoryCommitted(std::uint64_t cursor) noexcept {
+  if (cursor > signal_->history_committed.load()) {
+    signal_->history_committed.store(cursor);
+    signal_->Raise();
+  }
+}
+
+void EventSubscription::HistoryRoom() noexcept {
+  history_room_pending_.store(true);
+  signal_->Raise();
+}
+
+void EventSubscription::PublishHistoryRoom() {
+  if (!history_room_pending_.exchange(false)) return;
+  std::lock_guard lock(mutex_);
+  history_room_ = true;
+  changed_.notify_all();
+}
+
+bool EventSubscription::WaitForHistoryRoom(std::chrono::nanoseconds timeout) {
+  std::unique_lock lock(mutex_);
+  changed_.wait_for(lock, timeout, [this] { return closed_.load() || history_room_; });
+  return !closed_.load() && std::exchange(history_room_, false);
 }
 
 void EventSubscription::Close() {
@@ -623,12 +658,16 @@ std::vector<std::shared_ptr<EventSubscription>> ExecutionEvents::Subscribers() {
 
 void ExecutionEvents::Rescan(std::vector<OwnFeed> &own) {
   std::vector<std::shared_ptr<EventSubscription>> detached;
+  std::shared_ptr<EventSubscription> history_room;
   {
     std::lock_guard lock(subscribers_mutex_);
     std::erase_if(subscribers_, [](const auto &subscriber) { return subscriber->closed(); });
-    for (const auto &subscriber : subscribers_)
+    for (const auto &subscriber : subscribers_) {
       if (subscriber->epoch() != 0) detached.push_back(subscriber);
+      if (subscriber->history_room_pending_.load()) history_room = subscriber;
+    }
   }
+  if (history_room) history_room->PublishHistoryRoom();
   std::erase_if(own, [](const OwnFeed &feed) { return feed.subscription->closed(); });
   for (auto &subscriber : detached)
     if (std::none_of(own.begin(), own.end(), [&](const OwnFeed &feed) {
@@ -656,6 +695,7 @@ void ExecutionEvents::Rescan(std::vector<OwnFeed> &own) {
 
 void ExecutionEvents::Run() {
   Link shared(0, 0, options_.backoff_initial);
+  std::uint64_t reported = 0;
   std::vector<OwnFeed> own;
   std::vector<OwnFeed *> polled;
   std::vector<pollfd> watched;
@@ -683,7 +723,13 @@ void ExecutionEvents::Run() {
     }
     watched.assign({pollfd{stop_fd_, POLLIN, 0}, pollfd{signal_->fd(), POLLIN, 0}});
     const bool shared_polled = shared.open();
-    if (shared_polled) watched.push_back(pollfd{shared.fd, POLLIN, 0});
+    // One cumulative report on the shared socket. Re-send after a new
+    // opening even if no more events arrive. Never wait behind a full socket.
+    if (!shared.held) reported = 0;
+    const auto committed = signal_->history_committed.load();
+    short interests = POLLIN;
+    if (shared.held && committed > reported) interests |= POLLOUT;
+    if (shared_polled) watched.push_back(pollfd{shared.fd, interests, 0});
     for (const auto *feed : polled) watched.push_back(pollfd{feed->link.fd, POLLIN, 0});
     if (::poll(watched.data(), watched.size(), PollMilliseconds(wake_at - Clock::now())) < 0)
       continue;  // EINTR.
@@ -691,7 +737,8 @@ void ExecutionEvents::Run() {
     now = Clock::now();
     std::size_t index = 2;
     if (shared_polled) {
-      if (watched[index++].revents != 0) {
+      const auto ready = watched[index++].revents;
+      if ((ready & (POLLIN | POLLERR | POLLHUP | POLLNVAL)) != 0) {
         Received received;
         auto failure = Receive(shared, received);
         if (!failure && received.message != nullptr) {
@@ -704,6 +751,18 @@ void ExecutionEvents::Run() {
         if (failure) SharedLost(shared, *failure);
       } else if (now >= shared.due) {
         SharedLost(shared, dead);
+      }
+      if (shared.open() && (ready & POLLOUT) != 0) {
+        link::ExecutionEventHistoryCommittedIn report;
+        report.cursor = committed;
+        const auto bytes = EncodeClientFrame(link::ExecutionEventMessage::history_committed, report);
+        const auto sent = private_stream::SendPacket(
+            shared.fd, private_stream::kLastPacket, bytes, MSG_DONTWAIT | MSG_NOSIGNAL);
+        if (sent == static_cast<ssize_t>(bytes.size() + 1U)) {
+          reported = committed;
+        } else if (sent >= 0 || (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) {
+          SharedLost(shared, {Shared(Failure(kUnavailable, link::ErrorReason::closed_by_peer))});
+        }
       }
     }
     for (auto *feed : polled) {

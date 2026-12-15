@@ -165,9 +165,12 @@ def main(args: list[str] | None = None) -> int:
     import rclpy
     from rclpy.context import Context
     from rclpy.executors import SingleThreadedExecutor
+    from rclpy.signals import SignalHandlerOptions
 
     context = Context()
-    rclpy.init(args=args, context=context)
+    # rclpy installs no signal handler for a non-default context unless asked;
+    # without one, SIGINT never wakes the executor's wait.
+    rclpy.init(args=args, context=context, signal_handler_options=SignalHandlerOptions.ALL)
     node = rclpy.create_node("manyforge_ai_model_probe", context=context)
     executor = SingleThreadedExecutor(context=context)
     stopping = threading.Event()
@@ -189,7 +192,7 @@ def main(args: list[str] | None = None) -> int:
         )
         probing.start()
         executor.add_node(node)
-        executor.spin()
+        executor.spin()  # Returns when the signal shuts the context down.
     except KeyboardInterrupt:
         result = 0
     finally:

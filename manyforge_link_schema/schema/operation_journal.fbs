@@ -363,6 +363,8 @@ table HistJournalPreparedMotionDiagnostic {
 table HistJournalStateTransition {
   /// SOJ:2351-2353, exactly for operation_prepared (subordinate_motion_prepared)
   prepared_motion_diagnostics:[HistJournalPreparedMotionDiagnostic] (omittable);
+  /// SOJ WriteOperationState; written only as true, for a speed status observation row (HAC reads it to name the event runtime_scale_status_observed)
+  runtime_scale_observation:bool = null (omittable);
   /// SOJ:2349; a non-empty caller text (Require SOJ:2338); callers' const char* literals, not closed in one place — kept string
   transition_reason:string (required);
 }
@@ -393,6 +395,8 @@ table HistJournalOperationParticipant {
   io_rule_outcomes:[IoRuleOutcome] (omittable);
   participant_id:OperationParticipantId (required);
   payload_kind:ParticipantPayloadKind;
+  /// SOJ:1075-1076, written only as true (Kernel events.cpp sets the fact)
+  pneumatic_transaction_final:bool = null (omittable);
   progress:double;
   resources:[string] (required);
   state:OperationStateName;

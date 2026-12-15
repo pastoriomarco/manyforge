@@ -10,6 +10,7 @@
 #   excluded: rmw_zenoh
 #   floor: ros2_controllers 6.9.0 -> 6.10.1
 #   floor: ros2_control_cmake 0.3.0 -> 1.0.0
+#   floor: fastdds 3.6.2 -> v3.6.3
 repositories:
   ackermann_msgs:
     type: git
@@ -86,7 +87,7 @@ repositories:
   fastdds:
     type: git
     url: https://github.com/eProsima/Fast-DDS.git
-    version: v3.6.2
+    version: v3.6.3
   filters:
     type: git
     url: https://github.com/ros/filters.git

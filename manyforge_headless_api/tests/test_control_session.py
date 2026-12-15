@@ -438,6 +438,7 @@ def test_event_pump_reopens_admission_for_existing_session_without_events() -> N
         )
         pump = ExecutionEventPump(
             SimpleNamespace(
+                committed_operation_sequence=lambda: 0,
                 ingest_operation_event=lambda **row: ingested.append(row),
                 complete_operation_event_snapshot=lambda **kwargs: None,
                 mark_operation_event_source_unknown=lambda **kwargs: None,

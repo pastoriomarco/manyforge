@@ -185,6 +185,135 @@ TEST(ExecutionHostControlEnd, ResetCompletesOnlyAfterTheKernelRetiresTheOperatio
   EXPECT_FALSE(*result->resident);
 }
 
+enum class ResetTiming { StartsStop, AfterDecision, DuringCleanup, DuringAuthority };
+
+void CheckRetirement(const ResetTiming timing) {
+  core::FakeClock clock;
+  core::ManualScheduler scheduler;
+  FakeParticipantEngine participant;
+  FakeOperationJournal journal;
+  auto kernel = make_claimed_kernel(
+      {registration(make_binding("arm", "execution.trajectory.execute", core::CoordinateKind::kAngular),
+                    participant)},
+      clock, scheduler, journal, {core::kTestApplicationStartId, core::CellId("cell.test"), 8U});
+  const auto operation = kernel->execute(motion_operation("request.host-retirement.motion"));
+  ASSERT_TRUE(operation.ok()) << core::ErrorJson(operation.error());
+  participant.emit_transition(core::ExecutionState::kPlanning, core::ExecutionState::kExecuting);
+  const auto id = operation.value().operation_id;
+  if (timing != ResetTiming::StartsStop) {
+    const auto stopped = kernel->stop(stop_request("request.host-retirement.stop", operation.value(),
+                                                   operation.value().operation_revision.value()));
+    ASSERT_EQ(stopped.covered.size(), 1U);
+    ASSERT_TRUE(wait_stop_complete(*kernel, stopped.event_id));
+  }
+  const auto before = kernel->get_operation_projection(operation.value().operation_id);
+  ASSERT_TRUE(before.ok()) << core::ErrorJson(before.error());
+  ASSERT_TRUE(before.value().resident);
+  ASSERT_EQ(before.value().operation.state, timing == ResetTiming::StartsStop
+                                               ? core::OperationStateKind::kExecuting
+                                               : core::OperationStateKind::kStopped);
+
+  RunDirectory run;
+  ExecutionCompositionAccess access;
+  access.addressed_kernel.store(kernel.get());
+  component_manager::detail::ManagerLivenessCommandAdmission admission;
+  ExecutionCommandSurface surface(run.path, access, admission, core::kTestApplicationStartId, {});
+
+  std::vector<std::string> rows;
+  const auto collect = [&](std::string frame) {
+    const auto *fact = link::GetL1Frame(frame.data())->message_as_fact();
+    if (fact && fact->fact_as_operation_assessment()) rows.push_back(std::move(frame));
+    return true;
+  };
+  engine_facts::EngineFactPublisher publisher(
+      ExecutionHostControlEndTestAccess::FactSource(surface),
+      engine_facts::Sink{collect, [&](std::uint32_t, std::string frame) { return collect(std::move(frame)); },
+                         [](std::uint32_t, std::uint32_t) {}, [](std::uint32_t) { return false; },
+                         [](std::size_t) {}, [](std::size_t) {}},
+      engine_facts::Capacities{8U});
+  const auto last = [&] {
+    return link::GetL1Frame(rows.back().data())->message_as_fact()->fact_as_operation_assessment()->value();
+  };
+  auto &assessment = participant.recovery_assessment;
+  publisher.BindOperation(1U, id.value());
+  if (timing != ResetTiming::StartsStop) {
+    const auto decided = assessment;  // the participant's actual Stop decision
+    ASSERT_EQ(decided.status, core::RecoveryAssessmentStatus::kRetryReady);
+    assessment.assessment_revision = 4U;
+    assessment.status = core::RecoveryAssessmentStatus::kWaiting;
+    assessment.retry_admissible = false;
+    assessment.allowed_actions = {core::RecoveryAction::kResetCycle};
+    assessment.stronger_authority_active = timing == ResetTiming::DuringAuthority;
+    assessment.reason_code = assessment.stronger_authority_active ? "stronger_authority_active"
+                                                                : "terminal_cleanup_pending";
+    publisher.RunOnce();
+    ASSERT_EQ(rows.size(), 1U);
+    ASSERT_TRUE(last()->resident());
+    ASSERT_NE(last()->recovery_assessment(), nullptr);
+    ASSERT_EQ(last()->recovery_assessment()->status(), link::RecoveryAssessmentStatus::waiting);
+    ASSERT_EQ(last()->recovery_assessment()->assessment_revision(), 4U);
+    // No host read between decision and retirement. In the late cases
+    // Reset itself finishes cleanup before the participant returns Idle.
+    const auto decide = [&assessment, decided] {
+      assessment = decided;
+      assessment.assessment_revision = 5U;
+    };
+    if (timing == ResetTiming::AfterDecision)
+      decide();
+    else
+      participant.reset_effect_hook = decide;
+  } else {
+    publisher.RunOnce();
+    ASSERT_EQ(rows.size(), 1U);
+    ASSERT_TRUE(last()->resident());
+  }
+  const auto reset = kernel->reset(control_request("request.host-retirement.reset", operation.value(),
+                                                   before.value().operation.operation_revision.value()));
+  ASSERT_TRUE(reset.ok()) << core::ErrorJson(reset.error());
+  ASSERT_TRUE(wait_until([&] {
+    const auto row = kernel->get_operation_projection(operation.value().operation_id);
+    return row.ok() && !row.value().resident;
+  }));
+  const auto retired = kernel->get_operation_projection(id);
+  ASSERT_TRUE(retired.ok());
+  ASSERT_TRUE(retired.value().operation.stop_event_id);
+  ASSERT_NE(retired.value().retirement_recovery, nullptr);
+  EXPECT_EQ(retired.value().retirement_recovery->operation_revision,
+            retired.value().operation.operation_revision);
+  participant.recovery_assessment = core::KernelRecoveryAssessmentDTO{};
+  ASSERT_TRUE(wait_until([&] {
+    publisher.RunOnce();
+    return rows.size() >= 2U;
+  }));
+  ASSERT_EQ(rows.size(), 2U);
+  EXPECT_FALSE(last()->resident());
+  const auto *decided = last()->recovery_assessment();
+  ASSERT_NE(decided, nullptr);
+  EXPECT_EQ(decided->stop_event_id(), retired.value().operation.stop_event_id->value());
+  EXPECT_FALSE(decided->stronger_authority_active());
+  EXPECT_EQ(decided->status(), link::RecoveryAssessmentStatus::retry_ready);
+  EXPECT_EQ(decided->recovery_class(), link::RecoveryClass::ordinary_operator_stop);
+  if (timing != ResetTiming::StartsStop) {
+    EXPECT_EQ(decided->assessment_revision(), 5U);
+  }
+  core::execution_fact_marks().Post(core::kFactMarkOperations);
+  publisher.RunOnce();
+  EXPECT_EQ(rows.size(), 2U);
+}
+
+TEST(ExecutionHostControlEnd, RetirementPublishesTheDecidedStopOnceAfterACachedWait) {
+  CheckRetirement(ResetTiming::AfterDecision);
+}
+
+TEST(ExecutionHostControlEnd, ResetStartsItsOwnStopAndPublishesOneDecidedRetirement) {
+  CheckRetirement(ResetTiming::StartsStop);
+}
+
+TEST(ExecutionHostControlEnd, ResetSettlesWaitingInsideCleanupBeforeTheLastAssessment) {
+  CheckRetirement(ResetTiming::DuringCleanup);
+  CheckRetirement(ResetTiming::DuringAuthority);
+}
+
 // OD-450: Program Reset (close_run) meets a Completed operation the Kernel is
 // still retiring (its cleanup effect is held). It does not Reset it; it waits
 // for the Kernel's retirement and then succeeds. Before, close_run sent Reset,

@@ -1319,6 +1319,7 @@ class StreamedExecutionEvents:
         self._progress: list[Any] = []
         self._events: deque[dict[str, Any]] = deque()
         self._connected = False
+        self._history_room = False
 
     def _apply(self, message: dict[str, Any]) -> None:
         kind = message["type"]
@@ -1334,6 +1335,8 @@ class StreamedExecutionEvents:
             self._events.append(message["event"])
         elif kind == "disconnected":
             self._connected = False
+        elif kind == "history_room":
+            self._history_room = True
 
     def _take_delivered(self, timeout: float = 0.0) -> None:
         """Take the delivered messages (waiting up to ``timeout`` for the
@@ -1389,12 +1392,28 @@ class StreamedExecutionEvents:
             progress=list(self._progress),
         )
 
+    def history_committed(self, cursor: int) -> None:
+        self._subscription.history_committed(cursor)
+
     def close(self) -> None:
         self._subscription.close()
 
-    def wait(self, timeout: float) -> None:
-        """Until a new stream message, the subscription's close or ``timeout``."""
+    def take_history_room(self) -> bool:
+        ready = self._history_room
+        self._history_room = False
+        return ready
 
+    def wait(self, timeout: float, *, awaiting_history_room: bool = False) -> None:
+        """Wait for stream activity, or for History when staging is full."""
+
+        if awaiting_history_room:
+            if self._history_room:
+                return
+            if len(self._events) == self.MAX_BUFFERED_EVENTS:
+                # The staged stream is full. Wait for the out-of-band signal
+                # without asking the subscription for another journal row.
+                self._history_room = self._subscription.wait_history_room(timeout)
+                return
         self._take_delivered(timeout)
 
 
@@ -1410,6 +1429,7 @@ class ExecutionEventPump:
         poll_seconds: float = 0.1,
         page_limit: int = 16,
         motion_trace_source: ExecutionPort | None = None,
+        set_history_room_subscription: Callable[[Any], None] | None = None,
     ) -> None:
         if not 0.01 <= poll_seconds <= 5.0:
             raise ValueError("operation event polling period is outside [0.01, 5]")
@@ -1420,6 +1440,7 @@ class ExecutionEventPump:
         # and wake-ups come from one subscription to it; the request/reply
         # `events` command is never polled. The pump starts and closes it.
         self._events = events
+        self._set_history_room_subscription = set_history_room_subscription
         self._application_start_id = application_start_id
         self._poll_seconds = poll_seconds
         self._stop = threading.Event()
@@ -1587,9 +1608,10 @@ class ExecutionEventPump:
         self._stop.clear()
         # Subscribed before the follower starts, so its first snapshot is
         # this subscription's first message.
-        self._stream = StreamedExecutionEvents(
-            self._events.subscribe(), self._application_start_id
-        )
+        subscription = self._events.subscribe()
+        self._stream = StreamedExecutionEvents(subscription, self._application_start_id)
+        if self._set_history_room_subscription is not None:
+            self._set_history_room_subscription(subscription)
         self._events.start()
         if self._motion_traces is not None:
             self._motion_traces.start()
@@ -1614,6 +1636,8 @@ class ExecutionEventPump:
                 raise RuntimeError("operation event pump did not stop in time")
         self._thread = None
         self._events.close()
+        if self._set_history_room_subscription is not None:
+            self._set_history_room_subscription(None)
 
     def _record_error(self, error: Exception | None) -> bool:
         with self._health_lock:
@@ -1765,6 +1789,7 @@ class ExecutionEventPump:
         after_sequence = 0
         source_read = False
         source_high_water = 0
+        awaiting_history_room = False
         last_source_identity: tuple[str, str] | None = None
         # The panel's wake key from the stream `state` (Kernel memory, OD-205
         # (b)): the operations change counter, the Stop facts and the robots'
@@ -1791,6 +1816,9 @@ class ExecutionEventPump:
         while not self._stop.is_set():
             self._refresh_alarm_sources()
             try:
+                # The asynchronous writer may finish after the final row.
+                # Sample on idle turns and while disconnected as well.
+                source.history_committed(self._core.committed_operation_sequence())
                 if application_start_id is None:
                     identity_response = source.identity()
                     if identity_response.get("ok") is not True:
@@ -1825,7 +1853,12 @@ class ExecutionEventPump:
                     else:
                         after_sequence = source_high_water
                     application_start_id = next_start_id
-                page = source.events(after_sequence, limit=self._page_limit)
+                if awaiting_history_room and source.take_history_room():
+                    awaiting_history_room = False
+                page = source.events(
+                    after_sequence,
+                    limit=0 if awaiting_history_room else self._page_limit,
+                )
                 source_mode = "active" if page["execution_owner_ready"] else "idle"
                 self._observe_runtime_fault_snapshot(page["runtime_faults"])
                 next_admission_generation = page["admission_generation"]
@@ -1871,6 +1904,9 @@ class ExecutionEventPump:
                         payload_json=_canonical_json(event["payload"]).decode("utf-8"),
                         payload_digest=event["payload_digest"],
                     )
+                    if ingested.get("status") == "awaiting_room":
+                        awaiting_history_room = True
+                        break
                     if (
                         self._motion_traces is not None
                         and ingested.get("status") == "ingested"
@@ -1880,7 +1916,10 @@ class ExecutionEventPump:
                     source_high_water = after_sequence
                 self._capture_progress(page["operation_progress"])
                 self._publish_progress(time.monotonic())
-                if not page["has_more"]:
+                if awaiting_history_room:
+                    publish_if_changed(application_start_id, source_mode)
+                    source.wait(self._poll_seconds, awaiting_history_room=True)
+                elif not page["has_more"]:
                     self._core.complete_operation_event_snapshot(
                         through_source_sequence=after_sequence,
                     )

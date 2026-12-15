@@ -11,7 +11,10 @@ Composer. Every wait is an upper bound on a reaction that has a true end
 Goldens (tests/contract/golden/<name>.json) are the observed results of the
 same steps on 0.4.1 (characterization first, REBUILD-042-POLICY rule 3): a
 lane with MANYFORGE_E2E_RECORD_GOLDEN=1 writes a missing golden once and
-never overwrites one; otherwise a missing golden fails.
+never overwrites one; otherwise a missing golden fails. A golden differs
+from its 0.4.1 recording only where 0.4.1 had a defect, each named here:
+mock_dual_arm_separate_groups has operation_completed (0.4.1's journal could
+coalesce an operation's completion row away before History read it).
 
 A Scenario whose Program queries a model runs with its external edges
 (external_edges): the model receiver as the launcher starts it, and the
@@ -43,6 +46,7 @@ from manyforge_headless_api.process_tests.model_endpoint_standin import (
     attaches_snapshot,
     queries_model,
 )
+from manyforge_headless_api.process_tests.test_managed_execution_path import TERMINAL_STATES
 from manyforge_headless_api.process_tests.test_process_stack import (
     ProcessStack,
     _request_key,
@@ -345,18 +349,45 @@ def history_of_run(headless: HeadlessHttpClient, program_run_id: int,
     return [headless.history_detail(row["sequence"])["event"] for row in rows]
 
 
+def _history_closed(headless: HeadlessHttpClient, rows: list[dict[str, Any]]) -> bool:
+    """The run and each accepted operation and Stop have ended in History."""
+
+    if not any(row["event_type"] == "program_run_finished" for row in rows):
+        return False
+    operations = {row["payload"]["operation_id"] for row in rows
+                  if row["event_type"] == "operation_accepted"}
+    for row in rows:
+        kind = row["event_type"]
+        if kind.startswith("operation_") and kind.removeprefix("operation_") in TERMINAL_STATES:
+            operations.discard(row["payload"]["operation_id"])
+    if operations:
+        return False
+    # Only the acceptance carries program_run_id. Look up the completion
+    # by its Stop id within the same application start.
+    for row in rows:
+        if row["event_type"] == "stop_event_accepted":
+            payload = row["payload"]
+            if not headless.history(params=[
+                ("application_start_id", payload["application_start_id"]),
+                ("stop_event_id", str(payload["stop_event_id"])),
+                ("event_types", "stop_event_completed"), ("limit", 1),
+            ])["events"]:
+                return False
+    return True
+
+
 def observe_run(stack: ProcessStack, program_run_id: int) -> dict[str, Any]:
     """The run's end as the operator and History see it, without times or
     generated ids: its state, its end record's facts, each node's final status
     and last attempt's outcome and error code, and the History record kinds.
-    History is written behind the run: read until its end record is there."""
+    History follows the run asynchronously. Wait for all accepted work to end."""
 
     with HeadlessHttpClient(stack.base_url, timeout_seconds=10.0) as headless:
         run = headless.program_run(program_run_id, application_start_id=stack.application_start_id)
         events = _until(
             lambda: history_of_run(headless, program_run_id),
-            lambda rows: any(row["event_type"] == "program_run_finished" for row in rows),
-            STEP_BOUND_S, "the run's program_run_finished record in History")
+            lambda rows: _history_closed(headless, rows),
+            STEP_BOUND_S, "the run, its operations and its Stops to close in History")
     finished = [row for row in events if row["event_type"] == "program_run_finished"]
     # The end facts are the record's `run_event` member (flat scalars beside
     # program_run_id and the times), not a `facts` member. A missing or empty

@@ -6,7 +6,7 @@
   "producer": "generate_program_history_fixtures",
   "schema_version": "manyforge.real_producer_fixture_manifest.v1",
   "sources": {
-    "manyforge_headless/src/event_historian.cpp": "sha256:3c4345942ee91a11590ce83bd4c810edc8f12e71fee180dc88c7b495a75b3eb0",
+    "manyforge_headless/src/event_historian.cpp": "sha256:8fba381832f5b351b65945f3693e30a8e322f1f918c513b032f51e67a24236a6",
     "manyforge_headless/src/history_records.cpp": "sha256:0663f4c9d85afca94d8330416ced0318b275e5afe7dcba26ed9f7b8a87147f03",
     "manyforge_headless/test/generate_program_history_fixtures.cpp": "sha256:abcfdfb0406c35736f288ee071d81ece466ed315a56b631c61558912a44f9f5d",
     "manyforge_program_engine/src/history_records.cpp": "sha256:6b573af4fe26f4834d440ab32f4cc58f24c94604ede93fc2ffc772f1789d5eea"

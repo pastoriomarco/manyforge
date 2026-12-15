@@ -901,9 +901,48 @@ AsyncEventHistorian::AsyncEventHistorian(
 
 AsyncEventHistorian::~AsyncEventHistorian() { Shutdown(); }
 
+void AsyncEventHistorian::SetOperationRoomWake(std::function<void()> wake) {
+  std::lock_guard lock(mutex_);
+  operation_room_wake_ = std::move(wake);
+  awaiting_queue_limit_ = 0U;
+}
+
+std::uint64_t AsyncEventHistorian::IngestedOperationSequence() const {
+  std::lock_guard lock(mutex_);
+  return ingested_operation_sequence_;
+}
+
+AsyncEventHistorian::OperationIngest AsyncEventHistorian::IngestOperation(
+    const std::uint64_t sequence, std::string digest,
+    std::variant<HistorianEvent, core::ErrorDTO> projected) {
+  std::lock_guard lock(mutex_);
+  if (sequence <= ingested_operation_sequence_) {
+    if (sequence == ingested_operation_sequence_ && digest != operation_record_digest_)
+      return OperationIngest::kIdentityConflict;
+    return OperationIngest::kAlreadyIngested;
+  }
+  if (auto *event = std::get_if<HistorianEvent>(&projected)) {
+    event->previous_operation_sequence = ingested_operation_sequence_;
+    event->operation_sequence = sequence;
+    if (!EnqueueLocked(std::move(*event))) return OperationIngest::kAwaitingRoom;
+  } else {
+    // A projection failure is a real loss. As with a failed write the
+    // ingested position advances, leaving a gap in the committed chain.
+    Advance(delivery_failure_count_);
+    MarkLossLocked(std::move(std::get<core::ErrorDTO>(projected)));
+  }
+  ingested_operation_sequence_ = sequence;
+  operation_record_digest_ = std::move(digest);
+  return OperationIngest::kIngested;
+}
+
 bool AsyncEventHistorian::TryEnqueue(HistorianEvent event) {
   ValidateEvent(event);
   std::lock_guard lock(mutex_);
+  return EnqueueLocked(std::move(event));
+}
+
+bool AsyncEventHistorian::EnqueueLocked(HistorianEvent event) {
   Require(accepting_, "historian_closed", "historian.queue",
           core::ProblemKind::not_allowed);
   if (queued_ids_.contains(event.event_id)) {
@@ -928,8 +967,14 @@ bool AsyncEventHistorian::TryEnqueue(HistorianEvent event) {
   }
   // OD-495 (8 rule 2), C17: a Stop record may also take the Stop share,
   // which ordinary records never fill.
-  if (queue_.size() >=
-      queue_capacity_ + (IsHistorianStopRecord(event) ? core::kJournalQueueStopReserve : 0U)) {
+  const auto limit =
+      queue_capacity_ + (IsHistorianStopRecord(event) ? core::kJournalQueueStopReserve : 0U);
+  if (queue_.size() >= limit) {
+    if (event.operation_sequence != 0U) {
+      // The writer cannot drain between observing full and arming the edge.
+      awaiting_queue_limit_ = limit;
+      return false;
+    }
     Advance(overflow_count_);
     queue_full_ = true;
     MarkLossLocked(core::ProblemError("historian.queue",
@@ -1084,6 +1129,13 @@ void AsyncEventHistorian::Run() {
         queued_ids_.erase(queue_.front().event_id);
         queue_.pop_front();
       }
+      // AppendBatch confirms only its successful prefix, including records
+      // already stored. Its positions are unrelated to the store's row ids.
+      // Journal positions may be sparse. A dropped row breaks this chain
+      // even when subsequent writes succeed, so the journal retains the gap.
+      if (index < written && batch[index].operation_sequence != 0U &&
+          batch[index].previous_operation_sequence == committed_operation_sequence_.load())
+        committed_operation_sequence_.store(batch[index].operation_sequence);
       if (index >= written) {
         Advance(delivery_failure_count_);
       } else if (result.statuses[index] == IEventHistoryStore::AppendStatus::kStored) {
@@ -1096,6 +1148,13 @@ void AsyncEventHistorian::Run() {
     // batch was written (a store failing for another reason cannot hold the
     // disk check's stop).
     if (queue_.empty()) queue_full_ = false;
+    if (queue_.size() < awaiting_queue_limit_) {
+      awaiting_queue_limit_ = 0U;
+      const auto wake = operation_room_wake_;
+      lock.unlock();
+      if (wake) wake();
+      lock.lock();
+    }
     if (!result.failure) {
       if (queue_.empty()) {
         // Written empty again: the loss episode, if any, ends here.

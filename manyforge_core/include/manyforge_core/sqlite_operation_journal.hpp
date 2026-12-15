@@ -100,6 +100,9 @@ class SqliteOperationJournal final : public IOperationJournal {
   [[nodiscard]] JournalBatchResult WriteBatch(std::span<const JournalRecord> records,
                                               std::uint64_t records_dropped) override;
 
+  /// High water for the History consumer of this start. Reading is not delivery.
+  void HistoryDeliveredThrough(std::uint64_t sequence) noexcept;
+
   /// Read the bounded operational projection consumed by the headless event
   /// pump (operation, control, Stop event, rule-state and Active TCP rows).
   /// Owner lifecycle records remain durable but are not on this page.

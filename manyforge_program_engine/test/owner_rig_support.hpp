@@ -454,7 +454,8 @@ struct OwnerRig {
                   const bool pending = false, const std::int64_t stop_event = 3,
                   const std::string &effect = "effect_settled",
                   const std::string &participant_state = "",
-                  const std::optional<bool> resident = std::nullopt) {
+                  const std::optional<bool> resident = std::nullopt,
+                  const std::string &pending_reason = "terminal_cleanup_pending") {
     Object participant{{"state", Text(participant_state.empty() ? state : participant_state)},
                        {"resources", CanonicalValue(CanonicalValue::Array{Text("arm")})}};
     if (!pending)
@@ -462,7 +463,7 @@ struct OwnerRig {
     Object recovery_assessment{
         {"recovery_class", Text(recovery_class)},
         {"status", Text(pending ? "waiting" : "action_required")},
-        {"reason_code", Text(pending ? "terminal_cleanup_pending" : "")},
+        {"reason_code", Text(pending ? pending_reason : "")},
         {"stop_event_id", IntegerValue(stop_event)},
         {"assessment_revision", IntegerValue(pending ? 1 : 2)},
         {"control_command_epoch", IntegerValue(1)},

@@ -17,6 +17,7 @@
 #include <unistd.h>
 
 #include <chrono>
+#include <condition_variable>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
@@ -55,6 +56,14 @@ constexpr auto kLong = std::chrono::nanoseconds(30s);
 /// The journal and the state facts the host stream reads.
 struct FakeOwner final {
   std::mutex mutex;
+  std::condition_variable reported;
+  std::uint64_t committed{};
+
+  bool WaitForCommit(std::uint64_t sequence) {
+    std::unique_lock lock(mutex);
+    return reported.wait_for(lock, kLong, [&] { return committed == sequence; });
+  }
+
   std::vector<std::uint64_t> sequences;
   tf::StateFacts facts;
   std::optional<std::uint64_t> progress;  // One executing operation, or none.
@@ -91,6 +100,11 @@ struct FakeOwner final {
           std::vector<flatbuffers::Offset<link::OperationProgress>> rows;
           if (progress) rows.push_back(link::CreateOperationProgress(fbb, *progress, 1U, 0.5));
           return ExecutionEventProgressRows{fbb.CreateVector(rows), rows.size()};
+        },
+        [this](std::uint64_t cursor) {
+          std::lock_guard lock(mutex);
+          committed = cursor;
+          reported.notify_all();
         }};
   }
 };
@@ -175,6 +189,51 @@ class RealHostFixture : public ::testing::Test {
   std::unique_ptr<ExecutionEvents> events_;
 };
 
+TEST_F(RealHostFixture, OnlyHistoryCommitsAdvanceDeliveryEvenOnADetachedFeed) {
+  owner_.sequences = {4, 9};
+  StartHost();
+  const auto subscription = Follow();
+  ASSERT_EQ(Type(Next(*subscription)), "snapshot");
+  ASSERT_EQ(Sequence(Next(*subscription)), 4.0);
+  ASSERT_EQ(Sequence(Next(*subscription)), 9.0);
+  // Re-open this consumer's feed after the first row. Neither the shared
+  // reader nor the new subscribe cursor counts as a History commit.
+  subscription->Resync();
+  ASSERT_EQ(Type(Next(*subscription)), "disconnected");
+  ASSERT_EQ(Type(Next(*subscription)), "snapshot");
+  ASSERT_EQ(Sequence(Next(*subscription)), 9.0);
+  {
+    std::lock_guard lock(owner_.mutex);
+    EXPECT_EQ(owner_.committed, 0U);
+  }
+  subscription->HistoryCommitted(4);
+  ASSERT_TRUE(owner_.WaitForCommit(4));
+  subscription->HistoryCommitted(9);
+  ASSERT_TRUE(owner_.WaitForCommit(9));
+}
+
+TEST_F(RealHostFixture, HistoryRoomWakesTheSubscriptionWithoutTakingAJournalRow) {
+  owner_.sequences = {4, 9};
+  StartHost();
+  const auto subscription = Follow();
+  ASSERT_EQ(Type(Next(*subscription)), "snapshot");
+
+  subscription->HistoryRoom();
+  std::vector<double> rows;
+  std::size_t room_signals = 0;
+  for (int index = 0; index < 3; ++index) {
+    const auto message = Next(*subscription);
+    if (Type(message) == "history_room") {
+      ++room_signals;
+    } else {
+      ASSERT_EQ(Type(message), "event");
+      rows.push_back(Sequence(message));
+    }
+  }
+  EXPECT_EQ(room_signals, 1U);
+  EXPECT_EQ(rows, (std::vector<double>{4.0, 9.0}));
+}
+
 TEST_F(RealHostFixture, TheFollowerGetsTheSnapshotThenTheDeltas) {
   owner_.sequences = {1, 2};
   owner_.facts.change = 3;
@@ -250,8 +309,12 @@ TEST_F(RealHostFixture, AStreamFailureEndsTheLinkWithItsHistoryRecordAndItResume
   const auto subscription = Follow();
   ASSERT_EQ(Type(Next(*subscription)), "snapshot");
   EXPECT_EQ(Sequence(Next(*subscription)), 1.0);
+  subscription->HistoryCommitted(1);
+  ASSERT_TRUE(owner_.WaitForCommit(1));
   {
     std::lock_guard lock(owner_.mutex);
+    // Forget the report at the server to observe its replay on reconnect.
+    owner_.committed = 0;
     owner_.page_failure = std::string(3000U, 'h');
     owner_.sequences.push_back(2);
   }
@@ -285,6 +348,7 @@ TEST_F(RealHostFixture, AStreamFailureEndsTheLinkWithItsHistoryRecordAndItResume
     ASSERT_NE(after, nullptr);
     if (Type(after) == "disconnected") continue;
     EXPECT_EQ(Sequence(after), 2.0);
+    EXPECT_TRUE(owner_.WaitForCommit(1));
     break;
   }
 }

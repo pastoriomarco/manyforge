@@ -87,23 +87,73 @@ TEST(StopOutcomeOwner, NothingIsRecordedWhileTheOperationStillRunsOrStops) {
   EXPECT_TRUE(rig.owner->Offers().empty());
 }
 
-// L269 and restoration L52 (OD-396): recorded at once with the pending
-// assessment, never read again; the offer waits until the pushed change.
-TEST(StopOutcomeOwner, APendingCleanupIsRecordedAtOnceAndTheOfferWaitsForThePushedChange) {
+TEST(StopOutcomeOwner, OnlyTheDecidedRowRecordsTheStopOnce) {
   OwnerRig rig;
   rig.Scope({"arm_move"}, {}, 2U);
-  rig.Assessment(rig.Submit("arm_move"), "stopped", "ordinary_operator_stop", true);
+  const auto submit = rig.Submit("arm_move");
+  rig.Assessment(submit, "stopped", "ordinary_operator_stop", true);
+  EXPECT_EQ(rig.Hold("arm_move"), nullptr);
+  EXPECT_TRUE(rig.owner->Offers().empty());
+  rig.Assessment(submit, "stopped", "ordinary_operator_stop");
   ASSERT_NE(rig.Hold("arm_move"), nullptr);
-  // OD-491 (157 iii): the record carries the deciding row's assessment (its
-  // flag); the offer is judged with that same row.
   EXPECT_TRUE(rig.Hold("arm_move")->outcome.has_assessment);
   ASSERT_EQ(rig.owner->Offers().size(), 1U);
-  EXPECT_TRUE(AssessmentPending(rig.owner->Offers()[0].assessment));
-  EXPECT_EQ(rig.owner->Offers()[0].status, "waiting");
-  rig.Assessment(rig.Submit("arm_move"), "stopped", "ordinary_operator_stop", false);
-  ASSERT_NE(rig.Hold("arm_move"), nullptr);
+  const auto id = rig.owner->Offers().front().offer_id;
+  rig.Assessment(submit, "stopped", "ordinary_operator_stop");
   ASSERT_EQ(rig.owner->Offers().size(), 1U);
-  EXPECT_EQ(rig.owner->Offers()[0].status, "action_required");
+  EXPECT_EQ(rig.owner->Offers().front().offer_id, id);
+}
+
+TEST(StopOutcomeOwner, ARetiredDecisionReplacesWaitingAndRecordsTheOperatorStopOnce) {
+  OwnerRig rig;
+  rig.Scope({"arm_move"}, {}, 2U);
+  const auto submit = rig.Submit("arm_move");
+  rig.Assessment(submit, "stopped", "ordinary_program_stop", true);
+  ASSERT_EQ(rig.Hold("arm_move"), nullptr);
+  ASSERT_TRUE(rig.owner->Offers().empty());
+  rig.Assessment(submit, "stopped", "ordinary_operator_stop", false, 3, "effect_settled", "", false);
+  ASSERT_NE(rig.Hold("arm_move"), nullptr);
+  EXPECT_EQ(rig.Hold("arm_move")->outcome.kind, StopOutcomeKind::kHoldIntervention);
+  EXPECT_TRUE(rig.Hold("arm_move")->outcome.has_assessment);
+  ASSERT_EQ(rig.owner->Offers().size(), 1U);
+  const auto id = rig.owner->Offers().front().offer_id;
+  rig.Result(submit, {{"outcome", Text("interrupted")}, {"resident", CanonicalValue(false)}});
+  ASSERT_EQ(rig.owner->Offers().size(), 1U);
+  EXPECT_EQ(rig.owner->Offers().front().offer_id, id);
+}
+
+TEST(StopOutcomeOwner, EarlyOperatorClassDoesNotTurnAProgramStopIntoAHold) {
+  OwnerRig rig;
+  rig.Scope({"arm_move"}, {}, 2U);
+  const auto submit = rig.Submit("arm_move");
+  rig.Assessment(submit, "stopped", "ordinary_operator_stop", true);
+  EXPECT_EQ(rig.Hold("arm_move"), nullptr);
+  EXPECT_NE(rig.owner->NodeStatuses().at("arm_move"), "failed");
+  rig.Assessment(submit, "stopped", "ordinary_program_stop");
+  EXPECT_EQ(rig.owner->NodeStatuses().at("arm_move"), "failed");
+  EXPECT_EQ(rig.Hold("arm_move"), nullptr);
+  EXPECT_TRUE(rig.owner->Offers().empty());
+}
+
+TEST(StopOutcomeOwner, WaitingForAuthorityDefersReplanUntilThePushedVerdict) {
+  OwnerRig rig;
+  rig.Scope({"arm_move"}, {"arm_move"}, 2U);
+  const auto submit = rig.Submit("arm_move");
+  rig.Assessment(submit, "stopped", "ordinary_operator_stop", true, 3, "effect_settled", "", std::nullopt,
+                 "stronger_authority_active");
+  rig.Result(submit, {{"outcome", Text("interrupted")}});
+  rig.Scope({"arm_move"}, {}, 2U);
+  EXPECT_TRUE(rig.owner->Offers().empty());
+  rig.Command(1U, "resume_motion",
+              {{"group_id", Text("arm")},
+               {"expected_hold_revision", IntegerValue(2)},
+               {"request_key", Text("0123456789abcdef0123456789abcd02")}});
+  ASSERT_FALSE(rig.progress.steps[1U].empty());
+  EXPECT_EQ(rig.progress.steps[1U].front(), std::string(kWaitingForStopToSettle));
+  EXPECT_TRUE(rig.Sent("apply_operation_recovery").empty());
+  rig.Assessment(submit, "stopped", "ordinary_operator_stop");
+  rig.AnswerAttention();
+  EXPECT_EQ(rig.Sent("apply_operation_recovery").size(), 1U);
 }
 
 // L139 at the owner: a Program Stop fails the node with its cause; a failed
@@ -1462,7 +1512,7 @@ TEST(SeededHarness, EveryOutcomeIsRecordedHeldGroupsNeverAdvanceResumeIsAccepted
     }
     rig.Scope(stopped, {}, revision);
     for (const auto &node : stopped)
-      ASSERT_NE(rig.Hold(node), nullptr) << node;
+      ASSERT_EQ(rig.Hold(node) == nullptr, pending) << node;
     // The others finish; held groups never advance.
     for (const auto &node : kNodes)
       if (!stopped.contains(node))
@@ -1544,6 +1594,18 @@ TEST(RunStatus, TheNodeStatusesAreRunStatusV6sNames) {
       return row.as_object();
   return {};
 }
+
+TEST(RunStatus, ANewPendingAssessmentWithholdsResumeOnTheRecordedHold) {
+  OwnerRig rig;
+  rig.OperatorStop({"arm_move"}, 2U);
+  ASSERT_NE(rig.Hold("arm_move"), nullptr);
+  rig.Assessment(rig.Submit("arm_move"), "stopped", "ordinary_operator_stop", true, 3,
+                 "effect_settled", "", std::nullopt, "stronger_authority_active");
+  const auto arm = GroupRow(rig, "arm");
+  EXPECT_EQ(Member(arm, "resume_allowed"), CanonicalValue(false));
+  EXPECT_EQ(Member(arm, "resume_unavailable_reason"), Text("assessment_pending"));
+}
+
 
 // A group's row carries its own Kernel release block (F3
 // `group_release_block_reasons`): an admission pending for the arm's node
@@ -1931,6 +1993,29 @@ void HoldAnOwnedFailure(OwnerRig &rig) {
   for (const auto *stop : rig.Sent("stop_program_selection"))
     rig.engine.Answer(stop->request_id);
   rig.engine.Settle();
+}
+
+TEST(OwnerRecovery, AcknowledgmentCannotSettleAWaitingAssessmentOrEnableRetryOrContinue) {
+  OwnerRig rig(RecoveryPolicy::kPauseForOperator);
+  HoldAnOwnedFailure(rig);
+  ASSERT_EQ(rig.owner->Offers().size(), 1U);
+  rig.Command(1U, "apply_recovery_action", RecoveryAction(rig.owner->Offers().front(), "acknowledge_and_continue"));
+  ASSERT_EQ(rig.Sent("apply_operation_recovery").size(), 1U);
+  rig.Result(SentAt(rig, "apply_operation_recovery", 0)->request_id,
+             {{"result", Obj({{"accepted", CanonicalValue(true)},
+                              {"resulting_assessment", Obj({{"recovery_class", Text("none")},
+                                                           {"status", Text("waiting")},
+                                                           {"reason_code", Text("operation_close_unavailable")},
+                                                           {"assessment_revision", IntegerValue(5)},
+                                                           {"control_command_epoch", IntegerValue(1)},
+                                                           {"execution_id", IntegerValue(9)},
+                                                           {"allowed_actions", CanonicalValue(CanonicalValue::Array{})}})}})}});
+  ASSERT_EQ(rig.owner->Offers().size(), 1U);
+  const RecoveryOffer offer = rig.owner->Offers().front();
+  ASSERT_TRUE(offer.acknowledged_non_moving);
+  EXPECT_EQ(offer.status, "waiting");
+  EXPECT_EQ(std::find(offer.actions.begin(), offer.actions.end(), "retry_runtime_step"), offer.actions.end());
+  EXPECT_EQ(std::find(offer.actions.begin(), offer.actions.end(), "continue_with_failure"), offer.actions.end());
 }
 
 // runtime.py 6286-6366, production_ports.py 3263-3340: Acknowledge is the

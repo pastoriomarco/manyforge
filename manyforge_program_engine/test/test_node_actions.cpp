@@ -1366,6 +1366,65 @@ TEST(EveryRowJudged_OD470au, AGripperMatchJudgedInAFailurePauseIsDroppedByALater
   return Arr({Obj({{"participant_id", Obj({{"operation_id", Int(1)}, {"ordinal", Int(1)}})}, {"stop", Stop(phase)}})});
 }
 
+// A close permission alone cannot turn waiting into a decided verdict.
+static CanonicalValue::Object StopAssessment(const bool pending, const bool close = true) {
+  return {{"resident", Flag(true)},
+          {"operation", Obj({{"operation_id", Int(1)}, {"state", Text("stopped")}})},
+          {"recovery_assessment", Obj({{"execution_state", Text("Stopped")},
+                                       {"recovery_class", Text("ordinary_program_stop")},
+                                       {"status", Text(pending ? "waiting" : "action_required")},
+                                       {"reason_code", Text(pending ? "stronger_authority_active" : "")},
+                                       {"eligible_close", Flag(close)}})}};
+}
+
+TEST(EveryRowJudged_OD470au, AWaitingProgramStopClosesOnlyOnTheDecidedRow) {
+  Rig rig({OutcomeKey()});
+  auto action = rig.Make("motion.move_to_pose", MoveParameters());
+  auto context = rig.Context();
+  ASSERT_TRUE(action->Enter(context).running());
+  const RequestRef submit = context.LastRef();
+  const auto sent = context.sent.size();
+  ASSERT_TRUE(JudgeAct(*action, context, CompleteFactOf(submit, "operation_assessment", StopAssessment(true))).running());
+  ASSERT_TRUE(JudgeAct(*action, context,
+                       CompleteResultOf(context, submit, {{"outcome", Text("interrupted")},
+                           {"operation", Obj({{"operation_id", Int(1)}, {"state", Text("stopped")}})}})).running());
+  EXPECT_EQ(context.sent.size(), sent);
+  ASSERT_TRUE(JudgeAct(*action, context, CompleteFactOf(submit, "operation_assessment", StopAssessment(false))).running());
+  ASSERT_EQ(context.sent.size(), sent + 1U);
+  EXPECT_EQ(context.Last().command, "apply_operation_recovery");
+}
+
+TEST(EveryRowJudged_OD470au, InterruptWaitUsesStatusEvenForANonCleanupReason) {
+  Rig rig({OutcomeKey()});
+  auto parameters = SignalMoveParameters();
+  parameters.emplace_back("stop_mode", Text("soft_on_path"));
+  auto action = rig.Make("motion.move_until_signal", std::move(parameters));
+  auto context = rig.Context();
+  ASSERT_TRUE(action->Enter(context).running());
+  const RequestRef submit = context.LastRef();
+  ASSERT_TRUE(JudgeAct(*action, context, CompleteFactOf(submit, "operation_assessment", StopAssessment(true, false))).running());
+  ASSERT_TRUE(JudgeAct(*action, context,
+                       CompleteResultOf(context, submit, {{"outcome", Text("interrupted")},
+                           {"ended_by", Text("condition")},
+                           {"operation", Obj({{"state", Text("stopped")}})}})).running());
+  EXPECT_TRUE(rig.after.requests.empty());
+  EXPECT_TRUE(JudgeAct(*action, context, CompleteFactOf(submit, "operation_assessment", StopAssessment(false, false))).succeeded());
+}
+
+TEST(EveryRowJudged_OD470au, EndingAnInterruptMotionDoesNotCloseAWaitingRow) {
+  Rig rig({OutcomeKey()});
+  auto parameters = SignalMoveParameters();
+  parameters.emplace_back("stop_mode", Text("soft_on_path"));
+  auto action = rig.Make("motion.move_until_signal", std::move(parameters));
+  auto context = rig.Context();
+  ASSERT_TRUE(action->Enter(context).running());
+  const RequestRef submit = context.LastRef();
+  ASSERT_TRUE(JudgeAct(*action, context, CompleteFactOf(submit, "operation_assessment", StopAssessment(true))).running());
+  ASSERT_FALSE(action->End(context).ended());
+  EXPECT_TRUE(JudgeAct(*action, context, CompleteResultOf(context, submit, {{"outcome", Text("interrupted")}})).interrupted());
+  EXPECT_TRUE(rig.after.requests.empty());
+}
+
 // Both decided slots in one pause (decision 103): the participant Stops end
 // at one row, the assessment settles at the next; a later row that would
 // make the wait start again is not what decides.

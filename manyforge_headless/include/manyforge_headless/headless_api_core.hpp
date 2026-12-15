@@ -332,6 +332,12 @@ public:
   /// `manyforge.scene` (OD-375, OD-378).
   [[nodiscard]] manyforge::content_identity::CanonicalValue
   RecordActivity(manyforge::content_identity::CanonicalValue record);
+  void SetOperationRoomWake(std::function<void()> wake) {
+    historian_.SetOperationRoomWake(std::move(wake));
+  }
+  [[nodiscard]] std::uint64_t CommittedOperationSequence() const noexcept {
+    return historian_.CommittedOperationSequence();
+  }
   [[nodiscard]] manyforge::content_identity::CanonicalValue
   IngestOperationEvent(
       std::uint64_t source_sequence,
@@ -562,8 +568,6 @@ private:
   /// OD-529: the Manager's own fault, raised once from its status section.
   AdapterCursor manager_fault_adapter_;
   std::optional<std::string> workbench_previous_session_id_;
-  std::uint64_t operation_native_sequence_{};
-  std::string operation_native_record_digest_;
   std::map<std::string, AlarmSubject> active_operation_faults_;
   /// The last observed operations-table entry per listed operation (its
   /// canonical JSON): an unchanged entry is not re-evaluated. At most the

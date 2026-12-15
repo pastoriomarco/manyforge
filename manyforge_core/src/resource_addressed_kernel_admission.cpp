@@ -318,10 +318,10 @@ ResourceAddressedExecutionKernel::manual_operation_settlement_locked(
           {"settlement", CanonicalValue(std::string(to_string(kind)))},
           {"operation_revision",
            CanonicalValue(no_effect ? std::string{}
-                                    : std::to_string(operation->operation_revision.value()))},
+                                    : std::to_string(operation->operation.operation_revision.value()))},
           {"capture_order",
            CanonicalValue(no_effect ? std::string{}
-                                    : std::to_string(operation->journal_capture_order))},
+                                    : std::to_string(operation->operation.journal_capture_order))},
       })));
   return Result<Evidence>::Ok(CellAdmissionSettlementEvidenceDTO{kind, ContentDigest(digest)});
 }

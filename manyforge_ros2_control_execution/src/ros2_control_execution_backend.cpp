@@ -177,6 +177,18 @@ struct Ros2ControlExecutionBackend::State {
     /// expected end (`GoalActivity::expected_end`).
     std::optional<TimePoint> sent_stamp_ns;
     Duration trajectory_ns{0};
+
+    // OD-582: a matched terminal action result ends cancel admission even
+    // when the physical effect is unknown. A synthetic loss has no result.
+    bool settled_for_cancel() const noexcept {
+      if (observation.phase == ExecutionGoalPhase::kTerminal &&
+          observation.result != ExecutionGoalResult::kEndedUnknown)
+        return true;
+      using Code = rclcpp_action::ResultCode;
+      return terminal && (terminal->code == Code::ABORTED ||
+                          terminal->code == Code::CANCELED ||
+                          terminal->code == Code::SUCCEEDED);
+    }
   };
   // Serializes readiness retirement, admission close and entity release
   // (always taken before `mutex`). Never held across an SDK call or a wait.
@@ -439,9 +451,6 @@ void Ros2ControlExecutionBackend::ObserveReadinessImpl(
       state_->scale_admission_generation.fetch_add(1,
                                                    std::memory_order_acq_rel);
       for (auto &[key, goal] : state_->goals) {
-        const bool unresolved =
-            goal.observation.phase != ExecutionGoalPhase::kTerminal ||
-            goal.observation.result == ExecutionGoalResult::kEndedUnknown;
         (void)key;
         if (goal.observation.phase != ExecutionGoalPhase::kTerminal) {
           goal.observation.phase = ExecutionGoalPhase::kTerminal;
@@ -449,7 +458,7 @@ void Ros2ControlExecutionBackend::ObserveReadinessImpl(
         }
         goal.retired = true;
         goal.cancel_attempt->retired = true;
-        if (unresolved && goal.handle && !goal.cancel_attempt->attempted) {
+        if (!goal.settled_for_cancel() && goal.handle && !goal.cancel_attempt->attempted) {
           if (state_->loss_cancel_count < state_->loss_cancels.size()) {
             state_->loss_cancels[state_->loss_cancel_count++] =
                 State::LossCancel{key, goal.handle, goal.cancel_attempt};
@@ -531,15 +540,7 @@ bool Ros2ControlExecutionBackend::close_admission(
                  epoch_resources_->owner_name().c_str());
     return false;
   }
-  std::unique_lock lock(state_->mutex);
-  const auto settled = [&] {
-    return std::none_of(state_->goals.begin(), state_->goals.end(), [](const auto &row) {
-      return row.second.cancel_attempt->shutdown_tracked &&
-             !row.second.cancel_attempt->shutdown_done;
-    });
-  };
-  const bool all_settled = state_->shutdown_cv.wait_until(lock, deadline, settled);
-  lock.unlock();
+  const bool all_settled = wait_for_shutdown_cancels(deadline);
   bool leaf_acquired = false;
   {
     MANYFORGE_LEAF_DEFERRED_LOCK(leaf, state_->action_send_mutex,
@@ -547,7 +548,7 @@ bool Ros2ControlExecutionBackend::close_admission(
     leaf_acquired = leaf.try_lock_until(deadline);
   }
   if (!all_settled) {
-    lock.lock();
+    std::lock_guard lock(state_->mutex);
     for (auto &[key, goal] : state_->goals)
       if (goal.cancel_attempt->shutdown_tracked && !goal.cancel_attempt->shutdown_done) {
         goal.cancel_attempt->shutdown_failed = true;
@@ -556,6 +557,17 @@ bool Ros2ControlExecutionBackend::close_admission(
       }
   }
   return leaf_acquired;
+}
+
+bool Ros2ControlExecutionBackend::wait_for_shutdown_cancels(
+    std::chrono::steady_clock::time_point deadline) const noexcept {
+  std::unique_lock lock(state_->mutex);
+  return state_->shutdown_cv.wait_until(lock, deadline, [this] {
+    return std::none_of(state_->goals.begin(), state_->goals.end(), [](const auto &row) {
+      return row.second.cancel_attempt->shutdown_tracked &&
+             !row.second.cancel_attempt->shutdown_done;
+    });
+  });
 }
 
 void Ros2ControlExecutionBackend::close_admission_without_cancel() noexcept {
@@ -579,19 +591,13 @@ void Ros2ControlExecutionBackend::close_admission_impl(
         state_->readiness.hardware_active = false;
     std::size_t retired_count = 0;
     for (auto &[key, goal] : state_->goals) {
-            const bool unresolved_sent =
-                (goal.observation.phase != ExecutionGoalPhase::kTerminal ||
-                 goal.observation.result == ExecutionGoalResult::kEndedUnknown) &&
-                goal.send_started && goal.send_started->load(std::memory_order_acquire);
-            if (!send_loss_cancels && unresolved_sent && !goal.cancel_attempt->acknowledged) {
-              goal.cancel_attempt->unresolved = LateCancelUnresolvedReason::kUnknown;
-              state_->late_cancel_not_issued = key;
-            }
-      if (send_loss_cancels &&
-          (goal.observation.phase != ExecutionGoalPhase::kTerminal ||
-           goal.observation.result == ExecutionGoalResult::kEndedUnknown) &&
-          goal.send_started &&
-          goal.send_started->load(std::memory_order_acquire)) {
+      const bool needs_cancel = !goal.settled_for_cancel() && goal.send_started &&
+                                goal.send_started->load(std::memory_order_acquire);
+      if (!send_loss_cancels && needs_cancel && !goal.cancel_attempt->acknowledged) {
+        goal.cancel_attempt->unresolved = LateCancelUnresolvedReason::kUnknown;
+        state_->late_cancel_not_issued = key;
+      }
+      if (send_loss_cancels && needs_cancel) {
         goal.cancel_attempt->shutdown_tracked = true;
         goal.cancel_attempt->shutdown_deadline = deadline;
         goal.cancel_attempt->shutdown_deadline_ns.store(
@@ -599,18 +605,24 @@ void Ros2ControlExecutionBackend::close_admission_impl(
                 deadline.time_since_epoch())
                 .count(),
             std::memory_order_release);
-        // A prior exact ACK already satisfies this goal's shutdown
-        // wait; no second cancel or fabricated new receipt is needed.
-        goal.cancel_attempt->shutdown_done =
-            goal.cancel_attempt->acknowledged ||
-            goal.observation.cancel_ack_local_receipt_stamp.has_value();
+        // A matching negative answer also ends the wait, with the same
+        // uncertainty as a negative answer received during close.
+        auto &attempt = *goal.cancel_attempt;
+        const bool acknowledged = attempt.acknowledged ||
+                                  goal.observation.cancel_ack_local_receipt_stamp.has_value();
+        attempt.shutdown_done = acknowledged || attempt.responded;
+        if (attempt.responded && !acknowledged) {
+          attempt.shutdown_failed = true;
+          attempt.unresolved = LateCancelUnresolvedReason::kUnknown;
+          state_->late_cancel_not_issued = key;
+        }
       }
       if (goal.observation.phase != ExecutionGoalPhase::kTerminal) {
         goal.observation.phase = ExecutionGoalPhase::kTerminal;
         goal.observation.result = ExecutionGoalResult::kEndedUnknown;
       }
       goal.cancel_attempt->retired = true;
-      if (goal.cancel_attempt->shutdown_tracked && goal.handle &&
+      if (send_loss_cancels && needs_cancel && goal.handle &&
           !goal.cancel_attempt->attempted) {
         if (state_->loss_cancel_count < state_->loss_cancels.size())
           state_->loss_cancels[state_->loss_cancel_count++] =
@@ -1366,8 +1378,7 @@ void Ros2ControlExecutionBackend::SendAutomaticCancel(
       }
       return;
     }
-    if (found->second.observation.phase == ExecutionGoalPhase::kTerminal &&
-        found->second.observation.result != ExecutionGoalResult::kEndedUnknown) {
+    if (found->second.settled_for_cancel()) {
       attempt->responded = true;
       if (attempt->shutdown_tracked) {
         attempt->shutdown_done = true;
@@ -1753,8 +1764,7 @@ void Ros2ControlExecutionBackend::ReceiveResult(
   goal.observation.terminal_local_receipt_stamp = state->clock.now();
   previous_handle = std::move(goal.handle);
   state->classify(goal);
-  if (goal.observation.phase == ExecutionGoalPhase::kTerminal &&
-      goal.observation.result != ExecutionGoalResult::kEndedUnknown)
+  if (goal.settled_for_cancel())
     goal.cancel_attempt->cancel_admission_open.store(false, std::memory_order_release);
   if (state->config.motion_trace)
     state->config.motion_trace->Observe(goal.trace_token, goal.observation);

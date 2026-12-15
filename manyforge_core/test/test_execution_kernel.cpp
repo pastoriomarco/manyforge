@@ -1357,6 +1357,64 @@ TEST_F(ExecutionKernelTest, FailedExecutionWaitsForTerminalCleanupThenIsRetryRea
   EXPECT_TRUE(decided.eligible_close);
 }
 
+TEST_F(ExecutionKernelTest, ResetRetainsRetryableValidationBeforeReleasingThePreparedSession) {
+  fail_preparation_retryably(planner);
+  const auto prepared = kernel.PrepareMotion(prepared_motion_request(make_test_request("ik")));
+  ASSERT_TRUE(prepared.ok()) << ErrorJson(prepared.error());
+  ASSERT_TRUE(kernel.wait_for_completion(2'000'000'000));
+  scheduler.advance_to(clock.now());
+  const auto decision = kernel.get_recovery_assessment();
+  ASSERT_EQ(decision.status, RecoveryAssessmentStatus::kRetryReady);
+  ASSERT_EQ(decision.recovery_class, RecoveryClass::kFailedValidation);
+  const auto reset = kernel.reset_after_certified_containment(prepared.value());
+  ASSERT_TRUE(reset.accepted) << ErrorJson(*reset.error);
+  ASSERT_NE(reset.retirement_recovery, nullptr);
+  const auto& retired = *reset.retirement_recovery;
+  EXPECT_EQ(retired.execution_id, prepared.value());
+  EXPECT_EQ(retired.execution_state, ExecutionState::kFailed);
+  EXPECT_EQ(retired.recovery_class, RecoveryClass::kFailedValidation);
+  EXPECT_EQ(retired.status, RecoveryAssessmentStatus::kRetryReady);
+  EXPECT_TRUE(retired.retry_admissible);
+  EXPECT_EQ(retired.retry_eligibility, decision.retry_eligibility);
+  EXPECT_EQ(retired.allowed_actions, decision.allowed_actions);
+  EXPECT_EQ(retired.reason_code, decision.reason_code);
+}
+
+TEST_F(ExecutionKernelTest, ResetAfterAddressedStopRetainsRetryableValidationFailure) {
+  context.next_validation =
+      ValidationResultDTO{false, MakeError(kErrorValidationCollision)};
+  HeldTerminalCleanup cleanup(kernel);
+  const auto prepared = kernel.PrepareMotion(prepared_motion_request(make_test_request("validation.stop")));
+  ASSERT_TRUE(prepared.ok()) << ErrorJson(prepared.error());
+  ASSERT_TRUE(cleanup.WaitHeld());
+  const auto failure = kernel.get_status().fact;
+  ASSERT_TRUE(failure);
+  ASSERT_EQ(failure->kind, ParticipantExecutionFactKind::kLocalFailure);
+  ASSERT_EQ(failure->effect, ParticipantEffectKnowledge::kNoEffect);
+
+  // The addressed Stop fences the failed motion before dispatch while
+  // its worker is still ending. The immutable validation failure survives
+  // the gate's transition to cancelled, so its typed cause decides retry.
+  const auto fenced = fence_addressed_stop(kernel, prepared.value());
+  ASSERT_EQ(fenced.disposition, AddressedParticipantStopFenceDisposition::kEffectPreventedBeforeDispatch);
+  cleanup.Release();
+  ASSERT_TRUE(cleanup.WaitWorkerExited());
+  scheduler.advance_to(clock.now());
+  ASSERT_EQ(kernel.get_status().fact, failure);
+  const auto reset = kernel.reset_after_certified_containment(prepared.value());
+  ASSERT_TRUE(reset.accepted) << ErrorJson(*reset.error);
+  ASSERT_NE(reset.retirement_recovery, nullptr);
+  const auto& retired = *reset.retirement_recovery;
+  EXPECT_EQ(retired.execution_id, prepared.value());
+  EXPECT_EQ(retired.execution_state, ExecutionState::kFailed);
+  EXPECT_EQ(retired.recovery_class, RecoveryClass::kFailedValidation);
+  EXPECT_EQ(retired.status, RecoveryAssessmentStatus::kRetryReady);
+  EXPECT_EQ(retired.reason_code, reason_codes::kRecoveryFailedValidationRetryable);
+  EXPECT_TRUE(retired.retry_admissible);
+  EXPECT_EQ(execution.execute_count, 0);
+  EXPECT_EQ(kernel.get_status().state, ExecutionState::kIdle);
+}
+
 // OD-257: the cleanup's completion while a refresh runs (captured before the
 // completion, its scheduled flag not yet cleared) is not lost: the coalesced
 // refresh re-runs and publishes the decided assessment.
@@ -9838,6 +9896,12 @@ TEST_F(PortParticipantKernelTest, AStopInTheDispatchWindowNeverMovesSettlesAndRe
   // Reset is not refused and leaves the participant idle.
   const auto reset = pkernel->reset_after_certified_containment(id);
   ASSERT_TRUE(reset.accepted) << (reset.error ? ErrorJson(*reset.error) : std::string());
+  ASSERT_NE(reset.retirement_recovery, nullptr);
+  EXPECT_EQ(reset.retirement_recovery->execution_id, id);
+  EXPECT_EQ(reset.retirement_recovery->stop_event_id, stage.stop_event_id.value());
+  EXPECT_EQ(reset.retirement_recovery->execution_state, ExecutionState::kStopped);
+  EXPECT_EQ(reset.retirement_recovery->status, RecoveryAssessmentStatus::kRetryReady);
+  EXPECT_FALSE(reset.retirement_recovery->stronger_authority_active);
   EXPECT_EQ(ended_as(*pkernel), "working:Idle");
   EXPECT_TRUE(Calls<testing::FakeExecutionPort::SubmitCall>().empty());
 
@@ -10052,6 +10116,12 @@ TEST_F(PortParticipantKernelTest, AStopWhileTheGoalIsBeingSentAfterExecutingEnds
 
   const auto reset = pkernel->reset_after_certified_containment(id);
   ASSERT_TRUE(reset.accepted) << (reset.error ? ErrorJson(*reset.error) : std::string());
+  ASSERT_NE(reset.retirement_recovery, nullptr);
+  EXPECT_EQ(reset.retirement_recovery->execution_id, id);
+  EXPECT_EQ(reset.retirement_recovery->stop_event_id, stage.stop_event_id.value());
+  EXPECT_EQ(reset.retirement_recovery->execution_state, ExecutionState::kStopped);
+  EXPECT_EQ(reset.retirement_recovery->status, RecoveryAssessmentStatus::kRetryReady);
+  EXPECT_FALSE(reset.retirement_recovery->stronger_authority_active);
   EXPECT_EQ(ended_as(*pkernel), "working:Idle");
   EXPECT_TRUE(Calls<testing::FakeExecutionPort::SubmitCall>().empty());
 
@@ -14394,6 +14464,9 @@ class HeldCleanupExecution final : public ReplacementObservationExecution {
     handle.wait_for_completion = [this, wait = std::move(wait)](const ExecutionWait& timeout) {
       const bool done = wait(timeout);
       if (!done) return false;
+      // Reset requests worker retirement before joining it. Only that
+      // request (or the explicit test release) ends this cleanup window.
+      std::stop_callback retire(timeout.stop, [this] { Release(); });
       std::unique_lock lock(hold_mutex);
       ended = true;
       hold_changed.notify_all();
@@ -14414,6 +14487,14 @@ class HeldCleanupExecution final : public ReplacementObservationExecution {
 };
 
 TEST_F(ExecutionKernelTest, AddressedNominalStopWaitsForTerminalCleanupThenIsCloseEligible) {
+  CheckAddressedStopCleanup(false);
+}
+
+TEST_F(ExecutionKernelTest, ResetJoinsWaitingAddressedStopAndRetiresTheDecidedAssessment) {
+  CheckAddressedStopCleanup(true);
+}
+
+void ExecutionKernelTest::CheckAddressedStopCleanup(const bool reset_while_waiting) {
   auto backend_owner = std::make_shared<HeldCleanupExecution>();
   HeldCleanupExecution& backend = *backend_owner;
   backend.enable_execution_progress_publication();
@@ -14473,6 +14554,23 @@ TEST_F(ExecutionKernelTest, AddressedNominalStopWaitsForTerminalCleanupThenIsClo
   EXPECT_TRUE(held.stop_phase.empty());
   EXPECT_FALSE(held.eligible_close);
   EXPECT_FALSE(held.retry_admissible);
+  if (reset_while_waiting) {
+    const auto reset = owner.reset_after_certified_containment(started.value());
+    ASSERT_TRUE(reset.accepted) << ErrorJson(*reset.error);
+    ASSERT_NE(reset.retirement_recovery, nullptr);
+    const auto& retired = *reset.retirement_recovery;
+    EXPECT_EQ(retired.execution_id, started.value());
+    EXPECT_EQ(retired.stop_event_id, reference.value());
+    EXPECT_EQ(retired.execution_state, ExecutionState::kStopped);
+    EXPECT_EQ(retired.status, RecoveryAssessmentStatus::kRetryReady);
+    EXPECT_EQ(retired.reason_code, reason_codes::kRecoveryStopCertified);
+    EXPECT_GT(retired.assessment_revision, held.assessment_revision);
+    EXPECT_FALSE(retired.stronger_authority_active);
+    EXPECT_TRUE(retired.retry_admissible);
+    EXPECT_TRUE(retired.eligible_close);
+    EXPECT_EQ(owner.get_status().state, ExecutionState::kIdle);
+    return;
+  }
   backend.Release();
   const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
   auto current = owner.get_recovery_assessment();

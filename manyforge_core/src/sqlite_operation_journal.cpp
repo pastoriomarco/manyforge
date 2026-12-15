@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -49,10 +50,8 @@ constexpr std::size_t kMaximumWallTimeBytes = 128U;
 /// Records of one batch written per transaction (one COMMIT, one change signal).
 constexpr std::size_t kMaximumTransactionRecords = 256U;
 /// Finished Stop events whose rows the journal keeps (build spec section 6:
-/// the newest 64). Safe because no owner reads a Stop row back: the Kernel
-/// answers `read_stop` from its event ring, the runner reads Stop state from
-/// the Kernel, and History has its own copy as soon as the event pump read the
-/// row (it reads the journal continuously, in sequence order). An event is
+/// the newest 64). Older rows stay until History has taken them.
+/// The Kernel answers read_stop from its event ring. An event is
 /// finished when its completion row is written, or when more than
 /// `request_capacity` (the Kernel's event ring size R) newer events exist: its
 /// ring record is then overwritten and its completion row can never come
@@ -1724,6 +1723,8 @@ class SqliteOperationJournal::Impl final {
   JournalBatchResult WriteBatch(std::span<const JournalRecord> records,
                                 std::uint64_t records_dropped);
 
+  std::atomic<std::uint64_t> delivered{0U};
+
   /// The operational rows only (owner lifecycle rows are not read back).
   OperationJournalEventPageDTO ReadEvents(std::uint64_t after_sequence, std::size_t limit);
 
@@ -1866,7 +1867,8 @@ class SqliteOperationJournal::Impl final {
   std::uint64_t WriteOperationState(
       const OperationStateDTO& state, const RuntimeScaleStatusDTO* scale_status,
       const char* transition_reason,
-      std::span<const PreparedMotionDiagnosticsDTO> prepared_motion_diagnostics);
+      std::span<const PreparedMotionDiagnosticsDTO> prepared_motion_diagnostics,
+      bool runtime_scale_observation);
   std::uint64_t WriteInterruptRuleStateChanged(const IoRuleStateChangeDTO& change);
   std::uint64_t WriteActiveTcpChanged(const ActiveTcpChangeDTO& change);
   std::uint64_t WriteCellClaimAcquired(const CellAdmissionClaimDTO& claim);
@@ -1881,7 +1883,8 @@ class SqliteOperationJournal::Impl final {
   /// An operation-less, Stop-less row (rule, Active TCP and claim rows).
   std::uint64_t AppendEvent(std::string_view record_kind, std::int64_t occurred_at_ns,
                             const std::string& payload_json);
-  void CompactFinishedStopEvents();
+  void CompactDelivered(std::int64_t through);
+  void CompactFinishedStopEvents(std::int64_t through);
   void CompactReleasedClaims();
   void TrackOperationState(const OperationStateDTO& state);
   void CompactOperations();
@@ -1912,6 +1915,7 @@ class SqliteOperationJournal::Impl final {
   std::filesystem::path database_path_;
   CellId cell_id_;
   std::size_t history_capacity_;
+  std::int64_t compacted_through_{};
   // Set once by BeginStart, before any write.
   std::size_t request_capacity_{};
   std::function<std::string(std::int64_t)> wall_time_text_;
@@ -1968,20 +1972,6 @@ std::uint64_t SqliteOperationJournal::Impl::Append(
   const auto bounded_sequence = PositiveIdentifier(sequence);
   const bool stored = StoreOperationSnapshot(database_, state, bounded_sequence);
 
-  // The live journal stores one initial acceptance, the bounded preparation
-  // provenance, and the newest complete state of an operation, not an
-  // ever-growing command receipt history.
-  // The state anchor advances unless this is a delayed lower-revision fact.
-  // Preserve that current anchor plus the newest event, not a lifetime list.
-  // Unresolved physical work remains represented by the snapshot itself.
-  Statement coalesce(database_,
-                     "DELETE FROM journal_records WHERE operation_id=? AND sequence<>? "
-                     "AND record_kind IN ('control_accepted','runtime_scale_accepted',"
-                     "'state_observed') "
-                     "AND sequence NOT IN (SELECT snapshot_sequence FROM operation_snapshots)");
-  coalesce.Bind(1, state.operation_id);
-  coalesce.Bind(2, static_cast<std::int64_t>(sequence));
-  Require(!coalesce.Step(), "operation_journal_corrupt");
   if (stored) TrackOperationState(state);
   if (compact_operations) CompactOperations();
   return bounded_sequence;
@@ -2028,8 +2018,10 @@ void SqliteOperationJournal::Impl::CompactOperations() {
     Statement remove_snapshot(database_, "DELETE FROM operation_snapshots WHERE operation_id=?");
     remove_snapshot.Bind(1, operation_id);
     Require(!remove_snapshot.Step(), "operation_journal_corrupt");
-    Statement remove_records(database_, "DELETE FROM journal_records WHERE operation_id=?");
+    Statement remove_records(database_,
+                             "DELETE FROM journal_records WHERE operation_id=? AND sequence<=?");
     remove_records.Bind(1, operation_id);
+    remove_records.Bind(2, compacted_through_);
     Require(!remove_records.Step(), "operation_journal_corrupt");
   }
   finished_operations_.erase(
@@ -2059,7 +2051,6 @@ std::uint64_t SqliteOperationJournal::Impl::AppendStopEvent(
   Require(!insert.Step(), "operation_journal_corrupt");
   const auto sequence =
       PositiveIdentifier(sqlite3_last_insert_rowid(database_));
-  CompactFinishedStopEvents();
   return sequence;
 }
 
@@ -2081,20 +2072,57 @@ std::uint64_t SqliteOperationJournal::Impl::AppendEvent(const std::string_view r
   return PositiveIdentifier(sqlite3_last_insert_rowid(database_));
 }
 
+// Revisit only operations in the newly delivered interval. A newer delivered
+// row also retires its previous snapshot anchor. Evicted operations may still
+// have undelivered rows, including their acceptance and preparation.
+void SqliteOperationJournal::Impl::CompactDelivered(const std::int64_t through) {
+  Statement operations(database_,
+      "DELETE FROM journal_records WHERE sequence<=?2 AND operation_id IN ("
+      "SELECT operation_id FROM journal_records WHERE sequence>?1 AND sequence<=?2 "
+      "AND operation_id IS NOT NULL) AND ("
+      "NOT EXISTS (SELECT 1 FROM operation_snapshots s WHERE s.operation_id=journal_records.operation_id) "
+      "OR (record_kind IN ('control_accepted','runtime_scale_accepted','state_observed') "
+      "AND NOT EXISTS (SELECT 1 FROM operation_snapshots s WHERE s.snapshot_sequence=journal_records.sequence)))");
+  operations.Bind(1, compacted_through_);
+  operations.Bind(2, through);
+  Require(!operations.Step(), "operation_journal_corrupt");
+
+  // Keep the interval check in each DELETE. No read cursor stays open
+  // across a change to the rows it visits.
+  for (const std::string_view kind : {"interrupt_rule_state_changed", "active_tcp_changed"}) {
+    Statement compact(database_,
+        "DELETE FROM journal_records WHERE record_kind=?1 AND sequence<=?2 "
+        "AND EXISTS (SELECT 1 FROM journal_records WHERE sequence>?4 AND sequence<=?2 AND record_kind=?1) "
+        "AND sequence NOT IN (SELECT sequence FROM journal_records WHERE record_kind=?1 "
+        "ORDER BY sequence DESC LIMIT ?3)");
+    compact.Bind(1, kind);
+    compact.Bind(2, through);
+    compact.Bind(3, static_cast<std::int64_t>(history_capacity_));
+    compact.Bind(4, compacted_through_);
+    Require(!compact.Step(), "operation_journal_corrupt");
+  }
+  CompactFinishedStopEvents(through);
+}
+
 // Stop-row retention (build spec section 6, "Kernel journal Stop rows"):
 // both rows of every finished event older than the newest
 // kMaximumRetainedFinishedStopEvents finished ones are deleted; see that
 // constant for why this is safe and bounded. Stop rows anchor no operation
 // snapshot, so nothing else refers to them.
-void SqliteOperationJournal::Impl::CompactFinishedStopEvents() {
+void SqliteOperationJournal::Impl::CompactFinishedStopEvents(std::int64_t through) {
   Statement compact(database_,
-                    "DELETE FROM journal_records WHERE stop_event_id IN ("
+                    "DELETE FROM journal_records WHERE sequence<=?3 "
+                    "AND EXISTS (SELECT 1 FROM journal_records WHERE sequence>?4 AND sequence<=?3 "
+                    "AND record_kind IN ('stop_event_completed','stop_event_accepted')) "
+                    "AND stop_event_id IN ("
                     "SELECT stop_event_id FROM journal_records "
                     "WHERE stop_event_id IS NOT NULL AND (record_kind='stop_event_completed' "
-                    "OR stop_event_id<=(SELECT MAX(stop_event_id) FROM journal_records)-?) "
-                    "GROUP BY stop_event_id ORDER BY stop_event_id DESC LIMIT -1 OFFSET ?)");
+                    "OR stop_event_id<=(SELECT MAX(stop_event_id) FROM journal_records)-?1) "
+                    "GROUP BY stop_event_id ORDER BY stop_event_id DESC LIMIT -1 OFFSET ?2)");
   compact.Bind(1, static_cast<std::int64_t>(request_capacity_));
   compact.Bind(2, static_cast<std::int64_t>(kMaximumRetainedFinishedStopEvents));
+  compact.Bind(3, through);
+  compact.Bind(4, compacted_through_);
   Require(!compact.Step(), "operation_journal_corrupt");
 }
 
@@ -2227,6 +2255,9 @@ void SqliteOperationJournal::Impl::WriteTransaction(const std::span<const Journa
   try {
     RequireOpen();
     Transaction transaction(database_);
+    // A reconnect cannot move compaction back behind a committed high water.
+    const auto committed = delivered.load(std::memory_order_acquire);
+    const auto through = std::max(compacted_through_, static_cast<std::int64_t>(committed));
     for (std::size_t index = first; index < end; ++index) {
       if (records[index].skipped) continue;
       try {
@@ -2238,7 +2269,9 @@ void SqliteOperationJournal::Impl::WriteTransaction(const std::span<const Journa
         result.failures.push_back({index, CaughtError()});
       }
     }
+    if (through > compacted_through_) CompactDelivered(through);
     transaction.Commit();
+    compacted_through_ = through;
   } catch (const std::exception&) {
     const auto error = CaughtError();
     result.failures.resize(failures_before);
@@ -2258,7 +2291,8 @@ void SqliteOperationJournal::Impl::WriteRecord(const JournalRecord& record) {
         } else if constexpr (std::is_same_v<Payload, JournalOperationState>) {
           WriteOperationState(payload.state,
                               payload.scale_status ? &*payload.scale_status : nullptr,
-                              payload.transition_reason, payload.prepared_motion_diagnostics);
+                              payload.transition_reason, payload.prepared_motion_diagnostics,
+                              payload.runtime_scale_observation);
         } else if constexpr (std::is_same_v<Payload, JournalRuntimeScaleAccepted>) {
           WriteRuntimeScaleAccepted(payload.request, payload.accepted, payload.state,
                                     payload.scale_status);
@@ -2352,7 +2386,8 @@ std::uint64_t SqliteOperationJournal::Impl::WriteRuntimeScaleAccepted(
 std::uint64_t SqliteOperationJournal::Impl::WriteOperationState(
     const OperationStateDTO& state,
     const RuntimeScaleStatusDTO* scale_status, const char* transition_reason,
-    const std::span<const PreparedMotionDiagnosticsDTO> prepared_motion_diagnostics) {
+    const std::span<const PreparedMotionDiagnosticsDTO> prepared_motion_diagnostics,
+    const bool runtime_scale_observation) {
   const std::string_view reason = transition_reason == nullptr ? "" : transition_reason;
   const auto motion_participant_count = static_cast<std::size_t>(std::count_if(
       state.participants.begin(), state.participants.end(), [](const auto& participant) {
@@ -2371,6 +2406,9 @@ std::uint64_t SqliteOperationJournal::Impl::WriteOperationState(
   CanonicalValue::Object intent{
       {"transition_reason", CanonicalValue(std::string(reason))},
   };
+  if (runtime_scale_observation) {
+    intent.emplace_back("runtime_scale_observation", CanonicalValue(true));
+  }
   if (!prepared_motion_diagnostics.empty()) {
     intent.emplace_back("prepared_motion_diagnostics",
                         PreparedMotionDiagnosticsValue(state, prepared_motion_diagnostics));
@@ -2449,16 +2487,6 @@ std::uint64_t SqliteOperationJournal::Impl::WriteInterruptRuleStateChanged(
   Require(payload.size() <= kMaximumRecordJsonBytes, "operation_journal_record_too_large");
   const auto sequence =
       AppendEvent("interrupt_rule_state_changed", change.occurred_at_ns, payload);
-  // Reuse this journal's existing retained-history bound. Current truth comes
-  // from the atomic Kernel baseline, never from assuming old rows still exist.
-  Statement compact(
-      database_,
-      "DELETE FROM journal_records WHERE "
-      "record_kind='interrupt_rule_state_changed' "
-      "AND sequence NOT IN (SELECT sequence FROM journal_records WHERE "
-      "record_kind='interrupt_rule_state_changed' ORDER BY sequence DESC LIMIT ?)");
-  compact.Bind(1, static_cast<std::int64_t>(history_capacity_));
-  Require(!compact.Step(), "operation_journal_corrupt");
   return sequence;
 }
 
@@ -2488,14 +2516,6 @@ std::uint64_t SqliteOperationJournal::Impl::WriteActiveTcpChanged(
       {"sequence", CanonicalValue(static_cast<double>(change.sequence))}}));
   Require(payload.size() <= kMaximumRecordJsonBytes, "operation_journal_record_too_large");
   const auto sequence = AppendEvent("active_tcp_changed", change.occurred_at_ns, payload);
-  // The journal's existing retained-history bound, as for rule-state rows.
-  Statement compact(
-      database_,
-      "DELETE FROM journal_records WHERE record_kind='active_tcp_changed' "
-      "AND sequence NOT IN (SELECT sequence FROM journal_records WHERE "
-      "record_kind='active_tcp_changed' ORDER BY sequence DESC LIMIT ?)");
-  compact.Bind(1, static_cast<std::int64_t>(history_capacity_));
-  Require(!compact.Step(), "operation_journal_corrupt");
   return sequence;
 }
 
@@ -2523,6 +2543,14 @@ Result<void> SqliteOperationJournal::BeginStart(const ApplicationStartId applica
 JournalBatchResult SqliteOperationJournal::WriteBatch(const std::span<const JournalRecord> records,
                                                      const std::uint64_t records_dropped) {
   return impl_->WriteBatch(records, records_dropped);
+}
+
+void SqliteOperationJournal::HistoryDeliveredThrough(const std::uint64_t sequence) noexcept {
+  auto previous = impl_->delivered.load(std::memory_order_relaxed);
+  while (previous < sequence &&
+         !impl_->delivered.compare_exchange_weak(previous, sequence, std::memory_order_release,
+                                                 std::memory_order_relaxed)) {
+  }
 }
 
 Result<OperationJournalEventPageDTO> SqliteOperationJournal::ReadOperationalEvents(

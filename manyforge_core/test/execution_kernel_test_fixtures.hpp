@@ -2627,6 +2627,7 @@ class ValidationOutcomeRecorder {
 
 class ExecutionKernelTest : public ::testing::Test {
  protected:
+  void CheckAddressedStopCleanup(bool reset_while_waiting);
   std::shared_ptr<FakeClock> clock_owner = std::make_shared<FakeClock>();
   FakeClock& clock = *clock_owner;
   ManualScheduler scheduler;

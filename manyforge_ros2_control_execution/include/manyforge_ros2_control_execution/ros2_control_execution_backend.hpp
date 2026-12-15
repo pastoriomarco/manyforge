@@ -136,6 +136,7 @@ public:
   core::ExecutionLaneFactsDTO ReadLaneFacts() const override;
 
 private:
+  bool wait_for_shutdown_cancels(std::chrono::steady_clock::time_point deadline) const noexcept;
   void close_admission_impl(bool send_loss_cancels,
                             std::chrono::steady_clock::time_point deadline) noexcept;
   friend class JtcExecutionPortTestPeer;

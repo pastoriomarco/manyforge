@@ -1,6 +1,7 @@
 #pragma once
 
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstddef>
@@ -21,6 +22,7 @@
 #include <thread>
 #include <unordered_set>
 #include <utility>
+#include <variant>
 #include <vector>
 
 #include <manyforge_core/types/error_code.hpp>
@@ -96,6 +98,9 @@ struct HistorianEvent final {
   /// made (MakeHistorianEvent, HistoryEventFromWire): the size check, the
   /// identity, the payload digest and the stored text all use these bytes.
   std::string payload_json;
+  /// Local writer metadata only. Zero for records from other sources.
+  std::uint64_t previous_operation_sequence{};
+  std::uint64_t operation_sequence{};
 };
 
 [[nodiscard]] HistorianEvent
@@ -451,9 +456,21 @@ public:
   /// bounded in-memory delivery queue cannot accept the event: it is dropped
   /// and counted.
   [[nodiscard]] bool TryEnqueue(HistorianEvent event);
+  /// One journal cursor per start. Capacity, handoff and advancing it are
+  /// one decision. On kAwaitingRoom the journal keeps the row at that
+  /// cursor and the writer wakes the pump when its class has room.
+  enum class OperationIngest { kIngested, kAlreadyIngested, kIdentityConflict, kAwaitingRoom };
+  [[nodiscard]] OperationIngest IngestOperation(
+      std::uint64_t sequence, std::string digest,
+      std::variant<HistorianEvent, core::ErrorDTO> projected);
+  [[nodiscard]] std::uint64_t IngestedOperationSequence() const;
+  void SetOperationRoomWake(std::function<void()> wake);
   /// A committed fact could not be made into a History entry (for example
   /// during encoding): it is counted as dropped like any other lost record.
   void ReportDeliveryFailure(manyforge::core::ErrorDTO error);
+  [[nodiscard]] std::uint64_t CommittedOperationSequence() const noexcept {
+    return committed_operation_sequence_.load();
+  }
   [[nodiscard]] AsyncHistorianHealth Health() const;
   /// The disk check's reading; takes only this writer's lock (memory only).
   [[nodiscard]] AsyncHistorianDiskSignals DiskSignals() const;
@@ -462,6 +479,7 @@ public:
 
 private:
   void Run();
+  [[nodiscard]] bool EnqueueLocked(HistorianEvent event);
   /// Starts or continues the loss episode with this cause. The writer logs
   /// one line per episode, outside the lock.
   void MarkLossLocked(manyforge::core::ErrorDTO error);
@@ -472,6 +490,11 @@ private:
   mutable std::mutex mutex_;
   mutable std::condition_variable condition_;
   mutable std::condition_variable idle_condition_;
+  std::uint64_t ingested_operation_sequence_{};
+  std::string operation_record_digest_;
+  std::atomic<std::uint64_t> committed_operation_sequence_{};
+  std::function<void()> operation_room_wake_;
+  std::size_t awaiting_queue_limit_{};
   std::deque<HistorianEvent> queue_;
   /// Identities of the queued events: the duplicate check is one lookup.
   std::unordered_set<std::string> queued_ids_;

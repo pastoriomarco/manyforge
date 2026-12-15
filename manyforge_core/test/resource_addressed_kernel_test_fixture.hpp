@@ -166,6 +166,12 @@ class StopControlExecutorTestAccess final {
   static auto HoldCommit(ResourceAddressedExecutionKernel& kernel, const OperationNumber& id) {
     return std::make_unique<ResourceAddressedExecutionKernel::OperationCommitGuard>(kernel, id);
   }
+  /// A writer retains the gate before trying to lock it.
+  static long CommitGateOwners(ResourceAddressedExecutionKernel& kernel, const OperationNumber& id) {
+    std::lock_guard lock(kernel.state_mutex_);
+    const auto* operation = kernel.find_active_operation_locked(id);
+    return operation ? operation->commit_mutex.use_count() : 0L;
+  }
   // ---- Stop core (stop state model) access for test_stop_state_core.cpp.
   /// Runs exactly `request_stop_locked` under the Kernel lock with
   /// `count_allocations` raised around it (the test's counting allocator).
@@ -1331,14 +1337,17 @@ class FakeParticipantEngine final : public IResolvedParticipantExecutionEngine,
     if (execution_id == 0U || execution_id != next_execution_id) {
       return ResetResultDTO{false, MakeError("certified_containment_execution_mismatch")};
     }
-    if (next_reset_result.accepted) {
+    auto result = next_reset_result;
+    if (result.accepted) {
+      result.retirement_recovery =
+          std::make_shared<const KernelRecoveryAssessmentDTO>(recovery_assessment);
       {
         std::lock_guard lock(prepared_motion_mutex_);
         prepared_snapshot.reset();
       }
       emit_transition(get_status().state, ExecutionState::kIdle);
     }
-    return next_reset_result;
+    return result;
   }
   AcknowledgeCompletedResultDTO acknowledge_completed(std::uint64_t,
                                                       std::optional<std::uint64_t>) override {
@@ -1454,9 +1463,10 @@ class FakeParticipantEngine final : public IResolvedParticipantExecutionEngine,
         dispatched->binding.provider_runtime_epoch,
         runtime_scale.acknowledgement_sequence,
         runtime_scale.acknowledgement_timestamp_ns,
-        runtime_scale.error.has_value() ? RuntimeScaleApplicationState::kFailed
-        : runtime_scale.active          ? RuntimeScaleApplicationState::kApplied
-                                        : RuntimeScaleApplicationState::kPending,
+        runtime_scale_state_override.value_or(
+            runtime_scale.error.has_value() ? RuntimeScaleApplicationState::kFailed
+            : runtime_scale.active          ? RuntimeScaleApplicationState::kApplied
+                                            : RuntimeScaleApplicationState::kPending),
         runtime_scale.error});
   }
 
@@ -1796,6 +1806,10 @@ class FakeParticipantEngine final : public IResolvedParticipantExecutionEngine,
     std::lock_guard lock(runtime_scale_mutex_);
     last_runtime_scale_command = std::move(command);
   }
+  void SetRuntimeScaleStateOverride(const RuntimeScaleApplicationState state) {
+    std::lock_guard lock(runtime_scale_mutex_);
+    runtime_scale_state_override = state;
+  }
   void SetRuntimeScaleResult(Result<void> result) {
     std::lock_guard lock(runtime_scale_mutex_);
     next_runtime_scale_result = std::move(result);
@@ -1818,6 +1832,7 @@ class FakeParticipantEngine final : public IResolvedParticipantExecutionEngine,
   mutable std::mutex runtime_scale_mutex_;
   Result<void> next_runtime_scale_result = Result<void>::Ok();
   RuntimeScaleMechanismStatusDTO runtime_scale{true, false, 1.0, 1.0, 0.0, 1U, 1, std::nullopt};
+  std::optional<RuntimeScaleApplicationState> runtime_scale_state_override;
   ExecutionStatus status{};
   ExecutionState ended_phase{ExecutionState::kIdle};
   std::optional<ErrorDTO> ended_error;

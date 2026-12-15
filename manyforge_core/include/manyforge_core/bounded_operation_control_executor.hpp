@@ -47,6 +47,7 @@ struct OperationControlEffectResult final {
   OperationControlKind control{OperationControlKind::kReset};
   bool accepted{};
   std::optional<ErrorDTO> error;
+  std::shared_ptr<const KernelRecoveryAssessmentDTO> retirement_recovery{};
 };
 
 enum class OperationControlEffectStartStatus : std::uint8_t {

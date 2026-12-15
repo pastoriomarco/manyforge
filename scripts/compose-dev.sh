@@ -238,7 +238,7 @@ prepare_native_build() {
   # after a hang leaves its SHM port behind; long-lived participants (the
   # execution host) keep writing into the unlinked old port, so a
   # replacement that reuses its participant id never receives their
-  # requests (Fast DDS 3.6.2). An explicit value is kept. rmw_fastrtps
+  # requests. An explicit value is kept. rmw_fastrtps
   # always adds SHM under ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST.
   export FASTDDS_BUILTIN_TRANSPORTS="${FASTDDS_BUILTIN_TRANSPORTS-UDPv4}"
   native_container=(--network host --init --user "$(id -u):$(id -g)" --env HOME=/runner/home)

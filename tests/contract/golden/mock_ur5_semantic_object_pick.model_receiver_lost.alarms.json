@@ -1,0 +1,9 @@
+{
+  "alarms": [
+    [
+      "manyforge.runtime.program_runner_loss",
+      "dual_robot_wall_cell",
+      "model_receiver_connection_lost"
+    ]
+  ]
+}

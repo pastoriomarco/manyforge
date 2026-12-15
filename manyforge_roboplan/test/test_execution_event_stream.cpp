@@ -550,6 +550,16 @@ TEST_F(StreamFixture, AnOpeningWithoutAHelloIsRefused) {
   ::close(client);
 }
 
+TEST_F(StreamFixture, ManagerSubscriptionCannotAcknowledgeHistory) {
+  const int client = Subscribe(0);
+  ASSERT_EQ(Next(client).type(), link::ExecutionEventMessage::snapshot);
+  SendFrame(client, link::ExecutionEventMessage::history_committed,
+            [](Builder &fbb) { return link::CreateExecutionEventHistoryCommitted(fbb, 1U).Union(); });
+  signal_.Notify();
+  EXPECT_EQ(ErrorCode(Next(client)), "execution_event_subscription_invalid");
+  ::close(client);
+}
+
 TEST_F(StreamFixture, MalformedSubscribeIsRefused) {
   const int client = Connect();
   SendHello(client);

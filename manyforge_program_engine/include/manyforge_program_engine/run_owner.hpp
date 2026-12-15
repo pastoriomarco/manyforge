@@ -17,9 +17,9 @@
 // - Stop recording (E12, D17): each affected node's Stop outcome is recorded
 //   once per attempt and Stop event, from pushed facts only (F3, F4 and the
 //   request's result, in their arrival order, ordering R3), with B's
-//   classification (stop_outcome.hpp); also during cleanup (OD-396: with the
-//   pending assessment, never read again), and in the same event it was
-//   decided. An interrupt motion is recorded only once its participants'
+//   classification (stop_outcome.hpp). OD-570 defers attribution until the
+//   assessment is decided. The deciding F4 records the outcome once.
+//   An interrupt motion is recorded only once its participants'
 //   stops ended. The owner sends no request for it.
 // - Halt (F3 `program_run_hold.frozen` = `halt`): the tree is halted
 //   (Run::SetHalted; OD-423: waits pause with it, the Program clock stands
@@ -880,7 +880,7 @@ class RunOwner final : public RunObserver,
   void RecordStops();
   void Record(const std::string &node, NodeRecord &record, StopOutcome outcome);
   [[nodiscard]] NodeStopFacts FactsOf(const std::string &node, const NodeRecord &record) const;
-  [[nodiscard]] bool InterruptParticipantsStopping(const NodeRecord &record) const;
+  [[nodiscard]] bool InterruptParticipantsStopping(const link::OperationState *operation) const;
   void EnterFailurePause(const std::string &node, const NodeFailure &failure);
   /// program_run_owner.py 4086-4098 with `_failure_pause_stop_groups`: one
   /// `stop_program_selection` for the round's new holds, over the union of
@@ -900,7 +900,7 @@ class RunOwner final : public RunObserver,
     kSelectedStopFaultRequiresRecovery,
     kSelectedMotionIsStopping,
     kSelectionNotHeld,
-    kTerminalCleanupPending,
+    kAssessmentPending,
     kProgramRunNotRunning,
   };
   struct SelectionRow {

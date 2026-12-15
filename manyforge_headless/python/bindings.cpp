@@ -31,6 +31,7 @@
 #include <vector>
 
 #include "gateway_py_convert.hpp"
+#include "manyforge_headless/gateway_events.hpp"
 #include "manyforge_headless/headless_api_core.hpp"
 #include "manyforge_headless/history_link.hpp"
 #include "manyforge_headless/history_records.hpp"
@@ -356,7 +357,7 @@ public:
                     std::string owner_id,
                     std::string application_start_id,
                     const std::uint64_t freshness_milliseconds,
-                    const std::size_t historian_queue_capacity,
+                    const std::optional<std::size_t> historian_queue_capacity,
                     const std::size_t historian_record_retention,
                     std::string history_socket_root)
       : core_(std::make_unique<HeadlessApiCore>(HeadlessApiCoreConfig{
@@ -372,7 +373,7 @@ public:
             RuntimeSnapshotFreshnessPolicy{
                 MillisecondsToNanoseconds(freshness_milliseconds),
             },
-            historian_queue_capacity,
+            historian_queue_capacity.value_or(kDefaultHistorianQueueCapacity),
             historian_record_retention,
             std::move(history_socket_root),
         })) {}
@@ -760,6 +761,21 @@ public:
       }
       return core_->RecordActivity(std::move(record));
     });
+  }
+
+  void SetOperationRoomSubscription(const std::shared_ptr<gateway::EventSubscription> &subscription) {
+    py::gil_scoped_release release;
+    if (!subscription) {
+      core_->SetOperationRoomWake({});
+      return;
+    }
+    core_->SetOperationRoomWake([weak = std::weak_ptr(subscription)] {
+      if (auto pump = weak.lock()) pump->HistoryRoom();
+    });
+  }
+
+  std::uint64_t CommittedOperationSequence() const {
+    return core_->CommittedOperationSequence();
   }
 
   std::string IngestOperationEvent(
@@ -1340,7 +1356,7 @@ PYBIND11_MODULE(manyforge_headless_py, module) {
       .def(py::init<std::string, std::string,
                     std::string, std::string, std::string, std::string,
                     std::string, std::string, std::string,
-                    std::uint64_t, std::size_t, std::size_t, std::string>(),
+                    std::uint64_t, std::optional<std::size_t>, std::size_t, std::string>(),
            py::arg("install_root"),
            py::arg("artifact_root"), py::arg("node_catalog_path"),
            py::arg("node_environment_manifest_path"),
@@ -1348,7 +1364,7 @@ PYBIND11_MODULE(manyforge_headless_py, module) {
            py::arg("cell_id"), py::arg("owner_id"),
            py::arg("application_start_id"),
            py::arg("freshness_milliseconds") = 2000U,
-           py::arg("historian_queue_capacity") = 1024U,
+           py::arg("historian_queue_capacity") = py::none(),
            py::arg("historian_record_retention") = 100000U,
            // The Manager run root: History is the Manager's (S1.10b).
            py::arg("history_socket_root") = std::string())
@@ -1447,6 +1463,9 @@ PYBIND11_MODULE(manyforge_headless_py, module) {
       .def("commit_program_model_attempt",
            &HeadlessApiBridge::CommitProgramModelAttempt,
            py::arg("record_json"))
+      .def("set_operation_room_subscription", &HeadlessApiBridge::SetOperationRoomSubscription,
+           py::arg("subscription"))
+      .def("committed_operation_sequence", &HeadlessApiBridge::CommittedOperationSequence)
       .def("ingest_operation_event", &HeadlessApiBridge::IngestOperationEvent,
            py::arg("source_sequence"),
            py::arg("record_kind"), py::arg("request_key"),

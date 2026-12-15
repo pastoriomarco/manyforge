@@ -529,6 +529,7 @@ def create_app(
             ),
             application_start_id=config.application_start_id,
             poll_seconds=config.execution_event_poll_milliseconds / 1_000.0,
+            set_history_room_subscription=core.set_operation_room_subscription,
             # Motion-trace exports after a failure, on the capture's worker.
             motion_trace_source=execution,
         )

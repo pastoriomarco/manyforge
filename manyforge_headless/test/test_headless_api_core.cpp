@@ -3306,6 +3306,8 @@ TEST(HeadlessApiCore,
       1U, "state_observed", std::nullopt, 1U, 1U,
       100U, "2026-08-07T10:00:00.000000001Z", failure, failure_digest);
   EXPECT_EQ(Text(replayed, "status"), "already_ingested");
+  HeadlessApiCoreTestAccess::WaitForHistorianIdle(core);
+  EXPECT_EQ(core.CommittedOperationSequence(), 1U);
 
   const auto unavailable = core.MarkOperationEventSourceUnknown();
   EXPECT_EQ(Text(unavailable, "status"), "marked_unknown");
@@ -3368,6 +3370,87 @@ TEST(HeadlessApiCore,
   EXPECT_EQ(
       Member(Member(Array(page, "events").front(), "event"), "event_type"),
       CanonicalValue("operation_prepared"));
+}
+
+TEST(HeadlessApiCore, TypedScaleObservationsDoNotRepeatTheExecutionTransition) {
+  namespace native = manyforge::core;
+  TemporaryDirectory directory;
+  HeadlessApiCore core(Config(directory, "api.epoch.1"), Clocks());
+  native::SqliteOperationJournal journal(
+      directory.path() / "native-scale-observations.sqlite3",
+      native::CellId(std::string(kCellId)), 8U,
+      [](std::int64_t) { return "2026-08-07T10:00:00.000000001Z"; });
+  ASSERT_TRUE(journal.BeginStart(native::ApplicationStartId{0x3f9a0000000000a1ULL}, 0, 8U).ok());
+
+  const native::OperationNumber operation(1U);
+  const native::OperationRevision revision(1U);
+  const native::RuntimeScaleGeneration generation(1U);
+  const native::OperationParticipantStateDTO participant{
+      native::OperationParticipantId{operation, 1U},
+      native::ControllerGoalId{operation, 1U, 1U},
+      native::ControllableComponentId("lite6_robot"), native::CommandTargetId("arm"),
+      native::CapabilityId("execution.trajectory.execute"),
+      native::ParticipantBindingIdentityDTO{
+          native::ControlDomainId("arm.control"), native::ControlDomainRevision("domain-revision"),
+          native::ControllerParticipantBindingIdentityDTO{
+              native::ControlBindingId("arm.binding"), native::ControlBindingRevision("binding-revision"),
+              std::nullopt}},
+      native::OperationParticipantPayloadKind::kMotion, native::OperationStateKind::kExecuting,
+      0.5, {native::ResourceId("arm.joint")}, std::nullopt};
+  native::OperationStateDTO executing{
+      operation, revision, native::ProgramBindingId("binding.1"), std::nullopt,
+      native::OperationStateKind::kExecuting, {participant}, 100, std::nullopt, generation, 1U};
+  const native::RuntimeScaleStatusDTO scale{
+      operation, revision, generation, 0.5, 0.5, {},
+      native::RuntimeScaleApplicationState::kApplied, 100};
+  // The same transition reason can describe a true state transition or a
+  // speed-only observation. Only the producer's flag changes its History type.
+  const std::array reasons{
+      "runtime_scale_status_observed", "runtime_scale_status_observed",
+      "runtime_scale_status_identity_mismatch", "runtime_scale_status_generation_mismatch",
+      "runtime_scale_status_invalid", "runtime_scale_reconcile_unavailable",
+      "runtime_scale_effect_rejected", "runtime_scale_acceptance_mismatch"};
+  std::vector<native::JournalRecord> records;
+  for (std::size_t index = 0; index < reasons.size(); ++index) {
+    records.push_back({native::JournalOperationState{executing, scale, reasons[index], {}, index != 0U},
+                       "test"});
+    ++executing.journal_capture_order;
+    ++executing.updated_at_ns;
+  }
+  const auto written = journal.WriteBatch(records, 0U);
+  ASSERT_TRUE(written.failures.empty());
+  const auto native_page = journal.ReadOperationalEvents(0U);
+  ASSERT_TRUE(native_page.ok());
+  const auto &events = native_page.value().events;
+  ASSERT_EQ(events.size(), records.size());
+  for (const auto &event : events) {
+    ASSERT_TRUE(event.operation_id && event.operation_revision);
+    ASSERT_FALSE(event.request_key);
+    const auto reply = core.IngestOperationEvent(
+        event.sequence, event.record_kind, std::nullopt, event.operation_id->value(),
+        event.operation_revision->value(), event.occurred_at_ns, event.occurred_at_wall,
+        content_identity::parse_canonical_json(event.payload_json), event.payload_digest);
+    ASSERT_EQ(Text(reply, "status"), "ingested");
+  }
+  HistorianQuery query;
+  query.components.insert("manyforge.runtime");
+  query.event_types.insert("operation_executing");
+  query.event_types.insert("runtime_scale_status_observed");
+  const auto deadline = std::chrono::steady_clock::now() + 2s;
+  while (Array(core.HistoryPage(query), "events").size() < events.size() &&
+         std::chrono::steady_clock::now() < deadline)
+    std::this_thread::yield();
+  const auto page = core.HistoryPage(query);
+  const auto &rows = Array(page, "events");
+  ASSERT_EQ(rows.size(), events.size());
+  EXPECT_EQ(std::count_if(rows.begin(), rows.end(), [](const auto &row) {
+              return Text(Member(row, "event"), "event_type") == "runtime_scale_status_observed";
+            }),
+            7);
+  EXPECT_EQ(std::count_if(rows.begin(), rows.end(), [](const auto &row) {
+              return Text(Member(row, "event"), "event_type") == "operation_executing";
+            }),
+            1);
 }
 
 TEST(HeadlessApiCore, OrderedJournalCapturesPreserveExactInt64HistoryIngress) {

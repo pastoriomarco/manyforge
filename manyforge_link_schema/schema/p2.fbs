@@ -743,7 +743,7 @@ enum P2SelectionGroupState : ubyte {
 /// (ProgramSelectionReleaseBlockReason, shared.fbs).
 enum P2SelectionUnavailableReason : ubyte {
   selected_stop_fault_requires_recovery, selected_motion_is_stopping, selection_not_held,
-  terminal_cleanup_pending, program_run_not_running, selection_not_releasable,
+  assessment_pending, program_run_not_running, selection_not_releasable,
   cell_motion_admission_closed, program_run_admission_pending, program_halt_active,
   stopping, stop_uncontained, operation_resident, manual_operation_active
 }

@@ -20,6 +20,18 @@ they are not duplicated in this deployment repository.
 - Public issues and PRs describe behavior without exposing private document
   contents or paths.
 
+## Developer Certificate of Origin
+
+Every commit in a contribution must carry a DCO sign-off: a
+`Signed-off-by: Your Name <your.email@example.com>` line, added by
+`git commit -s`. With it you certify the
+[Developer Certificate of Origin 1.1](https://developercertificate.org/):
+you wrote the change, or have the right to submit it under the project's
+licence. Use your real name and an email you can be reached at. Pull requests
+with a commit that lacks the sign-off are not merged; add it with
+`git commit --amend -s` or `git rebase --signoff dev` and force-push the branch.
+Maintainer commits are also signed off, and are cryptographically signed.
+
 ## Validation and review
 
 Use the repository's checked-in CI and build/test scripts for affected checks.

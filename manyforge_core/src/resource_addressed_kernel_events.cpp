@@ -135,6 +135,9 @@ Result<void> ResourceAddressedExecutionKernel::record_late_cancel_uncertain(
       return reject<void>(ErrorReason::late_cancel_execution_unmapped, ErrorCode::kInvariantViolation);
     if (terminal(row->state) && row->state != OperationStateKind::kInterventionRequired)
       return reject<void>(ErrorReason::late_cancel_participant_terminal, ErrorCode::kInvariantViolation);
+    // OD-583: Stop owns the outcome and its History record, including
+    // uncertainty. A late handoff must not publish a second terminal.
+    if (participant->stop_owns_reconciliation()) return Result<void>::Ok();
     progress = row->progress;
   }
   if (takeover_owner) {
@@ -157,7 +160,6 @@ Result<void> ResourceAddressedExecutionKernel::record_late_cancel_uncertain(
     stamp_operation_capture_locked(*operation, capture);
     operation->state.journal_capture_order = capture.journal_capture_order;
     post_operation_state_locked(
-        *operation,
         JournalOperationState{std::move(capture), std::nullopt,
                               "late_cancel_uncertainty_confirmed", {}},
         "late_cancel_uncertainty_confirmed");
@@ -171,10 +173,15 @@ Result<void> ResourceAddressedExecutionKernel::record_late_cancel_uncertain(
       OperationStateKind::kInterventionRequired, progress, failure, false, fact, true,
       &durable_applied);
   if (!applied.ok()) return applied;
-  if (!durable_applied)
-    return reject<void>(ErrorReason::late_cancel_projection_pending, ErrorCode::kExecutionRejected);
   std::lock_guard lock(state_mutex_);
   const auto* operation = find_active_operation_locked(*operation_id);
+  if (!durable_applied) {
+    // Stop may have claimed this execution since the mapping above.
+    const auto* participant = operation ? operation->participant_for(engine) : nullptr;
+    if (participant && participant->subordinate_id == execution_id && participant->stop_owns_reconciliation())
+      return Result<void>::Ok();
+    return reject<void>(ErrorReason::late_cancel_projection_pending, ErrorCode::kExecutionRejected);
+  }
   if (!operation || !exact_uncertain(*operation))
     return reject<void>(ErrorReason::late_cancel_projection_pending, ErrorCode::kExecutionRejected);
   return Result<void>::Ok();
@@ -191,6 +198,7 @@ Result<void> ResourceAddressedExecutionKernel::record_late_cancel_uncertain(
   std::optional<ParticipantExecutionFact> prior_owner_loss_fact;
   {
     std::lock_guard lock(state_mutex_);
+    bool stop_owned = false;
     for (const auto& [id, operation] : active_operations_) {
       const auto* participant = operation->participant_for(engine);
       if (!participant || participant->payload_kind != OperationParticipantPayloadKind::kCapabilityCommand ||
@@ -208,6 +216,9 @@ Result<void> ResourceAddressedExecutionKernel::record_late_cancel_uncertain(
         return reject<void>(ErrorReason::late_cancel_operation_terminal, ErrorCode::kInvariantViolation);
       if (terminal(row->state) && row->state != OperationStateKind::kInterventionRequired)
         return reject<void>(ErrorReason::late_cancel_participant_terminal, ErrorCode::kInvariantViolation);
+      // Keep checking for an ambiguous mapping even when Stop owns this command.
+      stop_owned = participant->stop_owns_reconciliation();
+      if (stop_owned) continue;
       progress = row->progress;
       if (row->state == OperationStateKind::kInterventionRequired && row->terminal_fact &&
           row->terminal_fact->effect == ParticipantEffectKnowledge::kEffectUncertain &&
@@ -217,6 +228,7 @@ Result<void> ResourceAddressedExecutionKernel::record_late_cancel_uncertain(
         prior_owner_loss_fact = row->terminal_fact;
       }
     }
+    if (stop_owned) return Result<void>::Ok();
   }
   if (!operation_id)
     return reject<void>(ErrorReason::late_cancel_projection_pending, ErrorCode::kExecutionRejected);
@@ -230,8 +242,6 @@ Result<void> ResourceAddressedExecutionKernel::record_late_cancel_uncertain(
       OperationStateKind::kInterventionRequired, progress, failure, false, fact, true,
       &durable_applied, preparation_id, generation, target);
   if (!applied.ok()) return applied;
-  if (!durable_applied)
-    return reject<void>(ErrorReason::late_cancel_projection_pending, ErrorCode::kExecutionRejected);
   std::lock_guard lock(state_mutex_);
   const auto* operation = find_active_operation_locked(*operation_id);
   const auto* participant = operation ? operation->participant_for(engine) : nullptr;
@@ -239,6 +249,10 @@ Result<void> ResourceAddressedExecutionKernel::record_late_cancel_uncertain(
       participant->subordinate_id != command_id || participant->subordinate_generation != generation ||
       participant->binding.value().command_target_id != target)
     return reject<void>(ErrorReason::late_cancel_projection_pending, ErrorCode::kExecutionRejected);
+  if (!durable_applied) {
+    if (participant->stop_owns_reconciliation()) return Result<void>::Ok();
+    return reject<void>(ErrorReason::late_cancel_projection_pending, ErrorCode::kExecutionRejected);
+  }
   const auto row = std::find_if(operation->state.participants.begin(), operation->state.participants.end(),
       [&](const auto& value) { return value.participant_id == participant->slot_owner.participant_id; });
   if (operation->state.state != OperationStateKind::kInterventionRequired ||
@@ -703,11 +717,12 @@ void ResourceAddressedExecutionKernel::settle_deferred_capability_stop(
   // The same exact settlement the Stop would have requested had the command
   // already returned (the Stop did not wait for it).
   std::optional<ErrorDTO> failure;
+  std::optional<KernelRecoveryAssessmentDTO> decision;
   if (settlement_engine == nullptr) {
     failure = MakeError(ErrorCode::kInvariantViolation, ErrorReason::participant_stop_settlement_authority_missing);
   } else {
     try {
-      const auto settled = settlement_engine->settle_addressed_participant_stop(request);
+      auto settled = settlement_engine->settle_addressed_participant_stop(request);
       if (!settled.ok()) {
         failure = settled.error();
       } else {
@@ -719,6 +734,8 @@ void ResourceAddressedExecutionKernel::settle_deferred_capability_stop(
             (recovery.status != RecoveryAssessmentStatus::kRetryReady &&
              !stopped_awaiting_terminal_cleanup(recovery))) {
           failure = MakeError(ErrorCode::kInvariantViolation, ErrorReason::participant_stop_settlement_mismatch);
+        } else {
+          decision = std::move(settled.value().recovery_assessment);
         }
       }
     } catch (const std::exception& exception) {
@@ -728,12 +745,15 @@ void ResourceAddressedExecutionKernel::settle_deferred_capability_stop(
       failure = MakeError(ErrorCode::kInvariantViolation, ErrorReason::participant_stop_settlement_threw);
     }
   }
-  if (!failure.has_value()) return;
   std::lock_guard state_lock(state_mutex_);
   auto* operation = find_active_operation_locked(operation_id);
   auto* participant =
       operation == nullptr ? nullptr : operation->participant_for(participant_engine);
-  if (participant != nullptr) participant->last_subordinate_error = std::move(failure);
+  if (!participant) return;
+  if (failure)
+    participant->last_subordinate_error = std::move(failure);
+  else if (participant->stop.started_by == request.stop_event_id)
+    participant->stop_work.retirement_recovery = std::move(decision);
 }
 
 void ResourceAddressedExecutionKernel::settle_deferred_pre_dispatch_cancellations() noexcept {

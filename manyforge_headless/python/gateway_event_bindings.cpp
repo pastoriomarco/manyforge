@@ -47,6 +47,11 @@ void RegisterGatewayEvents(py::module_ &module) {
             return ToPython(*message);
           },
           py::arg("timeout_s"))
+      .def("history_committed", &EventSubscription::HistoryCommitted, py::arg("cursor"))
+      .def("wait_history_room", [](EventSubscription &self, double timeout_s) {
+        py::gil_scoped_release release;
+        return self.WaitForHistoryRoom(Seconds(timeout_s));
+      }, py::arg("timeout_s"))
       .def("resync",
            [](EventSubscription &self) {
              py::gil_scoped_release release;

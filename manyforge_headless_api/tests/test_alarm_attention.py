@@ -219,6 +219,9 @@ class _PumpCore:
     def refresh_alarm_sources(self) -> dict[str, Any]:
         return {"refreshed": False}
 
+    def committed_operation_sequence(self) -> int:
+        return 0
+
     def ingest_operation_event(self, **_kwargs: Any) -> dict[str, Any]:
         return {"status": "ingested"}
 

@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 Before 1.0, a minor release (0.x.0) may change public interfaces and file
 formats; such changes are listed explicitly.
 
+## Unreleased
+
+### Fixed
+
+- Updated Fast DDS to 3.6.3. Controller startup could stall when a spawner
+  exited during type discovery ([#6594](https://github.com/eProsima/Fast-DDS/issues/6594)).
+  This update also fixes the shutdown crash listed in earlier releases
+  ([#6599](https://github.com/eProsima/Fast-DDS/issues/6599)).
+
 ## 0.4.2 – 2026-12-05
 
 A patch of 0.4.1 for the published ManyForge image.

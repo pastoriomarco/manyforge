@@ -534,7 +534,7 @@ if(BUILD_TESTING)
     add_executable(test_sqlite_operation_journal
       test/test_sqlite_operation_journal.cpp)
     target_link_libraries(test_sqlite_operation_journal PRIVATE
-      manyforge_core_sqlite_operation_journal manyforge::content_identity
+      manyforge_core_sqlite_operation_journal manyforge::content_identity manyforge::link_schema_canonical
       SQLite::SQLite3 GTest::gtest_main)
     gtest_discover_tests(test_sqlite_operation_journal
       PROPERTIES TIMEOUT ${MANYFORGE_GTEST_TIMEOUT_SECONDS})

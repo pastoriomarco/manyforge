@@ -404,7 +404,7 @@
     "manyforge_roboplan/src/execution_host_engine_routing.cpp": "sha256:ee68eecdd2025fb2ff1b352f06cb4531e14326ced6bd0b5ccdce2dcd0c1fa9fb",
     "manyforge_roboplan/src/execution_host_planning_jobs.cpp": "sha256:b1aef2b4599d29ef3a58eef14cb54a899a9c9c37d9365404d3b353aa568823d8",
     "manyforge_roboplan/src/execution_host_simulation_requests.cpp": "sha256:413f8024ef9cf4964e17e6cefa2d1ff8af8bc1f765839c47eb78098c55dff456",
-    "manyforge_roboplan/src/execution_host_surface.cpp": "sha256:c97b91773a10fb805b5ee98ad3e4f15e554fd4c47f8add6769e3672547320b3a",
+    "manyforge_roboplan/src/execution_host_surface.cpp": "sha256:ae74dc35baf30fd5cbb5557cb68c4da3a1c301ad8348d9911a30fc3ffd6c17d2",
     "manyforge_roboplan/src/execution_host_surface_engine.cpp": "sha256:a0059234b86f49896008e2a290c19a0ab14148ed6ddca5855ee13d7dd4b853b2",
     "manyforge_roboplan/src/execution_host_typed_values.cpp": "sha256:843dccee92300d8d75ad7d66d4422f681f02396d740d2f74e0fc22762e654dde",
     "manyforge_roboplan/test/generate_l1_producer_fixtures.cpp": "sha256:b1afd11e841daa6a4e994c2d204a3fb0cf4cee506216fd343bbafeb51dd6b863"

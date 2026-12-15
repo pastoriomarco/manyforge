@@ -63,7 +63,7 @@ void ResourceAddressedExecutionKernel::note_operation_change_locked(const bool s
 Result<bool> ResourceAddressedExecutionKernel::record_operation_state_locked(
     OperationStateDTO& state, const RuntimeScaleStatusDTO* scale, const char* reason,
     std::span<const PreparedMotionDiagnosticsDTO> diagnostics,
-    std::optional<RequestKey> request_key) {
+    std::optional<RequestKey> request_key, const bool runtime_scale_observation) {
   auto* operation = find_active_operation_locked(state.operation_id);
   if (operation == nullptr || !operation->ordinary_commit_in_flight)
     return reject<bool>(ErrorReason::operation_commit_guard_missing, ErrorCode::kInvariantViolation);
@@ -75,12 +75,12 @@ Result<bool> ResourceAddressedExecutionKernel::record_operation_state_locked(
   // Ordinary rows carry the participants' `stop` objects too (C4).
   fill_participant_stop_observations(operation->participants, state);
   post_operation_state_locked(
-      *operation,
       JournalOperationState{state,
                             scale == nullptr ? std::optional<RuntimeScaleStatusDTO>{}
                                              : std::optional(*scale),
                             reason,
-                            {diagnostics.begin(), diagnostics.end()}},
+                            {diagnostics.begin(), diagnostics.end()},
+                            runtime_scale_observation},
       reason, std::move(request_key));
   state.updated_at_ns = std::max(state.updated_at_ns, operation->state.updated_at_ns);
   return Result<bool>::Ok(true);
@@ -130,11 +130,8 @@ void ResourceAddressedExecutionKernel::post_stop_journal_record_locked(
 }
 
 void ResourceAddressedExecutionKernel::post_operation_state_locked(
-    ActiveOperation& operation, JournalOperationState state, const char* write_kind,
+    JournalOperationState state, const char* write_kind,
     std::optional<RequestKey> request_key, const bool stop_lane) {
-  // A record with prepared diagnostics becomes an `operation_prepared` row,
-  // which the journal keeps: it is never superseded.
-  const bool latest_wins = state.prepared_motion_diagnostics.empty();
   // The state is applied in this section whether or not its row is queued.
   note_operation_change_locked(!stop_lane);
   JournalRecord record{std::move(state), write_kind, std::move(request_key), stop_lane, false};
@@ -142,12 +139,6 @@ void ResourceAddressedExecutionKernel::post_operation_state_locked(
     ++journal_records_dropped_;
     on_journal_queue_full_locked(record);
     return;
-  }
-  if (latest_wins) {
-    if (operation.journal_state_generation == journal_queue_generation_)
-      journal_queue_[operation.journal_state_index].skipped = true;
-    operation.journal_state_generation = journal_queue_generation_;
-    operation.journal_state_index = journal_queue_.size();
   }
   journal_queue_.push_back(std::move(record));
   journal_posted_count_.fetch_add(1U, std::memory_order_release);
@@ -222,7 +213,6 @@ bool ResourceAddressedExecutionKernel::write_journal_batch(
     std::lock_guard state_lock(state_mutex_);
     if (journal_queue_.empty() && journal_records_dropped_ == 0U) return false;
     journal_queue_.swap(taken);
-    ++journal_queue_generation_;
     dropped = std::exchange(journal_records_dropped_, 0U);
     posted_through = journal_posted_count_.load(std::memory_order_relaxed);
   }
@@ -331,12 +321,12 @@ bool ResourceAddressedExecutionKernel::evict_oldest_historical_operation_locked(
   const auto compactable = std::find_if(
       historical_operations_.begin(), historical_operations_.end(), [&](const auto& operation) {
         return !std::binary_search(protected_operation_ids.begin(), protected_operation_ids.end(),
-                                   operation.operation_id);
+                                   operation.operation.operation_id);
       });
   if (compactable == historical_operations_.end()) {
     return false;
   }
-  const auto retired_id = compactable->operation_id;
+  const auto retired_id = compactable->operation.operation_id;
   historical_operations_.erase(compactable);
   replay_ledger_.erase_if([&](const ReplayEntry& entry) {
     return entry.accepted.operation_id == retired_id;
@@ -373,7 +363,8 @@ bool ResourceAddressedExecutionKernel::make_operation_admission_capacity_locked(
          config_.request_replay_capacity;
 }
 
-void ResourceAddressedExecutionKernel::retain_historical_operation_locked(OperationStateDTO state) {
+void ResourceAddressedExecutionKernel::retain_historical_operation_locked(
+    OperationStateDTO state, std::shared_ptr<const OperationRecoveryProjectionDTO> recovery) {
   // Terminal operation detail is diagnostic history, not execution
   // authority. Keep it and the latest state-conditioned correlations bounded
   // together. Active/uncertain operations remain in active_operations_ and
@@ -386,7 +377,7 @@ void ResourceAddressedExecutionKernel::retain_historical_operation_locked(Operat
       break;
     }
   }
-  historical_operations_.push_back(std::move(state));
+  historical_operations_.push_back({std::move(state), std::move(recovery)});
 }
 
 

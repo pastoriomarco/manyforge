@@ -17,7 +17,8 @@
     "operation_validating",
     "program_node_attempt_finished",
     "program_run_finished",
-    "program_run_started"
+    "program_run_started",
+    "runtime_scale_status_observed"
   ],
   "last_attempts": {
     "attach_graspable": {

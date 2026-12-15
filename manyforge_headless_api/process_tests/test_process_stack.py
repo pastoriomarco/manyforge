@@ -798,7 +798,7 @@ class ProcessStack:
             process.kill()
             process.wait(timeout=5)
 
-    def close(self) -> None:
+    def close(self, *, close_log: bool = True) -> None:
         try:
             if self.composer is not None:
                 self._terminate(self.composer)
@@ -819,7 +819,8 @@ class ProcessStack:
                     # descendant have exited; a lingering one cannot block.
                     for drain in self._log_drains:
                         drain.join(timeout=10.0)
-                    self.log.close()
+                    if close_log:
+                        self.log.close()
 
 
 @contextmanager

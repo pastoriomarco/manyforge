@@ -305,6 +305,7 @@ shapes:
     producers: ["SOJ:2348-2354 WriteOperationState"]
     members:
       transition_reason: {type: string, presence: required, note: "SOJ:2349; a non-empty caller text (Require SOJ:2338); callers' const char* literals, not closed in one place — kept string"}
+      runtime_scale_observation: {type: bool, presence: omittable, note: "SOJ WriteOperationState; written only as true, for a speed status observation row (HAC reads it to name the event runtime_scale_status_observed)"}
       prepared_motion_diagnostics:
         type: array
         presence: omittable
@@ -385,6 +386,7 @@ shapes:
       stop: {type: object, presence: nullable, ref: ParticipantStopObservation, note: "SOJ:978-994, same 9 members"}
       terminal_error: {type: object, presence: nullable, ref: LinkError, note: "SOJ:434-448 {code, details (string map), message}; no producer"}
       execution_scope: {type: object, presence: omittable, ref: NodeAddress}
+      pneumatic_transaction_final: {type: bool, presence: omittable, note: "SOJ:1075-1076, written only as true (Kernel events.cpp sets the fact)"}
       terminal_fact: {type: object, presence: omittable, ref: ParticipantTerminalFact, note: "SOJ:1032-1033, 450-457"}
       io_rule_outcomes: {type: array, presence: omittable, items: {type: object, ref: IoRuleOutcome}, note: "SOJ:1034-1042 only when non-empty; IRO:739-756; shared.fbs IoRuleOutcome (the same members as IRO:643-674 writes)"}
 

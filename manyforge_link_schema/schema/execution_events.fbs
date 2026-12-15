@@ -43,6 +43,13 @@ table ExecutionEventSubscribe {
   after_cursor:ulong;
 }
 
+/// Headless only, after subscribe. The highest journal position committed
+/// to History. Independent of read-ahead and of every feed's resume cursor.
+/// Cumulative, one packet, repeated on reconnect.
+table ExecutionEventHistoryCommitted {
+  cursor:ulong;
+}
+
 // =========================================================================
 // Host -> client: the state
 // =========================================================================
@@ -237,7 +244,7 @@ table ExecutionEventHeartbeatFrame {
 }
 
 /// One frame, discriminated by `type` (EVS:15-24; I-299). `hello` first each
-/// way; the client's second and last frame is `subscribe`. `error` (common
+/// way; the client's second frame is `subscribe`. `error` (common
 /// ErrorFrame) ends the subscription: `execution_event_subscribers_full`
 /// (9th subscriber, its subscribe read and discarded first, EVS:168-178),
 /// `execution_event_subscription_invalid` (EVS:188-195),
@@ -251,7 +258,8 @@ union ExecutionEventMessage {
   state:ExecutionEventStateFrame,
   progress:ExecutionEventProgressFrame,
   heartbeat:ExecutionEventHeartbeatFrame,
-  error:ErrorFrame
+  error:ErrorFrame,
+  history_committed:ExecutionEventHistoryCommitted
 }
 
 /// The event stream frame.
@@ -265,7 +273,7 @@ union ExecutionEventMessage {
 /// (gateway_events.cpp:252-276); the engine's Stop, run and feedback facts go
 /// over L1 (O1), not this stream; the host's state reads and the journal
 /// page reads it sends are off the Kernel's command lanes (EVS:7-11).
-table ExecutionEventFrame (schema_version: "1", json_api_version: "manyforge.execution_event_stream.v5",
+table ExecutionEventFrame (schema_version: "2", json_api_version: "manyforge.execution_event_stream.v5",
                            request_bytes: "4096", answer_bytes: "4194304", path: "cold") {
   message:ExecutionEventMessage (required, json_tag: "type", json_inline);
 }

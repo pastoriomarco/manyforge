@@ -1,4 +1,5 @@
 #include "ref_request_tree_support.hpp"
+#include "manyforge_program_engine/stop_outcome.hpp"
 #include "real_producer_fixtures.hpp"
 #include "typed_values_support.hpp"
 
@@ -47,8 +48,10 @@ TEST(StopClassRace, AWaitingOperatorClassDoesNotFinishTheMotionBeforeTheStopClas
       JudgeAct(*action, context, L1Answer(context, submit, fx::LoadFixtureObject("l1", "motion_interrupted_resident")))
           .running());
 
-  // The earlier cleanup-only gate did not wait on this other native waiting reason.
-  const auto early = StopAssessment("ordinary_operator_stop", "waiting", "stop_owner_active", false);
+  // A stronger authority still owns the Stop. The early class cannot decide it.
+  const auto early = StopAssessment("ordinary_operator_stop", "waiting", "stronger_authority_active", false);
+  const auto row = OwnedTable::Complete("OperationAssessmentValue", Member(early, "value"));
+  EXPECT_TRUE(AssessmentPending(row.as<link::OperationAssessmentValue>()->recovery_assessment()));
   const auto waiting = JudgeAct(*action, context, L1Answer(context, submit, early));
   ASSERT_TRUE(waiting.running());
   ASSERT_TRUE(waiting.wait().has_value());

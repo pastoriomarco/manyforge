@@ -392,9 +392,9 @@ terminal, with the typed error code and message (each payload's
   refused, ERROR when failed or unknown. The line reads like
   `Scene add object box_1 succeeded · composer_ui · 12 ms`. The Manager
   keeps its last 32 outcomes; changes Headless could not read before they
-  left (Headless busy or restarting) are one `historian_records_lost` event
-  with subject `manager_scene_changes` and their `lost_count`. After a
-  Headless restart it goes on after the last change History holds. If the
+  left (Headless busy) are one `historian_records_lost` event
+  with subject `manager_scene_changes` and their `lost_count`. After the
+  next application start it goes on after the last change History holds. If the
   Manager's answer is lost on its way to Headless after it committed, the
   change is recorded `failed` by Headless and `succeeded` from the stream.
 

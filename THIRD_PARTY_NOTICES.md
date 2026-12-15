@@ -182,7 +182,7 @@ the build set (`colcon --packages-up-to` includes the test dependencies of the t
 | Declared licence (`package.xml`) | Repositories (GitHub org/repo and version) |
 | --- | --- |
 | Apache License 2.0 | 48 repositories; see the first list below |
-| Apache 2.0 | eProsima/Fast-CDR v2.3.6, eProsima/Fast-DDS v3.6.2, ros2/ros2_tracing 8.10.2, ros/sdformat_urdf 2.1.1 |
+| Apache 2.0 | eProsima/Fast-CDR v2.3.6, eProsima/Fast-DDS v3.6.3, ros2/ros2_tracing 8.10.2, ros/sdformat_urdf 2.1.1 |
 | Apache-2.0 | ros-controls/ros2_control_cmake 1.0.0 (version floor) |
 | BSD | 14 repositories; see the second list below |
 | BSD-3-Clause | ros-controls/control_msgs 6.10.0, ros/diagnostics 4.4.7, PickNikRobotics/generate_parameter_library 1.3.0, ros-controls/realtime_tools 5.4.0, PickNikRobotics/RSL 1.3.0 |

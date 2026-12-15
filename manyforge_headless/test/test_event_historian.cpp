@@ -217,6 +217,7 @@ public:
       return AppendStatus::kDuplicate;
     }
     events_.insert_or_assign(event.event_id, encoded);
+    if (event.operation_sequence) operations_.push_back(event.operation_sequence);
     if (event.event_type == "historian_records_lost") {
       loss_rows_.push_back(event);
     }
@@ -280,6 +281,11 @@ public:
     });
   }
 
+  [[nodiscard]] std::vector<std::uint64_t> Operations() const {
+    std::lock_guard lock(mutex_);
+    return operations_;
+  }
+
   [[nodiscard]] std::size_t StoredCount() const {
     std::lock_guard lock(mutex_);
     return events_.size();
@@ -318,6 +324,7 @@ private:
   std::string failure_code_{"injected_storage_failure"};
   std::size_t append_calls_{};
   std::vector<std::size_t> batch_sizes_;
+  std::vector<std::uint64_t> operations_;
   std::vector<HistorianEvent> loss_rows_;
   std::map<std::string, std::string> events_;
 };
@@ -1383,6 +1390,104 @@ TEST(EventHistorian, AnEndedLossEpisodeIsPlacedInTheSequenceByOneWarnRow) {
   ASSERT_TRUE(historian.WaitUntilIdle(2s));
   EXPECT_EQ(store->LossEvents().size(), 1U);
   EXPECT_EQ(store->StoredCount(), 3U);
+}
+
+TEST(EventHistorian, JournalBurstResumesOnRoomAndCommitsEveryRowInOrder) {
+  using Ingest = AsyncEventHistorian::OperationIngest;
+  std::mutex mutex;
+  std::condition_variable changed;
+  bool room = false;
+  auto store = std::make_shared<ControllableStore>();
+  AsyncEventHistorian historian(store, 2U, 0ms);
+  historian.SetOperationRoomWake([&] {
+    std::lock_guard lock(mutex);
+    room = true;
+    changed.notify_one();
+  });
+  const auto ingest = [&](std::uint64_t sequence) {
+    return historian.IngestOperation(sequence, std::to_string(sequence), Event(sequence));
+  };
+  // Hold a real writer batch: its slots still count. Releasing it before
+  // waiting also checks that a room signal already sent is not lost.
+  store->SetBlocked(true);
+  EXPECT_EQ(ingest(4U), Ingest::kIngested);
+  EXPECT_TRUE(store->WaitForAppendCalls(1U, 2s));
+  EXPECT_EQ(ingest(9U), Ingest::kIngested);
+  EXPECT_EQ(ingest(12U), Ingest::kAwaitingRoom);
+  EXPECT_EQ(historian.IngestedOperationSequence(), 9U);
+  EXPECT_EQ(historian.CommittedOperationSequence(), 0U);
+  EXPECT_FALSE(historian.DiskSignals().queue_full);
+  store->SetBlocked(false);
+  const auto wait_for_room = [&] {
+    std::unique_lock lock(mutex);
+    return changed.wait_for(lock, 2s, [&] { return std::exchange(room, false); });
+  };
+  ASSERT_TRUE(wait_for_room());
+  EXPECT_GT(historian.CommittedOperationSequence(), 0U);
+  const std::vector<std::uint64_t> burst{4, 9, 12, 17, 18, 30, 50, 59, 65, 72, 81, 92};
+  for (std::size_t at = 2U; at < burst.size();) {
+    const auto result = ingest(burst[at]);
+    if (result == Ingest::kAwaitingRoom) {
+      EXPECT_EQ(historian.IngestedOperationSequence(), burst[at - 1U]);
+      ASSERT_TRUE(wait_for_room());
+      continue;
+    }
+    ASSERT_EQ(result, Ingest::kIngested);
+    ++at;
+  }
+  ASSERT_TRUE(historian.WaitUntilIdle(2s));
+  EXPECT_EQ(store->Operations(), burst);
+  EXPECT_EQ(historian.CommittedOperationSequence(), burst.back());
+  const auto health = historian.Health();
+  EXPECT_TRUE(health.available);
+  EXPECT_EQ(health.accepted_count, burst.size());
+  EXPECT_EQ(health.delivered_count, burst.size());
+  EXPECT_EQ(health.overflow_count, 0U);
+  EXPECT_EQ(health.delivery_failure_count, 0U);
+  EXPECT_FALSE(historian.DiskSignals().queue_full);
+}
+
+TEST(EventHistorian, OperationCursorFollowsCommitAndIgnoresOtherSources) {
+  auto store = std::make_shared<ControllableStore>();
+  store->SetBlocked(true);
+  AsyncEventHistorian historian(store, 4U);
+  auto event = Event(1U);
+  event.operation_sequence = 17U;
+  EXPECT_TRUE(historian.TryEnqueue(std::move(event)));
+  EXPECT_TRUE(store->WaitForAppendCalls(1U, 2s));
+  EXPECT_EQ(historian.CommittedOperationSequence(), 0U);
+  EXPECT_TRUE(historian.TryEnqueue(Event(2U)));
+  store->SetBlocked(false);
+  ASSERT_TRUE(historian.WaitUntilIdle(2s));
+  EXPECT_EQ(historian.CommittedOperationSequence(), 17U);
+}
+
+TEST(EventHistorian, DroppedOperationStopsTheCursorAcrossLaterCommits) {
+  auto store = std::make_shared<ControllableStore>();
+  store->FailEvent(Event(3U).event_id);
+  AsyncEventHistorian historian(store, 8U);
+  const auto enqueue = [&](std::uint64_t id, std::uint64_t previous, std::uint64_t sequence) {
+    auto event = Event(id);
+    event.previous_operation_sequence = previous;
+    event.operation_sequence = sequence;
+    return historian.TryEnqueue(std::move(event));
+  };
+  ASSERT_TRUE(enqueue(1, 0, 4));
+  ASSERT_TRUE(enqueue(2, 4, 9));
+  ASSERT_TRUE(historian.WaitUntilIdle(2s));
+  EXPECT_EQ(historian.CommittedOperationSequence(), 9U);
+
+  ASSERT_TRUE(enqueue(3, 9, 12));
+  ASSERT_TRUE(enqueue(4, 12, 17));
+  ASSERT_TRUE(historian.WaitUntilIdle(2s));
+  EXPECT_FALSE(store->Stored(Event(3U).event_id));
+  EXPECT_TRUE(store->Stored(Event(4U).event_id));
+  EXPECT_EQ(historian.CommittedOperationSequence(), 9U);
+
+  ASSERT_TRUE(enqueue(5, 17, 21));
+  ASSERT_TRUE(historian.WaitUntilIdle(2s));
+  EXPECT_TRUE(store->Stored(Event(5U).event_id));
+  EXPECT_EQ(historian.CommittedOperationSequence(), 9U);
 }
 
 TEST(EventHistorian, FailedWriteDropsAndCountsItsRecordAndTheWriterContinues) {

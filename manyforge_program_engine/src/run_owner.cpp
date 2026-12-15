@@ -723,7 +723,7 @@ std::optional<RunOwner::SelectionReason> RunOwner::NodesSettling(const std::vect
       if (snapshot.has_value() && snapshot->state == OperationState::kInterrupted &&
           snapshot->resident != std::optional<bool>(false) &&
           (!snapshot->assessment || AssessmentPending(&*snapshot->assessment)))
-        return SelectionReason::kTerminalCleanupPending;
+        return SelectionReason::kAssessmentPending;
     }
   }
   return std::nullopt;
@@ -890,8 +890,7 @@ RunOwner::NodeRecovery RunOwner::RecoveryFor(const std::string &node, const std:
         offers_replan = offers_replan || action == link::RecoveryAction::replan_from_stopped_state;
     const link::OperationAssessmentValue *fact = record->rows.assessment.get();
     const link::OperationState *operation = fact != nullptr ? fact->operation() : nullptr;
-    if (held.policy_parameter == std::optional<std::string>(kOperatorStopPolicy) && assessment != nullptr &&
-        assessment->reason_code() != nullptr && assessment->reason_code()->string_view() == "terminal_cleanup_pending") {
+    if (held.policy_parameter == std::optional<std::string>(kOperatorStopPolicy) && AssessmentPending(assessment)) {
       blocked = "selected_motion_stop_settling";
     } else if (held.policy_parameter != std::optional<std::string>(kOperatorStopPolicy) || !offers_replan ||
                operation == nullptr || !record->has_element ||
@@ -2695,14 +2694,10 @@ void RunOwner::CountOperation(const NodeRecord &record) {
   active_operations_ = active ? active_operations_ + 1U : active_operations_ - 1U;
 }
 
-bool RunOwner::InterruptParticipantsStopping(const NodeRecord &record) const {
+bool RunOwner::InterruptParticipantsStopping(const link::OperationState *operation) const {
   // B InterruptMotionTaskAdapter._take_stop_outcome: an interrupt motion
   // records only once its participants' stops ended (the operation's
-  // `participants[].state`, the result's, else the F4 row's).
-  const RequestFacts facts = FactsOfRecord(record);
-  const link::OperationState *operation = facts.result != nullptr ? facts.result->operation() : nullptr;
-  if (operation == nullptr && facts.assessment != nullptr)
-    operation = facts.assessment->operation();
+  // `participants[].state` on the selected operation).
   if (operation == nullptr)
     return true;
   if (operation->participants() == nullptr)
@@ -2772,7 +2767,8 @@ void RunOwner::RecordStops() {
       continue;
     if (outcome.kind == StopOutcomeKind::kHoldAdmission && RunEnding())
       continue;  // E4, OD-438: not started, as if it never ran
-    if (setup_.leaves.at(node).interrupt_motion && InterruptParticipantsStopping(record))
+    if (setup_.leaves.at(node).interrupt_motion &&
+        InterruptParticipantsStopping(facts.snapshot->operation))
       continue;  // undecided until its participants' stops ended
     const std::int64_t event =
         facts.snapshot.has_value() && facts.snapshot->stop_event_id.has_value()
@@ -3801,6 +3797,7 @@ std::optional<RecoveryOffer> RunOwner::OfferOf(const std::string &node, const No
       owner = AssessmentObject(*typed, record.rows.hold_assessment.get(), std::nullopt);
   }
   const Object *assessment = owner.has_value() ? &*owner : nullptr;
+  const bool pending_assessment = AssessmentPending(typed);
   if (operator_stop && assessment != nullptr && TextMember(*assessment, "recovery_class") == "none" &&
       TextMember(*assessment, "status") == "unavailable")
     return std::nullopt;  // a released ordinary Stop's stale row
@@ -3815,7 +3812,7 @@ std::optional<RecoveryOffer> RunOwner::OfferOf(const std::string &node, const No
   const bool intervention_allowed = True(&policy, "allow_intervention");
   const auto used = retry_counts_.find(node);
   const std::uint64_t retries_used = used != retry_counts_.end() ? used->second : 0U;
-  const bool retry_available = RetryPermitted(node);
+  const bool retry_available = !pending_assessment && RetryPermitted(node);
   std::vector<Object> rows;
   if (const CanonicalValue *allowed = assessment != nullptr ? FindMember(*assessment, "allowed_actions") : nullptr;
       allowed != nullptr && allowed->is_array())
@@ -3833,7 +3830,7 @@ std::optional<RecoveryOffer> RunOwner::OfferOf(const std::string &node, const No
   if (!operator_stop) {
     const bool closable =
         !owner_task || True(assessment, "eligible_close") || True(assessment, "acknowledged_non_moving");
-    const bool enabled = intervention_allowed && closable;
+    const bool enabled = intervention_allowed && !pending_assessment && closable;
     rows.push_back(Action("continue_with_failure", true, false, enabled,
                                 !intervention_allowed ? "recovery_action_forbidden_by_captured_policy"
                                                       : "recovery_close_not_eligible"));
@@ -3953,7 +3950,7 @@ std::optional<RecoveryOffer> RunOwner::OfferOf(const std::string &node, const No
       } else {
         ++*revision;
         std::string status = assessment != nullptr ? TextMember(*assessment, "status") : std::string();
-        if (True(assessment, "acknowledged_non_moving"))
+        if (!pending_assessment && True(assessment, "acknowledged_non_moving"))
           status = "retry_ready";
         else if (status.empty())
           status = "action_required";
@@ -4298,8 +4295,8 @@ std::string_view RunOwner::SelectionReasonName(const SelectionReason reason) noe
       return "selected_motion_is_stopping";
     case SelectionReason::kSelectionNotHeld:
       return "selection_not_held";
-    case SelectionReason::kTerminalCleanupPending:
-      return "terminal_cleanup_pending";
+    case SelectionReason::kAssessmentPending:
+      return "assessment_pending";
     case SelectionReason::kProgramRunNotRunning:
       break;
   }

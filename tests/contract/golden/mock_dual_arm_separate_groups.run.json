@@ -10,13 +10,15 @@
     "command_finished",
     "operation_accepted",
     "operation_acknowledge_completed_accepted",
+    "operation_completed",
     "operation_executing",
     "operation_planning",
     "operation_prepared",
     "operation_validating",
     "program_node_attempt_finished",
     "program_run_finished",
-    "program_run_started"
+    "program_run_started",
+    "runtime_scale_status_observed"
   ],
   "last_attempts": {
     "lite6_joint_motion": {

@@ -155,6 +155,8 @@ class FollowerSignal {
   ~FollowerSignal();
   FollowerSignal(const FollowerSignal &) = delete;
   FollowerSignal &operator=(const FollowerSignal &) = delete;
+  // The History pump publishes here even when it follows a detached feed.
+  std::atomic<std::uint64_t> history_committed{};
   void Raise() noexcept;
   void Clear() noexcept;
   [[nodiscard]] int fd() const noexcept { return fd_; }
@@ -182,6 +184,12 @@ class EventSubscription {
   /// which opens after the resync delay. The other subscriptions are
   /// undisturbed.
   void Resync();
+  /// The single History consumer reports its committed journal position.
+  void HistoryCommitted(std::uint64_t cursor) noexcept;
+  /// History signals room to the follower without taking the subscriber lock.
+  void HistoryRoom() noexcept;
+  /// Read the room signal without consuming another stream message.
+  [[nodiscard]] bool WaitForHistoryRoom(std::chrono::nanoseconds timeout);
 
   // The follower's side.
   enum class PushResult { kPushed, kFull, kStale };
@@ -206,6 +214,9 @@ class EventSubscription {
   [[nodiscard]] std::uint64_t epoch() const noexcept { return epoch_.load(); }
 
  private:
+  friend class ExecutionEvents;
+  void PublishHistoryRoom();
+
   struct Entry {
     EventMessage message;
     std::uint64_t cursor;
@@ -217,6 +228,8 @@ class EventSubscription {
   const std::shared_ptr<FollowerSignal> signal_;
   mutable std::mutex mutex_;
   std::condition_variable changed_;
+  std::atomic<bool> history_room_pending_{false};
+  bool history_room_{false};
   std::deque<Entry> queue_;
   std::uint64_t pushed_cursor_;   // After the last entry.
   std::uint64_t taken_cursor_;    // After the last message taken.

@@ -145,8 +145,9 @@ Result<OperationReadProjectionDTO> ResourceAddressedExecutionKernel::get_operati
   }
   const auto historical = historical_operations_.find(operation_id);
   if (historical != historical_operations_.end()) {
-    return Result<OperationReadProjectionDTO>::Ok(
-        operation_projection_locked(*historical, false, false));
+    auto projection = operation_projection_locked(historical->operation, false, false);
+    projection.retirement_recovery = historical->retirement_recovery;
+    return Result<OperationReadProjectionDTO>::Ok(std::move(projection));
   }
   return reject<OperationReadProjectionDTO>(ErrorReason::operation_not_resident, ErrorCode::kMissingReference);
 }
@@ -402,9 +403,9 @@ ResourceAddressedExecutionKernel::get_latest_manual_operations(
     if (result.size() != before) continue;
     const auto latest =
         std::find_if(historical_operations_.rbegin(), historical_operations_.rend(),
-                     [&](const auto& operation) { return on_target(operation, target); });
+                     [&](const auto& operation) { return on_target(operation.operation, target); });
     if (latest != historical_operations_.rend())
-      result.push_back(operation_projection_locked(*latest, false, false));
+      result.push_back(operation_projection_locked(latest->operation, false, false));
   }
   return result;
 }
@@ -619,7 +620,6 @@ ResourceAddressedExecutionKernel::get_operation_recovery_assessment(
   std::vector<IResolvedParticipantExecutionEngine*> engines;
   OperationRevision revision(0U);
   std::optional<StopEventId> stop_event_id;
-  std::vector<OperationRecoveryParticipantDTO> participants;
   // OD-396: the participants' publications this read consumes (each counts
   // before its engine's assessment is read below).
   std::uint64_t inputs_changed{};
@@ -636,25 +636,8 @@ ResourceAddressedExecutionKernel::get_operation_recovery_assessment(
     revision = operation->state.operation_revision;
     stop_event_id = operation->state.stop_event_id;
     inputs_changed = operation->recovery_assessment_inputs_changed;
-    participants.reserve(operation->participants.size());
-    for (const auto& participant : operation->participants) {
+    for (const auto& participant : operation->participants)
       engines.push_back(participant.engine);
-      const auto& binding = participant.binding.value();
-      std::optional<CapabilityProviderBindingId> provider;
-      if (binding.capability_provider_path.has_value()) {
-        provider = binding.capability_provider_path->capability_provider_binding_id;
-      }
-      participants.push_back(OperationRecoveryParticipantDTO{
-          participant.slot_owner.participant_id, binding.controllable_component_id,
-          binding.command_target_id, binding.capability_id,
-          participant.slot_owner.binding_identity.control_domain_id,
-          participant.slot_owner.binding_identity.controller.control_binding_id,
-          std::move(provider),
-          participant.slot_owner.controller_authority.control_route_id,
-          participant.slot_owner.controller_authority.active_control_configuration_id,
-          participant.slot_owner.controller_authority.active_control_configuration_generation,
-          participant.resources});
-    }
   }
   std::vector<KernelRecoveryAssessmentDTO> assessments;
   assessments.reserve(engines.size());
@@ -686,103 +669,145 @@ ResourceAddressedExecutionKernel::get_operation_recovery_assessment(
                     })) {
       return reject<OperationRecoveryProjectionDTO>(ErrorReason::operation_recovery_stale, ErrorCode::kStaleGeneration);
     }
-    KernelRecoveryAssessmentDTO assessment = assessments.front();
-    assessment.retry_eligibility = operation_retry_eligibility_locked(*operation, assessments);
-    assessment.eligible_close = operation_close_eligible_locked(*operation, assessments);
-    // K20: the Stop facts are the Kernel's own, read from the participants'
-    // stop states (a re-attempt shows the Stop owner active again, §3.3).
-    assessment.stop_event_id =
-        operation->state.stop_event_id ? operation->state.stop_event_id->value() : 0U;
-    assessment.stop_phase = std::string(operation_stop_phase(*operation));
-    assessment.containing_stage_id = operation_containing_stage_id(*operation);
-    assessment.backend_stop_confirmed =
-        std::all_of(operation->participants.begin(), operation->participants.end(),
-                    [](const auto& row) { return row.stop.phase == StopPhase::kStopped; });
-    // The Kernel's own fact on the published row (no participant sets it).
-    assessment.stop_owner_active = any_participant_stopping(*operation);
-    // The Stop's attribution decides an ordinary Stop's class: only a Stop
-    // the Program's own configuration requested, contained at its first
-    // stage, is its ordinary failure; every other Stopped operation stays an
-    // operator hold. An uncontained participant is an unknown fault.
-    if (assessment.recovery_class == RecoveryClass::kOrdinaryOperatorStop &&
-        operation->ordinary_program_stop())
-      assessment.recovery_class = RecoveryClass::kOrdinaryProgramStop;
-    if (std::any_of(operation->participants.begin(), operation->participants.end(),
-                    [](const auto& row) { return row.stop.phase == StopPhase::kFailed; }))
-      assessment.recovery_class = RecoveryClass::kUnknownFault;
-    if (std::any_of(operation->participants.begin(), operation->participants.end(),
-                    [](const auto& row) {
-                      return row.runtime_collision_error.has_value() ||
-                             row.component_fault_cause.has_value();
-                    })) {
-      assessment.recovery_class = RecoveryClass::kRuntimeCollision;
-      // OD-373 (A): only a collision Stop contained cleanly (the move ended
-      // Stopped) is replanned from its stopped state; one that left the move
-      // intervention-required needs Reset, like any intervention-required
-      // participant.
-      if (operation->state.state == OperationStateKind::kInterventionRequired &&
-          std::erase(assessment.allowed_actions, RecoveryAction::kReplanFromStoppedState) > 0U) {
-        assessment.retry_admissible = false;
-        assessment.status = RecoveryAssessmentStatus::kResetRequired;
-      }
-    }
-    // OD-569 (C24, E1): the status is the operation's, and its status,
-    // `retry_admissible` and `allowed_actions` agree. A status that offers
-    // no retry offers no motion-producing action.
-    const auto withhold_motion_recovery = [&](const RecoveryAssessmentStatus status,
-                                              const char* reason) {
-      std::erase_if(assessment.allowed_actions, motion_producing_recovery);
-      assessment.retry_admissible = false;
-      assessment.status = status;
-      assessment.reason_code = reason;
-    };
-    if (operation->stop_refuses_recovery()) {
-      // (3) A Stop that refuses recovery decides Reset, from the same fact
-      // that refuses the recovery action (`stop_allows_retirement`).
-      withhold_motion_recovery(RecoveryAssessmentStatus::kResetRequired,
-                               reason_codes::kRecoveryLatchNotRetryable);
-      if (std::find(assessment.allowed_actions.begin(), assessment.allowed_actions.end(),
-                    RecoveryAction::kResetCycle) == assessment.allowed_actions.end())
-        assessment.allowed_actions.push_back(RecoveryAction::kResetCycle);
-    } else if (assessment.execution_state == ExecutionState::kFailed &&
-               operation->close_pending()) {
-      // (1) A failed operation not closed yet waits: its retry would be
-      // refused now ((2): the recovery action refuses each pending fact).
-      // Its closing event publishes the decided status. A Stopped
-      // participant keeps its decided publication ((4)).
-      withhold_motion_recovery(RecoveryAssessmentStatus::kWaiting,
-                               reason_codes::kRecoveryOperationCloseUnavailable);
-    }
-    const auto& retained = operation->recovery_assessment_inputs;
-    bool semantic_change =
-        !operation->published_recovery_assessment || retained.size() != assessments.size();
-    for (std::size_t index = 0; !semantic_change && index < assessments.size(); ++index)
-      semantic_change =
-          retained[index].assessment_revision != assessments[index].assessment_revision ||
-          recovery_assessment_semantically_differs(retained[index], assessments[index]);
-    if (!semantic_change)
-      semantic_change = recovery_assessment_semantically_differs(
-          *operation->published_recovery_assessment, assessment);
-    if (semantic_change) {
-      if (operation->recovery_assessment_revision >= kMaximumKernelJsonInteger)
-        return reject<OperationRecoveryProjectionDTO>(ErrorReason::operation_recovery_unavailable, ErrorCode::kInternalError);
-      operation->recovery_assessment_revision =
-          !operation->published_recovery_assessment && assessments.size() == 1U
-              ? assessments.front().assessment_revision
-              : operation->recovery_assessment_revision + 1U;
-      // OD-396: the operations table carries the published revision.
-      state_mutex_.owe_change_signal();
-    }
-    assessment.assessment_revision = operation->recovery_assessment_revision;
-    operation->recovery_assessment_inputs = assessments;
-    operation->published_recovery_assessment = assessment;
-    operation->recovery_assessment_inputs_published =
-        std::max(operation->recovery_assessment_inputs_published, inputs_changed);
-    return Result<OperationRecoveryProjectionDTO>::Ok(
-        OperationRecoveryProjectionDTO{revision, stop_event_id, std::move(assessment),
-                                       std::move(participants)});
+    return operation_recovery_locked(*operation, assessments, inputs_changed);
   }
-  return reject<OperationRecoveryProjectionDTO>(ErrorReason::operation_recovery_stale, ErrorCode::kStaleGeneration);
+}
+
+std::shared_ptr<const OperationRecoveryProjectionDTO>
+ResourceAddressedExecutionKernel::retirement_recovery_locked(const ActiveOperation& operation) const {
+  // All Reset effects have settled. The participant results belong to
+  // this attempt and are still present even though the engines are Idle.
+  std::vector<KernelRecoveryAssessmentDTO> assessments;
+  assessments.reserve(operation.participants.size());
+  for (const auto& participant : operation.participants) {
+    const auto& recovery = participant.stop_work.retirement_recovery;
+    if (!recovery) return {};  // Admission allows one participant. A pre-preparation Stop has no execution to assess.
+    assessments.push_back(*recovery);
+  }
+  auto read = operation_recovery_locked(operation, assessments, operation.recovery_assessment_inputs_changed);
+  if (!read.ok()) return {};
+  return std::make_shared<const OperationRecoveryProjectionDTO>(std::move(read.value()));
+}
+
+Result<OperationRecoveryProjectionDTO>
+ResourceAddressedExecutionKernel::operation_recovery_locked(
+    const ActiveOperation& operation, const std::vector<KernelRecoveryAssessmentDTO>& assessments,
+    const std::uint64_t inputs_changed) const {
+  std::vector<OperationRecoveryParticipantDTO> participants;
+  participants.reserve(operation.participants.size());
+  for (const auto& participant : operation.participants) {
+    const auto& binding = participant.binding.value();
+    std::optional<CapabilityProviderBindingId> provider;
+    if (binding.capability_provider_path.has_value()) {
+      provider = binding.capability_provider_path->capability_provider_binding_id;
+    }
+    participants.push_back(OperationRecoveryParticipantDTO{
+        participant.slot_owner.participant_id, binding.controllable_component_id,
+        binding.command_target_id, binding.capability_id,
+        participant.slot_owner.binding_identity.control_domain_id,
+        participant.slot_owner.binding_identity.controller.control_binding_id,
+        std::move(provider),
+        participant.slot_owner.controller_authority.control_route_id,
+        participant.slot_owner.controller_authority.active_control_configuration_id,
+        participant.slot_owner.controller_authority.active_control_configuration_generation,
+        participant.resources});
+  }
+  KernelRecoveryAssessmentDTO assessment = assessments.front();
+  assessment.retry_eligibility = operation_retry_eligibility_locked(operation, assessments);
+  assessment.eligible_close = operation_close_eligible_locked(operation, assessments);
+  // K20: the Stop facts are the Kernel's own, read from the participants'
+  // stop states (a re-attempt shows the Stop owner active again, §3.3).
+  assessment.stop_event_id =
+      operation.state.stop_event_id ? operation.state.stop_event_id->value() : 0U;
+  assessment.stop_phase = std::string(operation_stop_phase(operation));
+  assessment.containing_stage_id = operation_containing_stage_id(operation);
+  assessment.backend_stop_confirmed =
+      std::all_of(operation.participants.begin(), operation.participants.end(),
+                  [](const auto& row) { return row.stop.phase == StopPhase::kStopped; });
+  // The Kernel's own fact on the published row (no participant sets it).
+  assessment.stop_owner_active = any_participant_stopping(operation);
+  // The Stop's attribution decides an ordinary Stop's class: only a Stop
+  // the Program's own configuration requested, contained at its first
+  // stage, is its ordinary failure; every other Stopped operation stays an
+  // operator hold. An uncontained participant is an unknown fault.
+  if (assessment.recovery_class == RecoveryClass::kOrdinaryOperatorStop &&
+      operation.ordinary_program_stop())
+    assessment.recovery_class = RecoveryClass::kOrdinaryProgramStop;
+  if (std::any_of(operation.participants.begin(), operation.participants.end(),
+                  [](const auto& row) { return row.stop.phase == StopPhase::kFailed; }))
+    assessment.recovery_class = RecoveryClass::kUnknownFault;
+  if (std::any_of(operation.participants.begin(), operation.participants.end(),
+                  [](const auto& row) {
+                    return row.runtime_collision_error.has_value() ||
+                           row.component_fault_cause.has_value();
+                  })) {
+    assessment.recovery_class = RecoveryClass::kRuntimeCollision;
+    // OD-373 (A): only a collision Stop contained cleanly (the move ended
+    // Stopped) is replanned from its stopped state; one that left the move
+    // intervention-required needs Reset, like any intervention-required
+    // participant.
+    if (operation.state.state == OperationStateKind::kInterventionRequired &&
+        std::erase(assessment.allowed_actions, RecoveryAction::kReplanFromStoppedState) > 0U) {
+      assessment.retry_admissible = false;
+      assessment.status = RecoveryAssessmentStatus::kResetRequired;
+    }
+  }
+  // OD-569 (C24, E1): the status is the operation's, and its status,
+  // `retry_admissible` and `allowed_actions` agree. A status that offers
+  // no retry offers no motion-producing action.
+  const auto withhold_motion_recovery = [&](const RecoveryAssessmentStatus status,
+                                            const char* reason) {
+    std::erase_if(assessment.allowed_actions, motion_producing_recovery);
+    assessment.retry_admissible = false;
+    assessment.status = status;
+    assessment.reason_code = reason;
+  };
+  if (operation.stop_refuses_recovery()) {
+    // (3) A Stop that refuses recovery decides Reset, from the same fact
+    // that refuses the recovery action (`stop_allows_retirement`).
+    withhold_motion_recovery(RecoveryAssessmentStatus::kResetRequired,
+                             reason_codes::kRecoveryLatchNotRetryable);
+    if (std::find(assessment.allowed_actions.begin(), assessment.allowed_actions.end(),
+                  RecoveryAction::kResetCycle) == assessment.allowed_actions.end())
+      assessment.allowed_actions.push_back(RecoveryAction::kResetCycle);
+  } else if (assessment.execution_state == ExecutionState::kFailed &&
+             operation.close_pending()) {
+    // (1) A failed operation not closed yet waits: its retry would be
+    // refused now ((2): the recovery action refuses each pending fact).
+    // Its closing event publishes the decided status. A Stopped
+    // participant keeps its decided publication ((4)).
+    withhold_motion_recovery(RecoveryAssessmentStatus::kWaiting,
+                             reason_codes::kRecoveryOperationCloseUnavailable);
+  }
+  const auto& retained = operation.recovery_assessment_inputs;
+  bool semantic_change =
+      !operation.published_recovery_assessment || retained.size() != assessments.size();
+  for (std::size_t index = 0; !semantic_change && index < assessments.size(); ++index)
+    semantic_change =
+        retained[index].assessment_revision != assessments[index].assessment_revision ||
+        recovery_assessment_semantically_differs(retained[index], assessments[index]);
+  if (!semantic_change)
+    semantic_change = recovery_assessment_semantically_differs(
+        *operation.published_recovery_assessment, assessment);
+  if (semantic_change) {
+    if (operation.recovery_assessment_revision >= kMaximumKernelJsonInteger)
+      return reject<OperationRecoveryProjectionDTO>(ErrorReason::operation_recovery_unavailable, ErrorCode::kInternalError);
+    operation.recovery_assessment_revision =
+        !operation.published_recovery_assessment && assessments.size() == 1U
+            ? assessments.front().assessment_revision
+            : operation.recovery_assessment_revision + 1U;
+    // OD-396: the operations table carries the published revision.
+    state_mutex_.owe_change_signal();
+  }
+  assessment.assessment_revision = operation.recovery_assessment_revision;
+  operation.recovery_assessment_inputs = assessments;
+  operation.published_recovery_assessment = assessment;
+  operation.recovery_assessment_inputs_published =
+      std::max(operation.recovery_assessment_inputs_published, inputs_changed);
+  return Result<OperationRecoveryProjectionDTO>::Ok(
+      OperationRecoveryProjectionDTO{operation.state.operation_revision, operation.state.stop_event_id,
+                                     std::move(assessment),
+                                     std::move(participants)});
 }
 
 Result<KernelRecoveryActionResultDTO>
@@ -803,7 +828,8 @@ ResourceAddressedExecutionKernel::apply_operation_recovery_action(
   }
   std::lock_guard recovery_lock(operation_recovery_mutex_);
   // Replay precedes observation: accepted retirement removes the resident row.
-  if (request.fresh_motion_attempt) {
+  bool stopped = false;
+  {
     std::lock_guard state_lock(state_mutex_);
     const auto replay = std::find_if(
         operation_recovery_replay_ledger_.begin(), operation_recovery_replay_ledger_.end(),
@@ -817,12 +843,19 @@ ResourceAddressedExecutionKernel::apply_operation_recovery_action(
         return reject<KernelRecoveryActionResultDTO>(ErrorReason::operation_recovery_outcome_unresolved, ErrorCode::kInvariantViolation);
       return Result<KernelRecoveryActionResultDTO>::Ok(replay->result);
     }
+    const auto* operation = find_active_operation_locked(operation_id);
+    stopped = operation && operation->state.operation_revision == expected_operation_revision &&
+              operation->state.stop_event_id.has_value();
   }
+  // The recovery borrow itself makes a failed execution look pending.
+  // Read once before the borrow for both admission and retirement.
   std::optional<OperationRecoveryProjectionDTO> fresh_projection;
-  if (request.fresh_motion_attempt) {
+  if (request.fresh_motion_attempt || stopped) {
     auto projection = get_operation_recovery_assessment(operation_id);
-    if (!projection.ok()) return Result<KernelRecoveryActionResultDTO>::Err(projection.error());
-    fresh_projection = std::move(projection.value());
+    if (projection.ok())
+      fresh_projection = std::move(projection.value());
+    else if (request.fresh_motion_attempt)
+      return Result<KernelRecoveryActionResultDTO>::Err(projection.error());
   }
   auto participant_request = request;
   std::optional<std::vector<std::size_t>> fresh_node_indices;
@@ -835,22 +868,6 @@ ResourceAddressedExecutionKernel::apply_operation_recovery_action(
   std::uint64_t preparation_id{};
   {
     std::lock_guard state_lock(state_mutex_);
-    const auto replay = std::find_if(operation_recovery_replay_ledger_.begin(),
-                                     operation_recovery_replay_ledger_.end(),
-                                     [&](const OperationRecoveryReplayEntry& entry) {
-                                       return entry.request.request_key == request.request_key;
-                                     });
-    if (replay != operation_recovery_replay_ledger_.end()) {
-      if (replay->operation_id != operation_id ||
-          replay->operation_revision != expected_operation_revision ||
-          !recovery_requests_match(replay->request, request)) {
-        return reject<KernelRecoveryActionResultDTO>(ErrorReason::request_id_conflict, ErrorCode::kInvalidRequest);
-      }
-      if (replay->outcome_unresolved) {
-        return reject<KernelRecoveryActionResultDTO>(ErrorReason::operation_recovery_outcome_unresolved, ErrorCode::kInvariantViolation);
-      }
-      return Result<KernelRecoveryActionResultDTO>::Ok(replay->result);
-    }
     if (request.fresh_motion_attempt &&
         std::any_of(operation_recovery_replay_ledger_.begin(),
                     operation_recovery_replay_ledger_.end(), [&](const auto& row) {
@@ -1139,7 +1156,11 @@ ResourceAddressedExecutionKernel::apply_operation_recovery_action(
     {
       auto retained = operation->state;
       fill_participant_stop_observations(operation->participants, retained);
-      retain_historical_operation_locked(std::move(retained));
+      std::shared_ptr<const OperationRecoveryProjectionDTO> recovery;
+      if (fresh_projection && fresh_projection->operation_revision == retained.operation_revision &&
+          fresh_projection->stop_event_id == retained.stop_event_id)
+        recovery = std::make_shared<const OperationRecoveryProjectionDTO>(std::move(*fresh_projection));
+      retain_historical_operation_locked(std::move(retained), std::move(recovery));
     }
     active_operations_.erase(operation_id);
     // Recovery posts no row: the stream learns the retirement from memory.
@@ -1354,7 +1375,9 @@ Result<KernelRecoveryActionResultDTO> ResourceAddressedExecutionKernel::close_op
     }
     result.resulting_assessment.assessment_revision = assessment.assessment_revision;
     result.resulting_assessment.reason_code = "operation_closed";
-    const auto retired = retire_operation_ownership_locked(operation_id, true, true);
+    const auto retired = retire_operation_ownership_locked(
+        operation_id, true, true,
+        std::make_shared<const OperationRecoveryProjectionDTO>(std::move(projection.value())));
     if (!retired.ok()) {
       retain({operation_id, expected_operation_revision, request, result, true});
       return Result<KernelRecoveryActionResultDTO>::Err(retired.error());

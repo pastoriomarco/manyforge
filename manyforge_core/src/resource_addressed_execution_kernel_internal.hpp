@@ -1718,6 +1718,9 @@ struct StopParticipantWork final {
   std::vector<StopRetainedStageResult> retained_results;
   bool participant_settlement_requested{};
   bool participant_settlement_complete{};
+  /// The capability participant settles at Stop. A motion participant
+  /// returns its final assessment after Reset has drained its worker.
+  std::optional<KernelRecoveryAssessmentDTO> retirement_recovery{};
   std::optional<ErrorDTO> participant_settlement_error;
   bool terminal_projection_complete{};
   /// The participant's own prepared owner reported kPreparationFailed for
@@ -1798,6 +1801,7 @@ struct StopParticipantWork final {
     retained_results.clear();
     participant_settlement_requested = false;
     participant_settlement_complete = false;
+    retirement_recovery.reset();
     participant_settlement_error.reset();
     terminal_projection_complete = false;
     preparation_failed = false;
@@ -2181,11 +2185,6 @@ struct ResourceAddressedExecutionKernel::ActiveOperation final {
   bool takeover_cancelled{};
   /// The Stop event whose stopping state was last queued for the journal.
   StopEventId journaled_stop_event_id{0U};
-  /// Latest-wins ticket: queue generation and index of this operation's
-  /// unwritten state record (generation 0: none).
-  std::uint64_t journal_state_generation{};
-  std::size_t journal_state_index{};
-
 
   /// The settled outcome of the operation's Stop, derived from its
   /// participants' stop phases (§2.1): absent while no Stop owns the

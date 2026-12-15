@@ -23,6 +23,8 @@
 //             they changed (also to []).
 //   heartbeat {cursor}               every second.
 //   error     {error}                the subscription ends (C21).
+// Headless reports History's committed cursor on the return path. Neither
+// the subscribe cursor nor sending a row confirms a History commit.
 // One Kernel and one journal per application start: no message names an
 // owner (contract 1.16.4 rule 1).
 // `state` (ExecutionEventState) is the `events` reply without its page and
@@ -62,6 +64,7 @@
 #include <flatbuffers/flatbuffers.h>
 
 #include <pthread.h>
+#include <sys/socket.h>
 
 #include <algorithm>
 #include <chrono>
@@ -100,6 +103,7 @@ struct ExecutionEventStreamSource final {
       write_event;
   /// The executing operations' progress rows (none: an empty vector).
   std::function<ExecutionEventProgressRows(Builder &)> write_progress;
+  std::function<void(std::uint64_t)> history_committed{};
 };
 
 class ExecutionEventStream final {
@@ -183,10 +187,13 @@ public:
       return;
     const std::size_t packet_size = private_stream::PacketSize(capacity);
     try {
-      const auto after = Open(client, fbb, packet_size, stop);
+      bool headless = false;
+      const auto after = Open(client, fbb, packet_size, stop, headless);
       if (!after)
         return;
       std::uint64_t cursor = *after;
+      std::string request;
+      request.reserve(kMaximumRequestBytes);
       fbb.Clear();
       const auto first_state = source_.write_state(fbb);
       std::string sent_state(Written(fbb));
@@ -243,6 +250,29 @@ public:
                     link::CreateExecutionEventHeartbeatFrame(fbb, cursor).Union(), packet_size, stop))
             return;
           next_heartbeat = Clock::now() + kHeartbeatPeriod;
+        }
+        // Return traffic is cumulative. Bound each turn by the same page
+        // budget and take another turn without sleeping if it was exhausted.
+        for (std::size_t index = 0; index < kMaximumPagesPerRound; ++index) {
+          request.clear();
+          bool over = false;
+          const auto read = private_stream::ReadPacket(
+              client, -1, request, kMaximumRequestBytes, over, Clock::now());
+          if (read == private_stream::PacketRead::kTimedOut) break;
+          if (read == private_stream::PacketRead::kEnd || read == private_stream::PacketRead::kFailed)
+            return;
+          const auto *frame = read == private_stream::PacketRead::kLast && !over
+                                  ? Verified(request) : nullptr;
+          const auto *report = headless && frame ? frame->message_as_history_committed() : nullptr;
+          if (!report) {
+            const auto error = ErrorFrame(fbb, core::MakeError(
+                "execution_event_subscription_invalid", core::ErrorReason::subscribe_request_malformed));
+            static_cast<void>(private_stream::SendPacket(
+                client, private_stream::kLastPacket, error, MSG_DONTWAIT | MSG_NOSIGNAL));
+            return;
+          }
+          if (source_.history_committed) source_.history_committed(report->cursor());
+          if (index + 1U == kMaximumPagesPerRound) more = true;
         }
         if (!more)
           signal_.WaitAfter(generation,
@@ -306,7 +336,8 @@ private:
   /// hello; returns the subscribe's cursor, or nullopt once the error frame
   /// for a refused opening was sent.
   [[nodiscard]] std::optional<std::uint64_t> Open(const int client, flatbuffers::FlatBufferBuilder &fbb,
-                                                  const std::size_t packet_size, const std::stop_token stop) {
+                                                  const std::size_t packet_size, const std::stop_token stop,
+                                                  bool &headless) {
     const auto deadline = Clock::now() + kSubscribeDeadline;
     std::string request;
     request.reserve(kMaximumRequestBytes);
@@ -335,6 +366,8 @@ private:
                   .Union(),
               packet_size, stop))
       return std::nullopt;
+    headless = client_hello->role() == link::Role::headless &&
+               client_hello->application_start_id()->string_view() == application_start_id_;
     const auto *frame = Read(client, request, deadline);
     const auto *subscribe = frame != nullptr ? frame->message_as_subscribe() : nullptr;
     if (subscribe == nullptr) {
@@ -356,6 +389,10 @@ private:
             private_stream::PacketRead::kLast ||
         over)
       return nullptr;
+    return Verified(buffer);
+  }
+
+  [[nodiscard]] static const link::ExecutionEventFrame *Verified(const std::string_view buffer) {
     flatbuffers::Verifier::Options options;
     options.max_depth = link::catalog::kExecutionEventFrameVerifierMaxDepth;
     options.max_tables = link::catalog::kExecutionEventFrameVerifierMaxTables;

@@ -208,6 +208,48 @@ TEST(Od55LeafTiming, CancelStampUsesClockAfterLeafSendReturns) {
   EXPECT_EQ(rig.adapter->ReadGoal(key(1))->cancel_sent_local_stamp, TimePoint{84});
 }
 
+TEST(Od55LeafTiming, ExactTerminalResultClosesCancelBeforeSdkSend) {
+  Rig rig;
+  ASSERT_EQ(rig.submit(key(1)).dispatch, ExecutionPortDispatch::kDispatched);
+  ASSERT_TRUE(rig.accepted(key(1)));
+  const auto uuid = rig.handle()->get_goal_id();
+
+  detail::motion_cancel_entered.store(false);
+  detail::release_motion_cancel.store(false);
+  detail::block_motion_cancel.store(true);
+  std::optional<ExecutionPortCommandResultDTO> cancelled;
+  std::jthread cancel([&] { cancelled = rig.adapter->Cancel(key(1)); });
+  struct ReleaseOnExit {
+    ~ReleaseOnExit() {
+      detail::release_motion_cancel.store(true);
+      detail::block_motion_cancel.store(false);
+    }
+  } release;
+  // This latch is inside SendCancel, after the handle and sequence were
+  // selected and before checking admission to the SDK send.
+  ASSERT_TRUE(wait_until([] { return detail::motion_cancel_entered.load(); }));
+  rclcpp_action::ClientGoalHandle<Action>::WrappedResult terminal;
+  terminal.goal_id = uuid;
+  terminal.code = rclcpp_action::ResultCode::ABORTED;
+  auto result = std::make_shared<Action::Result>();
+  result->error_code = Action::Result::INVALID_GOAL;
+  result->error_string = "Current goal cancelled during deactivate transition.";
+  terminal.result = result;
+  JtcExecutionPortTestPeer::terminal(*rig.adapter, key(1), terminal);
+  detail::release_motion_cancel.store(true);
+  cancel.join();
+
+  ASSERT_TRUE(cancelled.has_value());
+  EXPECT_EQ(cancelled->dispatch, ExecutionPortDispatch::kNotDispatched);
+  EXPECT_EQ(cancelled->refusal, ExecutionPortRefusal::kStaleKey);
+  ASSERT_TRUE(cancelled->error.has_value());
+  EXPECT_TRUE(HasReason(*cancelled->error, ErrorReason::goal_ended_before_cancel_admission));
+  ASSERT_TRUE(rig.adapter->ReadGoal(key(1)));
+  EXPECT_FALSE(rig.adapter->ReadGoal(key(1))->cancel_sent_local_stamp);
+  EXPECT_EQ(rig.cancel_count.load(), 0U);
+  EXPECT_EQ(rig.adapter->ReadGoal(key(1))->result, ExecutionGoalResult::kEndedUnknown);
+}
+
 void ExerciseFencedUnsentGoal() {
   Rig rig;
   ASSERT_TRUE(wait_until([&] { return rig.adapter->ActionServerIsReady(); }));

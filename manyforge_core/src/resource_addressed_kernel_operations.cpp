@@ -1971,7 +1971,8 @@ Result<void> ResourceAddressedExecutionKernel::settle_control_operation_locked(
 
 Result<void> ResourceAddressedExecutionKernel::retire_operation_ownership_locked(
     const OperationNumber& operation_id, const bool clear_continuation,
-    const bool discard_node_continuations) {
+    const bool discard_node_continuations,
+    std::shared_ptr<const OperationRecoveryProjectionDTO> recovery) {
   auto* operation = find_active_operation_locked(operation_id);
   if (!operation)
     return reject<void>(ErrorReason::operation_not_resident, ErrorCode::kMissingReference);
@@ -1993,6 +1994,8 @@ Result<void> ResourceAddressedExecutionKernel::retire_operation_ownership_locked
     }
   }
   operation->pending_control.reset();
+  if (!recovery && operation->state.stop_event_id)
+    recovery = retirement_recovery_locked(*operation);
   if (clear_continuation) clear_motion_continuation_locked(*operation);
   if (discard_node_continuations && program_cycle_claim_run_ && program_cycle_claim_run_->capture &&
       program_cycle_claim_run_->program_run_id == operation->state.program_run_id) {
@@ -2022,7 +2025,10 @@ Result<void> ResourceAddressedExecutionKernel::retire_operation_ownership_locked
   {
     auto retained = operation->state;
     fill_participant_stop_observations(operation->participants, retained);
-    retain_historical_operation_locked(std::move(retained));
+    if (recovery && (recovery->operation_revision != retained.operation_revision ||
+                     recovery->stop_event_id != retained.stop_event_id))
+      recovery.reset();
+    retain_historical_operation_locked(std::move(retained), std::move(recovery));
   }
   active_operations_.erase(operation_id);
   note_operation_change_locked();
@@ -2085,7 +2091,6 @@ void ResourceAddressedExecutionKernel::CompleteOperationControlEffect(
   // The settlement fault is applied and posted in the section that makes it.
   const auto publish_settlement_failure = [&](ActiveOperation& operation) {
     post_operation_state_locked(
-        operation,
         JournalOperationState{publish_settlement_fault_locked(operation), std::nullopt,
                               failure_reason, {}},
         failure_reason);
@@ -2139,6 +2144,8 @@ void ResourceAddressedExecutionKernel::CompleteOperationControlEffect(
           pending.first_failure = failure;
         }
       }
+      if (result.accepted && result.retirement_recovery && operation->state.stop_event_id)
+        participant->stop_work.retirement_recovery = *result.retirement_recovery;
       ++pending.completed_effects;
       const bool ordinary_ack = result.control == OperationControlKind::kAcknowledgeCompleted &&
                                 operation->ordinary_pneumatic_acknowledgement();
@@ -4081,9 +4088,21 @@ Result<void> ResourceAddressedExecutionKernel::retain_runtime_scale_observation_
                           left.supported == right.supported && left.state == right.state &&
                           left.error == right.error;
                  });
-  if (!unchanged) {
+  // The terminal transition records the end. A failed or rejected speed
+  // status or a change in its errors is a separate fact.
+  if (!unchanged && terminal(operation.state.state) &&
+      status.state != RuntimeScaleApplicationState::kFailed &&
+      status.state != RuntimeScaleApplicationState::kRejected &&
+      std::equal(prior.participants.begin(), prior.participants.end(),
+                 status.participants.begin(), status.participants.end(),
+                 [](const auto& left, const auto& right) {
+                   return left.error == right.error;
+                 })) {
+    note_operation_change_locked(true);
+  } else if (!unchanged) {
     auto captured = operation.state;
-    auto durable = record_operation_state_locked(captured, &status, reason);
+    auto durable = record_operation_state_locked(captured, &status, reason, {}, std::nullopt,
+                                                 /*runtime_scale_observation=*/true);
     if (!durable.ok()) {
       return Result<void>::Err(durable.error());
     }

@@ -1361,8 +1361,7 @@ void ResourceAddressedExecutionKernel::capture_stop_operation_state_locked(
   auto copy = operation.state;
   fill_participant_stop_observations(operation.participants, copy);
   // Stop lane: the caller sets `handoff.journal_pending`, which wakes the writer.
-  post_operation_state_locked(operation,
-                              JournalOperationState{std::move(copy), std::nullopt, reason, {}},
+  post_operation_state_locked(JournalOperationState{std::move(copy), std::nullopt, reason, {}},
                               reason, std::nullopt, true);
 }
 
@@ -2288,7 +2287,11 @@ void ResourceAddressedExecutionKernel::ProgressStop(const StopControlWorkToken t
           }
           // Operation-scoped: the participant ends InterventionRequired and
           // its resources stay owned until Reset; the cell stays admissible.
-          if (!settled.ok()) item.participant_settlement_error = settled.error();
+          if (!settled.ok()) {
+            item.participant_settlement_error = settled.error();
+          } else if (handoff_request.payload_kind == OperationParticipantPayloadKind::kCapabilityCommand) {
+            item.retirement_recovery = std::move(settled.value().recovery_assessment);
+          }
         }
       }
     }

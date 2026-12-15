@@ -126,21 +126,16 @@ TEST(StopOutcomeClassification, OperatorStopWithoutItsStopEventFails) {
   EXPECT_EQ(outcome.reason_code, std::optional<std::string>("owner_stop_identity_missing"));
 }
 
-// L122 (KEEP, OD-396): decided at once with the pending assessment.
-TEST(StopOutcomeClassification, PendingCleanupDecidesAtOnceWithItsAssessment) {
-  const Task task = Interrupted("ordinary_operator_stop", "waiting", "terminal_cleanup_pending");
-  EXPECT_TRUE(AssessmentPending(task.snapshot.assessment));
-  const StopOutcome outcome = ClassifyStopOutcome(Facts(task.snapshot), Scope());
-  EXPECT_EQ(outcome.kind, StopOutcomeKind::kHoldIntervention);
-  EXPECT_EQ(outcome.policy_parameter, std::optional<std::string>("operator_stop_policy"));
-  EXPECT_TRUE(outcome.has_assessment);
-  for (const char *recovery_class : {"ordinary_program_stop", "runtime_collision", "unknown_fault"}) {
-    const Task other = Interrupted(recovery_class, "waiting", "terminal_cleanup_pending");
-    EXPECT_TRUE(AssessmentPending(other.snapshot.assessment)) << recovery_class;
-    const StopOutcome failed = ClassifyStopOutcome(Facts(other.snapshot), Scope());
-    EXPECT_EQ(failed.kind, StopOutcomeKind::kFail) << recovery_class;
-    EXPECT_TRUE(failed.has_assessment) << recovery_class;
+TEST(StopOutcomeClassification, OnlyTheDecidedAssessmentSuppliesAStopOutcome) {
+  for (const char *early : {"ordinary_operator_stop", "ordinary_program_stop", "runtime_collision", "unknown_fault"}) {
+    const Task pending = Interrupted(early, "waiting", "terminal_cleanup_pending");
+    EXPECT_TRUE(AssessmentPending(pending.snapshot.assessment));
+    EXPECT_EQ(ClassifyStopOutcome(Facts(pending.snapshot), Scope()).kind, StopOutcomeKind::kNone) << early;
   }
+  const Task decided = Interrupted("ordinary_operator_stop", "retry_ready", "");
+  const StopOutcome outcome = ClassifyStopOutcome(Facts(decided.snapshot), Scope());
+  EXPECT_EQ(outcome.kind, StopOutcomeKind::kHoldIntervention);
+  EXPECT_TRUE(outcome.has_assessment);
   EXPECT_FALSE(AssessmentPending(nullptr));
 }
 
@@ -249,6 +244,36 @@ TEST(StopOutcomeFacts, AnOperationStillStoppingDecidesNothing) {
   ASSERT_TRUE(snapshot.has_value());
   EXPECT_EQ(snapshot->state, OperationState::kActive);
   EXPECT_EQ(ClassifyStopOutcome(Facts(snapshot), Scope()).kind, StopOutcomeKind::kNone);
+}
+
+TEST(StopOutcomeFacts, ANewerRowSupersedesTheResultOnlyForTheSameOperationAndStop) {
+  const Row row = RowOf(F4("stopped", "ordinary_operator_stop", "retry_ready"));
+  for (const std::int64_t operation_id : {9, 10}) {
+    for (const std::optional<std::int64_t> stop_event_id :
+         {std::optional<std::int64_t>{}, std::optional<std::int64_t>{5}, std::optional<std::int64_t>{6}}) {
+      const auto stop_event = stop_event_id ? IntegerValue(*stop_event_id) : CanonicalValue();
+      for (const std::int64_t revision : {1, 2, 3}) {
+        SCOPED_TRACE(::testing::Message() << operation_id << '/' << stop_event_id.value_or(0) << '/' << revision);
+        const OwnedTable result = OwnedTable::Complete(
+            "SubmitResult",
+            CanonicalValue(Object{
+                {"outcome", Text("succeeded")},
+                {"operation", CanonicalValue(Object{{"state", Text("completed")},
+                                                     {"operation_id", IntegerValue(operation_id)},
+                                                     {"operation_revision", IntegerValue(revision)},
+                                                     {"stop_event_id", stop_event}})}}));
+        RequestFacts facts = FactsOf(row);
+        facts.result = result.as<link::SubmitResult>();
+        const bool superseded = operation_id == 9 && stop_event_id == 5 && revision == 1;
+        const auto snapshot = OperationSnapshotFromFacts(1U, facts);
+        ASSERT_TRUE(snapshot.has_value());
+        EXPECT_EQ(snapshot->operation, superseded ? facts.assessment->operation() : facts.result->operation());
+        EXPECT_EQ(snapshot->stop_event_id, stop_event_id);
+        EXPECT_EQ(snapshot->assessment, superseded ? facts.assessment->recovery_assessment() : nullptr);
+        EXPECT_EQ(OperationStateOf(facts), superseded ? OperationState::kInterrupted : OperationState::kSucceeded);
+      }
+    }
+  }
 }
 
 TEST(StopOutcomeFacts, OperationStateOfIsTheSnapshotsStateForTheSameFacts) {

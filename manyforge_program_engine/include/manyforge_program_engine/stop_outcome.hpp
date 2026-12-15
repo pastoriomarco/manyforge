@@ -115,8 +115,8 @@ struct OperationSnapshot {
   /// B's authored failure policy `pause_for_operator` with the parameter
   /// `operator_stop_policy` (an `ordinary_operator_stop` assessment).
   bool pause_for_operator_stop{false};
-  /// The operation (the result's, else the row's); its participants carry
-  /// the terminal facts of `operation_failure` (OperationFailureOf).
+  /// The selected operation; its participants carry the terminal facts of
+  /// `operation_failure` (OperationFailureOf).
   const link::OperationState *operation{nullptr};
   /// `reason_code`: `operation_<state>`, or the cause's typed code.
   std::string_view reason_code;
@@ -165,7 +165,7 @@ struct StopOutcome {
   std::optional<std::int64_t> stop_event_id;
 };
 
-/// OD-396: the interrupted execution's terminal cleanup still runs.
+/// The status alone decides whether the Kernel still owes a verdict.
 /// Allocates nothing (judged per F4 row).
 [[nodiscard]] bool AssessmentPending(const link::RecoveryAssessment *assessment) noexcept;
 /// The `resident` of the snapshot OperationSnapshotFromFacts makes from the
@@ -184,9 +184,8 @@ struct StopOutcome {
 /// Stop event, every terminal fact `no_effect` or `effect_settled`.
 [[nodiscard]] bool StoppedUnstarted(const OperationSnapshot &snapshot);
 /// One node's Stop outcome (pure). kNone also while it is not decided yet.
-/// A pending terminal cleanup decides as the settled one would, with that
-/// assessment (OD-396). Allocates only the outcome's texts (a Stop that is
-/// recorded: its cause's copy).
+/// A waiting assessment cannot decide attribution (OD-570). The owner retries
+/// classification on the next F4. Allocates only the recorded cause text.
 [[nodiscard]] StopOutcome ClassifyStopOutcome(const NodeStopFacts &facts, const StopScope &scope);
 
 /// The snapshot of a request from its latest F4 row and, once it arrived,

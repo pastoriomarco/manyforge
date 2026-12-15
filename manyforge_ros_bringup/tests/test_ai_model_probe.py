@@ -3,8 +3,14 @@ from __future__ import annotations
 import http.server
 import importlib.util
 import json
+import os
 from pathlib import Path
+import select
+import signal
+import subprocess
+import sys
 import threading
+import time
 
 import pytest
 
@@ -188,3 +194,28 @@ def test_launch_runs_the_probe_with_the_site_document() -> None:
     assert kwargs["parameters"] == [{"site_config_path": "/run/ai_model.json"}]
     with pytest.raises(ValueError):
         module.node_kwargs("relative.json")
+
+
+def test_sigint_ends_the_probe_promptly(tmp_path: Path) -> None:
+    pytest.importorskip("rclpy")
+    # Closed port: each probe fails at once, so only the signal path is timed.
+    path = tmp_path / "ai_model.json"
+    path.write_text(json.dumps(_site(base_url="http://127.0.0.1:9/v1", probe_period_ms=60000)))
+    child = subprocess.Popen(
+        [sys.executable, "-m", "manyforge_ros_bringup.ai_model_probe",
+         "--ros-args", "-p", f"site_config_path:={path}"],
+        stderr=subprocess.PIPE,
+    )
+    try:
+        # The first probe failure is logged once rclpy is initialised.
+        seen, deadline = b"", time.monotonic() + 60
+        while probe.UNREACHABLE.encode() not in seen:
+            assert time.monotonic() < deadline and child.poll() is None
+            if select.select([child.stderr], [], [], 1)[0]:
+                seen += os.read(child.stderr.fileno(), 4096)
+        child.send_signal(signal.SIGINT)
+        assert child.wait(timeout=5) == 0
+    finally:
+        if child.poll() is None:
+            child.kill()
+        child.communicate()

@@ -214,6 +214,8 @@ struct KernelInternalFaultDTO final {
   friend bool operator==(const KernelInternalFaultDTO&, const KernelInternalFaultDTO&) = default;
 };
 
+struct OperationRecoveryProjectionDTO;
+
 /// Atomic read-only projection of one retained operation. `resident` is the
 /// exact Kernel-owned distinction between the active set and retained history;
 /// separate admission and recovery projections retain their own authority.
@@ -225,6 +227,9 @@ struct OperationReadProjectionDTO final {
   bool resident{};
   std::optional<OperationControlAcceptedDTO> last_control{};
   bool control_pending{};
+  /// The assessment at retirement, for the last operation fact only. It
+  /// confers no authority to recover the historical operation.
+  std::shared_ptr<const OperationRecoveryProjectionDTO> retirement_recovery{};
 
   friend bool operator==(const OperationReadProjectionDTO&,
                          const OperationReadProjectionDTO&) = default;
@@ -1053,6 +1058,11 @@ class ResourceAddressedExecutionKernel final : public IAddressedOperationOwner,
   struct RuntimeScaleControlResolution;
   struct RuntimeScaleControlScope;
   struct ActiveOperation;
+  [[nodiscard]] std::shared_ptr<const OperationRecoveryProjectionDTO> retirement_recovery_locked(
+      const ActiveOperation& operation) const;
+  [[nodiscard]] Result<OperationRecoveryProjectionDTO> operation_recovery_locked(
+      const ActiveOperation& operation, const std::vector<KernelRecoveryAssessmentDTO>& assessments,
+      std::uint64_t inputs_changed) const;
   [[nodiscard]] MotionRetryEligibilityDTO operation_retry_eligibility_locked(
       const ActiveOperation& operation, const std::vector<KernelRecoveryAssessmentDTO>& assessments,
       bool recovery_owner = false) const;
@@ -1069,7 +1079,8 @@ class ResourceAddressedExecutionKernel final : public IAddressedOperationOwner,
       const OperationNumber& incumbent_id);
   [[nodiscard]] Result<void> retire_operation_ownership_locked(
       const OperationNumber& operation_id, bool clear_continuation,
-      bool discard_node_continuations = false);
+      bool discard_node_continuations = false,
+      std::shared_ptr<const OperationRecoveryProjectionDTO> recovery = {});
   [[nodiscard]] std::optional<std::vector<std::size_t>> fresh_motion_node_indices_locked(
       const ActiveOperation& operation) const;
   void mark_motion_retry_run_end_locked(const ProgramRunNumber& run_id);
@@ -1190,9 +1201,8 @@ class ResourceAddressedExecutionKernel final : public IAddressedOperationOwner,
   /// Stop lane: appends without waking (no system call under the lock);
   /// `complete_stop_handoff` wakes the writer after the unlock.
   void post_stop_journal_record_locked(JournalRecord record) noexcept;
-  /// One operation state, latest-wins: an unwritten earlier state of the same
-  /// operation in the queue is marked skipped and this one is appended.
-  void post_operation_state_locked(ActiveOperation& operation, JournalOperationState state,
+  /// Append one operation state in capture order.
+  void post_operation_state_locked(JournalOperationState state,
                                    const char* write_kind,
                                    std::optional<RequestKey> request_key = std::nullopt,
                                    bool stop_lane = false);
@@ -1226,7 +1236,8 @@ class ResourceAddressedExecutionKernel final : public IAddressedOperationOwner,
   [[nodiscard]] Result<bool> record_operation_state_locked(
       OperationStateDTO& state, const RuntimeScaleStatusDTO* scale, const char* reason,
       std::span<const PreparedMotionDiagnosticsDTO> diagnostics = {},
-      std::optional<RequestKey> request_key = std::nullopt);
+      std::optional<RequestKey> request_key = std::nullopt,
+      bool runtime_scale_observation = false);
   [[nodiscard]] Result<bool> confirm_prepared_command_no_effect(
       const OperationNumber& operation_id, IResolvedParticipantExecutionEngine* engine,
       std::uint64_t preparation_id);
@@ -1411,7 +1422,8 @@ class ResourceAddressedExecutionKernel final : public IAddressedOperationOwner,
       std::span<const OperationNumber> protected_operation_ids);
   [[nodiscard]] std::size_t resident_operation_count_locked() const noexcept;
   [[nodiscard]] bool make_operation_admission_capacity_locked();
-  void retain_historical_operation_locked(OperationStateDTO state);
+  void retain_historical_operation_locked(
+      OperationStateDTO state, std::shared_ptr<const OperationRecoveryProjectionDTO> recovery = {});
   [[nodiscard]] Result<void> reconfigure_runtime_participants_impl(
       std::vector<RuntimeParticipantExecutionRegistration> registrations,
       RuntimeParticipantAdmissionResolver participant_resolver,
@@ -1626,7 +1638,7 @@ class ResourceAddressedExecutionKernel final : public IAddressedOperationOwner,
   /// the Stop acceptance path.
   [[nodiscard]] std::vector<ComponentState> latch_component_states_locked() const;
   /// Posts a copy of the operation's current state (with its participants'
-  /// `stop` objects) to the journal writer, latest-wins, without a wake.
+  /// `stop` objects) to the journal writer without a wake.
   /// Stop lane only (P1, P4): the copy allocates there, never on acceptance.
   void capture_stop_operation_state_locked(ActiveOperation& operation, const char* reason);
   /// A component's stop is unconfirmed (F2).
@@ -1818,13 +1830,19 @@ class ResourceAddressedExecutionKernel final : public IAddressedOperationOwner,
   std::vector<RuntimeScaleControlSetting> runtime_scale_control_settings_;
   struct OperationRecoveryReplayEntry;
   std::vector<OperationRecoveryReplayEntry> operation_recovery_replay_ledger_;
+  struct HistoricalOperation final {
+    OperationStateDTO operation;
+    std::shared_ptr<const OperationRecoveryProjectionDTO> retirement_recovery;
+  };
   struct HistoricalOperationIndex final {
     using Key = OperationNumber;
-    static const OperationNumber& key(const OperationStateDTO& state) { return state.operation_id; }
+    static const OperationNumber& key(const HistoricalOperation& row) {
+      return row.operation.operation_id;
+    }
   };
   // Oldest first; at most `request_replay_capacity` operations (resident plus
   // historical).
-  IndexedLedger<OperationStateDTO, HistoricalOperationIndex> historical_operations_;
+  IndexedLedger<HistoricalOperation, HistoricalOperationIndex> historical_operations_;
   std::optional<ProgramRunNumber> pending_program_run_admission_;
   // OD-451: the captured node index of that admission (absent when the
   // intent names no captured node): a Resume is blocked only while it is in
@@ -1903,8 +1921,6 @@ class ResourceAddressedExecutionKernel final : public IAddressedOperationOwner,
   /// state_mutex_; the writer swaps it with its own empty buffer. Both are
   /// reserved once at construction and never grown.
   std::vector<JournalRecord> journal_queue_;
-  /// Bumped at every take: a latest-wins ticket of an older take is void.
-  std::uint64_t journal_queue_generation_{1U};
   /// Records the full queue dropped since the last take.
   std::uint64_t journal_records_dropped_{};
   /// Records not written in this start (dropped, failed, reused Stop slot).

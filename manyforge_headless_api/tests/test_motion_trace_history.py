@@ -73,6 +73,9 @@ class _Core:
     def refresh_alarm_sources(self):
         return {"refreshed": True}
 
+    def committed_operation_sequence(self) -> int:
+        return 0
+
     def ingest_operation_event(self, **_kwargs):
         return {"status": "ingested"}
 

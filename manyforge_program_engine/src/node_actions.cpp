@@ -3262,7 +3262,8 @@ class MotionAction final : public ActionBase {
   [[nodiscard]] static bool StoppedUndecided(const link::OperationAssessmentValue *fact) {
     const link::RecoveryAssessment *current = CurrentInterruptedAssessment(fact);
     const bool close = current != nullptr && current->eligible_close();
-    return !close && !(current != nullptr && SettledStatus(current->status())) && !InterventionEvidence(fact);
+    return AssessmentPending(current) ||
+           (!close && !(current != nullptr && SettledStatus(current->status())) && !InterventionEvidence(fact));
   }
   /// `RecoveryAssessmentStatus` retry_ready / action_required /
   /// reset_required (execution_recovery_support.cpp; `waiting` and
@@ -3571,7 +3572,7 @@ class MotionAction final : public ActionBase {
   [[nodiscard]] bool CloseEligible() const { return CloseEligible(AssessmentFact()); }
   [[nodiscard]] static bool CloseEligible(const link::OperationAssessmentValue *fact) {
     const link::RecoveryAssessment *assessment = AssessmentOf(fact);
-    return assessment != nullptr && assessment->eligible_close();
+    return assessment != nullptr && !AssessmentPending(assessment) && assessment->eligible_close();
   }
 
   /// production_ports.py `_close_task`: today's `apply_operation_recovery`
@@ -3678,7 +3679,7 @@ class MotionAction final : public ActionBase {
         return false;
     }
     const link::RecoveryAssessment *assessment = AssessmentOf(fact);
-    return assessment == nullptr || !AssessmentPending(assessment);
+    return !AssessmentPending(assessment);
   }
 
   /// v2_owner.py `_current_assessment` for a failed execution: the F4
@@ -3687,7 +3688,7 @@ class MotionAction final : public ActionBase {
   [[nodiscard]] static const link::RecoveryAssessment *CurrentFailureAssessment(
       const link::OperationAssessmentValue *fact) {
     const link::RecoveryAssessment *assessment = AssessmentOf(fact);
-    if (assessment == nullptr || InFlight(*assessment))
+    if (assessment == nullptr || AssessmentPending(assessment) || InFlight(*assessment))
       return nullptr;
     const link::ExecutionState state = assessment->execution_state();
     return state == link::ExecutionState::Failed || state == link::ExecutionState::InterventionRequired ? assessment

@@ -141,6 +141,7 @@ apply_status_not_found	Apply unknown to the Manager	The Manager has no record of
 apply_status_unavailable	Apply status unavailable	The status of the running Apply could not be read, so Apply is reported as failed; the details give the reason. Check the cell state, then Apply again.		code
 arm_binding_epoch_exhausted	Robot binding counter exhausted	An internal check failed: a robot binding counter reached its limit. Collect the logs and report it.	0.5.0	code
 array_required	Encoded value must be a list	An internal check failed: an encoded motion or runtime record has a value that must be a list. Collect the logs and report it.		reason
+assessment_pending	Recovery assessment pending	The motion has stopped and its recovery assessment is still pending. Resume becomes available when the assessment permits it.		reason
 assessment_stale	Recovery assessment out of date	The recovery state changed since it was assessed, so nothing was done. Refresh the recovery view and try again.		code
 assistant_ai_model_absent	No AI model component	The active Deployment has no AI model component for the assistant or Program step. Add one to the Deployment and Apply it.		code
 assistant_ai_model_component_missing	Assistant needs an AI model component	The assistant profile needs an AI model component, but the Deployment has none. Add an AI model component to the Deployment or remove the assistant profile.		code

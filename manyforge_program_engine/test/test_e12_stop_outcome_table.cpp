@@ -166,7 +166,7 @@ void PostScope(OwnerRig &rig, const ScopeFact &fact) {
 /// Kernel's undecided assessment (status `waiting`, reason
 /// `terminal_cleanup_pending`, execution_recovery_support.cpp:529-535).
 void PostAssessment(OwnerRig &rig, const std::string &node, const std::string &recovery_class,
-                    const bool pending) {
+                    const bool pending, const std::optional<std::int64_t> retirement_revision = std::nullopt) {
   // The host's `accepted` of the submit comes before its F4 (EventLoop::Admit).
   rig.Accept(rig.Submit(node));
   auto frame = Sample("operation_assessment_settled");
@@ -178,6 +178,10 @@ void PostAssessment(OwnerRig &rig, const std::string &node, const std::string &r
   Set(value, "operation_id", operation);
   auto operation_value = Sub(value, "operation");
   Set(operation_value, "operation_id", operation);
+  if (retirement_revision) {
+    Set(operation_value, "operation_revision", IntegerValue(*retirement_revision));
+    Set(value, "resident", CanonicalValue(false));
+  }
   Set(value, "operation", CanonicalValue(std::move(operation_value)));
   auto assessment = Sub(value, "recovery_assessment");
   Set(assessment, "recovery_class", Text(recovery_class));
@@ -185,6 +189,8 @@ void PostAssessment(OwnerRig &rig, const std::string &node, const std::string &r
     Set(assessment, "status", Text("waiting"));
     Set(assessment, "reason_code", Text("terminal_cleanup_pending"));
     Set(assessment, "eligible_close", CanonicalValue(false));
+  } else if (retirement_revision) {
+    Set(assessment, "status", Text("retry_ready"));
   }
   Set(value, "recovery_assessment", CanonicalValue(std::move(assessment)));
   Set(frame, "value", CanonicalValue(std::move(value)));
@@ -373,8 +379,7 @@ class CellRun {
 
   /// The node's status (with `+question_open` while the question is open),
   /// the run state (with its reason code once it has one) and the
-  /// recorded Stop outcome (`late:` when it was recorded only after the
-  /// cleanup settled, against E12's "also during cleanup").
+  /// recorded Stop outcome after the deciding assessment (OD-570).
   CellOutcome Observe() const {
     const OwnerRig &rig = *rig_;
     CellOutcome observed;
@@ -397,8 +402,6 @@ class CellRun {
       }
     }
     observed.recorded = Recorded();
-    if (recorded_while_pending_.has_value() && *recorded_while_pending_ != observed.recorded)
-      observed.recorded = "late:" + observed.recorded;
     return observed;
   }
 
@@ -478,7 +481,9 @@ class CellRun {
       PostInterrupted(rig, node, error);
     PostScope(rig, Scope({}));
     if (cleanup) {
-      recorded_while_pending_ = Recorded();
+      if (cell_.state == State::kMotion && stopped.contains(target_)) {
+        EXPECT_EQ(Recorded(), "none") << "OD-570: a pending assessment cannot decide the Stop";
+      }
       // OD-396: a Resume pressed while the cleanup runs waits as the visible
       // step; the settled assessment continues it.
       if (!RunStateTerminal(rig.owner->state()) && cell_.kind != Kind::kHalt && cell_.kind != Kind::kRuleFail &&
@@ -650,7 +655,6 @@ class CellRun {
   std::uint64_t next_row_{1U};
   std::optional<std::uint64_t> resume_row_;
   std::string resume_during_cleanup_;
-  std::optional<std::string> recorded_while_pending_;
   std::optional<CellOutcome> observed_during_cleanup_;
 };
 
@@ -672,7 +676,7 @@ constexpr const char *kHoldCite =
     "`ordinary_operator_stop` (stop_outcome.hpp); E12 + STOP_PROFILES.md: Resume replans from the stopped state "
     "(a new attempt)";
 constexpr const char *kHoldCleanupCite =
-    "E12: recorded as soon as the Stop completes, also during cleanup; OD-396/§2.8: a Resume pressed during "
+    "E12: recorded on the decided assessment (OD-570); OD-396/§2.8: a Resume pressed during "
     "cleanup waits as the visible step, then replans";
 constexpr const char *kRuleHoldCite =
     "§2.7 `after_stop: hold` is a recorded hold (rule's Stop keeps the row Stopped for Resume, "
@@ -797,12 +801,12 @@ std::vector<Cell> Table() {
       row(k, S::kMotion, M::kAfterSend, O("failed", "failed(interrupt_fault)", "fail", kRefusedEnded),
           kRuleFailCite);
       row(k, S::kMotion, M::kDuringCleanup, O("failed", "failed(interrupt_fault)", "fail", kRefusedEnded),
-          "as after_send; E12: recorded during cleanup (OD-396); node_actions.cpp FinishInterruption waits for the "
+          "as after_send; E12: recorded on the decided row (OD-570); node_actions.cpp FinishInterruption waits for the "
           "decided assessment before the node's result reaches the tree");
     } else if (k == K::kHalt) {
       row(k, S::kMotion, M::kAfterSend, O("held", "halted", "hold_intervention", "execute+attempts:2"), kHaltCite);
       row(k, S::kMotion, M::kDuringCleanup, O("held", "halted", "hold_intervention", "execute+attempts:2"),
-          "as after_send; E12: recorded during cleanup; the run is halted once F3 shows no node stopping");
+          "as after_send; E12: recorded on the decided row; the run is halted once F3 shows no node stopping");
     } else {
       // The ended motion's own `interrupted` result is its record: the tree
       // ended it (its leaf sent the `cancel`), so the owner records no Stop
@@ -926,6 +930,33 @@ TEST(E12StopOutcomeTable, NoCellRecordsANodesOutcomeTwice) {
     CellRun run(cell);
     const CellOutcome observed = run.Run();
     EXPECT_EQ(observed.recorded.find('*'), std::string::npos) << observed;
+  }
+}
+
+TEST(E12StopOutcomeTable, RecordsOneOutcomeFromTheDecidedResetRetirement) {
+  for (const bool stop_waiting_when_reset_begins : {false, true}) {
+    SCOPED_TRACE(stop_waiting_when_reset_begins ? "existing Stop" : "Reset starts its own Stop");
+    OwnerRig rig;
+    const std::string node = "arm_move";
+    rig.Accept(rig.Submit(node));
+    if (stop_waiting_when_reset_begins)
+      PostAssessment(rig, node, "ordinary_operator_stop", true);
+    // The submit reports the interruption at revision 4. In the own-Stop
+    // case the first assessment the engine sees for it is the retirement.
+    PostInterrupted(rig, node);
+    ASSERT_EQ(rig.Hold(node), nullptr);
+
+    PostAssessment(rig, node, "ordinary_operator_stop", false, 5);
+    const auto *hold = rig.Hold(node);
+    ASSERT_NE(hold, nullptr);
+    EXPECT_EQ(hold->outcome.kind, StopOutcomeKind::kHoldIntervention);
+    EXPECT_EQ(hold->stop_event_id, std::optional<std::int64_t>(2));
+    EXPECT_TRUE(hold->outcome.has_assessment);
+    const auto revision = rig.owner->revision();
+
+    PostAssessment(rig, node, "ordinary_operator_stop", false, 5);
+    EXPECT_EQ(rig.owner->revision(), revision);
+    EXPECT_EQ(rig.Hold(node), hold);
   }
 }
 

@@ -71,11 +71,18 @@ namespace {
   return text != nullptr ? std::string_view(text->c_str(), text->size()) : std::string_view();
 }
 
-/// The operation a snapshot reads: the result's, else the F4 row's.
+/// A newer F4 for the same operation and Stop supersedes the submit result.
 [[nodiscard]] const link::OperationState *OperationOf(const RequestFacts &facts) {
   const link::OperationState *operation = facts.result != nullptr ? facts.result->operation() : nullptr;
-  if (operation == nullptr && facts.assessment != nullptr)
-    operation = facts.assessment->operation();
+  const link::OperationState *observed = facts.assessment != nullptr ? facts.assessment->operation() : nullptr;
+  if (operation == nullptr)
+    return observed;
+  if (observed != nullptr && observed->operation_id() == operation->operation_id() &&
+      observed->operation_revision() > operation->operation_revision()) {
+    const auto stop = StopEventOf(*operation);
+    if (stop.has_value() && stop == StopEventOf(*observed))
+      return observed;
+  }
   return operation;
 }
 
@@ -109,8 +116,7 @@ std::string_view StopOutcomeKindName(const StopOutcomeKind kind) noexcept {
 }
 
 bool AssessmentPending(const link::RecoveryAssessment *assessment) noexcept {
-  return assessment != nullptr && assessment->status() == link::RecoveryAssessmentStatus::waiting &&
-         View(assessment->reason_code()) == "terminal_cleanup_pending";
+  return assessment != nullptr && assessment->status() == link::RecoveryAssessmentStatus::waiting;
 }
 
 std::optional<std::optional<bool>> ResidentOf(const std::uint64_t request_id, const RequestFacts &facts) {
@@ -181,6 +187,8 @@ StopOutcome ClassifyStopOutcome(const NodeStopFacts &facts, const StopScope &sco
   if (snapshot.state != OperationState::kInterrupted && snapshot.state != OperationState::kFailed)
     return StopOutcome{};  // Running/stopping, or completed: the node's own path.
   const link::RecoveryAssessment *assessment = snapshot.assessment;
+  if (AssessmentPending(assessment))
+    return StopOutcome{};  // The next F4 decides attribution, including the Stop class.
   const bool operator_stop_class =
       assessment != nullptr && assessment->recovery_class() == link::RecoveryClass::ordinary_operator_stop;
   const auto base = [&](const StopOutcomeKind kind) {

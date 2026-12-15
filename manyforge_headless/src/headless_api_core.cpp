@@ -749,6 +749,14 @@ OperationHistoryEventType(const std::string_view record_kind,
            RequiredString(RequiredMember(payload, "result"), "control") +
            "_accepted";
   }
+  if (record_kind == "state_observed") {
+    const auto *intent = payload.find_object_member("intent");
+    if (intent != nullptr &&
+        intent->find_object_member("runtime_scale_observation") != nullptr &&
+        RequiredBool(*intent, "runtime_scale_observation")) {
+      return "runtime_scale_status_observed";
+    }
+  }
   const auto &state = RequiredMember(payload, "operation_state");
   return "operation_" + RequiredString(state, "state");
 }
@@ -2727,22 +2735,10 @@ CanonicalValue HeadlessApiCore::IngestOperationEvent(
           {"source_sequence", Number(source_sequence, "source_sequence")},
       }));
 
-  std::lock_guard lock(mutex_);
-  Require(!shutdown_, "headless_api_closed");
-  RegisterOperationSourceLocked();
-  if (source_sequence <= operation_native_sequence_) {
-    if (source_sequence == operation_native_sequence_) {
-      Require(native_record_digest == operation_native_record_digest_,
-              "headless_operation_event_identity_conflict",
-              "native_sequence", core::ProblemKind::mismatch);
-    }
-    return CanonicalValue(CanonicalValue::Object{
-        {"event_id", CanonicalValue(nullptr)},
-        {"native_sequence", Number(source_sequence, "native_sequence")},
-        {"schema_version",
-         CanonicalValue("manyforge.operation_event_ingest.v1")},
-        {"status", CanonicalValue("already_ingested")},
-    });
+  {
+    std::lock_guard lock(mutex_);
+    Require(!shutdown_, "headless_api_closed");
+    RegisterOperationSourceLocked();
   }
 
   CanonicalValue::Object history_fields{
@@ -2772,27 +2768,32 @@ CanonicalValue HeadlessApiCore::IngestOperationEvent(
   }
   CanonicalValue history_payload(std::move(history_fields));
   std::optional<std::string> event_id;
-  try {
-    auto event = MakeHistorianEvent("manyforge.runtime", event_type, severity,
-                                    occurred_at_ns, occurred_at_wall,
-                                    std::move(history_payload));
-    const auto candidate_event_id = event.event_id;
-    if (historian_.TryEnqueue(std::move(event))) {
-      event_id = candidate_event_id;
+  auto projected = [&]() -> std::variant<HistorianEvent, core::ErrorDTO> {
+    try {
+      auto event = MakeHistorianEvent("manyforge.runtime", event_type, severity,
+                                      occurred_at_ns, occurred_at_wall,
+                                      std::move(history_payload));
+      event_id = event.event_id;
+      return event;
+    } catch (const std::exception &error) {
+      return DeliveryFailure(error);
+    } catch (...) {
+      return DeliveryFailure();
     }
-  } catch (const std::exception &error) {
-    historian_.ReportDeliveryFailure(DeliveryFailure(error));
-  } catch (...) {
-    historian_.ReportDeliveryFailure(DeliveryFailure());
-  }
-
-  operation_native_sequence_ = source_sequence;
-  operation_native_record_digest_ = native_record_digest;
+  }();
+  using Ingest = AsyncEventHistorian::OperationIngest;
+  const auto status = historian_.IngestOperation(source_sequence, native_record_digest,
+                                                 std::move(projected));
+  Require(status != Ingest::kIdentityConflict, "headless_operation_event_identity_conflict",
+          "native_sequence", core::ProblemKind::mismatch);
+  if (status != Ingest::kIngested) event_id.reset();
   return CanonicalValue(CanonicalValue::Object{
       {"event_id", OptionalStringValue(event_id)},
       {"native_sequence", Number(source_sequence, "native_sequence")},
       {"schema_version", CanonicalValue("manyforge.operation_event_ingest.v1")},
-      {"status", CanonicalValue("ingested")},
+      {"status", CanonicalValue(status == Ingest::kAwaitingRoom ? "awaiting_room"
+                               : status == Ingest::kAlreadyIngested ? "already_ingested"
+                                                                   : "ingested")},
   });
 }
 
@@ -2801,10 +2802,12 @@ CanonicalValue HeadlessApiCore::CompleteOperationEventSnapshot(
   Require(through_source_sequence <= kMaximumSafeInteger,
           "headless_operation_event_invalid",
           "through_source_sequence", core::ProblemKind::out_of_range);
-  std::lock_guard lock(mutex_);
-  Require(!shutdown_, "headless_api_closed");
-  RegisterOperationSourceLocked();
-  Require(through_source_sequence == operation_native_sequence_,
+  {
+    std::lock_guard lock(mutex_);
+    Require(!shutdown_, "headless_api_closed");
+    RegisterOperationSourceLocked();
+  }
+  Require(through_source_sequence == historian_.IngestedOperationSequence(),
       "headless_operation_event_snapshot_incomplete",
       "through_source_sequence", core::ProblemKind::mismatch);
 
@@ -3394,8 +3397,6 @@ void HeadlessApiCore::RegisterOperationSourceLocked() {
     return entry.second.kind != OperationConditionKind::kProgramFailure;
   });
   SynchronizeAlarmScopeConditionLocked();
-  operation_native_sequence_ = 0U;
-  operation_native_record_digest_.clear();
   observed_operation_table_entries_.clear();
 }
 

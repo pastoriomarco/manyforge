@@ -521,6 +521,7 @@ class BoundedOperationControlExecutor::Impl final {
                   request->subordinate_id, std::nullopt);
               result.accepted = value.accepted;
               result.error = std::move(value.error);
+              result.retirement_recovery = std::move(value.retirement_recovery);
             }
             break;
           }

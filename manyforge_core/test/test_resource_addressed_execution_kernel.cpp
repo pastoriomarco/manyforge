@@ -442,6 +442,174 @@ TEST(ResourceAddressedExecutionKernelTest, LateCancelUncertaintyIsJournaledForEx
   EXPECT_FALSE(kernel.record_late_cancel_uncertain(nullptr, engine.next_execution_id).ok());
 }
 
+TEST(ResourceAddressedExecutionKernelTest, LateCancelHandoffDoesNotReconcileACompletedFailedHalt) {
+  for (const bool gripper : {false, true}) {
+    SCOPED_TRACE(gripper ? "gripper" : "motion");
+    FakeClock clock;
+    ManualScheduler scheduler;
+    FakeParticipantEngine engine;
+    engine.next_stop_result = StopResultDTO{false, MakeError(ErrorCode::kExecutionRejected)};
+    FakeOperationJournal journal;
+    const ProgramCommandSchemaRefDTO schema{
+        CommandSchemaId(std::string(kGripperPositionCommandSchemaId)),
+        CommandSchemaRevision(std::string(kGripperPositionCommandSchemaRevision))};
+    const auto binding = gripper
+        ? make_binding("gripper.target", "tool.gripper.command", CoordinateKind::kLinear, schema)
+        : make_binding("arm", "execution.trajectory.execute", CoordinateKind::kAngular);
+    auto owner = make_claimed_kernel({registration(binding, engine)}, clock, scheduler, journal,
+                                    {kTestApplicationStartId, CellId("cell.test"), 8U});
+    auto &kernel = *owner;
+    ASSERT_TRUE(ready_cell_admission(kernel).ok());
+    const auto accepted = kernel.execute(gripper ? command_operation("request.od583.gripper")
+                                                  : motion_operation("request.od583.motion"));
+    ASSERT_TRUE(accepted.ok()) << ErrorJson(accepted.error());
+    if (!gripper) {
+      ASSERT_TRUE(wait_until([&] { return engine.execute_calls.load() == 1; }));
+      engine.emit_transition(ExecutionState::kPlanning, ExecutionState::kExecuting);
+    }
+
+    const auto halt = kernel.halt(full_stop_request("request.od583.failed-halt"));
+    ASSERT_TRUE(wait_stop_complete(kernel, halt.event_id));
+    ASSERT_EQ(kernel.read_stop(halt.event_id).value().result, StopEventResult::kSomeFailed);
+    ASSERT_TRUE(wait_until([&] { return StopControlExecutorTestAccess::StoppingCount(kernel) == 0U; }));
+    ASSERT_TRUE(drain_journal(kernel));
+    const auto id = accepted.value().operation_id;
+    const auto before = kernel.get_operation_state(id);
+    ASSERT_TRUE(before.ok());
+    ASSERT_EQ(before.value().state, OperationStateKind::kInterventionRequired);
+    ASSERT_EQ(before.value().participants.size(), 1U);
+    ASSERT_TRUE(before.value().participants.front().terminal_error.has_value());
+    ASSERT_TRUE(before.value().stop_event_id.has_value());
+    const auto latched = kernel.stop_unconfirmed_components();
+    ASSERT_FALSE(latched.empty());
+    const auto calls = [&] {
+      std::lock_guard lock(journal.mutex);
+      return journal.calls;
+    };
+    const auto journal_before = calls();
+
+    for (int attempt = 0; attempt < 2; ++attempt) {
+      const auto handed_off = gripper
+          ? kernel.record_late_cancel_uncertain(&engine, engine.next_execution_id,
+                engine.next_command_result.command_id, engine.next_command_result.generation,
+                CommandTargetId("gripper.target"))
+          : kernel.record_late_cancel_uncertain(&engine, engine.next_execution_id);
+      EXPECT_TRUE(handed_off.ok()) << ErrorJson(handed_off.error());
+    }
+    ASSERT_TRUE(drain_journal(kernel));
+    EXPECT_EQ(calls(), journal_before);
+    const auto after = kernel.get_operation_state(id);
+    ASSERT_TRUE(after.ok());
+    ASSERT_EQ(after.value().participants.size(), 1U);
+    EXPECT_EQ(after.value().state, before.value().state);
+    EXPECT_EQ(after.value().operation_revision, before.value().operation_revision);
+    EXPECT_EQ(after.value().participants.front().terminal_error, before.value().participants.front().terminal_error);
+    EXPECT_EQ(after.value().participants.front().terminal_fact, before.value().participants.front().terminal_fact);
+    EXPECT_EQ(after.value().stop_event_id, before.value().stop_event_id);
+    EXPECT_EQ(kernel.stop_unconfirmed_components(), latched);
+  }
+}
+
+TEST(ResourceAddressedExecutionKernelTest, LateCancelHandoffLeavesAnInFlightStopAsTheOnlySettlement) {
+  FakeClock clock;
+  ManualScheduler scheduler;
+  FakeParticipantEngine engine;
+  FakeOperationJournal journal;
+  auto owner = make_claimed_kernel(
+      {registration(make_binding("arm", "execution.trajectory.execute", CoordinateKind::kAngular), engine)},
+      clock, scheduler, journal, {kTestApplicationStartId, CellId("cell.test"), 8U});
+  auto &kernel = *owner;
+  ASSERT_TRUE(ready_cell_admission(kernel).ok());
+  const auto accepted = kernel.execute(motion_operation("request.od583.in-flight"));
+  ASSERT_TRUE(accepted.ok()) << ErrorJson(accepted.error());
+  ASSERT_TRUE(wait_until([&] { return engine.execute_calls.load() == 1; }));
+  engine.emit_transition(ExecutionState::kPlanning, ExecutionState::kExecuting);
+  ASSERT_TRUE(drain_journal(kernel));
+  const auto state_posts = [&] {
+    std::lock_guard lock(journal.mutex);
+    return std::count(journal.calls.begin(), journal.calls.end(), "state:subordinate_state_observed");
+  };
+  const auto state_posts_before = state_posts();
+
+  HeldSettlementCall settlement;
+  engine.participant_stop_settlement_hook = settlement.Blocker();
+  const auto stopped = kernel.stop(stop_request("request.od583.in-flight.stop", accepted.value(), 1U));
+  ASSERT_TRUE(settlement.Entered());
+  const auto pending = kernel.read_stop(stopped.event_id);
+  ASSERT_TRUE(pending.ok());
+  ASSERT_FALSE(pending.value().complete);
+  const auto handed_off = kernel.record_late_cancel_uncertain(&engine, engine.next_execution_id);
+  EXPECT_TRUE(handed_off.ok()) << ErrorJson(handed_off.error());
+  EXPECT_FALSE(kernel.read_stop(stopped.event_id).value().complete);
+  settlement.Release();
+
+  ASSERT_TRUE(wait_stop_complete(kernel, stopped.event_id));
+  EXPECT_EQ(kernel.read_stop(stopped.event_id).value().result, StopEventResult::kStopped);
+  EXPECT_EQ(engine.participant_stop_settlement_calls.load(), 1);
+  ASSERT_TRUE(drain_journal(kernel));
+  EXPECT_EQ(state_posts(), state_posts_before);
+  std::lock_guard lock(journal.mutex);
+  EXPECT_EQ(std::count(journal.calls.begin(), journal.calls.end(), "stop_event_completed"), 1);
+}
+
+TEST(ResourceAddressedExecutionKernelTest, LateCancelHandoffRechecksStopOwnershipAfterWaitingForCommit) {
+  FakeClock clock;
+  ManualScheduler scheduler;
+  FakeParticipantEngine engine;
+  FakeOperationJournal journal;
+  auto owner = make_claimed_kernel(
+      {registration(make_binding("arm", "execution.trajectory.execute", CoordinateKind::kAngular), engine)},
+      clock, scheduler, journal, {kTestApplicationStartId, CellId("cell.test"), 8U});
+  auto& kernel = *owner;
+  ASSERT_TRUE(ready_cell_admission(kernel).ok());
+  const auto accepted = kernel.execute(motion_operation("request.od583.race"));
+  ASSERT_TRUE(accepted.ok()) << ErrorJson(accepted.error());
+  ASSERT_TRUE(wait_until([&] { return engine.execute_calls.load() == 1; }));
+  engine.emit_transition(ExecutionState::kPlanning, ExecutionState::kExecuting);
+  ASSERT_TRUE(drain_journal(kernel));
+  const auto state_posts = [&] {
+    std::lock_guard lock(journal.mutex);
+    return std::count(journal.calls.begin(), journal.calls.end(), "state:subordinate_state_observed");
+  };
+  const auto before = state_posts();
+
+  const auto id = accepted.value().operation_id;
+  // Release the settlement and commit gates before the future joins on failure.
+  std::future<Result<void>> handoff;
+  HeldSettlementCall settlement;
+  engine.participant_stop_settlement_hook = settlement.Blocker();
+  auto ordinary_commit = StopControlExecutorTestAccess::HoldCommit(kernel, id);
+  const auto owners = StopControlExecutorTestAccess::CommitGateOwners(kernel, id);
+  ASSERT_EQ(owners, 2L);
+  handoff = std::async(std::launch::async, [&] {
+    return kernel.record_late_cancel_uncertain(&engine, engine.next_execution_id);
+  });
+  // Keeping a reference to the held gate proves the handoff has passed its
+  // mapping and initial Stop check, but has yet to commit its observation.
+  ASSERT_TRUE(wait_until([&] {
+    return StopControlExecutorTestAccess::CommitGateOwners(kernel, id) > owners;
+  }));
+  const auto stopped = kernel.stop(stop_request("request.od583.race.stop", accepted.value(), 1U));
+  const auto pending = kernel.read_stop(stopped.event_id);
+  ASSERT_TRUE(pending.ok());
+  ASSERT_FALSE(pending.value().complete);
+  ordinary_commit.reset();
+
+  ASSERT_TRUE(settlement.Entered());
+  ASSERT_EQ(handoff.wait_for(std::chrono::seconds(10)), std::future_status::ready);
+  const auto handed_off = handoff.get();
+  EXPECT_TRUE(handed_off.ok()) << ErrorJson(handed_off.error());
+  EXPECT_FALSE(kernel.read_stop(stopped.event_id).value().complete);
+  settlement.Release();
+  ASSERT_TRUE(wait_stop_complete(kernel, stopped.event_id));
+  EXPECT_EQ(kernel.read_stop(stopped.event_id).value().result, StopEventResult::kStopped);
+  EXPECT_EQ(engine.participant_stop_settlement_calls.load(), 1);
+  ASSERT_TRUE(drain_journal(kernel));
+  EXPECT_EQ(state_posts(), before);
+  std::lock_guard lock(journal.mutex);
+  EXPECT_EQ(std::count(journal.calls.begin(), journal.calls.end(), "stop_event_completed"), 1);
+}
+
 TEST(ResourceAddressedExecutionKernelTest, LateGripperCancelUsesExactCommandAndDurableProjection) {
   FakeClock clock;
   ManualScheduler scheduler;
@@ -17490,7 +17658,7 @@ TEST(ResourceAddressedExecutionKernelTest,
   const auto accepted = kernel.execute(motion_operation());
   ASSERT_TRUE(accepted.ok()) << ErrorJson(accepted.error());
   // Effects follow the action at once; its rows are written behind, in
-  // action order. An intermediate state row may be superseded (latest wins).
+  // action order.
   ASSERT_TRUE(drain_journal(kernel));
   std::vector<std::string> engine_calls;
   std::vector<std::string> journal_rows;
@@ -17508,10 +17676,7 @@ TEST(ResourceAddressedExecutionKernelTest,
   const std::vector<std::string> all_rows{"journal:operation_accepted",
                                           "journal:state:subordinate_motion_admitted",
                                           "journal:state:subordinate_motion_prepared"};
-  const std::vector<std::string> superseded_rows{"journal:operation_accepted",
-                                                 "journal:state:subordinate_motion_prepared"};
-  EXPECT_TRUE(journal_rows == all_rows || journal_rows == superseded_rows)
-      << ::testing::PrintToString(journal_rows);
+  EXPECT_EQ(journal_rows, all_rows);
 
   FakeParticipantEngine rejected_engine;
   FakeOperationJournal failing_journal;
@@ -21975,7 +22140,16 @@ TEST(ResourceAddressedExecutionKernelTest,
   EXPECT_EQ(engine.recovery_action_calls, 1);
   EXPECT_EQ(engine.certified_reset_calls, 0);
   EXPECT_EQ(engine.reset_gripper_calls, 0);
-  EXPECT_FALSE(kernel.get_operation_projection(accepted.value().operation_id).value().resident);
+  const auto retired = kernel.get_operation_projection(accepted.value().operation_id);
+  ASSERT_TRUE(retired.ok());
+  EXPECT_FALSE(retired.value().resident);
+  ASSERT_TRUE(retired.value().retirement_recovery);
+  const auto& retirement = *retired.value().retirement_recovery;
+  EXPECT_EQ(retirement.stop_event_id, stopped.event_id);
+  EXPECT_EQ(retirement.operation_revision, retired.value().operation.operation_revision);
+  EXPECT_EQ(retirement.assessment.status, RecoveryAssessmentStatus::kRetryReady);
+  EXPECT_EQ(retirement.assessment.assessment_revision, assessment.assessment_revision);
+  EXPECT_TRUE(retirement.assessment.eligible_close);
   for (const auto& slot : kernel.resource_snapshot()) EXPECT_FALSE(slot.owner);
   engine.recovery_action_hook = {};
   const auto replay = kernel.apply_operation_recovery_action(
@@ -22194,12 +22368,12 @@ TEST(ResourceAddressedExecutionKernelTest,
   ASSERT_TRUE(drain_journal(kernel));
   EXPECT_FALSE(kernel.get_operation_journal_write_fault());
 #ifdef MANYFORGE_TEST_SQLITE_OPERATION_JOURNAL
-  // Both handoff rows are written behind dispatch. The journal coalesces the winner's
-  // cold state into its newer preparation/dispatch; the stopped source keeps
-  // the cold handoff capture that previously conflicted with its Stop record.
+  // Both handoff rows are written behind dispatch. The stopped source and the
+  // candidate each keep their cold handoff capture.
   const auto events = journal.ReadOperationalEvents(0U, 32U);
   ASSERT_TRUE(events.ok()) << ErrorJson(events.error());
   std::size_t source_handoff_records{};
+  std::size_t candidate_handoff_records{};
   bool durable_candidate_prepared{};
   for (const auto& event : events.value().events) {
     if (event.operation_id == candidate.value().operation_id &&
@@ -22213,10 +22387,15 @@ TEST(ResourceAddressedExecutionKernelTest,
             "\"transition_reason\":\"motion_takeover_cold_committed\"") == std::string::npos)
       continue;
     ASSERT_TRUE(event.operation_id);
-    EXPECT_EQ(*event.operation_id, original.value().operation_id);
-    ++source_handoff_records;
+    if (*event.operation_id == original.value().operation_id) {
+      ++source_handoff_records;
+    } else {
+      EXPECT_EQ(*event.operation_id, candidate.value().operation_id);
+      ++candidate_handoff_records;
+    }
   }
   EXPECT_EQ(source_handoff_records, 1U);
+  EXPECT_EQ(candidate_handoff_records, 1U);
   EXPECT_TRUE(durable_candidate_prepared);
 #endif
   {
@@ -23568,10 +23747,8 @@ TEST(ResourceAddressedExecutionKernelTest,
   EXPECT_EQ(engine.addressed_stop_fence_execution_id.load(), successor_execution);
   ASSERT_TRUE(engine.last_stop_stage);
   EXPECT_EQ(engine.last_stop_stage->operation_id, successor.value().operation_id);
-  // State rows are latest-wins in the journal queue (OD-116 (2)): the
-  // transient kStopping row may be replaced by kStopped before the writer
-  // takes it. What is always recorded: the Stop's acceptance and the
-  // successor's newest state, kStopped, carrying the Stop's id.
+  // The Stop's acceptance and the successor's terminal state both carry
+  // the Stop's id.
   ASSERT_TRUE(drain_journal(kernel));
   std::optional<OperationStateDTO> captured_successor_stop;
   {
@@ -35141,6 +35318,147 @@ TEST(ResourceAddressedExecutionKernelTest,
   EXPECT_TRUE(kernel.get_operation_table().recovery_assessment_refresh_owed.empty());
 }
 
+// OD-571 (6): reconcile can observe both an executing transition and an
+// applied speed status before the writer takes its next batch.
+TEST(ResourceAddressedExecutionKernelTest,
+     ReconcileQueuesExecutingAndSpeedObservationInTheSameBatch) {
+  FakeClock clock;
+  ManualScheduler scheduler;
+  FakeParticipantEngine engine;
+  FakeOperationJournal journal;
+  auto kernel_owner = make_claimed_kernel(
+      {registration(make_binding("arm", "execution.trajectory.execute", CoordinateKind::kAngular),
+                    engine)},
+      clock, scheduler, journal,
+      ResourceAddressedExecutionKernelConfig{kTestApplicationStartId, CellId("cell.test"), 8U});
+  auto& kernel = *kernel_owner;
+  ASSERT_TRUE(ready_cell_admission(kernel).ok());
+  const auto accepted = kernel.execute(motion_operation("request.executing.and.speed"));
+  ASSERT_TRUE(accepted.ok()) << ErrorJson(accepted.error());
+  ASSERT_TRUE(drain_journal(kernel));
+  const auto batches_before = journal.batches.size();
+
+  {
+    journal.Block();
+    const struct UnblockWriter {
+      FakeOperationJournal& journal;
+      ~UnblockWriter() { journal.Unblock(); }
+    } unblock{journal};
+    kernel.post_active_tcp_change(ActiveTcpChangeDTO{
+        ControllableComponentId("arm"), std::nullopt, std::nullopt,
+        ActiveTcpChangeSource::kReset, false, 1U, 1U, clock.now()});
+    ASSERT_TRUE(journal.WaitBatchesEntered(batches_before + 1U));
+
+    (void)engine.record_transition(ExecutionState::kPlanning, ExecutionState::kExecuting,
+                                   std::nullopt);
+    ASSERT_TRUE(kernel.reconcile_subordinate_state().ok());
+  }
+  ASSERT_TRUE(drain_journal(kernel));
+
+  ASSERT_EQ(journal.batches.size(), batches_before + 2U);
+  EXPECT_EQ(journal.batches.back(),
+            (std::vector<std::string>{"state:subordinate_state_observed",
+                                      "state:runtime_scale_status_observed"}));
+  const auto state = kernel.get_operation_state(accepted.value().operation_id);
+  ASSERT_TRUE(state.ok());
+  EXPECT_EQ(state.value().state, OperationStateKind::kExecuting);
+}
+
+// E1, History (each fact once): reconcile reads the completion and then speed
+// status. Speed status changes caused by the end stay in memory, while
+// failures, rejections and changed errors have a row. The completion cleanup
+// is held so the operation is still resident at the read; its release
+// retires it (OD-450).
+TEST(ResourceAddressedExecutionKernelTest,
+     ReconcileRetainsDistinctSpeedEvidenceAfterCompletion) {
+  using ScaleState = RuntimeScaleApplicationState;
+  const struct {
+    const char* name;
+    ScaleState observed_state;
+    bool invalid_sample;
+    bool prior_error;
+    const char* expected_reason;
+  } cases[]{
+      {"ordinary", ScaleState::kPending, false, false, nullptr},
+      {"invalid", ScaleState::kFailed, true, false, "state:runtime_scale_status_invalid"},
+      {"failed_without_error", ScaleState::kFailed, false, false,
+       "state:runtime_scale_status_observed"},
+      {"rejected_without_error", ScaleState::kRejected, false, false,
+       "state:runtime_scale_status_observed"},
+      {"error_cleared", ScaleState::kPending, false, true,
+       "state:runtime_scale_status_observed"},
+  };
+  for (const auto& test : cases) {
+    SCOPED_TRACE(test.name);
+    FakeClock clock;
+    ManualScheduler scheduler;
+    FakeParticipantEngine engine;
+    FakeOperationJournal journal;
+    auto kernel_owner = make_claimed_kernel(
+        {registration(make_binding("arm", "execution.trajectory.execute", CoordinateKind::kAngular),
+                      engine)},
+        clock, scheduler, journal,
+        ResourceAddressedExecutionKernelConfig{kTestApplicationStartId, CellId("cell.test"), 8U});
+    auto& kernel = *kernel_owner;
+    // Declared after the Kernel: released before the executor drains.
+    HeldSettlementCall cleanup;
+    engine.acknowledge_effect_hook = cleanup.Blocker();
+    ASSERT_TRUE(ready_cell_admission(kernel).ok());
+    const auto accepted = kernel.execute(motion_operation("request.completion.once"));
+    ASSERT_TRUE(accepted.ok()) << ErrorJson(accepted.error());
+    const auto operation_id = accepted.value().operation_id;
+    engine.emit_transition(ExecutionState::kPlanning, ExecutionState::kExecuting);
+    if (test.prior_error) {
+      engine.UpdateRuntimeScale([](auto& value) {
+        value.error = MakeError(ErrorCode::kExecutionRejected,
+                                ErrorReason::runtime_scale_acknowledgement_stale);
+      });
+    }
+    ASSERT_TRUE(kernel.reconcile_subordinate_state().ok());
+    ASSERT_TRUE(drain_journal(kernel));
+    const auto calls_before = journal.calls.size();
+    const auto states_before = journal.states.size();
+
+    (void)engine.record_transition(ExecutionState::kExecuting, ExecutionState::kCompleted,
+                                   std::nullopt);
+    if (test.invalid_sample)
+      engine.UpdateRuntimeScale([](auto& value) { value.applied_scale = 1.1; });
+    else
+      engine.SetRuntimeScaleStateOverride(test.observed_state);
+    if (test.prior_error)
+      engine.UpdateRuntimeScale([](auto& value) { value.error.reset(); });
+    ASSERT_TRUE(kernel.reconcile_subordinate_state().ok());
+    ASSERT_TRUE(cleanup.Entered());
+    ASSERT_TRUE(drain_journal(kernel));
+    const auto scale = kernel.get_runtime_scale(operation_id);
+    ASSERT_TRUE(scale.ok()) << ErrorJson(scale.error());
+    EXPECT_EQ(scale.value().state, test.observed_state);
+    ASSERT_EQ(scale.value().participants.size(), 1U);
+    EXPECT_EQ(scale.value().participants.front().error.has_value(), test.invalid_sample);
+
+    std::vector<std::string> state_rows;
+    for (auto call = journal.calls.begin() + static_cast<std::ptrdiff_t>(calls_before);
+         call != journal.calls.end(); ++call) {
+      if (call->starts_with("state:")) state_rows.push_back(*call);
+    }
+    std::vector<std::string> expected_rows{"state:subordinate_state_observed"};
+    if (test.expected_reason != nullptr) expected_rows.push_back(test.expected_reason);
+    EXPECT_EQ(state_rows, expected_rows);
+    const auto completed_captures = std::count_if(
+        journal.states.begin() + static_cast<std::ptrdiff_t>(states_before), journal.states.end(),
+        [](const auto& state) {
+          return state.state == OperationStateKind::kCompleted &&
+                 state.operation_revision == OperationRevision(1U);
+        });
+    EXPECT_EQ(completed_captures, static_cast<std::ptrdiff_t>(expected_rows.size()));
+    cleanup.Release();
+    ASSERT_TRUE(wait_until([&] {
+      const auto projection = kernel.get_operation_projection(operation_id);
+      return projection.ok() && !projection.value().resident;
+    }));
+  }
+}
+
 // F4 (C11, E6): an ended operation's assessment read under the commit gate
 // of a late callback (no reconcile claim) is `operation_in_flight`; the
 // gate's release is the clear that decides it, owes the change signal and
@@ -35314,6 +35632,61 @@ TEST(ResourceAddressedExecutionKernelTest, OD569RetryReadyIsPublishedWhenTheRetr
       kernel.apply_operation_recovery_action(operation_id, read.value().operation_revision, request);
   ASSERT_TRUE(retried.ok()) << ErrorJson(retried.error());
   EXPECT_TRUE(retried.value().accepted);
+}
+
+TEST(ResourceAddressedExecutionKernelTest, RecoveryRetirementKeepsTheDecidedStopAssessment) {
+  FakeClock clock;
+  ManualScheduler scheduler;
+  FakeParticipantEngine engine;
+  engine.settle_contained_failure_as_ack = true;
+  FakeOperationJournal journal;
+  auto kernel_owner = make_claimed_kernel(
+      {registration(make_binding("arm", "execution.trajectory.execute", CoordinateKind::kAngular),
+                    engine)},
+      clock, scheduler, journal, {kTestApplicationStartId, CellId("cell.test"), 8U});
+  auto& kernel = *kernel_owner;
+  ASSERT_TRUE(ready_cell_admission(kernel).ok());
+  const auto accepted = kernel.execute(motion_operation("request.retire-recovery"));
+  ASSERT_TRUE(accepted.ok()) << ErrorJson(accepted.error());
+  const auto id = accepted.value().operation_id;
+  engine.emit_transition(ExecutionState::kPlanning, ExecutionState::kExecuting);
+  // The participant fails before the Kernel observes it. The Stop contains
+  // the failed execution and retains its failure as the operation outcome.
+  static_cast<void>(engine.record_transition(ExecutionState::kExecuting, ExecutionState::kFailed,
+                                             MakeError("planning_failed")));
+  const auto stopped = kernel.stop(stop_request("request.retire-recovery.stop", accepted.value(), 1U));
+  ASSERT_TRUE(wait_stop_complete(kernel, stopped.event_id));
+  ASSERT_EQ(kernel.read_stop(stopped.event_id).value().result, StopEventResult::kStopped);
+
+  auto retry = retry_ready_failed_validation_offering_retry();
+  retry.assessment_revision = engine.recovery_assessment.assessment_revision;
+  retry.control_command_epoch = engine.recovery_assessment.control_command_epoch;
+  retry.execution_id = engine.recovery_assessment.execution_id;
+  engine.recovery_assessment = std::move(retry);
+  const auto read = kernel.get_operation_recovery_assessment(id);
+  ASSERT_TRUE(read.ok()) << ErrorJson(read.error());
+  const auto& assessment = read.value().assessment;
+  ASSERT_EQ(read.value().stop_event_id, stopped.event_id);
+  ASSERT_EQ(assessment.status, RecoveryAssessmentStatus::kRetryReady);
+  const auto request = recovery_request_for("request.retire-recovery.retry",
+                                            RecoveryAction::kRetryAfterSceneRepair, assessment);
+  engine.next_recovery_result = {request.request_key, request.action, true, {}, std::nullopt};
+  const auto recovered = kernel.apply_operation_recovery_action(id, read.value().operation_revision,
+                                                                 request);
+  ASSERT_TRUE(recovered.ok()) << ErrorJson(recovered.error());
+  ASSERT_TRUE(recovered.value().accepted);
+  EXPECT_EQ(engine.recovery_action_calls, 1);
+
+  const auto retired = kernel.get_operation_projection(id);
+  ASSERT_TRUE(retired.ok());
+  EXPECT_FALSE(retired.value().resident);
+  ASSERT_TRUE(retired.value().retirement_recovery);
+  const auto& retirement = *retired.value().retirement_recovery;
+  EXPECT_EQ(retirement.stop_event_id, stopped.event_id);
+  EXPECT_EQ(retirement.operation_revision, retired.value().operation.operation_revision);
+  EXPECT_EQ(retirement.assessment.status, RecoveryAssessmentStatus::kRetryReady);
+  EXPECT_EQ(retirement.assessment.recovery_class, RecoveryClass::kFailedValidation);
+  EXPECT_EQ(retirement.assessment.assessment_revision, assessment.assessment_revision);
 }
 
 // OD-569 (3): the operation's Stop failed (`some_failed`): the operation is

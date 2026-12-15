@@ -7,6 +7,7 @@
 #include <manyforge_core/types/error_code.hpp>
 #include <manyforge_core/types/execution_status.hpp>
 #include <manyforge_core/types/strong_id.hpp>
+#include <memory>
 #include <optional>
 #include <stop_token>
 #include <string>
@@ -103,10 +104,14 @@ struct StopResultDTO {
   }
 };
 
+struct KernelRecoveryAssessmentDTO;
+
 /// Reset result
 struct ResetResultDTO {
   bool accepted = false;
   std::optional<ErrorDTO> error;
+  /// The ended execution after cleanup, before the participant returns to Idle.
+  std::shared_ptr<const KernelRecoveryAssessmentDTO> retirement_recovery{};
 };
 
 /// Successful terminal acknowledgement result.
