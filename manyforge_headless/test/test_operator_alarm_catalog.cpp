@@ -123,7 +123,7 @@ TEST(OperatorAlarmCatalog, LoadsThePackagedDigestVerifiedClosedCatalog) {
   EXPECT_EQ(catalog.catalog_version(), "2.14.0");
   EXPECT_EQ(catalog.descriptor_digest(),
             "sha256:"
-            "edf2c86cc17c29d0495c6a258be5ec82902f79da12870bf8468b4ab816b3601f");
+            "8461861ce97e97732fdd624ec3e463447bfc911551a1052b0144482248f5e9a8");
   ASSERT_FALSE(catalog.definitions().empty());
   // The dedicated carried-object alarm repeats its error row's compact text,
   // needs acknowledgement and gates no motion.
@@ -183,7 +183,7 @@ TEST(OperatorAlarmCatalog, LoadsThePackagedDigestVerifiedClosedCatalog) {
     ASSERT_NE(definition, nullptr) << id;
     EXPECT_EQ(definition->alarm_class, "runtime_health") << id;
     EXPECT_EQ(definition->adapter_id, "manyforge.alarm_adapter.runtime_health_condition") << id;
-    EXPECT_EQ(definition->set_authority, "manyforge.component_coordinator.io_anomaly_condition") << id;
+    EXPECT_EQ(definition->set_authority, "manyforge.headless.io_anomaly_condition") << id;
     EXPECT_EQ(definition->clear_authority, definition->set_authority) << id;
     EXPECT_TRUE(definition->acknowledgement_required) << id;
     EXPECT_FALSE(definition->requires_motion_attention) << id;

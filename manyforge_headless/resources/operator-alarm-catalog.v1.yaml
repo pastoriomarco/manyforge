@@ -1,6 +1,6 @@
 schema_version: manyforge.operator_alarm_catalog.v1
 catalog_version: 2.14.0
-descriptor_digest: sha256:edf2c86cc17c29d0495c6a258be5ec82902f79da12870bf8468b4ab816b3601f
+descriptor_digest: sha256:8461861ce97e97732fdd624ec3e463447bfc911551a1052b0144482248f5e9a8
 definitions:
   - definition_id: manyforge.motion.runtime_collision
     version: 2
@@ -535,8 +535,8 @@ definitions:
     operator_response: >-
       Check which writers drive the same output at the same time (parallel branches, rules, operator writes) and change the Program or the rules, or change the device's reaction. Acknowledge the alarm to move it to History.
     scope_fields: [subject_kind, subject_id, resource_ids]
-    set_authority: manyforge.component_coordinator.io_anomaly_condition
-    clear_authority: manyforge.component_coordinator.io_anomaly_condition
+    set_authority: manyforge.headless.io_anomaly_condition
+    clear_authority: manyforge.headless.io_anomaly_condition
     adapter_id: manyforge.alarm_adapter.runtime_health_condition
     runtime_modes:
       - all
@@ -558,8 +558,8 @@ definitions:
     operator_response: >-
       Check what else drives the output and whether the site's logic or an interlock changed it. Acknowledge the alarm to move it to History.
     scope_fields: [subject_kind, subject_id, resource_ids]
-    set_authority: manyforge.component_coordinator.io_anomaly_condition
-    clear_authority: manyforge.component_coordinator.io_anomaly_condition
+    set_authority: manyforge.headless.io_anomaly_condition
+    clear_authority: manyforge.headless.io_anomaly_condition
     adapter_id: manyforge.alarm_adapter.runtime_health_condition
     runtime_modes:
       - all
@@ -581,8 +581,8 @@ definitions:
     operator_response: >-
       Check the link and the device's rate, the send period setting and the bridge between ManyForge and the device. Acknowledge the alarm to move it to History.
     scope_fields: [subject_kind, subject_id, resource_ids]
-    set_authority: manyforge.component_coordinator.io_anomaly_condition
-    clear_authority: manyforge.component_coordinator.io_anomaly_condition
+    set_authority: manyforge.headless.io_anomaly_condition
+    clear_authority: manyforge.headless.io_anomaly_condition
     adapter_id: manyforge.alarm_adapter.runtime_health_condition
     runtime_modes:
       - all
