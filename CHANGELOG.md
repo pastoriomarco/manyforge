@@ -15,6 +15,10 @@ formats; such changes are listed explicitly.
   exited during type discovery ([#6594](https://github.com/eProsima/Fast-DDS/issues/6594)).
   This update also fixes the shutdown crash listed in earlier releases
   ([#6599](https://github.com/eProsima/Fast-DDS/issues/6599)).
+- Updated ros2_controllers to 6.11.1. When a trajectory is cancelled, the
+  trajectory controller now holds from the last commanded position rather
+  than the measured one, which trails the command
+  ([#2587](https://github.com/ros-controls/ros2_controllers/pull/2587)).
 
 ## 0.4.2 – 2026-12-05
 

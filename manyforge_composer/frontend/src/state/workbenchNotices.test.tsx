@@ -2,7 +2,9 @@ import { readFileSync } from 'node:fs';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it, vi } from 'vitest';
 
-import { NoticeItem, NoticeRow, WorkbenchNotificationStack } from '../components/WorkbenchNotifications';
+import { ExecuteBlockedRow, NoticeItem, NoticeRow, WorkbenchNotificationStack } from '../components/WorkbenchNotifications';
+import { parseRunReadiness } from '../api/parsers/components';
+import { blockedReasonText, executeBlockedReasons } from './componentPresentation';
 import {
   activeViewerIncidentKinds,
   classifyWorkbenchNotices,
@@ -139,16 +141,54 @@ describe('workbench notification model', () => {
     )).toBe('');
     const markup = renderToStaticMarkup(<WorkbenchNotificationStack
       errorRow={<section className="error-row-marker" />}
+      executeBlocked={['arm: Component not enabled']}
       warnings={[notice({ id: 'w', severity: 'warning' })]}
       activity={[notice({ id: 'i', severity: 'info' })]}
     />);
-    const order = ['error-row-marker', 'aria-label="Warnings"', 'aria-label="Activity"']
+    const order = ['error-row-marker', 'aria-label="Execute blocked"', 'aria-label="Warnings"', 'aria-label="Activity"']
       .map((token) => markup.indexOf(token));
     expect(order.every((index) => index >= 0)).toBe(true);
     expect([...order].sort((left, right) => left - right)).toEqual(order);
   });
 });
 
+
+describe('Execute blocked row (OD-588)', () => {
+  // The live readiness payload of a real Lite 6 at C2: the cause carries no `details`.
+  const live = parseRunReadiness({
+    can_execute: false, can_resume: false, motion_clear: true,
+    blocked_reasons: [
+      { code: 'component_unhealthy', component_id: 'lite6', message: 'x',
+        cause: { code: 'stopped_by_estop', producer: 'component_manager',
+          external_text: { text: 'Emergency IO of Control Box is triggered', cut: false } } },
+      { code: 'component_not_enabled', component_id: 'lite6_robot' },
+      { code: 'component_not_enabled', component_id: 'lite6_robot_controller_io' },
+      { code: 'run_in_progress' },
+    ],
+  });
+
+  it('lists every reason Execute is blocked by, in order, without a run in progress', () => {
+    const lines = executeBlockedReasons(live).map(blockedReasonText);
+    expect(lines).toHaveLength(3);
+    expect(lines[0]).toMatch(/^lite6: .* — cause: Stopped by e-stop/);
+    expect(lines[1]).toMatch(/^lite6_robot: /);
+    expect(lines[2]).toMatch(/^lite6_robot_controller_io: /);
+    expect(executeBlockedReasons({ ...live, can_execute: true })).toEqual([]);
+    expect(executeBlockedReasons(null)).toEqual([]);
+  });
+
+  it('shows the count and the leading reason collapsed, in the warning style', () => {
+    const lines = executeBlockedReasons(live).map(blockedReasonText);
+    const markup = renderToStaticMarkup(<ExecuteBlockedRow reasons={lines} />);
+    expect(markup).toContain('workbench-notice-row severity-warning collapsed');
+    expect(markup).toContain('>Blocked<');
+    expect(markup).toContain(`3 reasons block Execute · ${lines[0]!.replaceAll('"', '&quot;')}`);
+    expect(markup).not.toContain('Reasons blocking Execute');
+    expect(renderToStaticMarkup(<ExecuteBlockedRow reasons={['arm: Component not enabled']} />))
+      .toContain('>arm: Component not enabled<');
+    expect(renderToStaticMarkup(<ExecuteBlockedRow reasons={[]} />)).toBe('');
+  });
+});
 
 describe('notice details', () => {
   it('keeps technical details collapsed without hiding the plain message', () => {

@@ -5,7 +5,7 @@
 #   docker run --rm -e ROS_DOMAIN_ID=91 -v "$PWD/scripts/ros:/smoke:ro" <image> \
 #     bash /smoke/smoke-ros-lyrical-base.sh
 # Checks: ros2 doctor, key package versions against the ManyForge floors
-# (qualified level of 2026-11-08: JTC 6.10.1, ros2_control 6.9.0), no
+# (qualified level of 2026-11-08: JTC 6.11.1, ros2_control 6.9.0), no
 # ROS or ROS-workspace library linking venv/cmeel libraries (RUNPATH and ldd
 # under the current environment), robot_state_publisher with an xacro'd Lite 6
 # URDF, ros2_control_node with mock hardware loading a position-only JTC
@@ -51,13 +51,13 @@ while read -r pkg floor; do
 done <<'EOF'
 rmw_fastrtps_cpp 9.4.10
 rmw_fastrtps_shared_cpp 9.4.10
-joint_trajectory_controller 6.10.1
-ros2_controllers 6.9.0
+joint_trajectory_controller 6.11.1
+ros2_controllers 6.11.1
 controller_manager 6.9.0
 hardware_interface 6.9.0
 realtime_tools 5.4.0
 ros2_control_cmake 1.0.0
-parallel_gripper_controller 6.10.1
+parallel_gripper_controller 6.11.1
 robot_state_publisher -
 rclcpp -
 rclpy -

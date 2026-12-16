@@ -286,7 +286,7 @@ as described [there](#option-1-run-the-prebuilt-manyforge-image).
 
 The ROS image serves every lane. It holds Ubuntu 24.04, ROS 2 Lyrical built
 from source with ros2_control and the stock joint_trajectory_controller
-6.10.1, `topic_based_ros2_control` for Isaac, the UFACTORY xArm driver,
+6.11.1, `topic_based_ros2_control` for Isaac, the UFACTORY xArm driver,
 RoboPlan with its dependencies, the Python environment, and Node.js with
 npm. It holds no ManyForge program and no built frontend: both are built
 from the mounted checkout. The owners' licence files are in the image under

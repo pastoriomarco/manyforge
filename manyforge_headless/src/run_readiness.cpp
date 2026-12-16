@@ -115,32 +115,19 @@ const std::string &ReasonCode(const CanonicalValue &reason) {
 }
 
 /// A component's Fault or Stop as the typed cause of a reason (C18, l2.fbs
-/// ReadinessReason.cause; Fault and Stop carry no text since OD-518 D-C4): a
-/// fault as `component_fault` with its facts (the kernel's
-/// `component_fault_error` form), a Stop as `stopped_by_estop`; the
-/// controller's own text stays the cause's `external_text`.
-CanonicalValue StateCause(const std::string &component_id,
-                          const CanonicalValue *fault,
-                          const CanonicalValue &fault_or_stop) {
+/// ReadinessReason.cause is an ErrorCause: code, reason, producer, external
+/// text; no details). A fault is `component_fault`, a Stop `stopped_by_estop`;
+/// the fault's own facts stay on the component's row, and the controller's own
+/// text stays the cause's `external_text`.
+CanonicalValue StateCause(bool fault, const CanonicalValue &fault_or_stop) {
   CanonicalValue::Object cause;
-  CanonicalValue::Object details;
-  if (fault != nullptr) {
-    // The fault's own details are the component_fault arm (fault_process_exited).
-    if (const auto *own = Member(*fault, "details"); own != nullptr && own->is_object())
-      for (const auto &[name, value] : own->as_object())
-        if (name != "component_id" && name != "fault_code" && name != "fault_reason")
-          details.emplace_back(name, value);
-    details.emplace_back("component_id", CanonicalValue(component_id));
-    details.emplace_back("fault_code", CanonicalValue(RequiredText(*fault, "code")));
-    if (const auto *reason = Member(*fault, "reason"); reason != nullptr && reason->is_string())
-      details.emplace_back("fault_reason", *reason);
+  if (fault) {
     cause.emplace_back("code", CanonicalValue(std::string(core::error_codes::kComponentFault)));
     cause.emplace_back("reason", CanonicalValue(std::string("component_fault")));
   } else {
     // `reason` is omittable, never null: a Stop names none.
     cause.emplace_back("code", CanonicalValue(std::string(core::error_codes::kStoppedByEstop)));
   }
-  cause.emplace_back("details", CanonicalValue(std::move(details)));
   cause.emplace_back("producer", CanonicalValue(std::string("component_manager")));
   if (const auto *external = Member(fault_or_stop, "external_text"))
     cause.emplace_back("external_text", *external);
@@ -153,9 +140,9 @@ CanonicalValue::Object ComponentIds(const std::string &component_id,
                                     const CanonicalValue &row) {
   CanonicalValue::Object ids{{"component_id", CanonicalValue(component_id)}};
   if (const auto *stop = Member(row, "stop"))
-    ids.emplace_back("cause", StateCause(component_id, nullptr, *stop));
+    ids.emplace_back("cause", StateCause(false, *stop));
   else if (const auto *fault = Member(row, "fault"))
-    ids.emplace_back("cause", StateCause(component_id, fault, *fault));
+    ids.emplace_back("cause", StateCause(true, *fault));
   return ids;
 }
 

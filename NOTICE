@@ -130,12 +130,12 @@ Source: built from source by default (ROS_BASE=source): the upstream
         in floors.repos. The ROS_BASE=apt variant installs them from the
         NVIDIA Isaac ROS buildfarm instead.
 
-### ros2_control and ros2_controllers (incl. joint_trajectory_controller 6.10.1)
+### ros2_control and ros2_controllers (incl. joint_trajectory_controller 6.11.1)
 License: Apache-2.0 (controller_manager_msgs: BSD, as declared)
 Source: https://github.com/ros-controls/ros2_control (6.10.1),
-        https://github.com/ros-controls/ros2_controllers (6.10.1); built
+        https://github.com/ros-controls/ros2_controllers (6.11.1); built
         from source with ROS 2 above (the apt variant builds
-        joint_trajectory_controller and parallel_gripper_controller 6.10.1
+        joint_trajectory_controller and parallel_gripper_controller 6.11.1
         from source over the apt ros2_control)
 
 ### realtime_tools 5.4.0

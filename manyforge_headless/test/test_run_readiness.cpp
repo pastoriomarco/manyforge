@@ -5,10 +5,9 @@
 #include "manyforge_headless/operator_alarm_owner.hpp"
 #include "manyforge_headless/run_readiness.hpp"
 
-#include <manyforge_core/types/typed_error.hpp>
-
 #include <gtest/gtest.h>
 
+#include <set>
 #include <string>
 #include <vector>
 
@@ -60,13 +59,12 @@ CanonicalValue Stop() {
                                {"vendor_code", Text("2")}});
 }
 
-/// Fault()'s typed cause: `component_fault` with the fault's facts and text.
-CanonicalValue FaultCause(const char *component_id) {
+/// Fault()'s typed cause: `component_fault` with the fault's text; the
+/// fault's facts stay on the component's row (ErrorCause has no details).
+CanonicalValue FaultCause() {
   return CanonicalValue(Object{
       {"code", Text("component_fault")},
       {"reason", Text("component_fault")},
-      {"details", CanonicalValue(Object{{"component_id", Text(component_id)},
-                                        {"fault_code", Text("fault_vendor")}})},
       {"producer", Text("component_manager")},
       {"external_text", CanonicalValue(Object{{"cut", CanonicalValue(false)},
                                               {"text", Text("Robot stopped itself")}})}});
@@ -136,7 +134,7 @@ TEST(RunReadiness, LatchedCellBlocksWithItsSummary) {
   const auto readiness = Ready(model);
   EXPECT_EQ(Codes(readiness), std::vector<std::string>{"cell_latched"});
   EXPECT_EQ(Row(readiness), CanonicalValue(Object{{"component_id", Text("robot")},
-                                                  {"cause", FaultCause("robot")},
+                                                  {"cause", FaultCause()},
                                                   {"code", Text("cell_latched")}}));
 }
 
@@ -153,7 +151,7 @@ TEST(RunReadiness, LatchSummaryCountsEveryCause) {
       {"latched", CanonicalValue(true)}});
   // The leading cause names the reason.
   EXPECT_EQ(Row(Ready(model)), CanonicalValue(Object{{"component_id", Text("robot")},
-                                                     {"cause", FaultCause("robot")},
+                                                     {"cause", FaultCause()},
                                                      {"code", Text("cell_latched")}}));
 }
 
@@ -189,7 +187,7 @@ TEST(RunReadiness, UnhealthyComponentNamesItself) {
   const auto readiness = Ready(model);
   ASSERT_EQ(Codes(readiness), std::vector<std::string>{"component_unhealthy"});
   EXPECT_EQ(Row(readiness), CanonicalValue(Object{{"component_id", Text("robot")},
-                                                  {"cause", FaultCause("robot")},
+                                                  {"cause", FaultCause()},
                                                   {"code", Text("component_unhealthy")}}));
 }
 
@@ -199,7 +197,6 @@ TEST(RunReadiness, StoppedComponentCarriesItsStopAsCause) {
   const auto readiness = Ready(model);
   const CanonicalValue cause(Object{
       {"code", Text("stopped_by_estop")},
-      {"details", CanonicalValue(Object{})},
       {"producer", Text("component_manager")},
       {"external_text", CanonicalValue(Object{{"cut", CanonicalValue(false)},
                                               {"text", Text("C2")}})}});
@@ -216,30 +213,30 @@ TEST(RunReadiness, OfflineComponentWithoutFaultHasNoCause) {
                                                      {"code", Text("component_unhealthy")}}));
 }
 
-// The cause is the schema's typed error (l2.fbs ReadinessReason.cause is an
-// ErrorCause): the strict LinkError reader takes it, the exited process's
-// own facts and reason included.
-TEST(RunReadiness, CauseIsATypedError) {
+// The cause has exactly the members of l2.fbs ErrorCause (code, reason,
+// producer, external_text, reference; no details), whatever facts the fault
+// itself carries: a consumer that reads it strictly accepts it.
+TEST(RunReadiness, CauseHasOnlyErrorCauseMembers) {
   Object exited = Fault().as_object();
   std::erase_if(exited, [](const auto &member) { return member.first == "code"; });
   exited.emplace_back("code", Text("fault_process_exited"));
   exited.emplace_back("reason", Text("component_fault"));
   exited.emplace_back("details", CanonicalValue(Object{{"core_dumped", CanonicalValue(true)},
                                                        {"pid", CanonicalValue(42.0)}}));
-  for (const auto &fault : {Fault(), CanonicalValue(std::move(exited))}) {
-    Model model;
-    model.states = {State("robot", "fault", {{"fault", fault}})};
-    const CanonicalValue readiness = Ready(model);
-    const auto &cause = *Row(readiness).find_object_member("cause");
-    const auto error = core::ErrorFromCanonicalValue(cause);
-    EXPECT_EQ(error.code, "component_fault");
-    ASSERT_EQ(error.details.type, link::ErrorDetails::component_fault);
-    EXPECT_EQ(error.details.Ascomponent_fault()->component_id, "robot");
-    ASSERT_NE(error.external_text, nullptr);
-  }
+  Model faulted;
+  faulted.states = {State("robot", "fault", {{"fault", CanonicalValue(std::move(exited))}})};
   Model stopped;
   stopped.states = {State("robot", "prepared", {{"stop", Stop()}})};
-  EXPECT_EQ(core::ErrorFromCanonicalValue(*Row(Ready(stopped)).find_object_member("cause")).code,
+  const std::set<std::string> allowed{"code", "reason", "producer", "external_text", "reference"};
+  for (const auto *model : {&faulted, &stopped}) {
+    const CanonicalValue readiness = Ready(*model);
+    const auto &cause = *Row(readiness).find_object_member("cause");
+    for (const auto &[name, value] : cause.as_object())
+      EXPECT_TRUE(allowed.contains(name)) << name;
+  }
+  EXPECT_EQ(Row(Ready(faulted)).find_object_member("cause")->find_object_member("code")->as_string(),
+            "component_fault");
+  EXPECT_EQ(Row(Ready(stopped)).find_object_member("cause")->find_object_member("code")->as_string(),
             "stopped_by_estop");
 }
 

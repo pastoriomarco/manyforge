@@ -33,6 +33,7 @@ import { ProgramWorkspace } from './components/ProgramWorkspace';
 import { componentsTabStatus, runtimeStatusPresentation } from './components/runtimeStatus';
 import { SceneAuthoringWorkspace } from './components/SceneAuthoringWorkspace';
 import { WorkbenchNotificationStack } from './components/WorkbenchNotifications';
+import { blockedReasonText, executeBlockedReasons } from './state/componentPresentation';
 import { useExactAlarmAcknowledgement } from './hooks/useExactAlarmAcknowledgement';
 import {
   useCellState,
@@ -1367,6 +1368,11 @@ export default function App() {
     setRuntimePanelExpanded(expanded);
     if (expanded) setRuntimePanelAutomatic(false);
   }, []);
+  // Every reason readiness blocks Execute, beside the errors and warnings.
+  const executeBlockedLines = useMemo(
+    () => (headlessEnabled ? executeBlockedReasons(cellState.readiness).map(blockedReasonText) : []),
+    [cellState.readiness, headlessEnabled],
+  );
   // One element per change of what it shows: the viewer below App is
   // memoized on its props and this element is one of them.
   const runtimeOverlay = useMemo(() => (
@@ -1386,11 +1392,12 @@ export default function App() {
           onClose={errorItemCount === 0 ? closeRuntimePanel : undefined}
         />
       ) : null}
+      executeBlocked={executeBlockedLines}
       warnings={warningNotices}
       activity={activityNotices}
     />
   ), [
-    activityNotices, closeRuntimePanel, errorConditions, errorItemCount, globalPanel,
+    activityNotices, closeRuntimePanel, errorConditions, errorItemCount, executeBlockedLines, globalPanel,
     headlessEnabled, headlessStateSource, runtimeAttentionRequest, runtimePanelExpanded,
     setRuntimePanelExpansion, warningNotices,
   ]);

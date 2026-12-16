@@ -9,7 +9,7 @@
 #   - Keep ROS (and its Python packages) in /opt/ros/lyrical while ManyForge
 #     application deps live in a pinned venv with --system-site-packages.
 #   - Provide the production-shaped integration image for Isaac Sim, ROS drivers,
-#     and simulator/robot adapter validation, including stock JTC >= 6.10.1
+#     and simulator/robot adapter validation, including stock JTC >= 6.11.1
 #     and the UFactory xArm driver.
 #
 # ROS base (build ARG ROS_BASE):
@@ -218,14 +218,14 @@ RUN set -eux; \
         ros-${ROS_DISTRO}-urdf; \
     rm -rf /var/lib/apt/lists/* /tmp/nvidia-isaac-ros.key /tmp/nvidia-fprs.txt
 
-# Stock JTC 6.10.1 controller overlay: apt ros2_control plus source JTC and
-# parallel_gripper_controller 6.10.1 (ros2_controllers tag 6.10.1),
+# Stock JTC 6.11.1 controller overlay: apt ros2_control plus source JTC and
+# parallel_gripper_controller 6.11.1 (ros2_controllers tag 6.11.1),
 # realtime_tools 5.4.0 and ros2_control_cmake 1.0.0.
 # Like everything under /opt/manyforge, the overlays belong to the image user
 # (UID 1000) from the layer that creates them.
 ARG ROS2_CONTROL_CMAKE_COMMIT=10b9df0d804c2880e7dc50927f8fd82c7198bda4
 ARG REALTIME_TOOLS_COMMIT=f2f8ee08580659e0ee673a8cdbd1a83b274e9d4a
-ARG ROS2_CONTROLLERS_COMMIT=04b74a6f6a98920e97de4b5bc163ccb900839b95
+ARG ROS2_CONTROLLERS_COMMIT=2a0623e6570d062e15d41fc13d57a4bb8cdf347c
 RUN set -euo pipefail; \
     ws=/tmp/control_overlay_ws; mkdir -p "${ws}/src"; \
     fetch() { \

@@ -200,7 +200,7 @@ gazebo-release/gz_tools_vendor 0.2.2, gazebo-release/gz_utils_vendor 0.4.1, ros-
 ros-controls/kinematics_interface 2.4.2, ros2/launch_ros 0.29.9, ros-tooling/libstatistics_collector 2.1.2,
 osrf/osrf_testing_tools_cpp 2.3.1, ros2/performance_test_fixture 0.4.1, ros2/rcl 10.4.5, ros2/rcl_interfaces 2.4.5,
 ros2/rcl_logging 3.4.1, ros2/rclcpp 32.0.3, ros2/rclpy 10.0.11, ros2/rcutils 7.1.3, ros2/rmw 7.10.2,
-ros2/rmw_dds_common 6.0.0, ros2/rmw_fastrtps 9.4.10, ros2/rmw_implementation 3.1.6, ros-controls/ros2_controllers 6.10.1
+ros2/rmw_dds_common 6.0.0, ros2/rmw_fastrtps 9.4.10, ros2/rmw_implementation 3.1.6, ros-controls/ros2_controllers 6.11.1
 (version floor; includes joint_trajectory_controller and parallel_gripper_controller), ros2/ros2cli_common_extensions
 0.5.2, ros/ros_environment 4.5.1, ros2/ros_testing 0.9.1, ros2/ros_workspace 1.0.3, ros2/rosidl 5.2.1, ros2/rosidl_core
 0.4.3, ros2/rosidl_defaults 1.8.1, ros2/rosidl_dynamic_typesupport 0.4.1, ros2/rosidl_dynamic_typesupport_fastrtps 0.5.1,
@@ -273,7 +273,7 @@ These are built in a clean stage against the ROS install above and copied into `
 whether the repository `LICENSE` covers them is **to confirm with UFACTORY**. The fork's own changes are by the ManyForge
 maintainer under the repository's licence.
 
-The ros2_controllers 6.10.1, realtime_tools 5.4.0, ros2_control_cmake 1.0.0 and rmw_fastrtps 9.4.11 overlays in the
+The ros2_controllers 6.11.1, realtime_tools 5.4.0, ros2_control_cmake 1.0.0 and rmw_fastrtps 9.4.11 overlays in the
 Dockerfile belong to the `ROS_BASE=apt` variant only. In the default image these come from the ROS source set above.
 
 ## Robotics libraries

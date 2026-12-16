@@ -12,6 +12,7 @@ import type {
   ProgramRunEnd,
   RecoveryComponent,
   RunBlockedReason,
+  RunReadiness,
   SignalSample,
   SignalSource,
   TypedCause,
@@ -430,6 +431,16 @@ export function latchSummary(latch: CellLatch): string | null {
   if (!latch.latched || latch.causes.length === 0) return null;
   const leading = latchCauseText(latch.causes[0]!);
   return latch.causes.length === 1 ? leading : `${latch.causes.length} errors require attention · ${leading}`;
+}
+
+/**
+ * The reasons readiness blocks Execute, in the order Headless sends them; a
+ * run in progress is shown by the run itself, not as a blocked reason.
+ */
+export function executeBlockedReasons(readiness: RunReadiness | null): RunBlockedReason[] {
+  if (readiness === null || readiness.can_execute) return [];
+  return readiness.blocked_reasons
+    .filter((reason) => reason.code !== 'run_in_progress' && reason.code !== 'program_motion_running');
 }
 
 /** One Execute/Resume blocked reason, with the ids it names. */

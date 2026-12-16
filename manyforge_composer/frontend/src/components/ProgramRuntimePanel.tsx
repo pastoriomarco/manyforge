@@ -48,6 +48,7 @@ import { activeProgramWaits, programWaitLine, type ProgramWait } from '../state/
 import type { SignalSample } from '../types/components';
 import {
   blockedReasonText,
+  executeBlockedReasons,
   haltCauseText,
   latchCauseText,
   latchSummary,
@@ -975,9 +976,7 @@ export function ProgramRuntimePanel({
   const runEnd = state.run?.runEnd == null ? null : runEndPresentation(state.run.runEnd);
   // Present only while the run is halting or halted (its `halt` is null otherwise).
   const haltCause = haltCauseText(state.run?.halt ?? null);
-  // A run in progress is shown by the run itself, not as a blocked reason.
-  const blockedReasons = (controller.readiness?.blocked_reasons ?? [])
-    .filter((reason) => reason.code !== 'run_in_progress' && reason.code !== 'program_motion_running');
+  const blockedReasons = executeBlockedReasons(controller.readiness);
   // A Close whose required grasp confirmation saw no evidence: the run's
   // reason reads as a failure.
   const graspNotConfirmed = runReasonStructured?.code === 'grasp_not_confirmed';
@@ -1139,7 +1138,7 @@ export function ProgramRuntimePanel({
         </div>
       )}
 
-      {enabled && controller.readiness?.can_execute !== true && blockedReasons.length > 0 && (
+      {enabled && blockedReasons.length > 0 && (
         <section className="program-feedback" aria-label="Execute and Resume blocked">
           <span>Execute and Resume are blocked:</span>
           <ul>
